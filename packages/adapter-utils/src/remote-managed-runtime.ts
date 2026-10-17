@@ -129,6 +129,8 @@ export async function prepareRemoteManagedRuntime(input: {
   adapterKey: string;
   workspaceLocalDir: string;
   workspaceRemoteDir?: string;
+  runtimeRootDir?: string;
+  removeRuntimeRootOnRestore?: boolean;
   syncWorkspace?: boolean;
   privateRuntime?: boolean;
   retainRuntime?: boolean;
@@ -152,13 +154,16 @@ export async function prepareRemoteManagedRuntime(input: {
         "workspace",
       )
     : baseWorkspaceRemoteDir;
-  let runtimeRootDir = path.posix.join(workspaceRemoteDir, ".paperclip-runtime", input.adapterKey);
+  let runtimeRootDir =
+    input.runtimeRootDir ?? path.posix.join(workspaceRemoteDir, ".paperclip-runtime", input.adapterKey);
   let privateRuntimeDir: string | null = null;
   const cleanupPrivateRuntime = async () => {
     if (!privateRuntimeDir) return;
     await runSshCommand(input.spec, `rm -rf -- ${shellQuote(privateRuntimeDir)}`, { timeoutMs: 15_000 });
     privateRuntimeDir = null;
   };
+  // A caller-chosen run-scoped root is removed after the restore. A private runtime has its own cleanup.
+  const removeRunScopedRuntimeRoot = input.removeRuntimeRootOnRestore === true && !input.privateRuntime;
 
   const preparedWorkspace = syncWorkspace
     ? await prepareWorkspaceForSshExecution({
@@ -210,7 +215,6 @@ export async function prepareRemoteManagedRuntime(input: {
         remoteDir,
         followSymlinks: asset.followSymlinks,
         exclude: asset.exclude,
-        replaceRemoteDir: !syncWorkspace,
         onProgress: input.onProgress,
         progressLabel: asset.key,
       });
@@ -298,6 +302,16 @@ export async function prepareRemoteManagedRuntime(input: {
     }
     if (!input.retainRuntime) {
       try { await cleanupPrivateRuntime(); } catch (error) { failure ??= error; }
+    }
+    if (removeRunScopedRuntimeRoot) {
+      try {
+        await runSshCommand(
+          input.spec,
+          `rm -rf -- ${shellQuote(runtimeRootDir)} && rmdir -- ${shellQuote(path.posix.dirname(runtimeRootDir))} 2>/dev/null || true`,
+        );
+      } catch (error) {
+        console.warn(`[paperclip] Failed to remove remote runtime directory ${runtimeRootDir}. ${String(error)}`);
+      }
     }
     if (failure) throw failure;
   };

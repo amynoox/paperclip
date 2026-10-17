@@ -1519,6 +1519,7 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
   workspaceRemoteDir?: string;
   /** Sandbox transfer scratch, confined to the lease's reserved runtime tree. */
   runtimeRootDir?: string;
+  removeRuntimeRootOnRestore?: boolean;
   syncWorkspace?: boolean;
   privateRuntime?: boolean;
   retainRuntime?: boolean;
@@ -1582,6 +1583,8 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
       adapterKey: input.adapterKey,
       workspaceLocalDir: input.workspaceLocalDir,
       workspaceRemoteDir: input.workspaceRemoteDir,
+      runtimeRootDir: input.runtimeRootDir,
+      removeRuntimeRootOnRestore: input.removeRuntimeRootOnRestore,
       syncWorkspace,
       privateRuntime: input.privateRuntime,
       retainRuntime: input.retainRuntime,
