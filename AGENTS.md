@@ -5,6 +5,17 @@ Guidance for human and AI contributors working in this repository.
 This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
 The invariants and rules below record what has been decided so far. If you think one of them is wrong, say so and propose the change; do not work around it.
 
+## Studio fork maintenance
+
+For this downstream fork, also follow [studio/README.md](studio/README.md).
+Every downstream behavior change needs a stable patch record in
+`studio/patches.json`, its reason, relevant tests and limits, and a condition for
+retirement when upstream provides an equivalent fix. Preserve the pinned
+upstream baseline and original commit provenance during upgrades.
+Use available local/LAN machines for validation. GitHub Actions is disabled on
+this fork; enabling or triggering it requires the user's explicit permission.
+Never commit production credentials, dumps, private logs or instance settings.
+
 ## 1. Purpose
 
 Paperclip is a control plane for AI-agent companies.
