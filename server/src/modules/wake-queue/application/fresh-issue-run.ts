@@ -66,6 +66,8 @@ type FreshIssueRunInput = {
   durableChatReceiptId?: string;
   allowRunCoalescing?: boolean;
   executionWaitRequestId?: string;
+  /** A saved adapter interaction wait resumes as its own receipt, never a replacement. */
+  adapterWaitReceiptId?: string;
   queuedCommentInterruptId?: string;
   queuedCommentRequestId?: string;
   boardRetryReceiptId?: string;
@@ -82,6 +84,11 @@ type FreshIssueRunInput = {
   resolveResponsibleUserId(): Promise<string>;
   recordContinuationDelivery(runId: string): Promise<void>;
 };
+
+/** Another saved adapter interaction wait resumes only through its own admission. */
+function isAdapterInteractionWait(wake: DeferredCommentCandidate): boolean {
+  return Boolean(parseObject(wake.payload).adapterInteractionWait);
+}
 
 function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
   const payload = parseObject(wake.payload);
@@ -109,11 +116,12 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     // Chat keeps separate batches, but an exact resumed receipt must be consumed with its successor.
     const canCoalesceComments = !durableChatReceiptId && !issue.isConversation && input.allowRunCoalescing !== false;
     const isPromotedDurableChat = Boolean(durableChatReceiptId && durableChatReceiptId === executionWaitRequestId);
+    const promotedReceiptId = input.adapterWaitReceiptId ?? (isPromotedDurableChat ? durableChatReceiptId! : null);
     const rawRequiredReceiptId = input.queuedCommentInterruptId ?? input.queuedCommentRequestId ?? input.boardRetryReceiptId ?? null;
-    if (isPromotedDurableChat && rawRequiredReceiptId && rawRequiredReceiptId !== durableChatReceiptId) {
+    if (promotedReceiptId && rawRequiredReceiptId && rawRequiredReceiptId !== promotedReceiptId) {
       throw new Error("wake-queue: promoted durable chat wake cannot require a separate resumed receipt");
     }
-    const requiredReceiptId = isPromotedDurableChat ? null : rawRequiredReceiptId;
+    const requiredReceiptId = promotedReceiptId ? null : rawRequiredReceiptId;
     const exactWakeId = executionWaitRequestId ?? requiredReceiptId;
     const readCandidates = () => store.readCommentCandidates({
       issueId: issue.id,
@@ -130,15 +138,15 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     // must be promoted off `deferred_issue_execution` before reading secondary
     // candidates. Every other fresh run reads candidates first so a missing or
     // blocked required receipt aborts before writing a wake or doomed run.
-    const promotedPrimary = isPromotedDurableChat
-      ? await store.saveReceipt({ kind: "promote", wakeId: durableChatReceiptId!, agentId, payload })
+    const promotedPrimary = promotedReceiptId
+      ? await store.saveReceipt({ kind: "promote", wakeId: promotedReceiptId, agentId, payload })
       : undefined;
-    if (isPromotedDurableChat && !promotedPrimary) return undefined;
+    if (promotedReceiptId && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
-    const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
+    const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId || !isAdapterInteractionWait(wake) && (
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || isOrdinaryBoardComment(wake));
+      wake.id === input.boardRetryReceiptId || isOrdinaryBoardComment(wake)));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
