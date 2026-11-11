@@ -279,7 +279,9 @@
       "migration": "No schema migration. Version 1 adapterInteractionWait lives in existing wake receipt JSON. Existing receipts stay valid; unknown or missing contracts preserve saved input. No agent, skill, routine or permission change.",
       "rollback": "Coordinate host and adapter. Before reverting to an old host, drain or retain ownership of saved adapterInteractionWait receipts; an old generic queue reader does not understand the marker. Preserve all input, actor/provenance and uncertain resources.",
       "retireWhen": "Pinned upstream or native adapter admission preserves pending routed inputs through promotion and dispatch, without blocking authorized responders or cleanup, and passes the same race, identity and delivery regressions.",
-      "commits": [],
+      "commits": [
+        "ac0a37a40d7389a2e15dfe0de6f198b0e0018d4e"
+      ],
       "upgradeDecisions": []
     },
     {
