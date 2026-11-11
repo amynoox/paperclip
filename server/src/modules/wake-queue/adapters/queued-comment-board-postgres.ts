@@ -18,6 +18,7 @@ import {
   firstTurnWakePayloadFields,
 } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { getNativeSessionSteeringState } from "../../../services/native-runtime/native-session-executor.js";
+import { getAdapterInteractiveSteeringState, hasAdapterInteractiveControl } from "../../../services/adapter-interactive-control.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse, type QueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import type { QueuedCommentActor, QueuedCommentSteeringPort, SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
@@ -212,12 +213,15 @@ export async function readBoardQueuedComments(input: {
     activeRun: input.activeRun,
     assignedAgentAdapterType: assignedAgent?.adapterType ?? null,
     queuedCommentCount: comments.length,
+    adapterInteractiveRegistered: Boolean(input.activeRun && hasAdapterInteractiveControl(input.issue.companyId, input.activeRun.id)),
   });
   const steeringDisposition: IssueQueuedCommentQueue["steeringDisposition"] =
     input.issue.conversationAgentId ? "unsupported" : steering.kind !== "probe"
       ? steering.kind
       : input.steeringDisposition
-        ?? (await getNativeSessionSteeringState(steering.steeringRunId)
+        ?? (await (steering.protocol === "adapter_interactive_v1"
+          ? Promise.resolve(getAdapterInteractiveSteeringState(input.issue.companyId, steering.steeringRunId))
+          : getNativeSessionSteeringState(steering.steeringRunId))
           .then((state) => state.disposition)
           .catch(() => "temporarily_unavailable" as const));
   const wait = queueState?.state === "deferred" ? parseObject(parseObject(wake?.payload).executionWait) : {};
@@ -422,8 +426,8 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
           assertDeliveryAllowed: () => assertQueuedCommentInteractionDelivery(tx, {
             companyId, issueId: issue.id, agentId: run!.agentId, commentId, lock: true,
           }),
-          deliver: (message, identity) => deliverSteeredMessage(db, {
-            executor: tx, companyId, runId: targetRunId, messageId: commentId, message, identity,
+          deliver: (message, identity, protocol) => deliverSteeredMessage(db, {
+            executor: tx, companyId, runId: targetRunId, messageId: commentId, message, identity, protocol,
           }),
           async acceptAcknowledgement({ identity, turnId, remainingIds }) {
             if (!runScope || !wake) return null;

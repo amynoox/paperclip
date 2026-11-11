@@ -22,6 +22,7 @@ import {
 } from "../../../services/issue-queued-comment-queue.js";
 import { logActivity as persistActivityLogRow, type ActivityPublication } from "../../../services/activity-log.js";
 import { decideQueuedCommentWakeLookup } from "../domain/policy.js";
+import { hasAdapterInteractiveControl } from "../../../services/adapter-interactive-control.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnWakeColumns } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
@@ -217,6 +218,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         activeRun,
         assignedAgentAdapterType: assignedAgent?.adapterType ?? null,
         queuedCommentCount: comments.length,
+        adapterInteractiveRegistered: Boolean(activeRun && hasAdapterInteractiveControl(companyId, activeRun.id)),
       });
       const steeringDisposition: IssueQueuedCommentQueue["steeringDisposition"] =
         steering.kind === "probe" ? "temporarily_unavailable" : steering.kind;

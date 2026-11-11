@@ -85,6 +85,7 @@ import {
   markExecutionReconciliation,
 } from "../services/execution-recovery-resolution.js";
 import { createHash, randomUUID } from "node:crypto";
+import { AdapterSteeringError } from "../services/adapter-interactive-control.js";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
@@ -18442,7 +18443,7 @@ export function issueRoutes(
     if (error instanceof QueuedCommentMutationForbiddenError) {
       throw forbidden(error.message);
     }
-    if (error instanceof NativeSessionSteeringError) {
+    if (error instanceof NativeSessionSteeringError || error instanceof AdapterSteeringError) {
       throw conflict(error.message, { code: error.code, retryable: true });
     }
     throw error;
