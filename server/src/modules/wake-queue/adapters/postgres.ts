@@ -71,7 +71,7 @@ import {
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
-import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
+import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId, verifyAddresseeInteractionWake } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
@@ -529,6 +529,14 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         (comment.authorType === "agent" || comment.authorType === null) &&
         comment.authorUserId === null && comment.authorAgentId !== null &&
         watchers.has(comment.authorAgentId) && comment.createdAt.getTime() >= startedAt);
+    },
+
+    async isStaleAddresseeInteractionWake({ companyId, issueId, agentId, contextSnapshot }) {
+      if (readNonEmptyString(contextSnapshot.wakeReason) !== "interaction_pending" ||
+          !readNonEmptyString(contextSnapshot.interactionId)) return false;
+      // The claim's own stored-state check. A card that left `pending` never
+      // returns to it, so a stale verdict here needs no row lock.
+      return !(await verifyAddresseeInteractionWake(tx, { companyId, issueId, agentId, contextSnapshot }));
     },
 
     async isCompletedDelegationMention({ companyId, issueId, finishingRunId, wakeAgentId, commentIds }) {
