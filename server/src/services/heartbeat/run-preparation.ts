@@ -92,6 +92,7 @@ import {
 } from "../secrets.js";
 import { createToolGatewayService } from "../tool-gateway.js";
 import { toolAccessService } from "../tool-access.js";
+import { pluginConnectionIdentity } from "../plugin-connector-runtime.js";
 import {
   buildDocumentReviewContext,
   buildPlanReviewContext,
@@ -1012,6 +1013,23 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   const assignedTools = effective.allowedTools.filter((tool) =>
     assignedConnectionIds.has(tool.connectionId),
   );
+  // A legacy top-level plugin tool is called by its namespaced name
+  // (`<pluginKey>:<tool>`) and carries no connection or catalog entry, so the
+  // connection and catalog selectors of the run's profile below never match
+  // it. Name each action this agent may use on a legacy plugin connection, so
+  // the run's gateway allows the same tools as before plugin connectors. The
+  // names derive from the assigned catalog entries and connections, which the
+  // assignment digest already covers; the connector's own action rules still
+  // apply at each call.
+  const legacyPluginKeys = new Map<string, string>();
+  for (const connection of assignedConnections) {
+    const identity = pluginConnectionIdentity({ transport: connection.transport, config: connection.config ?? {} });
+    if (identity?.legacyTools) legacyPluginKeys.set(connection.id, identity.pluginKey);
+  }
+  const legacyPluginToolNames = [...new Set(assignedTools.flatMap((tool) => {
+    const pluginKey = legacyPluginKeys.get(tool.connectionId);
+    return pluginKey ? [`${pluginKey}:${tool.toolName}`] : [];
+  }))].sort();
   const service = createToolGatewayService(input.db);
   if (assignedConnections.length === 0) {
     await service.recordRuntimeMcpDeliveryDiagnostic({
@@ -1064,6 +1082,11 @@ export async function buildPaperclipRuntimeMcpServers(input: {
         .map((entry) => entry.connectionId!),
     );
     const entries = [
+      ...legacyPluginToolNames.map((toolName) => ({
+        selectorType: "tool_name" as const,
+        effect: "include" as const,
+        toolName,
+      })),
       ...assignedConnections
         .filter((connection) => fullConnectionIds.has(connection.id))
         .map((connection) => ({

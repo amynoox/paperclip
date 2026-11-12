@@ -1,0 +1,176 @@
+/**
+ * Legacy top-level plugin tools through a run's assigned MCP gateway.
+ *
+ * Plugins installed before plugin connectors keep their top-level tools
+ * through one implicit connection installed for the whole company. A run's
+ * gateway profile denies by default and selects tools by connection or
+ * catalog entry, which a namespaced top-level tool (`<pluginKey>:<tool>`)
+ * never carries. Run preparation therefore names each such tool the agent
+ * may use, so an agent without an unscoped tools:use grant keeps calling it
+ * through the run's gateway.
+ */
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { and, eq } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  agents, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, plugins,
+  principalPermissionGrants, toolMcpGateways, toolProfileEntries,
+} from "@paperclipai/db";
+import { pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat.js";
+import { toolAccessService } from "../services/tool-access.js";
+import { createToolGatewayService } from "../services/tool-gateway.js";
+import { setPluginConnectorWorkers } from "../services/plugin-connector-runtime.js";
+import { completeLegacyPluginToolAccess } from "../services/plugin-connector-legacy-access.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+const actor = { actorType: "user" as const, actorId: "runtime-plugin-admin" };
+const PLUGIN_KEY = "example.router";
+const TOOL = `${PLUGIN_KEY}:route-task`;
+const OTHER_TOOL = `${PLUGIN_KEY}:read-status`;
+
+const manifest = pluginManifestV1Schema.parse({
+  id: PLUGIN_KEY, apiVersion: 1, version: "1.0.0", displayName: "Router", description: "Legacy tools", author: "Tests",
+  categories: ["connector"], capabilities: ["agent.tools.register"], entrypoints: { worker: "worker.js" },
+  tools: [
+    { name: "route-task", displayName: "Route task", description: "Route a task.", parametersSchema: { type: "object" } },
+    { name: "read-status", displayName: "Read status", description: "Read a status.", parametersSchema: { type: "object" } },
+  ],
+}) as PaperclipPluginManifestV1;
+
+const workers = {
+  isRunning: () => true,
+  getWorker: () => ({ status: "running" }),
+  call: async (_id: string, method: string) => {
+    if (method === "listConnectorTools") return { tools: [] };
+    throw new Error(`unexpected ${method}`);
+  },
+} as unknown as PluginWorkerManager;
+
+function dispatcher(onExecute: (toolName: string) => void): PluginToolDispatcher {
+  // Like the real dispatcher, `pluginId` is the plugin's database id.
+  const pluginId = randomUUID();
+  return {
+    initialize: async () => {}, teardown: () => {},
+    listToolsForAgent: () => [TOOL, OTHER_TOOL].map((name) => ({ name, displayName: name, description: "Legacy tool.",
+      parametersSchema: { type: "object" }, pluginId })),
+    getTool: () => null,
+    executeTool: async (toolName: string) => {
+      onExecute(toolName);
+      return { pluginId: PLUGIN_KEY, toolName, result: { content: "done" } };
+    },
+    registerPluginTools: () => {}, unregisterPluginTools: () => {}, toolCount: () => 2,
+    getRegistry: () => { throw new Error("unused"); },
+  };
+}
+
+const support = await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)("heartbeat runtime plugin MCP servers", () => {
+  let db: ReturnType<typeof createDb>;
+  let temp: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let keyDir: string;
+  const originalApiUrl = process.env.PAPERCLIP_API_URL;
+
+  beforeAll(async () => {
+    keyDir = await mkdtemp(join(tmpdir(), "runtime-plugin-secrets-"));
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(keyDir, "key"));
+    temp = await startEmbeddedPostgresTestDatabase("paperclip-runtime-plugin-mcp-");
+    db = createDb(temp.connectionString);
+  }, 60_000);
+  afterAll(async () => {
+    await temp?.cleanup();
+    vi.unstubAllEnvs();
+    if (keyDir) await rm(keyDir, { recursive: true, force: true });
+  });
+  afterEach(async () => {
+    setPluginConnectorWorkers(null);
+    await db.delete(plugins);
+    if (originalApiUrl === undefined) delete process.env.PAPERCLIP_API_URL;
+    else process.env.PAPERCLIP_API_URL = originalApiUrl;
+  });
+
+  async function legacyInstallation() {
+    process.env.PAPERCLIP_API_URL = "https://paperclip.example.test";
+    const [company] = await db.insert(companies).values({ name: "Runtime plugin", issuePrefix: `RP${randomUUID().slice(0, 6)}` }).returning();
+    await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: actor.actorId, status: "active", membershipRole: "admin" });
+    const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Router user", role: "engineer", adapterType: "process" }).returning();
+    await db.insert(plugins).values({ pluginKey: PLUGIN_KEY, packageName: `@test/${PLUGIN_KEY}`, version: "1.0.0", manifestJson: manifest, status: "ready" });
+    setPluginConnectorWorkers(workers);
+    // The plugin was installed before plugin connectors: the migration
+    // recorded it, and the carry-over gives the company one connection.
+    await db.insert(pluginConnectorLegacyAccess).values({ companyId: company.id, pluginKey: PLUGIN_KEY });
+    expect(await completeLegacyPluginToolAccess(db, PLUGIN_KEY)).toBe(1);
+    const calls: string[] = [];
+    const gateway = createToolGatewayService(db, { toolActionSigningSecret: "runtime-plugin-signing", pluginToolDispatcher: dispatcher((toolName) => { calls.push(toolName); }) });
+    const startRun = async () => {
+      const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Route", status: "in_progress", assigneeAgentId: agent.id }).returning();
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, issueId: issue.id, scopeKind: "issue",
+        invocationSource: "on_demand", status: "running", responsibleUserId: actor.actorId, contextSnapshot: { issueId: issue.id } }).returning();
+      const [server] = await buildPaperclipRuntimeMcpServers({ db, agent, runId: run.id });
+      expect(server).toBeDefined();
+      return { gatewayPublicId: server!.url.split("/").at(-1)!, token: server!.token };
+    };
+    return { company, agent, gateway, startRun, calls: () => calls.length };
+  }
+
+  it("lets an agent without an unscoped tools:use grant call a legacy plugin tool through its run gateway", async () => {
+    const f = await legacyInstallation();
+    expect(await db.select().from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.companyId, f.company.id),
+      eq(principalPermissionGrants.principalId, f.agent.id),
+    ))).toEqual([]);
+    const run = await f.startRun();
+
+    const [gateway] = await db.select().from(toolMcpGateways).where(eq(toolMcpGateways.gatewayPublicId, run.gatewayPublicId));
+    expect(await db.select().from(toolProfileEntries).where(eq(toolProfileEntries.profileId, gateway!.profileId!)))
+      .toEqual(expect.arrayContaining([expect.objectContaining({ selectorType: "tool_name", effect: "include", toolName: TOOL })]));
+    expect((await f.gateway.listToolsForNamedGateway({ gatewayPublicId: run.gatewayPublicId, bearerToken: run.token }))
+      .map((tool) => tool.name)).toContain(TOOL);
+    await expect(f.gateway.executeTool({ gatewayPublicId: run.gatewayPublicId, sessionToken: run.token, tool: TOOL, parameters: {} }))
+      .resolves.toMatchObject({ status: "completed" });
+    expect(f.calls()).toBe(1);
+
+    // Negative control: the same run profile without the tool-name entries,
+    // as built before this change, refuses the call by default.
+    await db.delete(toolProfileEntries).where(and(
+      eq(toolProfileEntries.profileId, gateway!.profileId!),
+      eq(toolProfileEntries.selectorType, "tool_name"),
+    ));
+    await expect(f.gateway.executeTool({ gatewayPublicId: run.gatewayPublicId, sessionToken: run.token, tool: TOOL, parameters: {} }))
+      .rejects.toMatchObject({ reasonCode: "deny_default" });
+    expect(f.calls()).toBe(1);
+  });
+
+  it("keeps a legacy plugin tool turned off on its connector refused through the run gateway", async () => {
+    const f = await legacyInstallation();
+    const [legacy] = await db.select().from(pluginConnectorLegacyAccess).where(eq(pluginConnectorLegacyAccess.companyId, f.company.id));
+    const access = toolAccessService(db);
+    const catalog = await access.listCatalog(legacy!.connectionId!);
+    expect(catalog.map((entry) => entry.toolName).sort()).toEqual(["read-status", "route-task"]);
+    // The operator turns route-task off and keeps read-status on.
+    await access.finishGalleryAppConnection(f.company.id, legacy!.connectionId!, {
+      enabledCatalogEntryIds: catalog.filter((entry) => entry.toolName === "read-status").map((entry) => entry.id),
+      askFirstCatalogEntryIds: [], access: "all_agents" }, actor);
+    const run = await f.startRun();
+
+    const [gateway] = await db.select().from(toolMcpGateways).where(eq(toolMcpGateways.gatewayPublicId, run.gatewayPublicId));
+    const names = (await db.select().from(toolProfileEntries).where(and(
+      eq(toolProfileEntries.profileId, gateway!.profileId!),
+      eq(toolProfileEntries.selectorType, "tool_name"),
+    ))).map((entry) => entry.toolName);
+    expect(names).toEqual([OTHER_TOOL]);
+    expect((await f.gateway.listToolsForNamedGateway({ gatewayPublicId: run.gatewayPublicId, bearerToken: run.token }))
+      .map((tool) => tool.name)).not.toContain(TOOL);
+    await expect(f.gateway.executeTool({ gatewayPublicId: run.gatewayPublicId, sessionToken: run.token, tool: TOOL, parameters: {} }))
+      .rejects.toMatchObject({ reasonCode: expect.any(String) });
+    expect(f.calls()).toBe(0);
+    await expect(f.gateway.executeTool({ gatewayPublicId: run.gatewayPublicId, sessionToken: run.token, tool: OTHER_TOOL, parameters: {} }))
+      .resolves.toMatchObject({ status: "completed" });
+    expect(f.calls()).toBe(1);
+  });
+});
