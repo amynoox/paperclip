@@ -810,6 +810,35 @@ describe("assigned MCP runner tools", () => {
     await expect(createAssignedMcpTools(f)).rejects.toBe(error);
   });
 
+  describe.each(["completed", "replayed"])("plugin tool results with %s status", (status) => {
+    it.each([false, true])("returns data without content through the call wrapper: %s", async (wrapped) => {
+      const f = fixture([descriptor("demo-plugin:structured")]);
+      f.executeTool.mockResolvedValue({ status, result: { data: { ok: true } } });
+      const assigned = await createAssignedMcpTools(f);
+      const name = assigned.definitions()[0]!.name as string;
+      const call = wrapped
+        ? { tool: callName, arguments: { name, arguments: {} } }
+        : { tool: name, arguments: {} };
+      await expect(assigned.execute(call)).resolves.toEqual({ data: { ok: true } });
+    });
+
+    it.each([
+      { error: "plugin refused the call", message: "assigned_tool_error: plugin refused the call" },
+      { error: "", message: "assigned_tool_error: The connected tool reported an error." },
+    ])("rejects plugin errors through direct and wrapped calls: %j", async ({ error, message }) => {
+      const f = fixture([descriptor("demo-plugin:failing")]);
+      f.executeTool.mockResolvedValue({ status, result: { error } });
+      const assigned = await createAssignedMcpTools(f);
+      const name = assigned.definitions()[0]!.name as string;
+      for (const call of [
+        { tool: name, arguments: {} },
+        { tool: callName, arguments: { name, arguments: {} } },
+      ]) {
+        await expect(assigned.execute(call)).rejects.toMatchObject({ reasonCode: "tool_error", status: 422, message });
+      }
+    });
+  });
+
   it("rejects error payloads and incomplete outcomes, and accepts successful replay", async () => {
     const f = fixture([descriptor("recall")]);
     const assigned = await createAssignedMcpTools(f);
