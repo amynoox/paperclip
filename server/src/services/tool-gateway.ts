@@ -5644,13 +5644,15 @@ export function createToolGatewayService(
     // Studio (STUDIO-0015): a per_user run attributed to a member who has no
     // personal grant of their own may use the personal grant its owner
     // explicitly delegated to this agent (owner consent, owner still an
-    // active member). Fallback policies keep their organization grant. A
-    // session a person opened acts as that person only: no delegation.
+    // active member), whatever woke the run: an external chat message wakes
+    // it as an assignment. Ownerless runs keep the native rule (unattended
+    // only). Fallback policies keep their organization grant. A session a
+    // person opened acts as that person only: no delegation.
     if (
       !userGrant &&
-      (!actingUserId ||
-        (connection.credentialPolicy === "per_user" && !session.createdByUserId)) &&
-      autonomous &&
+      (actingUserId
+        ? connection.credentialPolicy === "per_user" && !session.createdByUserId
+        : autonomous) &&
       session.agentId &&
       connection.credentialPolicy !== "shared"
     ) {
