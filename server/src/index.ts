@@ -1,6 +1,7 @@
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
+import { startShortCommandLauncher } from "@paperclipai/adapter-utils/short-command-launcher";
 import { closeProcessRunAdmission, isProcessRunAdmissionClosed } from "./services/heartbeat/run-admission.js";
 import { registerReattachPhaseWork } from "./services/heartbeat/reattach-phase.js";
 import { createRunStartHandover, registerRunStartHandover } from "./services/run-start-handover.js";
@@ -1146,6 +1147,17 @@ async function startServerWithDatabaseTeardown(
   });
   // A failed startup closes the listener without the ordered shutdown path.
   server.once("close", () => eventLoopStallMonitor.stop());
+  // Short commands (ssh, git) start from a small helper process, so that their
+  // fork does not copy the page tables of this process on the event loop.
+  // PAPERCLIP_SHORT_COMMAND_LAUNCHER=off keeps every start in this process.
+  // The helper exits by itself when this process exits.
+  const shortCommandLauncher = startShortCommandLauncher({
+    onEvent: (event) => {
+      if (event.type === "started") logger.info({ pid: event.pid }, "short-command launcher started");
+      else logger.warn(event, "short-command launcher exited; commands start directly until it is back");
+    },
+  });
+  if (!shortCommandLauncher.enabled) logger.info("short-command launcher is off; commands start from this process");
   // The factory publishes the verified numeric endpoint on listening. Native
   // recovery must never fall back to a configured/public URL if it is absent.
   resolveLocalRuntimeApiUrl();
@@ -2460,6 +2472,8 @@ async function startServerWithDatabaseTeardown(
       });
     }
 
+    // Last: commands of the ordered shutdown above still went through the helper.
+    await shortCommandLauncher.stop();
     if (exitProcess) process.exit(0);
   };
 
