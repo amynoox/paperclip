@@ -7365,7 +7365,10 @@ export function agentRoutes(
     const offsetParam = req.query.offset as string | undefined;
     const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : undefined;
     const summary = req.query.summary === "true" || req.query.summary === "1";
-    const recentRuns = await heartbeat.list(companyId, agentId, limit, { summary, offset });
+    // List rows carry the usage fields the run lists read; `fullUsage` keeps the
+    // whole usage record for consumers that need it.
+    const fullUsage = req.query.fullUsage === "true" || req.query.fullUsage === "1";
+    const recentRuns = await heartbeat.list(companyId, agentId, limit, { summary, offset, fullUsage });
     const runs = req.query.latestFailuresOnly === "true" ? latestFailedRunsByAgent(recentRuns) : recentRuns;
     const readDecisions = await getHeartbeatRunReadDecisions(db, access, req.actor, runs);
     res.json(await runRedactions.redactForRuns(companyId, runs.map((run, index) =>

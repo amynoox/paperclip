@@ -504,6 +504,45 @@ export function summarizeHeartbeatRunListResultJson(input: {
   return Object.keys(summary).length > 0 ? summary : null;
 }
 
+// Usage fields that run lists read: token counts, cost, provider and model, the
+// billing hints that decide how tokens and cost display, and the cost status and
+// ledger scope that the unpriced-cost report tells agents to read from this list
+// (UNPRICED_COST_REPORT_DESCRIPTION in routes/openapi.ts). Receipt fences,
+// per-model breakdowns and budget details stay on the single-run route, or on
+// the list with `fullUsage`.
+const HEARTBEAT_RUN_LIST_USAGE_KEYS = [
+  "inputTokens",
+  "input_tokens",
+  "outputTokens",
+  "output_tokens",
+  "cachedInputTokens",
+  "cached_input_tokens",
+  "cache_read_input_tokens",
+  "totalTokens",
+  "provider",
+  "model",
+  "billingType",
+  "accountingReceiptId",
+  "cacheAdjustedCostUsd",
+  "costUsdExact",
+  "costUsd",
+  "cost_usd",
+  "total_cost_usd",
+  "costStatus",
+  "ledgerScope",
+] as const;
+
+export function summarizeHeartbeatRunListUsageJson(
+  usage: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return usage;
+  const summary: Record<string, unknown> = {};
+  for (const key of HEARTBEAT_RUN_LIST_USAGE_KEYS) {
+    if (Object.hasOwn(usage, key)) summary[key] = usage[key];
+  }
+  return summary;
+}
+
 export function normalizeLedgerBillingType(value: unknown): BillingType {
   const raw = readNonEmptyString(value);
   switch (raw) {
@@ -1824,10 +1863,11 @@ export function createHeartbeatRunState(db: Db) {
       companyId: string,
       agentId?: string,
       limit?: number,
-      options: { summary?: boolean; offset?: number; latestFailuresOnly?: boolean } = {},
+      options: { summary?: boolean; offset?: number; latestFailuresOnly?: boolean; fullUsage?: boolean } = {},
     ) => {
       const safeForLegacyEncoding = await hasUnsafeTextProjectionDatabase();
       const summary = options.summary === true;
+      const fullUsage = options.fullUsage === true;
       const latestFailuresOnly = options.latestFailuresOnly === true;
       const offset =
         typeof options.offset === "number" &&
@@ -1961,6 +2001,7 @@ export function createHeartbeatRunState(db: Db) {
           ...rest,
           // Saved runs from earlier releases may promise a storage retry no wait owns.
           ...("error" in rest ? { error: presentStorageFailureMessage(rest) ?? null } : {}),
+          usageJson: fullUsage ? rest.usageJson : summarizeHeartbeatRunListUsageJson(rest.usageJson),
           contextSnapshot: summarizeHeartbeatRunContextSnapshot({
             issueId: contextIssueId,
             taskId: contextTaskId,
