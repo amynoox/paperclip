@@ -209,6 +209,8 @@ const support = await getEmbeddedPostgresTestSupport();
       contextSnapshot: { issueId, taskId: issueId, commentId: comment.id, wakeCommentId: comment.id,
         wakeCommentIds: [comment.id], wakeReason: "issue_commented", source: "issue.comment" } }).returning();
     await db.update(agentWakeupRequests).set({ runId: stale.id }).where(eq(agentWakeupRequests.id, wake.id));
+    // A key already on the run must survive the cancellation that adds the marker.
+    await db.update(heartbeatRuns).set({ resultJson: { studioProbe: "kept" } }).where(eq(heartbeatRuns.id, stale.id));
     // The first run, which started before the message, completed the task after it.
     await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() + 1_000) }).where(eq(heartbeatRuns.id, source.id));
     await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, issueId));
@@ -222,7 +224,8 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(cancelled).toMatchObject({
       status: "cancelled", errorCode: "continuation_task_ownership_changed",
       // Cancelled before its adapter was entered, recorded for the agent stop proof.
-      resultJson: { preDispatchCancellation: { version: 1, providerWorkStarted: false, source: "stale_execution_continuation" } } });
+      resultJson: { studioProbe: "kept",
+        preDispatchCancellation: { version: 1, providerWorkStarted: false, source: "stale_execution_continuation" } } });
     expect(dispatched).not.toContain(stale.id);
   }, 180_000);
 });
