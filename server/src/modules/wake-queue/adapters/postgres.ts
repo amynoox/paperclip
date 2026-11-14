@@ -71,7 +71,7 @@ import {
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
-import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId, verifyAddresseeInteractionWake } from "../../run-dispatch/index.js";
+import { addresseeWakePassesRecoveryHold, CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId, verifyAddresseeInteractionWake } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
@@ -1394,7 +1394,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           lockedIssue,
           lockIssue,
           recovery: {
-            async readBlocker({ commentId, requestedByActorType, requestedByActorId }) {
+            async readBlocker({ commentId, requestedByActorType, requestedByActorId, addresseeWake }) {
               const issue = lockedIssue;
               const userComment = requestedByActorType === "user" ? commentId : null;
               const [resetComment] = isConversation(issue) && userComment && requestedByActorId
@@ -1419,6 +1419,12 @@ export function createPostgresIssueWakeAdmission(db: Db) {
                 conversationResetCommentId: verifiedReset ? userComment : null,
                 lockedIssue: preserveWorkspace ? undefined : issue ?? undefined,
               });
+              // STUDIO-0040: a verified non-assignee responder answers its card
+              // and does not execute the task; the recovery hold keeps holding
+              // the assignee and every other wake, not that answer.
+              if (blocker && addresseeWake && await addresseeWakePassesRecoveryHold(tx as unknown as Db, blocker, {
+                companyId, issueId, agentId: addresseeWake.agentId, contextSnapshot: addresseeWake.contextSnapshot,
+              })) return { blocker: null, verifiedReset };
               return { blocker, verifiedReset };
             },
             admitExplicit(input, dryRun, onBlocked) {

@@ -201,7 +201,7 @@ import { shouldUseIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readTaskDirectoryRetention } from "../isolated-task-directory-retention.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { readContinuationAttempt } from "../recovery/index.js";
-import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, verifyAddresseeInteractionWake, verifyNonAssigneeAddresseeInteractionWake, requeueAdoptedCommentsForAssignee, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
+import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, addresseeWakePassesRecoveryHold, allowsDependencyBlockedWake, extractWakeCommentIds, verifyAddresseeInteractionWake, verifyNonAssigneeAddresseeInteractionWake, requeueAdoptedCommentsForAssignee, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
@@ -2683,6 +2683,40 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continue;
         }
       }
+      // STUDIO-0040: a responder's question wake parked behind a recovery hold
+      // has no release left to promote it: a release keeps every wake of a held
+      // task. Re-admit it through ordinary admission, where the verified
+      // non-assignee answer passes the hold and the assignee stays held.
+      if (pendingAddresseeWake) {
+        const heldIssueId = String(wake.payload?.issueId);
+        const context = parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
+        const held = await getExecutionBlocker(db, wake.companyId, heldIssueId);
+        if (held && await addresseeWakePassesRecoveryHold(db, held, {
+          companyId: wake.companyId, issueId: heldIssueId, agentId: wake.agentId, contextSnapshot: context })) {
+          const { executionWait: _wait, [DEFERRED_WAKE_CONTEXT_KEY]: _context, ...payload } = parseObject(wake.payload);
+          try {
+            const run = await enqueueWakeup(wake.agentId, {
+              source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
+              reason: wake.reason ?? undefined, payload, contextSnapshot: context,
+              requestedByActorType: wake.requestedByActorType as WakeupOptions["requestedByActorType"],
+              requestedByActorId: wake.requestedByActorId ?? undefined,
+              idempotencyKey: wake.idempotencyKey ?? undefined,
+            }, undefined, wake.payload?.interactionOrigin);
+            // The new admission owns this question; retire the parked copy.
+            const now = new Date();
+            await db.update(agentWakeupRequests).set(run
+              ? { status: "coalesced", runId: run.id, finishedAt: now, updatedAt: now }
+              : { status: "skipped", finishedAt: now, updatedAt: now,
+                  error: "Question re-admitted past the recovery hold; its new admission owns it" })
+              .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, wake.companyId),
+                eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+          } catch (err) {
+            scope.onError?.(err);
+            logger.warn({ err, requestId: wake.id }, "a question parked behind a recovery hold could not reach its responder");
+          }
+          continue;
+        }
+      }
       const [latest] = await db.select({
         id: heartbeatRuns.id,
         companyId: heartbeatRuns.companyId,
@@ -4562,6 +4596,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             reconciliation: reconciledSourceRunId && reconciledRecoveryActionId ? {
               sourceRunId: reconciledSourceRunId, actionId: reconciledRecoveryActionId,
             } : undefined,
+            // STUDIO-0040: a verified non-assignee responder answers its card and
+            // does not execute the task. The recovery hold keeps holding the
+            // assignee and every other wake; it does not hold back that answer.
+            addresseeWake: { agentId, contextSnapshot: enrichedContextSnapshot },
           });
           const { blocker: executionBlocker, ownsReconstruction: ownsReconstructionContinuation } = recovery;
           const continuationHold = () => executionBlocker ?? {
