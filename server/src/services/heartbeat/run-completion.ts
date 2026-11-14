@@ -78,7 +78,7 @@ import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitrat
 import { conversationTurnPresentsAnswer } from "../native-runtime/native-governance.js";
 import { readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
 import { SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON } from "../recovery/stranded-notice.js";
-import { suppressesTransientRetry } from "../recovery/adapter-declared-wait.js";
+import { isServerTransientRetryCode, suppressesTransientRetry } from "../recovery/adapter-declared-wait.js";
 import { MAX_TURN_CONTINUATION_RETRY_REASON, allowsIssueInteractionWake, isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
 import { redactCurrentUserText } from "../../log-redaction.js";
@@ -1072,7 +1072,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         }
       } else if (
         outcome === "failed" &&
-        readTransientRecoveryContractFromRun(livenessRun) &&
+        // STUDIO-0046: router_provider_stop_unverified is retried on the code alone.
+        (readTransientRecoveryContractFromRun(livenessRun) || isServerTransientRetryCode(livenessRun.errorCode)) &&
         // An adapter-declared resource wait is woken by the resource's owner on
         // release; a transient retry would only repeat the same request (not
         // for router_provider_stop_unverified, see adapter-declared-wait.ts).
