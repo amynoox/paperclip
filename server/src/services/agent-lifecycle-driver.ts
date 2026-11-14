@@ -96,8 +96,9 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
             or(inArray(heartbeatRuns.status, [...CANCELLABLE_HEARTBEAT_RUN_STATUSES]), pendingFailedNativeRetryCancellationCondition()),
             sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'pauseStop')`));
         }
+        // STUDIO-0043: a pause's stop proof accepts a cut ssh run (agent-execution-stop.ts).
         const blocker = await heartbeat.agentInvocationStopBlocker(ids, reason,
-          { preservePauseDeferred: agent.lifecycleState === "pausing",
+          { preservePauseDeferred: agent.lifecycleState === "pausing", pauseStop: agent.lifecycleState === "pausing",
             ...(agent.lifecycleOperation?.id ? { trigger: `lifecycle:${agent.lifecycleOperation.id}` } : {}) });
         if (blocker) return { pending: blocker };
       }
