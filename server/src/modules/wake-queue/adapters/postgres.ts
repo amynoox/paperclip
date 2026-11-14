@@ -59,6 +59,7 @@ import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } fr
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
+import { isAdapterDeclaredWaitErrorCode } from "../../../services/recovery/adapter-declared-wait.js";
 import { issueService } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
@@ -140,6 +141,7 @@ function toRunSnapshot(row: ReleaseRun): RunSnapshot {
     configurationIncompletePayload: Object.keys(configurationIncompletePayload).length > 0 ? configurationIncompletePayload : null,
     operatorStopped: isOperatorStoppedRunRow(row),
     retryableBeforeProviderWork: isRetryableBeforeProviderWorkRunRow(row),
+    adapterDeclaredWait: isAdapterDeclaredWaitErrorCode(row.errorCode),
     executionRetryAccounting: carriedRetryAccounting(row),
   };
 }

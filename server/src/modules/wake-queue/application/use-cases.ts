@@ -721,6 +721,7 @@ async function runReleaseRecoveryTail(
       ),
       automaticRecoveryRetryableBeforeProviderWork: run.retryableBeforeProviderWork === true,
       sourceRequiresExplicitRecovery,
+      isAdapterDeclaredWaitRun: run.status === "failed" && run.adapterDeclaredWait === true,
     },
     shared: {
       hasExistingExecutionPath,

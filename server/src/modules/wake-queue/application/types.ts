@@ -30,6 +30,8 @@ export type RunSnapshot = {
    */
   operatorStopped?: boolean;
   retryableBeforeProviderWork?: boolean;
+  /** True when `errorCode` is in the closed list of adapter-declared resource waits (services/recovery/adapter-declared-wait.ts). */
+  adapterDeclaredWait?: boolean;
   executionRetryAccounting?: Record<string, unknown> | null;
 };
 
