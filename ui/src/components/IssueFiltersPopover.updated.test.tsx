@@ -281,3 +281,20 @@ describe("IssueFiltersPopover Updated time filter", () => {
     }
   });
 });
+
+// STUDIO-0057: the studio shows task priority again (SHOW_TASK_PRIORITY_UI on). Carried from IssueFiltersPopover.test.tsx, which upstream removed.
+describe("IssueFiltersPopover Priority section (STUDIO-0057)", () => {
+  it.each(["legacy", "streamlined"] as const)("shows the Priority filter section in %s", presentation => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    act(() => root.render(
+      <IssueFiltersPopover presentation={presentation} state={defaultIssueFilterState} onChange={vi.fn()} activeFilterCount={0} />,
+    ));
+    const popoverContent = container.querySelector("[data-testid='popover-content']");
+    expect(popoverContent?.textContent).toContain("Status");
+    expect(popoverContent?.textContent).toContain("Priority");
+    act(() => root.unmount());
+    container.remove();
+  });
+});

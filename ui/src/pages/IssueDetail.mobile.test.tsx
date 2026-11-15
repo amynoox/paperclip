@@ -13,6 +13,7 @@ import { ToastProvider, useToastState } from "../context/ToastContext";
 import { DialogProvider } from "../context/DialogContext";
 import { getRecentTasksStorageKey, readRecentTasks, recordRecentTask, resetRecentTasksForTests } from "../lib/recent-tasks";
 import { IssueDetail, TaskDetailSurface } from "./IssueDetail";
+import { IssueProperties } from "../components/issue-properties";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -658,5 +659,32 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     const entries = readRecentTasks(storageKey, COMPANY_ID);
     expect(entries.map((entry) => entry.id)).toEqual([BASE_ISSUE.id, newerIssue.id]);
     expect(entries[0]?.recordedAt).toBe(new Date(commentCreatedAt).getTime());
+  });
+
+  // STUDIO-0057: the studio shows task priority again (SHOW_TASK_PRIORITY_UI on). Carried from IssueDetail.test.tsx and
+  // IssueProperties.test.tsx, which upstream removed.
+  it("shows the task header priority control and the Priority property row (STUDIO-0057)", async () => {
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794">
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+    expect(container.querySelector('button[aria-label="Change priority (current: Medium)"]')).not.toBeNull();
+
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794">
+          <IssueProperties issue={{ ...BASE_ISSUE, priority: "high" }} childIssues={[]} onUpdate={vi.fn()} inline />
+        </Harness>,
+      );
+    });
+    await flush();
+    expect(container.querySelector('[data-property-label="Status"]')).not.toBeNull();
+    expect(container.querySelector('[data-property-label="Priority"]')).not.toBeNull();
   });
 });
