@@ -6,6 +6,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, principalPermissionGrants } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { MAX_AGENT_FILE_BYTES } from "../services/agent-file-store.js";
+import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 
@@ -18,12 +20,14 @@ describe("an agent's own entry file in the end-of-run folder save", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let copies: ReturnType<typeof agentInstructionWorkingCopyService>;
+  let revisions: ReturnType<typeof agentInstructionRevisionService>;
   const previousHome = process.env.PAPERCLIP_HOME;
   let home: string;
   let companyId: string, agentId: string, userId: string, root: string;
   const entryFile = "policy/INSTRUCTIONS.txt";
   const initial = "﻿# Original\r\n☃\n";
   const target = () => ({ companyId, agentId });
+  const board = () => ({ type: "board" as const, userId, source: "session" as const });
   async function run(options: { warm?: boolean; reuseRunId?: string } = {}) {
     const runId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "on_demand", responsibleUserId: userId });
@@ -35,6 +39,7 @@ describe("an agent's own entry file in the end-of-run folder save", () => {
     if (!external) database = await startEmbeddedPostgresTestDatabase("agent-own-entry-db-");
     db = createDb(external ?? database.connectionString);
     copies = agentInstructionWorkingCopyService(db);
+    revisions = agentInstructionRevisionService(db);
   }, 90_000);
   afterAll(async () => {
     if (previousHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = previousHome;
@@ -66,26 +71,82 @@ describe("an agent's own entry file in the end-of-run folder save", () => {
     expect(await fs.readFile(path.join(root, entryFile), "utf8")).toBe(initial);
   });
 
+  it.each(["directory", "link"] as const)("puts the published entry back when the run replaced it by a %s, and saves the rest", async (kind) => {
+    const copy = await run();
+    await fs.writeFile(path.join(copy.localRoot, "evidence.md"), "kept evidence");
+    const entry = path.join(copy.localRoot, entryFile);
+    await fs.rm(entry);
+    if (kind === "directory") {
+      await fs.mkdir(entry);
+      await fs.writeFile(path.join(entry, "inside.md"), "not an entry");
+    } else await fs.symlink(path.join(copy.localRoot, "evidence.md"), entry);
+    expect(await copies.collectStopped({ companyId, runId: copy.runId })).toMatchObject({ state: "saved", receipt: { entryEditDiscarded: true } });
+    expect(await fs.readFile(path.join(root, "evidence.md"), "utf8")).toBe("kept evidence");
+    expect((await fs.lstat(path.join(root, entryFile))).isFile()).toBe(true);
+    expect(await fs.readFile(path.join(root, entryFile), "utf8")).toBe(initial);
+  });
+
+  it("does not mark a Board publication made during the run", async () => {
+    const copy = await run();
+    const current = (await revisions.readCurrent(target(), board()))!;
+    await revisions.commit({ ...target(), entryFile, baseRevisionId: current.revision.id, content: "# Board update\n", source: "api" }, board());
+    await fs.writeFile(path.join(copy.localRoot, "evidence.md"), "kept evidence");
+    const saved = await copies.collectStopped({ companyId, runId: copy.runId });
+    expect(saved?.state).toBe("saved");
+    expect(saved?.receipt?.entryEditDiscarded).toBeUndefined();
+    expect(await fs.readFile(path.join(root, entryFile), "utf8")).toBe("# Board update\n");
+    expect(await fs.readFile(path.join(root, "evidence.md"), "utf8")).toBe("kept evidence");
+  });
+
+  it("keeps a local warm copy reusable after the run edited its own entry", async () => {
+    const copy = await run({ warm: true });
+    await fs.writeFile(path.join(copy.localRoot, entryFile), "rewritten by the agent");
+    await fs.writeFile(path.join(copy.localRoot, "memory.txt"), "turn 1");
+    expect(await copies.checkpointWarm({ companyId, runId: copy.runId })).toMatchObject({ state: "warm_saved", receipt: { entryEditDiscarded: true } });
+    expect(await fs.readFile(path.join(copy.localRoot, entryFile), "utf8")).toBe(initial);
+    expect(await fs.readFile(path.join(root, "memory.txt"), "utf8")).toBe("turn 1");
+    await copies.release(companyId, copy.runId);
+    expect(await copies.canReuseWarm(companyId, agentId, copy.runId)).toBe(true);
+    const next = await run({ warm: true, reuseRunId: copy.runId });
+    expect(next.executionRoot).toBe(copy.executionRoot);
+  });
+
+  // Upstream's case "reports an oversized run file without a partial save and removes its temporary copy", with
+  // the run's entry edit: the edit was put back before the failure, and the receipt still says so.
+  it("keeps the set-aside mark when the save then fails on a storage limit", async () => {
+    const copy = await run();
+    const handle = await fs.open(path.join(copy.localRoot, "too-large.bin"), "w");
+    try { await handle.truncate(MAX_AGENT_FILE_BYTES + 1); } finally { await handle.close(); }
+    await fs.writeFile(path.join(copy.localRoot, entryFile), "changed instructions");
+    const failed = await copies.collectStopped({ companyId, runId: copy.runId });
+    expect(failed).toMatchObject({ state: "unavailable", errorCode: "AGENT_FILES_LIMIT_EXCEEDED", candidateHash: null, nextAttemptAt: null, attempts: 1 });
+    expect(failed?.errorMessage).toContain('"too-large.bin" exceeds the 256 MiB');
+    expect(failed?.receipt?.entryEditDiscarded).toBe(true);
+    expect(await fs.readFile(path.join(root, entryFile), "utf8")).toBe(initial);
+    await expect(fs.stat(path.join(root, "too-large.bin"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   // Upstream's case "keeps the entry's 1 MiB limit and cleans up failed synchronization" failed the whole save.
   // Deliberate change: the agent's own edit of its entry file, oversized or not, is set aside before the size
-  // check; the save goes through without it and the published entry stays intact (the 1 MiB limit still applies
-  // to the Board's writes).
+  // check (here: before the scan); nothing else changed, and the published entry stays intact (the 1 MiB limit
+  // still applies to the Board's writes).
   it("sets aside an oversized rewrite of its own entry file instead of failing the save", async () => {
     const copy = await run();
     await fs.writeFile(path.join(copy.localRoot, entryFile), "a".repeat(1024 * 1024 + 1));
     const result = await copies.collectStopped({ companyId, runId: copy.runId });
-    expect(result).toMatchObject({ state: "saved", receipt: { entryEditDiscarded: true } });
+    expect(result).toMatchObject({ state: "unchanged", receipt: { entryEditDiscarded: true } });
     expect(await fs.readFile(path.join(root, entryFile), "utf8")).toBe(initial);
   });
 
   // Upstream's case "retires loaded instruction edits while allowing ordinary personal-file edits to stay warm"
   // carried a warm run's edit of its loaded entry into the next run. Deliberate change: the edit is set aside and
-  // the next run gets the published entry back.
+  // the published entry put back in the live copy, so the loaded instructions did not change, the warm copy stays
+  // reusable, and the next run gets the published entry.
   it("gives the next warm run the published entry after a warm run rewrote it", async () => {
     const copy = await run({ warm: true });
     await fs.writeFile(path.join(copy.localRoot, entryFile), "# New loaded policy\n");
     expect((await copies.checkpointWarm({ companyId, runId: copy.runId }))?.state).toBe("warm_saved");
-    expect(await copies.canReuseWarm(companyId, agentId, copy.runId)).toBe(false);
+    expect(await copies.canReuseWarm(companyId, agentId, copy.runId)).toBe(true);
     await copies.collectStopped({ companyId, runId: copy.runId });
     const fresh = await run({ warm: true });
     expect(fresh.executionRoot).not.toBe(copy.executionRoot);
