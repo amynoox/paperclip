@@ -1430,7 +1430,7 @@ function AskUserQuestionsCard({
               </div>
               {/* STUDIO-0054: the role's line breaks, lists, emphasis and links stay readable in the help text too. */}
               {question.helpText ? <div className="text-xs leading-4.5 text-muted-foreground">
-                <MarkdownBody externalReferences={externalReferences} mediaMode="reference">{question.helpText}</MarkdownBody>
+                <MarkdownBody className="paperclip-markdown-inherit" externalReferences={externalReferences} mediaMode="reference">{question.helpText}</MarkdownBody>
               </div> : null}
               <span className="sr-only" id={`${interaction.id}-${question.id}-requirements`}>
                 {question.selectionMode === "single" ? "Choose one answer." : "Choose one or more answers."} {question.required ? "Required." : "Optional."}
@@ -1504,7 +1504,7 @@ function AskUserQuestionsCard({
                   </div>
                   {question.helpText ? (
                     <div className="mt-1 text-sm leading-6 text-muted-foreground">
-                      <MarkdownBody externalReferences={externalReferences} mediaMode="reference">{question.helpText}</MarkdownBody>
+                      <MarkdownBody className="paperclip-markdown-inherit" externalReferences={externalReferences} mediaMode="reference">{question.helpText}</MarkdownBody>
                     </div>
                   ) : null}
                 </div>
@@ -1690,7 +1690,7 @@ function AskUserQuestionsCard({
                 className="rounded-2xl border border-border/70 bg-background/82 p-4"
               >
                 <div className="text-sm font-semibold text-foreground">
-                  <MarkdownBody externalReferences={externalReferences} mediaMode="reference">{question.prompt}</MarkdownBody>
+                  <MarkdownBody className="paperclip-markdown-inherit" externalReferences={externalReferences} mediaMode="reference">{question.prompt}</MarkdownBody>
                 </div>
                 <div className="mt-2 flex flex-wrap gap-2">
                   {labels.length > 0 ? (

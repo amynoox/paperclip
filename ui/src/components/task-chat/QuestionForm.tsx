@@ -224,7 +224,7 @@ export function QuestionResponseSummary({
                 </span>
               ) : null}
               <div className="text-sm text-foreground">
-                <MarkdownBody mediaMode="reference" linkIssueReferences={false}>{question.prompt}</MarkdownBody>
+                <MarkdownBody className="paperclip-markdown-inherit" mediaMode="reference">{question.prompt}</MarkdownBody>
               </div>
             </dt>
             <dd className="mt-0.5 text-foreground">
@@ -536,7 +536,7 @@ function QuestionFormForRequest({
           tabIndex={0}
           className={cn("max-h-96 overflow-auto text-muted-foreground", decision ? "text-xs" : "mb-3 text-sm")}
         >
-          <MarkdownBody mediaMode="reference" linkIssueReferences={false}>{questionSet.description}</MarkdownBody>
+          <MarkdownBody className="paperclip-markdown-inherit" mediaMode="reference">{questionSet.description}</MarkdownBody>
         </div>
       ) : null}
       {question.answerMode === "text" && !decision ? (
@@ -564,13 +564,14 @@ function QuestionFormForRequest({
         <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", decision && promptStated && "sr-only")}>
           <div id={`${id}-${question.id}-prompt`} className="flex items-start gap-1 font-medium text-foreground">
             {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
-            <MarkdownBody mediaMode="reference" linkIssueReferences={false} className={cn("min-w-0", decision && "text-(length:--text-compact)")}>{question.prompt}</MarkdownBody>
+            {/* STUDIO-0054: relative ticket links stay in-app links, and the text keeps its container's size and colour. */}
+            <MarkdownBody mediaMode="reference" className={cn("paperclip-markdown-inherit min-w-0", decision && "text-(length:--text-compact)")}>{question.prompt}</MarkdownBody>
           </div>
           {decision ? <span aria-hidden className="text-muted-foreground"> · {question.required ? "Required" : "Optional"}</span> : null}
         </div>
         {question.helpText ? (
           <div className="mt-1 text-xs leading-4 text-muted-foreground">
-            <MarkdownBody mediaMode="reference" linkIssueReferences={false}>{question.helpText}</MarkdownBody>
+            <MarkdownBody className="paperclip-markdown-inherit" mediaMode="reference">{question.helpText}</MarkdownBody>
           </div>
         ) : null}
       </div>
