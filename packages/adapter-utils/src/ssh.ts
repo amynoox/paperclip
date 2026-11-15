@@ -1335,14 +1335,14 @@ export async function runSshCommand(
       `sh -c ${shellQuote(SSH_STDIN_COMMAND)}`,
     );
 
-    // STUDIO-0052: ssh's own diagnostics in English, so the connection patterns hold whatever the server locale.
-    const env = { ...process.env, LC_ALL: "C" };
+    // STUDIO-0052: the environment is left as is. Forcing a locale here would be
+    // forwarded to the machine (the default client config sends LANG and LC_*), and
+    // OpenSSH sets only LC_CTYPE itself, so its connection diagnostics stay in English.
     try {
       return await spawnText("ssh", sshArgs, {
         stdin: Buffer.from(remoteScript).toString("base64") + "\n" + (options.stdin ?? ""),
         timeout: options.timeoutMs ?? 15_000,
         maxBuffer: options.maxBuffer ?? 1024 * 128,
-        env,
       });
     } catch (error) {
       throw withSshConnectFailureCause(error);
