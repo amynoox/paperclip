@@ -730,6 +730,14 @@ async function runReleaseRecoveryTail(
       isStrandedRecoveryOrigin,
       recoveryAgentPresent: recoveryAgent !== null,
       recoveryAgentInvokable: recoveryAgent?.invokable ?? false,
+      // STUDIO-0059: the adapter reads the refusal in the run's code; the
+      // outcome then depends on whether the issue still has work to do.
+      routerRefusal:
+        run.status === "failed" && run.routerRefusal
+          ? issue.status === "todo" || issue.status === "in_progress"
+            ? run.routerRefusal.whileWorking
+            : run.routerRefusal.otherwise
+          : null,
     },
   });
 

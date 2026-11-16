@@ -59,7 +59,7 @@ import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } fr
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
-import { isAdapterDeclaredWaitErrorCode } from "../../../services/recovery/adapter-declared-wait.js";
+import { isAdapterDeclaredWaitErrorCode, routerRefusalOutcome } from "../../../services/recovery/adapter-declared-wait.js";
 import { issueService } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
@@ -126,6 +126,14 @@ function toRequestedByActorType(value: string | null): "user" | "agent" | "syste
   return value === "user" || value === "agent" || value === "system" ? value : null;
 }
 
+// STUDIO-0059: a worker router refusal's outcome for an issue with work still
+// to do and for any other status (the release tail picks one by the issue).
+function routerRefusalSnapshot(errorCode: string | null): RunSnapshot["routerRefusal"] {
+  const whileWorking = routerRefusalOutcome(errorCode, "todo");
+  const otherwise = routerRefusalOutcome(errorCode, "in_review");
+  return whileWorking && otherwise ? { whileWorking, otherwise } : null;
+}
+
 function toRunSnapshot(row: ReleaseRun): RunSnapshot {
   const configurationIncompletePayload = parseObject(parseObject(row.resultJson).configurationIncomplete);
   return {
@@ -142,6 +150,7 @@ function toRunSnapshot(row: ReleaseRun): RunSnapshot {
     operatorStopped: isOperatorStoppedRunRow(row),
     retryableBeforeProviderWork: isRetryableBeforeProviderWorkRunRow(row),
     adapterDeclaredWait: isAdapterDeclaredWaitErrorCode(row.errorCode),
+    routerRefusal: routerRefusalSnapshot(row.errorCode),
     executionRetryAccounting: carriedRetryAccounting(row),
   };
 }
