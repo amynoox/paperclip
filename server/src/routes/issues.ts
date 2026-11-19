@@ -80,6 +80,7 @@ import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { executionHoldOf, listExecutionHolds } from "../services/execution-hold.js";
 import { EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "@paperclipai/shared";
 import {
   validateExecutionReconciliation,
@@ -9066,6 +9067,9 @@ export function issueRoutes(
         ),
       );
     }
+    // STUDIO-0071: read after the revalidation above, which can clear a hold.
+    const executionHolds = await listExecutionHolds(db, companyId, result.map((issue) => issue.id),
+      (id) => recoveryActionByIssue.get(id)?.id);
     if (compactView) {
       const compactResult = result.map((issue) =>
         ({ ...toCompactIssue({
@@ -9073,7 +9077,8 @@ export function issueRoutes(
           activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
           interruption: interruptions.get(issue.id) ?? null,
           successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        }), ...(view === "rows" ? { listProjection: "rows" as const } : {}) }),
+        }), executionHold: executionHolds.get(issue.id) ?? null,
+        ...(view === "rows" ? { listProjection: "rows" as const } : {}) }),
       );
       return {
         kind: "compact",
@@ -9092,6 +9097,7 @@ export function issueRoutes(
         channelPath: issue.channelId ? (resolvedChannelPaths.get(issue.channelId) ?? null) : null,
         successfulRunHandoff: handoffStates.get(issue.id) ?? null,
         activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
+        executionHold: executionHolds.get(issue.id) ?? null,
         interruption: interruptions.get(issue.id) ?? null,
       })),
       pagination,
@@ -10393,6 +10399,8 @@ export function issueRoutes(
       ...(reviewAttention ? { reviewAttention } : {}),
       successfulRunHandoff: successfulRunHandoffStates.get(issue.id) ?? null,
       executionBlocker,
+      // STUDIO-0071: the same hold as the lists carry, in the same shape.
+      executionHold: executionHoldOf(executionBlocker, revalidatedActiveRecoveryAction?.id),
       interruption: await taskInterruptionPresentation(db, issue),
       scheduledRetry,
       activeRecoveryAction: revalidatedActiveRecoveryAction,
