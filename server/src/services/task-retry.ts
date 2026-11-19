@@ -202,8 +202,13 @@ async function readBoardMessageRetrySource(db: Db, input: {
 export async function retireSupersededTaskRetry(db: Db, input: {
   companyId: string; issueId: string; requestId: string; sourceRunId: string;
 }) {
+  // STUDIO-0070: newer work is a newer run of the Retry's own agent. A run of another agent on the task (a review,
+  // a card answer, a mention) is not a continuation of the work this Retry continues.
+  const [owner] = await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.requestId)));
   const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
+    owner ? eq(heartbeatRuns.agentId, owner.agentId) : undefined,
     or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
@@ -311,15 +316,27 @@ function admitTaskRetry(input: TaskRetryRequest) {
         observedRunId: intent?.sourceRunId ?? null, chatActionId: intent?.chatActionId,
         ...(coalescedRun?.status === "scheduled_retry" ? { scheduledRetryRunId: coalescedRun.id } : {}) };
     }
-    const [latest] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
+    const onTask = and(eq(heartbeatRuns.companyId, issue.companyId),
       or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
-        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`), taskAttemptCondition()))
-      .orderBy(...(input.observedRunId ? [sql`case when ${heartbeatRuns.id}::text = ${input.observedRunId}
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`), taskAttemptCondition());
+    // A run the click names that still owns the task's execution is read first, then the newest attempt.
+    const attemptOrder = [...(input.observedRunId ? [sql`case when ${heartbeatRuns.id}::text = ${input.observedRunId}
         and ${liveExecutionOwnerCondition(issue.companyId, issue.id)} then 0 else 1 end`] : []),
-        desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)];
+    // The task's latest run, whatever its agent: the run the task's presentation names (observedRunId).
+    const [latestOnTask] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(onTask)
+      .orderBy(...attemptOrder).limit(1);
+    // STUDIO-0070: Retry continues the ASSIGNEE's work, so its source is the assignee's latest run on the task.
+    // Production, 19 Nov 2026: after a pause cut the assignee's runs, another agent ran on the same tasks; the
+    // task's latest run was no longer the assignee's and every Retry answered `stale`, even with the run the server
+    // named. The click is still refused unless it names what the person saw: the task's latest run or the
+    // assignee's latest run.
+    const [latest] = issue.assigneeAgentId ? await tx.select().from(heartbeatRuns)
+      .where(and(onTask, eq(heartbeatRuns.agentId, issue.assigneeAgentId)))
+      .orderBy(...attemptOrder).limit(1) : [];
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
-        latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
-      return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
+        (input.observedRunId !== latest.id && input.observedRunId !== latestOnTask?.id)) {
+      return { requestId: null, accepted: false, stale: true, observedRunId: latestOnTask?.id ?? null, chatActionId: undefined };
     }
     const versionBlock = (await claudeCodeRetryBlocks(db, issue.companyId, [{
       issueId: issue.id,
