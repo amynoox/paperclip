@@ -3,6 +3,7 @@ import { pendingFailedNativeRetryCancellationCondition } from "./native-runtime/
 import { CANCELLABLE_HEARTBEAT_RUN_STATUSES } from "./heartbeat/recovery.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { replayWakesMissedDuringPause } from "./pause-missed-wakes.js";
+import { continueRunsCutByPause } from "./pause-resume-continuation.js";
 import { agents, companies, environments, heartbeatRuns, plugins, pluginCompanySettings, type Db } from "@paperclipai/db";
 import { instanceSettingsService } from "./instance-settings.js";
 import { pluginHasAgentEnvironments, pluginServesAgentEnvironment } from "./plugin-environment-driver.js";
@@ -36,6 +37,10 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
         wakeup: (agentId, opts) => heartbeat.wakeup(agentId, opts) });
       // STUDIO-0076: a task that waits on a declared wait starts once; its owner's wake can be lost to the pause.
       await heartbeat.wakeDeclaredWaitsAfterPause({ companyId: agent.companyId, agentId: agent.id });
+      // STUDIO-0074: the runs the pause cut continue by themselves, through the Retry of the person who resumed
+      // the agent. Last, so that a person's message kept during the pause is already back in the queue.
+      await continueRunsCutByPause(db, { companyId: agent.companyId, agentId: agent.id,
+        resumeTaskRetry: (companyId, requestId) => heartbeat.resumeTaskRetry(companyId, requestId) });
     },
     async requiredPluginIds(agent) {
       const selected = agent.lifecycleRequiredPluginIds;
