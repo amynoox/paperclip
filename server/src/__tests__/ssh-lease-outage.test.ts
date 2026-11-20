@@ -485,6 +485,25 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(JSON.stringify(notices.map((row) => [row.body, row.presentation]))).toContain("kept retrying automatically for 12 hours");
   }, 240_000);
 
+  it("an old failure of another provider under the same code is not part of the ssh outage", async () => {
+    const f = await seed();
+    // Thirteen hours ago the same task failed on a sandbox provider (HTTP 502): the same code, another wait.
+    const longAgo = new Date(Date.now() - 13 * 60 * MINUTE);
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", triggerDetail: "system",
+      status: "failed", errorCode: "environment_provider_unavailable", createdAt: longAgo, startedAt: longAgo, finishedAt: longAgo,
+      resultJson: { providerFailure: { provider: "daytona", httpStatus: 502 }, executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId } });
+    probe.failure = killedByLocalTimeout;
+    const startedAt = Date.now();
+    const first = await start(f, "issue_commented");
+    expect(first).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
+    expect((await scheduledOf(f))[0]).toMatchObject({ retryOfRunId: first.id, scheduledRetryAttempt: 1 });
+    // The ssh outage began with this run, not thirteen hours ago: its wait has its own 12 h.
+    const wait = readEnvironmentProviderWait((await spendFastRetries(f)).contextSnapshot)!;
+    expect(Date.parse(wait.waitingSince)).toBeGreaterThanOrEqual(startedAt - 1_000);
+    expect(wait.ceilingMs).toBe(12 * HOUR);
+  }, 180_000);
+
   it("one minute before 12 h the wait still retries", async () => {
     const f = await seed();
     probe.failure = killedByLocalTimeout;
