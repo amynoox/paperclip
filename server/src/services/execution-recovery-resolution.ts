@@ -46,6 +46,7 @@ import { continuationDeliveryDue, deferForUnwakeableAssignee, recordContinuation
 import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { continueNativeInterruption, nativeInterruptionHold } from "./native-interruption-continuation.js";
+import { isGovernancePauseStop } from "./governance-pause-stop.js";
 import { alias } from "drizzle-orm/pg-core";
 import { RECOVERY_BACKLOG_AGE_MS, RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
 import { agentRecoveryQueueIsFull } from "./recovery-queue-admission.js";
@@ -1066,6 +1067,23 @@ export async function settleUnrecoverableExecutions(
             details: { recoveryActionId: action.id, outcome: "cancelled", supersedingRecoveryActionId: hold.id },
           });
           return;
+        }
+        // STUDIO-0076: a run a pause cut is not an unrecoverable execution while its role is paused. This
+        // settlement blocked its task about a minute after the cut (production: nine tasks, 18 Nov at 10:03 and
+        // 13:19, 20 Nov at 00:52; the runs of routed roles, whose cancellation is never acknowledged, are not
+        // conversation holds and reach this point). The block then made the resume's continuation of the cut run
+        // refuse the task. While the role is paused, whatever the hold, nothing is settled: the hold stays for the
+        // resume. After the pause, nothing is settled either while a person's request to continue waits for the
+        // task (the request the resume files, kept until the stop is proven). Otherwise today's path applies again.
+        if (isGovernancePauseStop(run)) {
+          const [owner] = await tx.select({ status: agents.status }).from(agents)
+            .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId)));
+          if (owner?.status === "paused") return;
+          const [asked] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+            eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+            eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.requestedByActorType, "user"),
+            sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`)).limit(1);
+          if (asked) return;
         }
         // A legacy executor still holding its controller lease may be unwinding
         // a Stop and can prove that no adapter started. Let it settle first,
