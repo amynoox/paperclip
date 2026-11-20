@@ -4813,6 +4813,9 @@ export function recoveryService(
             errorSummary: input.latestRun.error
               ? redactSensitiveText(input.latestRun.error)
               : null,
+            providerFailureProvider: readNonEmptyString(
+              parseObject(parseObject(input.latestRun.resultJson).providerFailure).provider,
+            ),
           }
         : null,
     });

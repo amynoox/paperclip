@@ -39,6 +39,7 @@ import { escalateRemoteWorkspaceRestoreFailure } from "../remote-workspace-resto
 import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
+import { isSshEnvironmentProviderFailure } from "../environment-provider-wait.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
@@ -1989,7 +1990,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // An accepted interaction keeps its own continuation retry, which
           // carries the interaction and escalates on exhaustion.
           const interactionOwnsRetry = isInteractionOwnedTransientSetupCode(livenessRun.errorCode)
-            && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot);
+            && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot)
+            // Studio (STUDIO-0079): an ssh outage is waited out in the provider wait lane, for 12 h; the interaction
+            // lane would give up after its two attempts. That lane carries the interaction too.
+            && !(livenessRun.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE && isSshEnvironmentProviderFailure(livenessRun));
           const retry = await (isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
             ? livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
               ? scheduleBoundedRetryForRun(livenessRun, failedAgent, RUNNER_REVISION_MISMATCH_RETRY)

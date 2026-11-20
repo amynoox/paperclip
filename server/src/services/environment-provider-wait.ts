@@ -10,9 +10,21 @@ export const ENVIRONMENT_PROVIDER_WAIT = {
   wakeReason: "transient_failure_retry",
 } as const;
 
+// Studio (STUDIO-0079): the machines of an `ssh` environment are reached over the office link, whose cuts last
+// hours (TR-2093, 20 Nov 2026: from 03:26 to 07:04). Their wait lasts 12 h, the bound of a machine wait
+// (recovery/adapter-declared-wait.ts), with enough attempts for all of it at the longest delay, so the ceiling
+// ends the wait and not the count. Every other provider keeps the ceiling above.
+const SSH_ENVIRONMENT_PROVIDER_WAIT_CEILING_MS = 12 * 60 * 60_000;
+export const SSH_ENVIRONMENT_PROVIDER_WAIT = {
+  ceilingMs: SSH_ENVIRONMENT_PROVIDER_WAIT_CEILING_MS,
+  maxAttempts: Math.ceil(SSH_ENVIRONMENT_PROVIDER_WAIT_CEILING_MS / ENVIRONMENT_PROVIDER_WAIT.delaysMs[ENVIRONMENT_PROVIDER_WAIT.delaysMs.length - 1]!)
+    + ENVIRONMENT_PROVIDER_WAIT.delaysMs.length,
+} as const;
+
 export const ENVIRONMENT_PROVIDER_WAIT_KEY = "environmentProviderWait";
 
-export type EnvironmentProviderWait = { environmentId: string; environmentName: string | null; waitingSince: string };
+/** `ceilingMs` is saved only when it differs from the official ceiling (an `ssh` environment), so parked waiters read it too. */
+export type EnvironmentProviderWait = { environmentId: string; environmentName: string | null; waitingSince: string; ceilingMs?: number };
 
 type WaitRun = {
   errorCode?: string | null;
@@ -29,11 +41,27 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function readEnvironmentProviderWait(contextSnapshot: unknown): EnvironmentProviderWait | null {
   const wait = record(record(contextSnapshot)[ENVIRONMENT_PROVIDER_WAIT_KEY]);
-  const { environmentId, environmentName, waitingSince } = wait;
+  const { environmentId, environmentName, waitingSince, ceilingMs } = wait;
   if (typeof environmentId !== "string" || !UUID.test(environmentId)) return null;
   if (typeof waitingSince !== "string" || !Number.isFinite(Date.parse(waitingSince))) return null;
   return { environmentId, environmentName: typeof environmentName === "string" && environmentName.trim() ? environmentName : null,
-    waitingSince };
+    waitingSince,
+    ...(ceilingMs === SSH_ENVIRONMENT_PROVIDER_WAIT.ceilingMs ? { ceilingMs } : {}) };
+}
+
+/** How long this wait lasts: 12 h for an `ssh` environment (Studio, STUDIO-0079), the official ceiling otherwise. */
+export function environmentProviderWaitCeilingMs(wait: Pick<EnvironmentProviderWait, "ceilingMs">): number {
+  return wait.ceilingMs ?? ENVIRONMENT_PROVIDER_WAIT.ceilingMs;
+}
+
+/** Studio (STUDIO-0079): the lease that failed was that of an `ssh` environment (the provider is the environment's driver). */
+export function isSshEnvironmentProviderFailure(run: Pick<WaitRun, "resultJson">): boolean {
+  return record(record(run.resultJson).providerFailure).provider === "ssh";
+}
+
+/** The ceiling of the wait, as the texts that announce it say it. */
+export function environmentProviderWaitCeilingText(provider: string | null | undefined): string {
+  return provider === "ssh" ? "12 hours" : "30 minutes";
 }
 
 function failedEnvironment(run: WaitRun): { environmentId: string; environmentName: string | null } | null {
@@ -49,20 +77,22 @@ export function environmentProviderWaitFor(run: WaitRun, now: Date): Environment
   const saved = run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
     ? readEnvironmentProviderWait(run.contextSnapshot) : null;
   const waitingSince = saved && saved.environmentId === environment.environmentId ? saved.waitingSince : now.toISOString();
-  return { ...environment, waitingSince };
+  return { ...environment, waitingSince,
+    ...(isSshEnvironmentProviderFailure(run) ? { ceilingMs: SSH_ENVIRONMENT_PROVIDER_WAIT.ceilingMs } : {}) };
 }
 
 export function environmentProviderWaitRetry(run: WaitRun, now: Date) {
   const wait = environmentProviderWaitFor(run, now);
   if (!wait) return null;
   const consumed = run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON ? run.scheduledRetryAttempt ?? 0 : 0;
-  const remainingMs = Date.parse(wait.waitingSince) + ENVIRONMENT_PROVIDER_WAIT.ceilingMs - now.getTime();
+  const remainingMs = Date.parse(wait.waitingSince) + environmentProviderWaitCeilingMs(wait) - now.getTime();
+  const maxAttempts = wait.ceilingMs === undefined ? ENVIRONMENT_PROVIDER_WAIT.maxAttempts : SSH_ENVIRONMENT_PROVIDER_WAIT.maxAttempts;
   const delays = ENVIRONMENT_PROVIDER_WAIT.delaysMs;
   const delayMs = Math.min(delays[Math.min(consumed, delays.length - 1)]!, Math.max(0, remainingMs));
   return {
     retryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
     wakeReason: ENVIRONMENT_PROVIDER_WAIT.wakeReason,
-    maxAttempts: remainingMs > 0 ? ENVIRONMENT_PROVIDER_WAIT.maxAttempts : consumed,
+    maxAttempts: remainingMs > 0 ? maxAttempts : consumed,
     delayMs,
   };
 }

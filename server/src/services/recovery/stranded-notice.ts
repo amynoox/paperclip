@@ -1,6 +1,7 @@
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { environmentProviderWaitCeilingText } from "../environment-provider-wait.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import {
@@ -417,9 +418,17 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     status: string;
     errorCode?: string | null;
     errorSummary?: string | null;
+    /** `resultJson.providerFailure.provider` of the source run. */
+    providerFailureProvider?: string | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
-  const scanNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  const codeNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  // Studio (STUDIO-0079): the wait of an ssh environment lasted 12 hours (environment-provider-wait.ts).
+  const scanNotice = codeNotice && input.sourceRun?.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+    && input.sourceRun.providerFailureProvider === "ssh"
+    ? { ...codeNotice, nextAction: codeNotice.nextAction.replace("for 30 minutes",
+      `for ${environmentProviderWaitCeilingText(input.sourceRun.providerFailureProvider)}`) }
+    : codeNotice;
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
