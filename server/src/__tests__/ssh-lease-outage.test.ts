@@ -5,6 +5,7 @@ import path from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  agentWakeupRequests,
   agents,
   authUsers,
   companies,
@@ -377,6 +378,9 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(retry!.contextSnapshot).toMatchObject({ mutation: "interaction", interactionId, interactionStatus: "accepted",
       retryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON });
     expect(isResolvedInteractionContinuationWakeContext(retry!.contextSnapshot)).toBe(true);
+    const [retryWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, retry!.wakeupRequestId!));
+    expect(retryWake!.payload).toMatchObject({ mutation: "interaction", interactionId, interactionStatus: "accepted",
+      retryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON });
     // A third and a fourth failure: still the wait, past the interaction lane's two attempts.
     await promote(f);
     await promote(f);
