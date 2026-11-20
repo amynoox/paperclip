@@ -46,7 +46,8 @@ import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_R
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "../workspace-provider-failure.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
-import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitFor, environmentProviderWaitRetry } from "../environment-provider-wait.js";
+import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitFor, environmentProviderWaitRetry,
+  isSshEnvironmentProviderFailure } from "../environment-provider-wait.js";
 import { randomUUID } from "node:crypto";
 import {
   and,
@@ -539,7 +540,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!opts?.retryReason && run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE) opts = { ...WORKSPACE_RUNTIME_UPDATING_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
-          || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS)) {
+          || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
+          // Studio (STUDIO-0079): the continuation of an answered question that an ssh outage stops takes the wait at
+          // once; a fast transient retry would no longer be known as that continuation.
+          || (isSshEnvironmentProviderFailure(run) && isResolvedInteractionContinuationWakeContext(run.contextSnapshot)))) {
       const providerWait = environmentProviderWaitRetry(run, opts?.now ?? new Date());
       if (providerWait) opts = { ...providerWait, ...opts };
     }

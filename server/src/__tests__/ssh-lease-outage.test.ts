@@ -14,12 +14,14 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueRecoveryActions,
+  issueThreadInteractions,
   issues,
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { parkEnvironmentProviderWaitInTx } from "../modules/run-dispatch/adapters/environment-provider-wait.js";
+import { isPreparationWaitRetryReason, isResolvedInteractionContinuationWakeContext } from "../modules/run-dispatch/domain/wake-context.js";
 import { EnvironmentProviderUnavailableError } from "../services/environment-provider-unavailable-error.js";
 import {
   ENVIRONMENT_PROVIDER_WAIT,
@@ -32,7 +34,10 @@ import {
 } from "../services/environment-provider-wait.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { buildStrandedRecoveryEscalationNotice } from "../services/recovery/stranded-notice.js";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import { requestTaskRetry } from "../services/task-retry.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
@@ -117,6 +122,12 @@ describe("ssh outage on the provider wait lane: an ssh environment waits 12 h", 
     expect(notice("ssh")).toContain("Paperclip kept retrying automatically for 12 hours");
     expect(notice("daytona")).toContain("Paperclip kept retrying automatically for 30 minutes");
     expect(notice(null)).toContain("Paperclip kept retrying automatically for 30 minutes");
+  });
+
+  it("counts the provider wait among the preparation waits, which carry an answered question and a person's Retry", () => {
+    expect(isPreparationWaitRetryReason(ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON)).toBe(true);
+    expect(isResolvedInteractionContinuationWakeContext({ interactionId: randomUUID(), interactionStatus: "accepted",
+      mutation: "interaction", retryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON })).toBe(true);
   });
 });
 
@@ -296,6 +307,90 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(await actionsOf(f)).toHaveLength(0);
     expect(await scheduledOf(f)).toHaveLength(0);
   }, 300_000);
+
+  it("while it waits, the task shows a retry scheduled by the system, with the ssh failure, and no hold", async () => {
+    const f = await seed();
+    probe.failure = killedByLocalTimeout;
+    await start(f);
+    const waiting = await issueOf(f);
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    expect(await taskInterruptionPresentation(db, waiting)).toMatchObject({ state: "retry_scheduled", responsibility: "system",
+      providerFailure: { provider: "ssh", phase: "startup", retryability: "transient" } });
+  }, 180_000);
+
+  it("the Board's Retry during the outage fails on the lease too, and its run keeps being retried, in the wait too", async () => {
+    const f = await seed();
+    // A first run failed for a reason that is not the network (a refused key): nothing is retried.
+    probe.failure = sshExit255("infra-role@203.0.113.20: Permission denied (publickey).");
+    const first = await start(f);
+    expect(first).toMatchObject({ status: "failed", errorCode: "setup_failed" });
+    expect(await scheduledOf(f)).toHaveLength(0);
+    // The key is repaired, a person clicks Retry, and the link drops at that moment.
+    probe.failure = killedByLocalTimeout;
+    const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "responsible-user",
+      actorSource: "local_implicit", observedRunId: first.id, idempotencyKey: randomUUID() });
+    expect(receipt).toMatchObject({ accepted: true });
+    await heartbeat.resumeTaskRetry(f.companyId, receipt.requestId!);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    const retried = (await runsOf(f)).filter((run) => run.status === "failed" && run.id !== first.id);
+    expect(retried).toHaveLength(1);
+    expect(retried[0]).toMatchObject({ errorCode: "environment_provider_unavailable" });
+    expect(retried[0]!.contextSnapshot?.explicitUserContinuation).toBeTruthy();
+    // The person's run is waited out like any other: the two fast retries, then the provider wait, which still
+    // carries the person's Retry.
+    expect((await scheduledOf(f))[0]).toMatchObject({ retryOfRunId: retried[0]!.id });
+    const wait = await spendFastRetries(f);
+    expect(wait.contextSnapshot?.explicitUserContinuation).toBeTruthy();
+    expect((await issueOf(f)).status).toBe("in_progress");
+    // What such a run needs once it has its lease is the same as for any retried run; the link's return is
+    // proven on the first case above.
+  }, 180_000);
+
+  it("the continuation of an answered question fails on the lease: it takes the wait at once and still carries the question", async () => {
+    const f = await seed();
+    probe.failure = killedByLocalTimeout;
+    const interactionId = randomUUID();
+    // The question exists and a person accepted it: the server keeps its reference on the run only then.
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId, companyId: f.companyId, issueId: f.issueId, status: "accepted", kind: "request_confirmation",
+      continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Restart the service now?" },
+    } as never);
+    // The wake the server sends when a question is answered (routes/issues.ts).
+    const run = await heartbeat.wakeup(f.agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: f.issueId, interactionId, interactionKind: "request_confirmation", interactionStatus: "accepted",
+        sourceCommentId: null, sourceRunId: null, mutation: "interaction" },
+      idempotencyKey: `interaction:${interactionId}:accepted`,
+      requestedByActorType: "user", requestedByActorId: "responsible-user",
+      // The context of a continuation the server recognises as the answer to a question
+      // (isResolvedInteractionContinuationWakeContext): the mark is in the context too.
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, interactionId, interactionKind: "request_confirmation",
+        interactionStatus: "accepted", sourceCommentId: null, sourceRunId: null, wakeReason: "issue_commented",
+        mutation: "interaction", source: "issue.interaction.accept" },
+    });
+    expect(run).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    const failed = (await heartbeat.getRun(run!.id))!;
+    expect(failed).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
+    expect(isResolvedInteractionContinuationWakeContext(failed.contextSnapshot)).toBe(true);
+    const [retry] = await scheduledOf(f);
+    // Neither the interaction lane and its two attempts, nor a fast retry that would lose the question: the wait.
+    expect(retry).toMatchObject({ retryOfRunId: failed.id, scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, scheduledRetryAttempt: 1 });
+    expect(retry!.contextSnapshot).toMatchObject({ mutation: "interaction", interactionId, interactionStatus: "accepted",
+      retryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON });
+    expect(isResolvedInteractionContinuationWakeContext(retry!.contextSnapshot)).toBe(true);
+    // A third and a fourth failure: still the wait, past the interaction lane's two attempts.
+    await promote(f);
+    await promote(f);
+    const third = await promote(f);
+    expect(third.status).toBe("failed");
+    const [fourth] = await scheduledOf(f);
+    expect(fourth).toMatchObject({ scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, scheduledRetryAttempt: 4 });
+    expect(isResolvedInteractionContinuationWakeContext(fourth!.contextSnapshot)).toBe(true);
+    expect((await issueOf(f)).status).toBe("in_progress");
+    expect(await actionsOf(f)).toHaveLength(0);
+  }, 180_000);
 
   it.each([
     ["a connection that times out", sshExit255("ssh: connect to host 203.0.113.20 port 22: Connection timed out"), "ETIMEDOUT"],
