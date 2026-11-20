@@ -11,6 +11,7 @@ import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseRele
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
 import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-retry.js";
+import { PAUSE_RESUME_RETRY_KEY_PREFIX, recordPauseCutWorkContinued } from "../pause-resume-continuation.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { pendingCaseHandoffForRun, cancelCaseHandoffsForIssue, isCaseHandoffSourceReleased } from "./case-handoff-lifecycle.js";
@@ -944,7 +945,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         intent.actorId !== wake.requestedByActorId) return;
     const issueId = readNonEmptyString(wake.payload?.issueId);
     if (!issueId) return;
-    await enqueueWakeup(wake.agentId, { source: "on_demand", triggerDetail: "manual", reason: "task_retry",
+    const run = await enqueueWakeup(wake.agentId, { source: "on_demand", triggerDetail: "manual", reason: "task_retry",
       requestedByActorType: "user", requestedByActorId: intent.actorId, taskRetryRequestId: wake.id,
       payload: { issueId }, contextSnapshot: { issueId, triggeredBy: "board", actorId: intent.actorId,
         responsibleUserId: intent.actorId },
@@ -958,6 +959,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (held?.status === "deferred_issue_execution"
       && parseObject(held.payload?.executionWait).reason === "finalizing_saved_result")
       await resumePreservedResultFinalization(db, companyId, intent.sourceRunId);
+    // STUDIO-0074: the Retry filed at an agent's resume for a run its pause cut says on the task that its run
+    // started, here where the run is created: at once, or later for a request the gate kept.
+    const startedRunId = readNonEmptyString((run as { id?: unknown } | null | undefined)?.id);
+    if (startedRunId && wake.idempotencyKey?.startsWith(PAUSE_RESUME_RETRY_KEY_PREFIX)) {
+      await recordPauseCutWorkContinued(db, { companyId, agentId: wake.agentId, issueId, retryRequestId: wake.id,
+        idempotencyKey: wake.idempotencyKey, cutRunId: intent.sourceRunId, actorId: intent.actorId,
+        actorSource: intent.actorSource, continuationRunId: startedRunId }).catch(err =>
+        logger.error({ err, companyId, issueId, requestId: wake.id, runId: startedRunId },
+          "the run that continues work a pause cut started, but its record on the task could not be written"));
+    }
   }
 
   async function resumeExecutionWaitComments(scope: DeferredReceiptRecoveryOptions = {}) {
