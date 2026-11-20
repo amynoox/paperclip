@@ -1,5 +1,5 @@
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
-import { redactRegisteredSecretValues } from "./run-secret-redaction.js";
+import { brokerAddressRanges, openBrokerAddressLength, redactRegisteredSecretValues } from "./run-secret-redaction.js";
 
 export const MIN_SECRET_OUTPUT_VALUE_LENGTH = 8;
 const MIN_RESUMED_SUFFIX_LENGTH = 4;
@@ -91,6 +91,9 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
         return "";
       }
       const masked: Array<[number, number]> = resumed > 0 ? [[0, resumed]] : [];
+      // STUDIO-0085: a broker address is masked by its form, its token only, beside the values matched below.
+      const addresses = brokerAddressRanges(text);
+      for (const address of addresses) masked.push([address.tokenFrom, address.to]);
       let end = text.length;
       for (let index = 0; index < text.length;) {
         let matched = 0;
@@ -105,6 +108,15 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
           masked.push([index, index + matched]);
           index += matched;
         } else index++;
+      }
+      // STUDIO-0085: an ending that could begin a broker address waits for the next chunk. So does an address or a
+      // masked value that this cut would split, so that the next chunk reads it whole (a value masked from the start
+      // of a resumed stream keeps the official maskedPending rule).
+      end -= openBrokerAddressLength(text.slice(0, end));
+      const whole = [...addresses.map(({ from, to }) => [from, to] as [number, number]), ...masked.slice(resumed > 0 ? 1 : 0)];
+      for (let moved = true; moved;) {
+        moved = false;
+        for (const [from, to] of whole) if (from < end && end < to) { end = from; moved = true; }
       }
       if (end < text.length) pending.set(stream, text.slice(end));
       else pending.delete(stream);
@@ -133,6 +145,8 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       pending.delete(stream);
       maskedPending.delete(stream);
       if (held && heldMasked) return REDACTED_EVENT_VALUE;
+      // STUDIO-0085: a broker address cut by the end of the output keeps its beginning; what follows /t/ is hidden.
+      if (held && openBrokerAddressLength(held) === held.length) return held.replace(/(\/t\/)[\w-]+$/, `$1${REDACTED_EVENT_VALUE}`);
       // Ed25519 PEM/PKCS#8 values begin with fixed structural bytes. Preserve
       // ordinary endings such as a dash; longer interrupted fragments stay hidden.
       return held ? (held.length < 8 ? held : REDACTED_EVENT_VALUE) : "";
