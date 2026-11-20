@@ -4932,6 +4932,7 @@ export function heartbeatService(
     reconcileStrandedAssignedIssues,
     checkAssignedWorkInvariant: recovery.assignedWork.checkIssue,
     reportAssignedWorkInvariant: recovery.assignedWork.report,
+    wakeDeclaredWaitsAfterPause: recovery.wakeDeclaredWaitsAfterPause,
     recoverPendingSessionGoalActions,
     recoverActiveSessionGoals,
 
