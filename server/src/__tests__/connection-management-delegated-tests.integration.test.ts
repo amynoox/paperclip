@@ -39,7 +39,7 @@ vi.mock("../services/chat-channels/github/webhook-recovery-work.js", async impor
     original.registerGitHubWebhookRecoveryWork(args[0], args[1], () => false) };
 });
 
-import { createConnectionManagementHarness, type ConnectionManagementLifecycle, type ConnectionManagementProviderHandler, type ConnectionManagementServer } from "./helpers/connection-management-harness.js";
+import { createConnectionManagementHarness, type ConnectionManagementFixtureOptions, type ConnectionManagementLifecycle, type ConnectionManagementProviderHandler, type ConnectionManagementServer } from "./helpers/connection-management-harness.js";
 
 // All requests traverse the assembled server and production bearer middleware.
 // No req.actor injection or special permission grants establish access.
@@ -52,10 +52,10 @@ describe("connection management delegated test policy and approval continuation"
     server = harness.server;
     lifecycle = harness.lifecycle;
   });
-  const fixture = () => harness.fixture();
+  const fixture = (options?: ConnectionManagementFixtureOptions) => harness.fixture(options);
 
   it.each(["none", "other-agent", "other-agent-no-access", "other-agent-allow-policy", "other-agent-explicit-grant", "other-agent-caller-ask", "other-agent-new-rate", "other-agent-new-shared-rate", "other-agent-new-rate-target-block", "other-agent-caller-rate", "other-agent-shared-rate", "other-agent-credential", "other-agent-credential-none", "other-agent-caller-revoked", "private-status", "agent", "user", "cancelled", "project-block", "rate-limit", "agent-rate-approval", "authorized-policy-edit"] as const)("keeps delegated test policy and approval continuation bounded (%s)", async revocation => {
-    const f = await fixture();
+    const f = await fixture({ configuresOtherAgents: revocation.startsWith("other-agent") });
     let targetAgentId = f.agentId;
     if (revocation.startsWith("other-agent")) {
       const cookie = await server.humanSession(f.userId);

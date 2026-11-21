@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, vi } from "vitest";
-import { companies, heartbeatRuns, issues } from "@paperclipai/db";
+import { companies, heartbeatRuns, issues, principalPermissionGrants } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { startRunnerApiTestServer } from "./runner-api-server.js";
 import { configureAgentLifecycle } from "../../services/agent-lifecycle.js";
@@ -23,6 +23,14 @@ export type ConnectionManagementServer = Awaited<
 export type ConnectionManagementLifecycle = ReturnType<
   typeof configureAgentLifecycle
 >;
+
+// STUDIO-0084: a new standard agent no longer receives `agents:configure` by default. The cases that use these
+// options are about connection policy, not about that default: they give the key here, as the Board gives it case
+// by case.
+// - `configuresOtherAgents`: the agent acts on ANOTHER agent (an audience, a gateway or a chat endpoint for it);
+// - `administersCompanyTools`: the agent administers the company's tools with no other agent in view (an AI
+//   connection pool, a tool profile bound to a project, a client token of a gateway it created itself).
+export type ConnectionManagementFixtureOptions = { configuresOtherAgents?: boolean; administersCompanyTools?: boolean };
 
 export function createConnectionManagementHarness(
   getProvider: () => ConnectionManagementProviderHandler | null,
@@ -68,7 +76,7 @@ export function createConnectionManagementHarness(
     vi.unstubAllGlobals();
   });
 
-  async function fixture() {
+  async function fixture(options: ConnectionManagementFixtureOptions = {}) {
     const base = await server.fixture({ connectionScenario: "fresh" });
     const userId = base.responsibleUserId!;
     const access = accessService(server.db);
@@ -94,6 +102,10 @@ export function createConnectionManagementHarness(
     const agent = await created.json();
     expect(agent, JSON.stringify(agent)).toHaveProperty("id");
     expect(created.status).toBe(201);
+    if (options.configuresOtherAgents || options.administersCompanyTools) {
+      await server.db.insert(principalPermissionGrants).values({ companyId: base.companyId, principalType: "agent", principalId: agent.id,
+        permissionKey: "agents:configure", scope: null }).onConflictDoNothing();
+    }
     await lifecycle.process(agent.id);
     await vi.waitFor(
       async () => expect((await agentService(server.db).getById(agent.id))?.status).toBe("idle"),

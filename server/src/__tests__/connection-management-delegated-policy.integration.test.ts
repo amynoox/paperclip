@@ -39,7 +39,7 @@ vi.mock("../services/chat-channels/github/webhook-recovery-work.js", async impor
     original.registerGitHubWebhookRecoveryWork(args[0], args[1], () => false) };
 });
 
-import { createConnectionManagementHarness, type ConnectionManagementLifecycle, type ConnectionManagementProviderHandler, type ConnectionManagementServer } from "./helpers/connection-management-harness.js";
+import { createConnectionManagementHarness, type ConnectionManagementFixtureOptions, type ConnectionManagementLifecycle, type ConnectionManagementProviderHandler, type ConnectionManagementServer } from "./helpers/connection-management-harness.js";
 
 // All requests traverse the assembled server and production bearer middleware.
 // No req.actor injection or special permission grants establish access.
@@ -52,7 +52,7 @@ describe("connection management delegated policy and profile access", () => {
     server = harness.server;
     lifecycle = harness.lifecycle;
   });
-  const fixture = () => harness.fixture();
+  const fixture = (options?: ConnectionManagementFixtureOptions) => harness.fixture(options);
 
   it("completes concurrent run-authenticated profile finishing and policy writes without lock-order failures", async () => {
     const f = await fixture();
@@ -76,7 +76,7 @@ describe("connection management delegated policy and profile access", () => {
   });
 
   it("checks issue, routine, and gateway profile targets including retained bindings", async () => {
-    const f = await fixture();
+    const f = await fixture({ configuresOtherAgents: true });
     const other = (await server.db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, f.companyId))).find(agent => agent.id !== f.agentId)!;
     const profile = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, { profileKey: "target-checks", name: "Target checks", entries: [] });
     const gatewayProfile = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, { profileKey: "gateway-target", name: "Gateway target", entries: [] });
