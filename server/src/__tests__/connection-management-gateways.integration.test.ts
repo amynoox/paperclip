@@ -39,7 +39,7 @@ vi.mock("../services/chat-channels/github/webhook-recovery-work.js", async impor
     original.registerGitHubWebhookRecoveryWork(args[0], args[1], () => false) };
 });
 
-import { createConnectionManagementHarness, type ConnectionManagementLifecycle, type ConnectionManagementProviderHandler, type ConnectionManagementServer } from "./helpers/connection-management-harness.js";
+import { createConnectionManagementHarness, type ConnectionManagementFixtureOptions, type ConnectionManagementLifecycle, type ConnectionManagementProviderHandler, type ConnectionManagementServer } from "./helpers/connection-management-harness.js";
 
 // All requests traverse the assembled server and production bearer middleware.
 // No req.actor injection or special permission grants establish access.
@@ -52,7 +52,7 @@ describe("connection management gateway tokens, AI accounts, and grant scopes", 
     server = harness.server;
     lifecycle = harness.lifecycle;
   });
-  const fixture = () => harness.fixture();
+  const fixture = (options?: ConnectionManagementFixtureOptions) => harness.fixture(options);
 
   async function legacyAgentIssuedGatewayToken(f: Awaited<ReturnType<typeof fixture>>, gatewayId: string, name: string) {
     const id = randomUUID(), token = `pcgw_${id}.${randomBytes(32).toString("base64url")}`;
@@ -151,7 +151,7 @@ describe("connection management gateway tokens, AI accounts, and grant scopes", 
   });
 
   it("keeps durable agent-issued gateway client tokens bound to the issuer and responsible user", async () => {
-    const f = await fixture();
+    const f = await fixture({ administersCompanyTools: true });
     const profile = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, { profileKey: "gateway-profile", name: "Gateway profile", entries: [] });
     expect(profile, JSON.stringify(profile)).toMatchObject({ status: 201 });
     const gateway = await f.request("POST", `/companies/${f.companyId}/tools/gateways`, { name: "Delegated gateway", slug: "delegated", profileId: profile.body.id });
@@ -196,7 +196,7 @@ describe("connection management gateway tokens, AI accounts, and grant scopes", 
   });
 
   it("requires access to saved and replacement gateway profiles and project bindings", async () => {
-    const f = await fixture();
+    const f = await fixture({ administersCompanyTools: true });
     const saved = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, { profileKey: "saved-scope", name: "Saved scope", entries: [] });
     const replacement = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, { profileKey: "replacement-scope", name: "Replacement scope", entries: [] });
     expect(saved.status).toBe(201);
@@ -222,7 +222,7 @@ describe("connection management gateway tokens, AI accounts, and grant scopes", 
   });
 
   it("saves an AI account with fixture verification under the user's ownership and agent attribution", async () => {
-    const f = await fixture();
+    const f = await fixture({ administersCompanyTools: true });
     provider = async url => {
       if (url === "https://api.openai.com/v1/models") return Response.json({ data: [] });
       throw new Error("Unexpected AI fixture request");
@@ -289,7 +289,7 @@ describe("connection management gateway tokens, AI accounts, and grant scopes", 
   });
 
   it("filters AI account and pool listings by the agent's resolved connection scope", async () => {
-    const f = await fixture();
+    const f = await fixture({ administersCompanyTools: true });
     provider = async url => {
       if (url === "https://api.openai.com/v1/models") return Response.json({ data: [] });
       throw new Error("Unexpected AI fixture request");
