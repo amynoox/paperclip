@@ -7,6 +7,7 @@ import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-uti
 import { parseObject } from "../../adapters/utils.js";
 import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
+import { ownIssueInteractionNote } from "../addressee-wake-issue.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
@@ -453,12 +454,16 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     && readNonEmptyString(context.wakeReason) === "heartbeat_timer"
     ? await loadStandingCheckGuidance(db, { companyId: agent.companyId, agentId: agent.id })
     : null;
+  // STUDIO-0087: a run woken on its own task for a card of another task reads which card, and where.
+  const cardNote = issueRef
+    ? await ownIssueInteractionNote(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, contextSnapshot: context })
+    : "";
   // A wake with no task builds no task markdown; never let that read as "null".
   const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
   const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }) =>
     assignmentPrefix
       + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), standingChecks].filter(Boolean).join("\n\n")
-      + chatCompletionInstruction(context);
+      + chatCompletionInstruction(context) + cardNote;
   let taskMarkdown = markdown({});
   let taskMarkdownAssignment = markdown({ includeWakeComments: false });
   const taskMarkdownCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody });

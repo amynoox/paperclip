@@ -62,6 +62,7 @@ import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall
 import { verifyIssueMonitorWake } from "../../../services/issue-monitors.js";
 import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
 import { verifyPluginBlockedWake } from "../../../services/plugin-blocked-wake.js";
+import { verifyOwnIssueInteractionWake } from "../../../services/addressee-wake-issue.js";
 import {
   issueTreeControlService,
   isVerifiedIssueTreeControlInteractionWake,
@@ -707,9 +708,13 @@ export function createPostgresRunDispatchAdapter(
     const pluginWakeAdmitted = readiness && !readiness.isDependencyReady
       && await verifyPluginBlockedWake(db, { contextSnapshot: input.contextSnapshot, wakeupRequestId: input.wakeupRequestId,
         runId: input.runId });
+    // STUDIO-0087: so does a verified wake of a card, sent to the addressee's own task.
+    const cardWakeAdmitted = readiness && !readiness.isDependencyReady
+      && await verifyOwnIssueInteractionWake(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId,
+        contextSnapshot: input.contextSnapshot });
     facts.dependenciesBlocked =
       readiness && !readiness.isDependencyReady && !stallAdmitted && !responseAdmitted && !preparationWaitAdmitted
-        && !pluginWakeAdmitted && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
+        && !pluginWakeAdmitted && !monitorAdmitted && !cardWakeAdmitted && !facts.continuesNoWorkRunOnBlockedTask
         ? {
             unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
             unresolvedBlockerCount: readiness.unresolvedBlockerCount,
