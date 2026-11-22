@@ -72,7 +72,7 @@ import {
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
-import { addresseeWakePassesRecoveryHold, CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId, verifyAddresseeInteractionWake } from "../../run-dispatch/index.js";
+import { addresseeWakePassesRecoveryHold, CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, PLUGIN_BLOCKED_WAKE_KEY, readWakeChatConversationId, verifyAddresseeInteractionWake } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
@@ -1085,6 +1085,8 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             // wake instead of starting another one behind the receipt.
             sql`${agentWakeupRequests.payload} ->> 'interactionId' is null`,
             sql`${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> 'interactionId' is null`,
+            // STUDIO-0093: nor does a plugin's waiting wake on a blocked issue; a later wake joins an ordinary one.
+            sql`${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text -> ${PLUGIN_BLOCKED_WAKE_KEY}::text ->> 'pluginId' is null`,
             ...(chatConversationId
               ? [
                   sql`coalesce(${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> ${CHAT_CONVERSATION_ID_KEY}::text, ${chatConversationId}) = ${chatConversationId}`,

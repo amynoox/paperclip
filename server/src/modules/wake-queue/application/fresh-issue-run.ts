@@ -6,6 +6,7 @@ import {
   withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
+import { carriesPluginBlockedWake } from "../../run-dispatch/index.js";
 import { hasInteractionContinuationWakeContext, isInteractionResolutionWakePayload } from "../domain/context.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import type { DurableWakeAdmissionReceipt, WakeReceiptSeed } from "./ports.js";
@@ -114,7 +115,9 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       ? interruptedRunId : null;
 
     // Chat keeps separate batches, but an exact resumed receipt must be consumed with its successor.
-    const canCoalesceComments = !durableChatReceiptId && !issue.isConversation && input.allowRunCoalescing !== false;
+    // STUDIO-0093: a plugin's wake on a blocked issue takes in none of the comments that wait for the issue.
+    const canCoalesceComments = !durableChatReceiptId && !issue.isConversation && input.allowRunCoalescing !== false &&
+      !carriesPluginBlockedWake(contextSnapshot);
     const isPromotedDurableChat = Boolean(durableChatReceiptId && durableChatReceiptId === executionWaitRequestId);
     const promotedReceiptId = input.adapterWaitReceiptId ?? (isPromotedDurableChat ? durableChatReceiptId! : null);
     const rawRequiredReceiptId = input.queuedCommentInterruptId ?? input.queuedCommentRequestId ?? input.boardRetryReceiptId ?? null;

@@ -1,4 +1,4 @@
-import { readWakeChatConversationId } from "../../run-dispatch/index.js";
+import { carriesPluginBlockedWake, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
 import { enrichPromotedWakeContext, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
@@ -1038,8 +1038,10 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       if (run) return { kind: "coalesced", run };
     }
 
+    // STUDIO-0093: a plugin's wake on a blocked issue waits as its own request, and no other wake joins it there.
+    const pluginBlockedWake = carriesPluginBlockedWake(input.contextSnapshot);
     const existingDeferred =
-      (interactionReceipt || input.allowRunCoalescing === false)
+      (interactionReceipt || pluginBlockedWake || input.allowRunCoalescing === false)
         ? null
         : await deps.reader.findExistingDeferredWake({
             companyId: input.companyId,
