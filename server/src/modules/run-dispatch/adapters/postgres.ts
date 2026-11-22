@@ -61,6 +61,7 @@ import { issueService } from "../../../services/issues.js";
 import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../../../services/issue-monitors.js";
 import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
+import { verifyPluginBlockedWake } from "../../../services/plugin-blocked-wake.js";
 import {
   issueTreeControlService,
   isVerifiedIssueTreeControlInteractionWake,
@@ -702,9 +703,12 @@ export function createPostgresRunDispatchAdapter(
           wakeupRequestId: input.wakeupRequestId,
         })
       : false;
+    // STUDIO-0086: a plugin's verified wake keeps its way through when the server retries its run.
+    const pluginWakeAdmitted = readiness && !readiness.isDependencyReady
+      && await verifyPluginBlockedWake(db, { contextSnapshot: input.contextSnapshot, wakeupRequestId: input.wakeupRequestId });
     facts.dependenciesBlocked =
       readiness && !readiness.isDependencyReady && !stallAdmitted && !responseAdmitted && !preparationWaitAdmitted
-        && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
+        && !pluginWakeAdmitted && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
         ? {
             unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
             unresolvedBlockerCount: readiness.unresolvedBlockerCount,
