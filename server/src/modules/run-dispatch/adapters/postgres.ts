@@ -705,7 +705,8 @@ export function createPostgresRunDispatchAdapter(
       : false;
     // STUDIO-0086: a plugin's verified wake keeps its way through when the server retries its run.
     const pluginWakeAdmitted = readiness && !readiness.isDependencyReady
-      && await verifyPluginBlockedWake(db, { contextSnapshot: input.contextSnapshot, wakeupRequestId: input.wakeupRequestId });
+      && await verifyPluginBlockedWake(db, { contextSnapshot: input.contextSnapshot, wakeupRequestId: input.wakeupRequestId,
+        runId: input.runId });
     facts.dependenciesBlocked =
       readiness && !readiness.isDependencyReady && !stallAdmitted && !responseAdmitted && !preparationWaitAdmitted
         && !pluginWakeAdmitted && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
