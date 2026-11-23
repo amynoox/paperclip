@@ -1,3 +1,4 @@
+import { withLiveSteeringCarriedOver } from "../lib/agent-live-steering.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
@@ -5905,6 +5906,8 @@ export function agentRoutes(
             rawEffectiveAdapterConfig = { ...rawEffectiveAdapterConfig, [key]: existingAdapterConfig[key] };
           }
         }
+        // STUDIO-0096: nor does a change of engine drop live steering (lib/agent-live-steering.ts).
+        rawEffectiveAdapterConfig = withLiveSteeringCarriedOver(requestedAdapterType, existingAdapterConfig, rawEffectiveAdapterConfig);
         rawEffectiveAdapterConfig = preserveInstructionsBundleConfig(
           existingAdapterConfig,
           rawEffectiveAdapterConfig,
