@@ -80,7 +80,7 @@ import {
   undeliveredLegacyUserCommentIds,
 } from "../explicit-native-continuation.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
-import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
+import { formerOwnerLegacyHoldReleasedCondition, getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import { nativeManualAdmissionHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
 import { validateNativeWorkspaceReconstruction } from "../native-runtime/native-workspace-reconstruction.js";
@@ -2641,6 +2641,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // it (a person's answer behind a cut legacy run waits as
         // `process_identity_missing`), so only the first leg needs
         // `execution_recovery`.
+        // STUDIO-0100: and a wake held behind the hold of a FORMER assignee's cut run, which no longer holds the
+        // task's new assignee (execution-blocker.ts): whatever the wait says (a person's message refused because the
+        // stopped run is not the assignee's waits as `source_unavailable`), nothing else would ever start it.
         sql`((${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'
             and jsonb_typeof(${agentWakeupRequests.payload}->'executionWait'->'recoveryActionId') = 'null')
           or exists (select 1 from issue_recovery_actions reconciled_hold
@@ -2649,7 +2652,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               and reconciled_hold.status = 'resolved'
               and reconciled_hold.evidence ? 'executionReconciliation'
               and reconciled_hold.evidence->>'continuationDelivery' in ('not_requested', 'satisfied')
-              and reconciled_hold.evidence->>'awaitingResponseReconciliation' = 'true'))`,
+              and reconciled_hold.evidence->>'awaitingResponseReconciliation' = 'true')
+          or exists (select 1 from issue_recovery_actions former_hold
+            where former_hold.company_id = ${agentWakeupRequests.companyId}
+              and former_hold.id::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId'
+              and ${formerOwnerLegacyHoldReleasedCondition({ companyId: sql.raw("former_hold.company_id"),
+                sourceIssueId: sql.raw("former_hold.source_issue_id"), cause: sql.raw("former_hold.cause"),
+                evidence: sql.raw("former_hold.evidence") })}))`,
         sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
         sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'stale-addressee-requeue:%'`,
         // Unique whatever the status: a second row with the same key can never be inserted.
@@ -4132,6 +4141,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           error: invokability.message,
         }, { status: agent.status, reason: invokability.reason });
         waitSaved = wait.waitSaved === true;
+      } else if (invokability.reason === "paused" && issueId && isUuidLike(issueId)) {
+        // STUDIO-0099: a wake a PERSON asked for on a task, refused because the agent is paused, left no row at all
+        // (production, 23 Nov 2026: three tasks the Board put to work during a pause; nothing was replayed at the
+        // resume, because there was nothing to replay). It now leaves the same refused row as a wake of the system
+        // or of an agent, which the resume replays once per task (pause-missed-wakes.ts). The caller is answered as
+        // before: the refusal, not a saved wait.
+        await writeSkippedRequest("agent.not_invokable", {
+          error: invokability.message,
+        }, { status: agent.status, reason: invokability.reason });
       }
       const details = { status: agent.status, reason: invokability.reason,
         invalidOrgChain: invokability.invalidOrgChain, ...invokability.details };
