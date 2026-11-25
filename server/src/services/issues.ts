@@ -2039,6 +2039,8 @@ export interface IssueFilters {
   hasPlanDocument?: boolean;
   lowTrustBoundary?: LowTrustBoundary & { companyId: string };
   readCondition?: SQL<boolean>;
+  /** STUDIO-0102: search titles, identifiers, descriptions and comments, not documents (a project commenter key). */
+  excludeDocumentSearch?: boolean;
   q?: string;
   limit?: number;
   offset?: number;
@@ -8673,7 +8675,9 @@ export function issueService(db: Db) {
       // Phase 1 of two-phase candidate paths: rank page ids first (with exact
       // canonical last-activity timestamps when computed), so the select-list
       // subqueries below run only for the returned page instead of every row.
-      const candidateSelection = await selectIssueListCandidatePage(db, {
+      // STUDIO-0102: a search that may not read documents takes the single-phase query below, whose search leaves
+      // documents out; the candidate pages search them.
+      const candidateSelection = hasSearch && filters?.excludeDocumentSearch ? null : await selectIssueListCandidatePage(db, {
         companyId,
         filters,
         participationCandidates,
@@ -8698,6 +8702,7 @@ export function issueService(db: Db) {
             ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), undefined, {
               includeDisplayStatus: false,
               scopeFilter: and(...conditions),
+              excludeDocuments: filters?.excludeDocumentSearch,
             })}
             SELECT m.id, ${taskSearchScore(taskSearch)} AS score FROM matched m
           ) task_search`, sql`task_search.id = ${issues.id}`)

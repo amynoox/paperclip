@@ -24,6 +24,7 @@ import {
   rekeyCompanyIssueIdentifiers,
 } from "../services/issue-prefix.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
+import { PROJECT_COMMENTER_TOKEN_PREFIX, hashProjectCommenterToken } from "../lib/agent-records.js";
 import { agentRunSupersededByFreshContinuation, agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { loadAgentRunAuthentication } from "./agent-run-authentication.js";
 import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@paperclipai/shared";
@@ -416,11 +417,17 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       }
     }
 
-    const key = verifiedClaims ? null : await db
+    // STUDIO-0102: a project commenter token is looked up under its own hash, and only a key of that scope answers
+    // to it; a key of that scope never answers to the ordinary hash (a server without the scope would read it so).
+    const commenterToken = token.startsWith(PROJECT_COMMENTER_TOKEN_PREFIX);
+    const tokenHash = commenterToken ? hashProjectCommenterToken(token) : hashToken(token);
+    const found = verifiedClaims ? null : await db
       .select()
       .from(agentApiKeys)
-      .where(and(eq(agentApiKeys.keyHash, hashToken(token)), isNull(agentApiKeys.revokedAt)))
+      .where(and(eq(agentApiKeys.keyHash, tokenHash), isNull(agentApiKeys.revokedAt)))
       .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null);
+    const key = found && (normalizeAgentApiKeyScope(found.scopeConfig).kind === "project_commenter") === commenterToken
+      ? found : null;
 
     if (!key) {
       const claims = verifiedClaims;
