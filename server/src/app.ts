@@ -80,6 +80,7 @@ import type { StorageService } from "./storage/types.js";
 import { httpLogger, errorHandler } from "./middleware/index.js";
 import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
+import { projectCommenterRouteGuard } from "./middleware/project-commenter-scope.js";
 import { boardMutationGuard } from "./middleware/board-mutation-guard.js";
 import {
   privateHostnameGuard,
@@ -694,6 +695,8 @@ export async function createApp(
   // REPLACES whatever actor the request otherwise resolved to, and only on
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
+  // STUDIO-0102: a `project_commenter` key reaches four routes and nothing else; refused here, before any route.
+  app.use(projectCommenterRouteGuard);
   app.use(authorizationReadScope);
   app.use(runnerCallOutcomeMiddleware(db));
   app.use(connectionEventWakeRoutes(db));
