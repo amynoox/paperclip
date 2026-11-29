@@ -1298,7 +1298,7 @@ describe("TaskChatInteractionCard", () => {
       );
     });
 
-    const label = Array.from(container.querySelectorAll("span")).find((node) => node.textContent === longLabel);
+    const label = Array.from(container.querySelectorAll("span")).find((node) => node.childElementCount === 0 && node.textContent === longLabel);
     expect(label?.classList.contains("min-w-0")).toBe(true);
     expect(label?.classList.contains("[overflow-wrap:anywhere]")).toBe(true);
     const group = container.querySelector('[role="radiogroup"]');
