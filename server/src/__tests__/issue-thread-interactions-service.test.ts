@@ -1946,6 +1946,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     if (variant === "a chat-conversation question card") {
       await db.update(issues).set({
         conversationAgentId: fixture.agentId, conversationUserId: ownerUserId, conversationState: "active",
+        assigneeAgentId: fixture.agentId,
       }).where(eq(issues.id, fixture.issueId));
     }
     const createdAtMs = new Date(created.createdAt).getTime();
