@@ -3023,6 +3023,34 @@
       "upgradeDecisions": [],
       "commits": [],
       "origin": "What: the run query of taskInterruptionPresentations skips its two result_json expressions for done and cancelled tasks, one test file, and the existing query test reads the aliased column. Why: a list of 100 done tasks took 7.2 s on 27 Nov 2026, twenty decompressions of a stdout-heavy result_json per task, for values those tasks never present. Origin: the studio (no upstream change), written on the line in service (studio/lot-26-candidate-8, 94045d42)."
+    },
+    {
+      "id": "STUDIO-0113",
+      "title": "Decision and question cards stay answerable at phone widths",
+      "status": "implemented-not-deployed",
+      "problem": "On the task page the owner answers request_confirmation and ask_user_questions cards in the composer takeover from his phone. At 375 and 390 px the shared button never wraps (whitespace-nowrap, fixed h-9), so a decision whose accept or reject label is a sentence pushed both buttons to 445-448 px inside a 351-366 px card, clipped by the card's overflow-hidden: part of each button and its label were cut, before and after opening the reject reason. One option label with an unbreakable word (a path or key with underscores) widened the whole option grid to 521 px, so every option, Other and its text field were cut. The card title ended in an ellipsis at every width tested (375, 390, 600, 768).",
+      "reason": "The card's actions stack full width below sm (640 px) and sit in one wrapping row from sm, as before; the buttons of these cards wrap a long label inside themselves (h-auto, min-h-9, max-w-full, whitespace-normal, overflow-wrap anywhere) and keep the usual height for a short label. Option labels and descriptions, the target chip and the card title wrap long words (overflow-wrap anywhere) instead of widening their container or ending in an ellipsis; the option list is a single shrinkable grid column (minmax(0,1fr)). Markdown already wrapped long words and URLs and scrolls code blocks and tables inside themselves; it is unchanged. No text, order or behaviour changes.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "ui/src/components/task-chat/TaskChatCompactInteractionCard.tsx (InteractionShell, ActionRow, CompactTarget, ConfirmationCard) and ui/src/components/task-chat/QuestionForm.tsx (SelectOption, option list, footer)",
+      "paths": [
+        "ui/src/components/task-chat/responsive-actions.ts",
+        "ui/src/components/task-chat/TaskChatCompactInteractionCard.tsx",
+        "ui/src/components/task-chat/QuestionForm.tsx",
+        "ui/src/components/task-chat/TaskChatInteractionCard.test.tsx",
+        "ui/storybook/stories/questions-and-approvals/task-chat-interaction-above-composer.stories.tsx"
+      ],
+      "upstreamSearch": {
+        "date": "2026-11-29",
+        "repository": "paperclipai/paperclip",
+        "details": "Not searched on GitHub from this workspace (no network use in this task); the base f851eb08 carries no such change in these components."
+      },
+      "validation": "Two new cases in TaskChatInteractionCard.test.tsx pin the classes (jsdom has no layout): a long decision's title, target chip, accept and reject buttons, and after Reject the Back and confirm buttons with the reason field; a question with an unbreakable option label, the option grid, Other opening its field, and the Next button and its row. The touched component tests, 7 files, 300 cases, pass in a clean WSL tree of the commit. vite build of ui passes. Rendered in Storybook (local dev server, no Paperclip server) with the production takeover composition, new stories Phone long decision and Phone long questions (four titled Markdown blocks, long URLs, a code span, a fenced code block, long labels, an unbreakable token), measured in the page at 375, 390, 600 and 768 px, before (f851eb08) and after: document scrollWidth equals the viewport in every case; before, at 375 and 390 the two decision buttons ended at 445-448 px (card right edge 363/378) and the three options and the Other field at 521 px; after, no control and no element outside the card at any width, in the initial, reject-reason, reason-typed, Other-open and second-page states; no title ellipsis. The existing story Mobile detailed questions with bottom bar keeps card above composer above the navigation. Not proven: a real phone and a server page; the app at 768 px shows its sidebar, which the story does not.",
+      "migration": "None.",
+      "rollback": "Switch cli/current back to the previous install folder: the cards are laid out as before.",
+      "retireWhen": "Upstream makes the takeover cards' buttons, option labels and title wrap at phone widths.",
+      "upgradeDecisions": [],
+      "commits": [],
+      "origin": "What: a small class module responsive-actions.ts (row stacks below sm, buttons wrap a long label), used by the confirmation card's action row and buttons and by the question form's footer; overflow-wrap anywhere on the card title (no more truncate), the target chip, the option label and description; grid-cols-[minmax(0,1fr)] on the option list; two test cases and two phone stories. Why: the owner answers cards from his phone and long labels cut the buttons and the options. Origin: the studio (no upstream change), written on the line in service (studio/lot-26-candidate-9, f851eb08)."
     }
   ]
 }
