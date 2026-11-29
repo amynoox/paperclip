@@ -11,8 +11,8 @@ import {
 } from "@/lib/section-rail";
 
 const MODES: { value: SectionRailSetting; label: string; hint: string }[] = [
-  { value: "auto", label: "Automatic", hint: "On a phone screen wider than usual, a folding screen, or a phone turned sideways." },
-  { value: "on", label: "On", hint: "Always on the right in this device's phone layout." },
+  { value: "auto", label: "Automatic", hint: "On a screen with a status column at the side (a folding phone, closed and open, or a phone turned sideways), a phone screen wider than usual, or a folding screen." },
+  { value: "on", label: "On", hint: "Always on the right on this device, below 1024 px wide." },
   { value: "off", label: "Off", hint: "The bar at the bottom." },
 ];
 

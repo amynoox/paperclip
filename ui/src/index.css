@@ -949,50 +949,43 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   transition: bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
 
-/* STUDIO-0115: the section rail on the right edge. Its top, height and right
-   offset are written by the component from the visual viewport (and one
-   viewport segment on a folding screen); the defaults below only apply before
-   the first measure. The page reserves the rail's width on the right, and no
-   bottom space is reserved for a bar. */
+/* STUDIO-0115: the section rail on the right edge, from the top of the screen
+   to its bottom (never a bottom bar, never a box measured from the viewport).
+   On a screen with a status column on the right (a folding phone, closed and
+   open), the rail covers that column and iOS draws the clock over it; it is
+   never narrower than --section-rail-width. The page reserves its width on the
+   right. The safe areas go through --section-rail-safe-*, which a test value
+   can replace (paperclip.sectionRail.testInsets). On a screen that reports a
+   fold, the component keeps the rail inside one segment. */
 :root {
-  --section-rail-width: 3.75rem;
-  --section-rail-inset: calc(var(--section-rail-width) + env(safe-area-inset-right, 0px));
+  --section-rail-safe-top: env(safe-area-inset-top, 0px);
+  --section-rail-safe-right: env(safe-area-inset-right, 0px);
+  --section-rail-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --section-rail-safe-left: env(safe-area-inset-left, 0px);
+  --section-rail-width: 68px;
+  --section-rail-inset: max(var(--section-rail-width), var(--section-rail-safe-right));
 }
 
 .section-rail {
   position: fixed;
   top: 0;
   right: 0;
-  height: 100dvh;
+  bottom: 0;
   z-index: 30;
   width: var(--section-rail-inset);
-  padding-right: env(safe-area-inset-right, 0px);
   display: flex;
   flex-direction: column;
 }
 
-@media (min-width: 768px) {
-  .section-rail {
-    display: none;
-  }
-}
-
-/* The backdrop reaches the physical screen's bottom even if the browser reports
-   a shorter viewport, so the rail never shows an edge in mid-screen. */
 .section-rail::before {
   content: "";
   position: absolute;
-  inset: 0 0 auto 0;
-  height: var(--section-rail-backdrop-height, 100%);
+  inset: 0;
   background: var(--muted);
   border-left: 1px solid var(--border);
   margin-left: -1px;
   z-index: -1;
   pointer-events: none;
-}
-
-.section-rail[data-segmented="true"]::before {
-  height: 100%;
 }
 
 .section-rail-list {
@@ -1004,15 +997,20 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: calc(env(safe-area-inset-top, 0px) + var(--spacing) * 2) calc(var(--spacing) * 0.5) calc(var(--spacing) * 2);
+  padding: calc(var(--section-rail-safe-top) + var(--spacing) * 2) calc(var(--spacing) * 0.5) calc(var(--spacing) * 2);
   scrollbar-width: none;
+}
+
+/* The first section starts below the clock and the status icons of a status column on the right. */
+html[data-section-rail-status-column="right"] .section-rail-list {
+  padding-top: calc(var(--section-rail-safe-top) + 160px);
 }
 
 /* More stays reachable below the scrolling sections. */
 .section-rail-footer {
   flex-shrink: 0;
   border-top: 1px solid var(--border);
-  padding: calc(var(--spacing) * 1) calc(var(--spacing) * 0.5) calc(env(safe-area-inset-bottom, 0px) + var(--spacing) * 1);
+  padding: calc(var(--spacing) * 1) calc(var(--spacing) * 0.5) calc(var(--section-rail-safe-bottom) + 12px);
 }
 
 .section-rail-divider {
@@ -1069,8 +1067,11 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   background: color-mix(in oklab, var(--foreground) 8%, transparent);
 }
 
-html[data-section-rail="true"] .paperclip-app-shell[data-mobile="true"] {
+/* The phone layout and the desktop layout (below 1024 px) both leave the rail its room, and the room of a
+   status column on the left. */
+html[data-section-rail="true"] .paperclip-app-shell {
   padding-right: var(--section-rail-inset);
+  padding-left: var(--section-rail-safe-left);
 }
 
 html[data-section-rail="true"] .paperclip-app-shell[data-mobile="true"] #main-content {
@@ -1094,6 +1095,20 @@ html[data-section-rail="true"] {
 /* Pages drawn outside the app shell (component sandboxes) reserve the rail the same way. */
 html[data-section-rail="true"] .section-rail-inset {
   padding-right: var(--section-rail-inset);
+}
+
+/* Installed on the Home Screen: the page fills the screen to its edges (viewport-fit=cover and the
+   black-translucent status bar), with the dynamic viewport height, never 100vh. */
+@media (display-mode: standalone) {
+  html,
+  body {
+    min-height: 100dvh;
+    width: 100%;
+  }
+
+  body {
+    overscroll-behavior-y: none;
+  }
 }
 
 .section-rail-editor-row {

@@ -7,7 +7,7 @@ import { MobileBottomNav } from "./MobileBottomNav";
 import { buildPluginMoreDestinations } from "./MoreDestinations";
 import { useSectionRailMode } from "@/hooks/useSectionRailMode";
 import { queryKeys } from "@/lib/queryKeys";
-import { resetSectionRailStateForTests, SECTION_RAIL_SETTING_KEY } from "@/lib/section-rail";
+import { resetSectionRailStateForTests, SECTION_RAIL_SETTING_KEY, SECTION_RAIL_TEST_INSETS_KEY } from "@/lib/section-rail";
 import { Monitor, Puzzle } from "lucide-react";
 
 const navigate = vi.fn();
@@ -58,6 +58,8 @@ afterEach(() => {
   localStorage.clear();
   resetSectionRailStateForTests();
   delete document.documentElement.dataset.sectionRail;
+  delete document.documentElement.dataset.sectionRailStatusColumn;
+  document.documentElement.removeAttribute("style");
   document.body.innerHTML = "";
   navigate.mockReset();
 });
@@ -192,6 +194,48 @@ describe("useSectionRailMode", () => {
 
     view = await render(<Probe mobile={false} />);
     expect(view.host.textContent).toBe("false");
+    await view.unmount();
+  });
+});
+
+describe("useSectionRailMode and the side safe area", () => {
+  it("shows the rail in the status column at 443×900 and at 1000×720 in the desktop layout, never at 1100", async () => {
+    localStorage.setItem(SECTION_RAIL_TEST_INSETS_KEY, "0,80,0,0");
+    setWindow(443, 900);
+    let view = await render(<Probe mobile />);
+    expect(view.host.textContent).toBe("true");
+    expect(document.documentElement.dataset.sectionRailStatusColumn).toBe("right");
+    expect(document.documentElement.style.getPropertyValue("--section-rail-safe-right")).toBe("80px");
+    await view.unmount();
+
+    setWindow(1000, 720);
+    view = await render(<Probe mobile={false} />);
+    expect(view.host.textContent).toBe("true");
+    await view.unmount();
+
+    setWindow(1100, 720);
+    view = await render(<Probe mobile={false} />);
+    expect(view.host.textContent).toBe("false");
+    await view.unmount();
+
+    localStorage.removeItem(SECTION_RAIL_TEST_INSETS_KEY);
+    setWindow(1000, 720);
+    view = await render(<Probe mobile={false} />);
+    expect(view.host.textContent).toBe("false");
+    expect(document.documentElement.dataset.sectionRailStatusColumn).toBeUndefined();
+    expect(document.documentElement.style.getPropertyValue("--section-rail-safe-right")).toBe("");
+    await view.unmount();
+  });
+
+  it("measures again after mounting, when the safe areas arrive late", async () => {
+    setWindow(1000, 720);
+    const view = await render(<Probe mobile={false} />);
+    expect(view.host.textContent).toBe("false");
+    localStorage.setItem(SECTION_RAIL_TEST_INSETS_KEY, "0,80,0,0");
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 320));
+    });
+    expect(view.host.textContent).toBe("true");
     await view.unmount();
   });
 });
