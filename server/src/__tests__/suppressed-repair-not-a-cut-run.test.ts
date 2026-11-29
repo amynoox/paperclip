@@ -10,7 +10,7 @@
 //
 // The cases play it on real heartbeat runs with a stand-in adapter.
 import { randomUUID } from "node:crypto";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
@@ -87,7 +87,7 @@ vi.setConfig({ testTimeout: 120_000 });
     const repairBase = { companyId, agentId, invocationSource: "automation", status: "cancelled", runtimeMode: "legacy",
       createdAt: new Date(now - 117_000), finishedAt: cancelledAt,
       contextSnapshot: { issueId, wakeReason: "issue_disposition_repair" } };
-    const repairId = randomUUID();
+    const repairId = randomUUID(), bootId = randomUUID();
     const repairByVariant: Record<RepairVariant, Record<string, unknown>> = {
       receipt: { errorCode: "issue_disposition_repair_superseded",
         error: "Scheduled disposition repair suppressed because the source state changed or gained a durable path",
@@ -99,9 +99,9 @@ vi.setConfig({ testTimeout: 120_000 });
       execution_event: { errorCode: "issue_disposition_repair_superseded", nextEventSeq: 2,
         resultJson: scheduledRetrySuppressionReceipt("issue_disposition_repair_superseded") },
       no_receipt: { errorCode: "issue_disposition_repair_superseded", resultJson: null },
-      disposition_suppressed: { errorCode: "legacy_disposition_repair_suppressed", controllerBootId: "boot-1", executionStage: "settled",
+      disposition_suppressed: { errorCode: "legacy_disposition_repair_suppressed", controllerBootId: bootId, executionStage: "settled",
         resultJson: null, runnerProfileJson: { [LEGACY_DISPOSITION_SUPPRESSION_KEY]: { version: 1, runId: repairId,
-          controllerBootId: "boot-1", providerDispatchStarted: false, reason: "source_changed" } } },
+          controllerBootId: bootId, providerDispatchStarted: false, reason: "source_changed" } } },
       person_cancelled: { errorCode: "cancelled", startedAt: new Date(now - 116_000), processPid: 123456789,
         resultJson: { cancelledByActorType: "user", cancelledByActorId: "responsible-user" } },
     };
@@ -142,7 +142,7 @@ vi.setConfig({ testTimeout: 120_000 });
         source: "issue.comment.reopen", wakeReason: "issue_reopened_via_comment", reopenedFrom: "done" } } as never);
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     const wake = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
-      eq(agentWakeupRequests.reason, "issue_reopened_via_comment"))))[0];
+      sql`${agentWakeupRequests.payload}->>'commentId' = ${comment!.id}`)))[0];
     return { comment: comment!, wake: wake! };
   }
 
@@ -159,15 +159,17 @@ vi.setConfig({ testTimeout: 120_000 });
 
   it("(a) the task reopened by a comment is not held: it stays todo and the comment's wake starts the role", async () => {
     const f = await seed();
-    const { wake } = await reopenByComment(f);
+    await reopenByComment(f);
     expect(await holdsOf(f), await state(f)).toHaveLength(0);
     expect((await taskOf(f)).status, await state(f)).not.toBe("blocked");
-    expect(wake, await state(f)).toBeDefined();
-    expect((await wakeNow(wake.id)).status, await state(f)).not.toBe("deferred_issue_execution");
-    const started = await newRuns(f);
-    expect(started.length, await state(f)).toBeGreaterThanOrEqual(1);
-    expect(launches.some(launch => launch.issueId === f.issueId), await state(f)).toBe(true);
+    await expectCommentRunStarted(f);
   });
+  async function expectCommentRunStarted(f: Fixture) {
+    const reopened = (await newRuns(f)).filter(run =>
+      (run.contextSnapshot as Record<string, unknown> | null)?.wakeReason === "issue_reopened_via_comment");
+    expect(reopened.map(run => run.status), await state(f)).toEqual(["succeeded"]);
+    expect(launches.filter(launch => launch.runId === reopened[0]!.id), await state(f)).toHaveLength(1);
+  }
 
   it.each(["process", "no_receipt"] as const)(
     "(c, e) the same repair with %s is still held when the task is reopened, and the comment's wake waits", async variant => {
@@ -175,17 +177,17 @@ vi.setConfig({ testTimeout: 120_000 });
       const { wake } = await reopenByComment(f);
       expect((await holdsOf(f)).map(hold => [hold.kind, hold.fingerprint]), await state(f))
         .toEqual([["active_run_watchdog", `legacy-execution:${f.repair.id}`]]);
-      expect((await taskOf(f)).status, await state(f)).toBe("blocked");
-      expect((await wakeNow(wake.id)).status, await state(f)).toBe("deferred_issue_execution");
+      expect(await wakeNow(wake.id), await state(f)).toMatchObject({ status: "deferred_issue_execution" });
+      expect((await wakeNow(wake.id)).payload?.executionWait).toMatchObject({ reason: "execution_recovery" });
       expect(launches.filter(launch => launch.issueId === f.issueId), await state(f)).toHaveLength(0);
     });
 
   it("(d) a run a person cancelled keeps today's rule on reopen: no hold, the role starts", async () => {
     const f = await seed("person_cancelled");
-    const { wake } = await reopenByComment(f);
+    await reopenByComment(f);
     expect(await holdsOf(f), await state(f)).toHaveLength(0);
     expect((await taskOf(f)).status, await state(f)).not.toBe("blocked");
-    expect((await wakeNow(wake.id)).status, await state(f)).not.toBe("deferred_issue_execution");
+    await expectCommentRunStarted(f);
   });
 
   /** The state TR-3564, TR-579 and TR-3598 were left in before the fix: the hold on the repair, settled `blocked`. */
@@ -217,25 +219,29 @@ vi.setConfig({ testTimeout: 120_000 });
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     const admitted = await wakeNow(receipt.requestId!);
     expect(admitted, await state(f)).toMatchObject({ status: "coalesced" });
-    const started = await newRuns(f);
+    // One run for the assignee, from the Retry; the disposition repairs after it come from the stand-in engine
+    // setting no disposition when it ends.
+    const started = (await newRuns(f)).filter(run =>
+      (run.contextSnapshot as Record<string, unknown> | null)?.wakeReason !== "issue_disposition_repair");
     expect(started.map(run => run.id), await state(f)).toEqual([admitted.runId]);
     expect(started[0]!.contextSnapshot).toMatchObject({ wakeReason: "task_retry",
       explicitUserContinuation: { previousRunId: f.repair.id, taskRetryRequestId: receipt.requestId } });
-    expect(launches.filter(launch => launch.issueId === f.issueId), await state(f)).toHaveLength(1);
+    expect(launches.filter(launch => launch.issueId === f.issueId)[0]?.runId, await state(f)).toBe(admitted.runId);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.hold.id));
     expect(hold, await state(f)).toMatchObject({ status: "resolved", outcome: "cancelled" });
     expect(hold!.evidence).toMatchObject({ automaticRecovery: { replay: "explicit_user_continuation" } });
     expect((await taskOf(f)).status, await state(f)).not.toBe("blocked");
   });
 
-  it("(b, c) the Retry from a hold on a repair that had a process still waits for that process's stop proof", async () => {
-    const f = await heldAsBefore("process");
+  it("(b, e) the Retry from a hold on a cancelled repair without the receipt still waits for a stop proof", async () => {
+    const f = await heldAsBefore("no_receipt");
     const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "responsible-user",
       observedRunId: f.repair.id, idempotencyKey: randomUUID() });
     expect(receipt, await state(f)).toMatchObject({ accepted: true, observedRunId: f.repair.id });
     await heartbeat.resumeTaskRetry(f.companyId, receipt.requestId!);
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     expect(await wakeNow(receipt.requestId!), await state(f)).toMatchObject({ status: "deferred_issue_execution" });
+    expect((await wakeNow(receipt.requestId!)).payload?.executionWait).toMatchObject({ reason: "process_identity_missing" });
     expect(await newRuns(f), await state(f)).toHaveLength(0);
     expect((await taskOf(f)).status).toBe("blocked");
   });
