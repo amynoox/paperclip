@@ -1004,8 +1004,41 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: calc(env(safe-area-inset-top, 0px) + var(--spacing) * 2) calc(var(--spacing) * 0.5) calc(env(safe-area-inset-bottom, 0px) + var(--spacing) * 2);
+  padding: calc(env(safe-area-inset-top, 0px) + var(--spacing) * 2) calc(var(--spacing) * 0.5) calc(var(--spacing) * 2);
   scrollbar-width: none;
+}
+
+/* More stays reachable below the scrolling sections. */
+.section-rail-footer {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
+  padding: calc(var(--spacing) * 1) calc(var(--spacing) * 0.5) calc(env(safe-area-inset-bottom, 0px) + var(--spacing) * 1);
+}
+
+.section-rail-divider {
+  flex-shrink: 0;
+  height: 1px;
+  margin: calc(var(--spacing) * 1) calc(var(--spacing) * 2);
+  background: var(--border);
+}
+
+.section-rail-pin-icon {
+  display: flex;
+  height: var(--sz-18px);
+  width: var(--sz-18px);
+  align-items: center;
+  justify-content: center;
+}
+
+.section-rail-pin-icon > * {
+  max-height: 100%;
+  max-width: 100%;
+}
+
+.section-rail-more-menu {
+  max-height: min(70dvh, 32rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .section-rail-list::-webkit-scrollbar {
@@ -1061,12 +1094,6 @@ html[data-section-rail="true"] {
 /* Pages drawn outside the app shell (component sandboxes) reserve the rail the same way. */
 html[data-section-rail="true"] .section-rail-inset {
   padding-right: var(--section-rail-inset);
-}
-
-.section-rail-editor-list {
-  max-height: min(50dvh, 22rem);
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
 .section-rail-editor-row {

@@ -20,7 +20,7 @@ it("uses the canonical outstanding count on the phone as well as the desktop", a
   client.setQueryData(key, { totalCount: 3, deskBadgeCount: 0 });
   const host = document.createElement("div"); document.body.append(host); const root = createRoot(host);
   try {
-    await act(() => root.render(<QueryClientProvider client={client}><MobileBottomNav visible /></QueryClientProvider>));
+    await act(() => root.render(<QueryClientProvider client={client}><MobileBottomNav visible rail={false} /></QueryClientProvider>));
     expect(host.querySelector('a[href="/decisions"]')?.textContent).toBe("3Inbox");
     await act(async () => { client.setQueryData(key, { totalCount: 0, deskBadgeCount: 0 }); await new Promise(resolve => setTimeout(resolve, 1)); });
     expect(host.querySelector('a[href="/decisions"]')?.textContent).toBe("Inbox");

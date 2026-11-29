@@ -19,7 +19,7 @@ import { useCanInviteCompanyMembers } from "@/hooks/useCompanyInviteAccess";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useSignOut } from "@/hooks/useSignOut";
 import { useStagingCommit } from "@/hooks/useStagingCommit";
-import { setSectionRailEditorOpen } from "@/lib/section-rail";
+import { setSectionRailSettingsOpen } from "@/lib/section-rail";
 import { userProfilePath } from "@/lib/userProfileLinks";
 import { useSidebar } from "../context/SidebarContext";
 import { Popover, PopoverTrigger } from "@/components/ui/popover";
@@ -267,7 +267,7 @@ export function SidebarAccountMenu({
                   icon={PanelRight}
                   onClick={() => {
                     closeNavigationChrome();
-                    setSectionRailEditorOpen(true);
+                    setSectionRailSettingsOpen(true);
                   }}
                 />
               ) : null}

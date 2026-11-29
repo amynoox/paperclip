@@ -1,6 +1,5 @@
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
-import { useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { NavLink, useActiveCompanyPrefix, useLocation, useNavigate } from "@/lib/router";
 import {
@@ -10,6 +9,7 @@ import {
   Users,
   MessageCircle,
   Inbox,
+  MoreHorizontal,
   SlidersHorizontal,
 } from "lucide-react";
 import { useCompany } from "../context/CompanyContext";
@@ -19,21 +19,14 @@ import { cn } from "../lib/utils";
 import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { useCombinedInboxTasksEnabled } from "@/hooks/useCombinedInboxTasksEnabled";
+import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
+import { usePinnedNavigation } from "@/hooks/usePinnedNavigation";
 import { useSectionRailMode, readViewportSegments } from "@/hooks/useSectionRailMode";
 import { useSectionSwipe } from "@/hooks/useSectionSwipe";
 import { Badge } from "@/components/ui/badge";
-import { pluginsApi, type PluginUiContribution } from "@/api/plugins";
-import { queryKeys } from "@/lib/queryKeys";
-import {
-  activeSectionIndex,
-  buildPluginRailSections,
-  computeRailBox,
-  getSectionRailState,
-  resolveSectionRailItems,
-  SECTION_RAIL_EXTRA_PAGES,
-  setSectionRailEditorOpen,
-  subscribeSectionRail,
-} from "@/lib/section-rail";
+import { Flyout, FlyoutContent, FlyoutTrigger } from "@/components/ui/flyout";
+import { activeSectionIndex, computeRailBox, setSectionRailSettingsOpen } from "@/lib/section-rail";
+import { buildPinnedNavigationItems, MoreDestinationsList, useMoreDestinations } from "./MoreDestinations";
 import { SectionRailSettings } from "./SectionRailSettings";
 
 interface MobileBottomNavProps {
@@ -65,14 +58,12 @@ type MobileNavItem = MobileNavLinkItem | MobileNavActionItem;
 
 const NEW_TASK_KEY = "action:new-task";
 
-function link(to: string, label: string, icon: typeof House, badge?: number, key: string = to): MobileNavLinkItem {
-  return { type: "link", key, to, label, icon, badge };
+function link(to: string, label: string, icon: typeof House, badge?: number): MobileNavLinkItem {
+  return { type: "link", key: to, to, label, icon, badge };
 }
 
 export function MobileBottomNav({ visible, rail: railProp, swipeBlocked = false }: MobileBottomNavProps) {
   const location = useLocation();
-  const navigate = useNavigate();
-  const companyPrefix = useActiveCompanyPrefix();
   const { selectedCompanyId } = useCompany();
   const { openNewIssue } = useDialogActions();
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
@@ -82,7 +73,6 @@ export function MobileBottomNav({ visible, rail: railProp, swipeBlocked = false 
   const attentionCount = useCoordinatorAttentionCount(selectedCompanyId, coordinatorWorkspaceEnabled);
   const detectedRail = useSectionRailMode(true).active;
   const rail = railProp ?? detectedRail;
-  const railState = useSyncExternalStore(subscribeSectionRail, getSectionRailState, getSectionRailState);
 
   // PAP-670: with both flags off the bar is the original Home · Tasks · + ·
   // Agents · Inbox. Agent Chat adds Chat in the second slot (Home · Chat · + ·
@@ -112,54 +102,11 @@ export function MobileBottomNav({ visible, rail: railProp, swipeBlocked = false 
     [openNewIssue, inboxBadge.inbox, agentChatEnabled, combinedInboxTasksEnabled, coordinatorWorkspaceEnabled, attentionCount],
   );
 
-  // STUDIO-0115: the rail's sections are composable. The candidates are the original sections, the pages
-  // of the left menu's "More", and the pages plugins add; the stored order wins, and nothing stored means
-  // the original sections.
-  const wantsPlugins = rail || railState.editorOpen;
-  const { data: pluginContributions } = useQuery({
-    queryKey: queryKeys.plugins.uiContributions,
-    queryFn: () => pluginsApi.listUiContributions(),
-    enabled: wantsPlugins && Boolean(companyPrefix),
-  });
-  const candidates = useMemo<MobileNavItem[]>(() => {
-    const taken = new Set(items.map(item => item.key));
-    const extras: MobileNavItem[] = SECTION_RAIL_EXTRA_PAGES
-      .filter(page => !taken.has(page.key))
-      .map(page => link(page.to!, page.label, page.icon, undefined, page.key));
-    for (const extra of extras) taken.add(extra.key);
-    const plugins: MobileNavItem[] = buildPluginRailSections(pluginContributions as PluginUiContribution[] | undefined, taken, companyPrefix)
-      .map(page => link(page.to!, page.label, page.icon, undefined, page.key));
-    return [...items, ...extras, ...plugins];
-  }, [items, pluginContributions, companyPrefix]);
-  const railItems = useMemo(
-    () => resolveSectionRailItems(railState.items, items, candidates),
-    [railState.items, items, candidates],
-  );
-
-  const links = useMemo(() => railItems.filter((item): item is MobileNavLinkItem => item.type === "link"), [railItems]);
-  const onSwipe = useCallback((direction: "next" | "previous") => {
-    const index = activeSectionIndex(links, location.pathname, companyPrefix);
-    if (index < 0) return;
-    const target = links[direction === "next" ? index + 1 : index - 1];
-    if (target) navigate(target.to, { state: SIDEBAR_SCROLL_RESET_STATE });
-  }, [links, location.pathname, companyPrefix, navigate]);
-  useSectionSwipe(rail && !swipeBlocked && !railState.editorOpen, onSwipe);
-
-  const editor = (
-    <SectionRailSettings
-      open={railState.editorOpen}
-      onOpenChange={setSectionRailEditorOpen}
-      candidates={candidates}
-      defaults={items}
-      selected={railItems}
-    />
-  );
-
   if (rail) {
     return (
       <>
-        <SectionRail items={railItems} pathname={location.pathname} />
-        {editor}
+        <SectionRail items={items} swipeBlocked={swipeBlocked} />
+        <SectionRailSettings />
       </>
     );
   }
@@ -181,7 +128,7 @@ export function MobileBottomNav({ visible, rail: railProp, swipeBlocked = false 
           {items.map((item) => <NavItem key={item.key} item={item} pathname={location.pathname} className="relative flex min-w-0 flex-col items-center justify-center gap-1 rounded-md text-(length:--text-nano) font-medium transition-colors" />)}
         </div>
       </nav>
-      {editor}
+      <SectionRailSettings />
     </>
   );
 }
@@ -224,14 +171,55 @@ function NavItem({ item, pathname, className }: { item: MobileNavItem; pathname:
   );
 }
 
+function PinnedRailItem({ to, label, icon }: { to: string; label: string; icon: ReactNode }) {
+  return (
+    <NavLink
+      to={to}
+      state={SIDEBAR_SCROLL_RESET_STATE}
+      className={({ isActive }) => cn("section-rail-item rounded-md font-medium transition-colors", isActive ? "text-foreground" : "text-muted-foreground hover:text-foreground")}
+    >
+      <span className="section-rail-pin-icon" aria-hidden>{icon}</span>
+      <span className="truncate">{label}</span>
+    </NavLink>
+  );
+}
+
 /**
- * STUDIO-0115: the sections as a column on the right edge. Its box follows the visual viewport (and one
- * viewport segment when the screen reports a fold), never the layout viewport's bottom, so it cannot end up
- * in the middle of a screen whose layout viewport is shorter than the screen. The list scrolls when the
- * sections do not fit. While it is shown, the page reserves its width on the right (index.css).
+ * STUDIO-0115: the sections as a column on the right edge: the original sections, a divider, every page
+ * pinned from "More" (the same pinned list and the same More menu as the desktop's left menu), and More
+ * itself kept at the bottom. The column scrolls when the sections do not fit. Its box follows the visual
+ * viewport (and one viewport segment when the screen reports a fold), never the layout viewport's bottom,
+ * so it cannot end up in the middle of a screen whose layout viewport is shorter than the screen. While it
+ * is shown, the page reserves its width on the right (index.css).
  */
-function SectionRail({ items, pathname }: { items: MobileNavItem[]; pathname: string }) {
+function SectionRail({ items, swipeBlocked }: { items: MobileNavItem[]; swipeBlocked: boolean }) {
   const navRef = useRef<HTMLElement>(null);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const companyPrefix = useActiveCompanyPrefix();
+  const { userId, agents } = useAgentChatNavigation();
+  const pinnedNavigation = usePinnedNavigation(userId);
+  const { builtInDestinations, pluginDestinations, destinations } = useMoreDestinations();
+  const [moreOpen, setMoreOpen] = useState(false);
+
+  // A pinned page that is already an original section appears once.
+  const pinned = useMemo(() => {
+    const core = new Set(items.map(item => item.key));
+    return buildPinnedNavigationItems(pinnedNavigation.pins, agents.data ?? [], destinations)
+      .filter(item => !core.has(item.key) && !core.has(item.to));
+  }, [items, pinnedNavigation.pins, agents.data, destinations]);
+
+  const links = useMemo(() => [
+    ...items.flatMap(item => item.type === "link" ? [{ to: item.to }] : []),
+    ...pinned.map(item => ({ to: item.to })),
+  ], [items, pinned]);
+  const onSwipe = useCallback((direction: "next" | "previous") => {
+    const index = activeSectionIndex(links, location.pathname, companyPrefix);
+    if (index < 0) return;
+    const target = links[direction === "next" ? index + 1 : index - 1];
+    if (target) navigate(target.to, { state: SIDEBAR_SCROLL_RESET_STATE });
+  }, [links, location.pathname, companyPrefix, navigate]);
+  useSectionSwipe(!swipeBlocked && !moreOpen, onSwipe);
 
   useLayoutEffect(() => {
     const nav = navRef.current;
@@ -255,7 +243,7 @@ function SectionRail({ items, pathname }: { items: MobileNavItem[]; pathname: st
       nav.style.right = `${box.right}px`;
       if (segments.length > 1) nav.dataset.segmented = "true";
       else delete nav.dataset.segmented;
-      // The rail's background reaches the bottom of the physical screen even if the browser reports a
+      // The rail's backdrop reaches the bottom of the physical screen even if the browser reports a
       // shorter viewport; its sections stay inside the measured box.
       const screenHeight = window.screen ? Math.max(window.screen.height, window.screen.width) : 0;
       nav.style.setProperty("--section-rail-backdrop-height", `${Math.max(box.height, screenHeight)}px`);
@@ -279,25 +267,54 @@ function SectionRail({ items, pathname }: { items: MobileNavItem[]; pathname: st
   }, []);
 
   return (
-    <nav ref={navRef} className="section-rail bg-muted md:hidden" data-section-rail="" aria-label="Mobile navigation">
+    <nav ref={navRef} className="section-rail bg-muted" data-section-rail="" aria-label="Mobile navigation">
       <ul className="section-rail-list">
         {items.map(item => (
           <li key={item.key}>
-            <NavItem item={item} pathname={pathname} className="section-rail-item rounded-md font-medium transition-colors" />
+            <NavItem item={item} pathname={location.pathname} className="section-rail-item rounded-md font-medium transition-colors" />
           </li>
         ))}
-        <li>
-          <button
-            type="button"
-            className="section-rail-item rounded-md text-muted-foreground transition-colors hover:text-foreground"
-            aria-label="Edit sections"
-            onClick={() => setSectionRailEditorOpen(true)}
-          >
-            <SlidersHorizontal className="h-(--sz-18px) w-(--sz-18px)" aria-hidden />
-            <span className="truncate">Edit</span>
-          </button>
-        </li>
+        {pinned.length > 0 ? <li role="separator" aria-label="Pinned" className="section-rail-divider" /> : null}
+        {pinned.map(item => (
+          <li key={item.key}>
+            <PinnedRailItem to={item.to} label={item.label} icon={item.icon} />
+          </li>
+        ))}
       </ul>
+      <div className="section-rail-footer">
+        <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
+          <FlyoutTrigger asChild>
+            <button type="button" aria-label="More workspace pages" className="section-rail-item rounded-md text-muted-foreground transition-colors hover:text-foreground">
+              <MoreHorizontal className="h-(--sz-18px) w-(--sz-18px)" aria-hidden />
+              <span className="truncate">More</span>
+            </button>
+          </FlyoutTrigger>
+          <FlyoutContent side="left" align="end" sideOffset={6} collisionPadding={8} className="section-rail-more-menu w-56 p-1" aria-label="More workspace pages">
+            <MoreDestinationsList
+              destinations={destinations}
+              builtInCount={builtInDestinations.length}
+              pluginCount={pluginDestinations.length}
+              pins={pinnedNavigation.pins}
+              canPin={pinnedNavigation.canPin}
+              onTogglePin={pinnedNavigation.toggle}
+              onNavigate={() => setMoreOpen(false)}
+            />
+            {pinnedNavigation.error ? <p role="alert" className="px-2 py-1.5 text-xs text-destructive">{pinnedNavigation.error}</p> : null}
+            <div role="separator" className="my-1 border-t border-border" />
+            <button
+              type="button"
+              className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => {
+                setMoreOpen(false);
+                setSectionRailSettingsOpen(true);
+              }}
+            >
+              <SlidersHorizontal className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+              Section rail settings
+            </button>
+          </FlyoutContent>
+        </Flyout>
+      </div>
     </nav>
   );
 }
