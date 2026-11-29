@@ -1210,6 +1210,110 @@ describe("TaskChatInteractionCard", () => {
       "I want to write a normal message.",
     );
   });
+
+  // STUDIO-0113: jsdom has no layout, so these pin the classes that keep a
+  // card answerable on a phone; the widths themselves are measured in the
+  // Phone long decision and Phone long questions stories.
+  const phoneSafeButton = (button: HTMLButtonElement | undefined) => {
+    expect(button).not.toBeUndefined();
+    for (const name of ["whitespace-normal", "h-auto", "max-w-full", "[overflow-wrap:anywhere]"]) {
+      expect(button?.classList.contains(name)).toBe(true);
+    }
+  };
+  const stackedRow = (row: Element | null | undefined) => {
+    for (const name of ["flex-col", "items-stretch", "sm:flex-row", "sm:flex-wrap"]) {
+      expect(row?.classList.contains(name)).toBe(true);
+    }
+  };
+
+  it("keeps a long decision and its reject reason answerable on a phone", async () => {
+    const acceptLabel = "Approve and publish candidate 9 to the line in service now";
+    const rejectLabel = "Refuse and keep candidate 8 running on the line in service";
+    const title = "Publish studio/lot-26-candidate-9-mobile-interaction-cards to the line in service";
+    flushSync(() => {
+      root.render(
+        <TooltipProvider>
+          <ThemeProvider>
+            <TaskChatInteractionCard
+              item={interactionItem(createRequestConfirmation({
+                title,
+                payload: {
+                  version: 1,
+                  prompt: "**What happened**\n\nSee https://bench.example.test/reports/lot-26/candidate-9/a-very-long-path.html",
+                  acceptLabel,
+                  rejectLabel,
+                  rejectRequiresReason: true,
+                  target: { type: "custom", key: "release:candidate-9", label: "studio_lot_26_candidate_9_without_any_break" },
+                },
+              }))}
+              presentation="takeover"
+              onAcceptInteraction={vi.fn()}
+              onRejectInteraction={vi.fn()}
+            />
+          </ThemeProvider>
+        </TooltipProvider>,
+      );
+    });
+
+    const heading = Array.from(container.querySelectorAll("strong")).find((node) => node.textContent === title);
+    expect(heading?.classList.contains("truncate")).toBe(false);
+    expect(heading?.classList.contains("[overflow-wrap:anywhere]")).toBe(true);
+    const target = Array.from(container.querySelectorAll("span")).find((node) => node.textContent === "studio_lot_26_candidate_9_without_any_break");
+    expect(target?.classList.contains("max-w-full")).toBe(true);
+    expect(target?.classList.contains("[overflow-wrap:anywhere]")).toBe(true);
+
+    const buttons = () => Array.from(container.querySelectorAll<HTMLButtonElement>("button"));
+    const approve = buttons().find((button) => button.textContent === acceptLabel);
+    const reject = buttons().find((button) => button.textContent === rejectLabel);
+    phoneSafeButton(approve);
+    phoneSafeButton(reject);
+    stackedRow(approve?.parentElement);
+    // The empty spacer of the row takes no line of its own when the buttons stack.
+    expect(approve?.parentElement?.firstElementChild?.classList.contains("hidden")).toBe(true);
+
+    await act(async () => reject?.click());
+    expect(container.querySelector("textarea")).not.toBeNull();
+    const back = buttons().find((button) => button.textContent === "Back");
+    const confirmReject = buttons().find((button) => button.textContent === rejectLabel);
+    phoneSafeButton(back);
+    phoneSafeButton(confirmReject);
+    stackedRow(back?.parentElement);
+  });
+
+  it("keeps long question options, Other and the send button inside a phone screen", async () => {
+    const longLabel = "Publish now and keep studio_lot_26_candidate_8_previous_install_folder_for_the_rollback";
+    const interaction = structuredClone(pendingAskUserQuestionsInteraction);
+    interaction.payload.questions[0]!.options[0]!.label = longLabel;
+    flushSync(() => {
+      root.render(
+        <TooltipProvider>
+          <ThemeProvider>
+            <TaskChatInteractionCard
+              item={interactionItem(interaction)}
+              presentation="takeover"
+              onSubmitInteractionAnswers={vi.fn()}
+            />
+          </ThemeProvider>
+        </TooltipProvider>,
+      );
+    });
+
+    const label = Array.from(container.querySelectorAll("span")).find((node) => node.childElementCount === 0 && node.textContent === longLabel);
+    expect(label?.classList.contains("min-w-0")).toBe(true);
+    expect(label?.classList.contains("[overflow-wrap:anywhere]")).toBe(true);
+    const group = container.querySelector('[role="radiogroup"]');
+    expect(group?.classList.contains("grid-cols-[minmax(0,1fr)]")).toBe(true);
+
+    const other = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find((button) => button.textContent === "Other");
+    await act(async () => other?.click());
+    expect(other?.getAttribute("aria-checked")).toBe("true");
+    expect(group?.contains(container.querySelector('[data-testid="mock-markdown-editor"]'))).toBe(true);
+
+    const next = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((button) => button.textContent?.trim() === "Next");
+    phoneSafeButton(next);
+    stackedRow(next?.parentElement);
+    expect(next?.parentElement?.classList.contains("sm:justify-end")).toBe(true);
+  });
 });
 
 describe("TaskChatThreadView interaction items", () => {
