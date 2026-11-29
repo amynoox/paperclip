@@ -5,6 +5,7 @@ import { canSelectFreshWorkspace, retainedIssueWorkspaceForRetry, type Continuat
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
+import { isSuppressedScheduledRetryVerified } from "./suppressed-scheduled-retry.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
@@ -351,10 +352,13 @@ export async function admitExplicitNativeContinuation(input: {
     // when the stopped native run settled later.
     const stoppedAt = userStopBoundaryAt(run)!;
     const failedPreparation = await isFailedNativePreparation(db, run, coordinator);
+    // STUDIO-0110: a scheduled retry its gate cancelled before any dispatch never had a process either. A hold
+    // written on such a run before the fix is released by the next request, without waiting for a stop proof.
     const unusedAdmission = run.status === "cancelled" && !run.startedAt &&
-      run.errorCode === "execution_reconciliation_required" &&
       !run.processPid && !run.processGroupId && !run.nativeSessionId &&
-      (!taskRetry || await isPreDispatchExecutionWaitVerified(db, run));
+      ((run.errorCode === "execution_reconciliation_required" &&
+        (!taskRetry || await isPreDispatchExecutionWaitVerified(db, run))) ||
+        await isSuppressedScheduledRetryVerified(db, run));
     const sourceRunId = run.id;
     const strategyRequestId = input.taskRetryRequestId ?? input.queuedCommentRequestId ?? savedChatRequestId;
     const strategyEvidence = strategyRequestId && !Object.hasOwn(action.evidence, "systemRecovery")

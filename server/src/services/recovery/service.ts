@@ -145,6 +145,7 @@ import {
   legacyReconciliationRunFields,
   terminalizeLegacyExecution,
 } from "../legacy-execution-recovery.js";
+import { suppressedScheduledRetryPredicate } from "../suppressed-scheduled-retry.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
 import {
@@ -998,6 +999,9 @@ export function recoveryService(
         and(
           eq(heartbeatRuns.companyId, companyId),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          // STUDIO-0110: a scheduled retry its gate cancelled before any dispatch is not the task's run; the run
+          // before it stays the latest, as if the retry had never been scheduled.
+          sql`not coalesce((${suppressedScheduledRetryPredicate()}), false)`,
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
