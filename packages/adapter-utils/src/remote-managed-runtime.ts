@@ -74,6 +74,40 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
 }
 
+/**
+ * The per-run directory a copy-mode SSH run stages its workspace copy under
+ * (`<base>/.paperclip-runtime/runs/<runId>`), or null when the path cannot be
+ * proven to be exactly that directory. Removal is refused for a run id that is
+ * not one plain path segment, a base that is not absolute, or a joined path
+ * that does not end in `/.paperclip-runtime/runs/<runId>`.
+ */
+function resolveRemoteRunDirForRemoval(baseWorkspaceRemoteDir: string, runId: string): string | null {
+  if (
+    runId.length === 0 ||
+    runId === "." ||
+    runId === ".." ||
+    runId.includes("/") ||
+    runId.includes("\\") ||
+    runId.includes("\0")
+  ) {
+    return null;
+  }
+  if (!path.posix.isAbsolute(baseWorkspaceRemoteDir)) return null;
+  const runDir = path.posix.join(baseWorkspaceRemoteDir, ".paperclip-runtime", "runs", runId);
+  if (!runDir.endsWith(`/.paperclip-runtime/runs/${runId}`)) return null;
+  if (path.posix.basename(runDir) !== runId) return null;
+  return runDir;
+}
+
+/**
+ * The guarded shell command that removes one run directory: it refuses a
+ * symlink and only then removes the directory itself.
+ */
+function buildRemoteRunDirRemovalCommand(runDir: string): string {
+  const quoted = shellQuote(runDir);
+  return `test ! -L ${quoted} && rm -rf -- ${quoted}`;
+}
+
 async function readRemoteFile(spec: SshRemoteExecutionSpec, remotePath: string): Promise<Buffer> {
   const result = await runSshCommand(spec, `base64 < ${shellQuote(remotePath)}`, {
     maxBuffer: 1024 * 1024,
@@ -280,6 +314,23 @@ export async function prepareRemoteManagedRuntime(input: {
           );
         } catch (error) {
           console.warn(`[paperclip] Failed to remove remote runtime directory ${runtimeRootDir}. ${String(error)}`);
+        }
+      }
+      // Copy mode only: the run directory holds this run's workspace copy and
+      // its engine assets (credentials included). It is reached only once the
+      // workspace copy-back and every asset restore above have succeeded; any
+      // throw before this point keeps the directory, which may then hold the
+      // only copy of the work. A removal failure only warns.
+      if (preparedWorkspace && baselineSnapshot) {
+        const runDir = resolveRemoteRunDirForRemoval(baseWorkspaceRemoteDir, input.runId);
+        if (!runDir || path.posix.join(runDir, "workspace") !== workspaceRemoteDir) {
+          console.warn(`[paperclip] Refused to remove the remote run directory of run ${input.runId}: unexpected path.`);
+        } else {
+          try {
+            await runSshCommand(input.spec, buildRemoteRunDirRemovalCommand(runDir));
+          } catch (error) {
+            console.warn(`[paperclip] Failed to remove remote run directory ${runDir}. ${String(error)}`);
+          }
         }
       }
     },
