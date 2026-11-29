@@ -311,3 +311,85 @@ export const PendingRequestMarkdownSummary: Story = {
     await expect(row.textContent).not.toMatch(/[`*]/);
   },
 };
+
+const longFourBlockMarkdown = [
+  "**What happened**",
+  "",
+  "The nightly bench of https://bench.example.test/reports/lot-26/candidate-9/2026-11-29T03-14-15Z/interaction-cards-summary-with-a-very-long-path.html finished green, and `studio/lot-26-candidate-9-mobile-interaction-cards` is ready.",
+  "",
+  "**What I propose**",
+  "",
+  "Publish the candidate with `pnpm --filter @paperclipai/server exec tsx scripts/publish-release-candidate.ts --target=studio/lot-26-candidate-9`:",
+  "",
+  "```sh",
+  "pnpm --filter @paperclipai/server exec tsx scripts/publish-release-candidate.ts --target=studio/lot-26-candidate-9 --keep-previous-install-folder",
+  "```",
+  "",
+  "**What it changes**",
+  "",
+  "- The configuration key `supercalifragilisticexpialidocious_configuration_key_without_any_break_in_it` moves to the new install folder.",
+  "- The previous folder stays for a rollback.",
+  "",
+  "**If you refuse**",
+  "",
+  "Candidate 8 keeps running; nothing is published and the bench report stays at https://bench.example.test/reports/lot-26/candidate-9/2026-11-29T03-14-15Z/full.",
+].join("\n");
+
+const longDecisionInteraction = {
+  ...genericPendingRequestConfirmationInteraction,
+  id: "interaction-mobile-long-decision",
+  title: "Publish studio/lot-26-candidate-9-mobile-interaction-cards to the line in service",
+  payload: {
+    version: 1 as const,
+    prompt: longFourBlockMarkdown,
+    acceptLabel: "Approve and publish candidate 9 to the line in service now",
+    rejectLabel: "Refuse and keep candidate 8 running on the line in service",
+    rejectRequiresReason: true,
+    rejectReasonLabel: "Tell the release role what must change before candidate 9 can be published",
+    declineReasonPlaceholder: "For example: wait for https://bench.example.test/reports/lot-26/candidate-9/rerun",
+    detailsMarkdown: "Audit trail: https://bench.example.test/audit/lot-26/candidate-9/0123456789abcdef0123456789abcdef0123456789abcdef",
+  },
+} satisfies IssueThreadInteraction;
+
+const longQuestionsInteraction = {
+  ...pendingAskUserQuestionsInteraction,
+  id: "interaction-mobile-long-questions",
+  title: "Choose how candidate 9 reaches studio/lot-26-candidate-9-mobile-interaction-cards",
+  payload: {
+    ...pendingAskUserQuestionsInteraction.payload,
+    submitLabel: "Send my answers to the release role",
+    questions: [
+      {
+        id: "publish-path",
+        prompt: longFourBlockMarkdown,
+        helpText: "The `--keep-previous-install-folder` flag keeps https://bench.example.test/install/previous for a rollback.",
+        selectionMode: "single" as const,
+        required: true,
+        options: [
+          {
+            id: "publish-now",
+            label: "Publish now and keep studio_lot_26_candidate_8_previous_install_folder_for_the_rollback",
+            description: "The line in service switches at once; https://bench.example.test/install/previous stays for a rollback.",
+          },
+          {
+            id: "publish-after-backup",
+            label: "Publish only after the online backup paperclip-backup.service has finished and the bench has been replayed",
+            description: "Waits for the backup window, then replays the bench before switching.",
+          },
+        ],
+      },
+      pendingAskUserQuestionsInteraction.payload.questions[1]!,
+    ],
+  },
+} satisfies IssueThreadInteraction;
+
+/** Phone check: the four-block decision with long words, URLs, code and long button labels. */
+export const PhoneLongDecision: Story = {
+  args: { interaction: longDecisionInteraction, mobile: true },
+  render: ({ interaction }) => <InteractionAboveComposer interaction={interaction} mobile={typeof window !== "undefined" && window.innerWidth < 768} />,
+};
+/** Phone check: the four-block question with long option labels and the Other answer. */
+export const PhoneLongQuestions: Story = {
+  args: { interaction: longQuestionsInteraction, mobile: true },
+  render: ({ interaction }) => <InteractionAboveComposer interaction={interaction} mobile={typeof window !== "undefined" && window.innerWidth < 768} />,
+};

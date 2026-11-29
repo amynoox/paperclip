@@ -75,6 +75,10 @@ import {
 } from "./TaskChatComposerTakeoverContext";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { TaskChatRichInput } from "./TaskChatRichInput";
+import {
+  RESPONSIVE_ACTION_BUTTON_CLASS,
+  RESPONSIVE_ACTION_ROW_CLASS,
+} from "./responsive-actions";
 
 const TAKEOVER_TEXTAREA_CLASS =
   "min-h-16 resize-y border-0 bg-muted/35 text-sm shadow-none focus-visible:ring-0 focus-visible:ring-offset-0";
@@ -176,7 +180,8 @@ function InteractionShell({
   const title = (
     <div className="flex min-w-0 items-center gap-2">
       <Icon aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
-      <strong className="min-w-0 truncate text-sm font-medium text-foreground">
+      {/* STUDIO-0113: the whole title wraps on a phone instead of ending in an ellipsis. */}
+      <strong className="min-w-0 text-sm font-medium text-foreground [overflow-wrap:anywhere]">
         {interaction.title ?? kind.fallbackTitle}
       </strong>
       {interaction.kind === "request_confirmation" &&
@@ -264,11 +269,11 @@ function ActionRow({
   hint?: string | null;
 }) {
   return (
-    <div className="mt-3 flex flex-wrap items-center gap-2">
+    <div className={cn("mt-3", RESPONSIVE_ACTION_ROW_CLASS)}>
       {hint ? (
         <span className="mr-auto text-xs text-muted-foreground">{hint}</span>
       ) : (
-        <span className="mr-auto" />
+        <span className="mr-auto hidden sm:block" />
       )}
       {children}
     </div>
@@ -313,14 +318,14 @@ function CompactTarget({
         href={href}
         target={target.type === "issue_attachment" ? "_blank" : undefined}
         rel={target.type === "issue_attachment" ? "noreferrer" : undefined}
-        className="inline-flex rounded-sm border border-border px-2 py-0.5 font-mono text-xs text-foreground hover:bg-muted/60"
+        className="inline-flex max-w-full rounded-sm border border-border px-2 py-0.5 font-mono text-xs text-foreground [overflow-wrap:anywhere] hover:bg-muted/60"
       >
         {label}
       </a>
     );
   }
   return (
-    <span className="inline-flex rounded-sm border border-border px-2 py-0.5 font-mono text-xs text-muted-foreground">
+    <span className="inline-flex max-w-full rounded-sm border border-border px-2 py-0.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
       {label}
     </span>
   );
@@ -1023,6 +1028,7 @@ function ConfirmationCard({
             <Button
               type="button"
               size="sm"
+              className={RESPONSIVE_ACTION_BUTTON_CLASS}
               variant="ghost"
               disabled={working !== null}
               onClick={() => {
@@ -1034,6 +1040,7 @@ function ConfirmationCard({
             <Button
               type="button"
               size="sm"
+              className={RESPONSIVE_ACTION_BUTTON_CLASS}
               variant="outline"
               disabled={
                 working !== null ||
@@ -1055,6 +1062,7 @@ function ConfirmationCard({
             <Button
               type="button"
               size="sm"
+              className={RESPONSIVE_ACTION_BUTTON_CLASS}
               variant="ghost"
               disabled={working !== null || !onRejectInteraction}
               onClick={() =>
@@ -1068,6 +1076,7 @@ function ConfirmationCard({
             <Button
               type="button"
               size="sm"
+              className={RESPONSIVE_ACTION_BUTTON_CLASS}
               disabled={working !== null || preparingApproval || !onAcceptInteraction}
               onClick={() => void resolve("accept")}
             >
