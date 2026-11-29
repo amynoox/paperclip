@@ -3025,6 +3025,31 @@
       "origin": "What: the run query of taskInterruptionPresentations skips its two result_json expressions for done and cancelled tasks, one test file, and the existing query test reads the aliased column. Why: a list of 100 done tasks took 7.2 s on 27 Nov 2026, twenty decompressions of a stdout-heavy result_json per task, for values those tasks never present. Origin: the studio (no upstream change), written on the line in service (studio/lot-26-candidate-8, 94045d42)."
     },
     {
+      "id": "STUDIO-0112",
+      "title": "A question card addressed to a person stays pending after he answers it with an ordinary comment",
+      "status": "implemented-not-deployed",
+      "problem": "A role put an ask_user_questions card to the board owner (the card's addressee_user_id) on TR-3504; he answered with an ordinary comment on the task, the role read the answer and went on, but the card stayed pending in his inbox until the Board cancelled it. expireRequestConfirmationsSupersededByComment, called after every human comment, only closes cards whose payload.supersedeOnUserComment is true, and creation sets it to false when the creator leaves it out, which roles do.",
+      "reason": "A card addressed to one person asks for that person's answer, and his own comment on the task is that answer. The comment path now also closes a pending ask_user_questions card when its addresseeUserId is the comment's author, it has no addressee agent and no payload.runtimeRequestId (a native-runtime question a plain comment cannot satisfy), the comment is at or after the card, and the comment is a human one (author user id, no run id, not a fast response). It is closed exactly as an opted-in card: status expired, result expirationReason superseded_by_comment with the comment id, same notifications, no wake of its own (the comment's own wake of the assignee is unchanged). Chat-conversation tasks, request_confirmation and the other kinds, cards addressed to an agent or to another user, and comments by agents or with a run id are unchanged; the historical-comment repair is unchanged.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "server/src/services/issue-thread-interactions.ts (expireRequestConfirmationsSupersededByComment)",
+      "paths": [
+        "server/src/services/issue-thread-interactions.ts",
+        "server/src/__tests__/issue-thread-interactions-service.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-11-29",
+        "repository": "paperclipai/paperclip",
+        "details": "No upstream change found that closes a question card on its addressee's comment. #8799 (merged) brought comment supersede to ask_user_questions, later made opt-in through supersedeOnUserComment (default false); #13130 and #15397 (open) narrow which comments supersede, they do not add this case."
+      },
+      "validation": "New tests: the addressed user's ordinary comment closes the pending card (expired, superseded_by_comment, the comment id, resolved by him); it stays pending for another user's comment, an agent's comment, a comment with a run id, a comment older than the card, a request_confirmation card, a card with runtimeRequestId, a card addressed to an agent, and a chat-conversation task. The upstream default test (card without addressee) passes unchanged. At the bench: a role's card addressed to the owner, his comment on the task, the card leaves his inbox and the role is woken by the comment as before.",
+      "migration": "None.",
+      "rollback": "Switch cli/current back to the previous install folder: addressed question cards stay pending after their addressee's comment again.",
+      "retireWhen": "Upstream closes an addressed question card on its addressee's comment, or defaults supersedeOnUserComment to true for addressed cards.",
+      "upgradeDecisions": [],
+      "commits": [],
+      "origin": "What: expireRequestConfirmationsSupersededByComment also closes a pending ask_user_questions card addressed to the comment's human author, without runtimeRequestId, and nine service tests. Why: on TR-3504 the owner answered a role's card by a comment, the role used the answer, the card stayed pending in his inbox until the Board cancelled it. Origin: the studio (no upstream change), written on the line in service (studio/lot-26-candidate-9, f851eb08)."
+    },
+    {
       "id": "STUDIO-0111",
       "title": "A copy-mode SSH run removes its remote run directory once its copy-back has succeeded",
       "status": "implemented-not-deployed",
