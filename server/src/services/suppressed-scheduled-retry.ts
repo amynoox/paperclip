@@ -19,6 +19,16 @@ export function scheduledRetrySuppressionReceipt(errorCode: string) {
   return { [SCHEDULED_RETRY_SUPPRESSION_KEY]: { version: 1, errorCode } };
 }
 
+/** The same proof as a predicate over `heartbeat_runs`, for queries that must not take such a run as a task's run. */
+export function suppressedScheduledRetryPredicate() {
+  return and(
+    eq(heartbeatRuns.runtimeMode, "legacy"),
+    eq(heartbeatRuns.status, "cancelled"), isNotNull(heartbeatRuns.finishedAt),
+    sql`${heartbeatRuns.resultJson}->${SCHEDULED_RETRY_SUPPRESSION_KEY}::text->>'version' = '1'`,
+    noRetainedExecutionPredicate(),
+  )!;
+}
+
 export async function isSuppressedScheduledRetryVerified(
   db: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode">,
@@ -26,9 +36,7 @@ export async function isSuppressedScheduledRetryVerified(
   if (run.status !== "cancelled" || run.runtimeMode !== "legacy") return false;
   const [verified] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
-    eq(heartbeatRuns.status, "cancelled"), isNotNull(heartbeatRuns.finishedAt),
-    sql`${heartbeatRuns.resultJson}->${SCHEDULED_RETRY_SUPPRESSION_KEY}::text->>'version' = '1'`,
-    noRetainedExecutionPredicate(),
+    suppressedScheduledRetryPredicate(),
   )).limit(1);
   return Boolean(verified);
 }
