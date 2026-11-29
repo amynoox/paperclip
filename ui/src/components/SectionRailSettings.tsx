@@ -1,6 +1,8 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { readRailScreenReport } from "@/hooks/useSectionRailMode";
 import {
+  formatRailScreenReport,
   getSectionRailState,
   setSectionRailSetting,
   setSectionRailSettingsOpen,
@@ -18,6 +20,30 @@ const MODES: { value: SectionRailSetting; label: string; hint: string }[] = [
  * STUDIO-0115: "Section rail on the right" (Automatic / On / Off), remembered on this device. The sections
  * the rail shows are the pinned pages, chosen in its More menu as on the desktop.
  */
+/** The screen as the browser reports it, refreshed while the setting is open, so one capture gives the real sizes. */
+function ScreenReportLine() {
+  const [line, setLine] = useState("");
+  useEffect(() => {
+    const refresh = () => setLine(formatRailScreenReport(
+      readRailScreenReport(document.documentElement.dataset.sectionRail === "true"),
+    ));
+    refresh();
+    window.addEventListener("resize", refresh);
+    window.visualViewport?.addEventListener("resize", refresh);
+    window.visualViewport?.addEventListener("scroll", refresh);
+    return () => {
+      window.removeEventListener("resize", refresh);
+      window.visualViewport?.removeEventListener("resize", refresh);
+      window.visualViewport?.removeEventListener("scroll", refresh);
+    };
+  }, []);
+  return (
+    <p className="select-text break-words font-mono text-[11px] leading-snug text-muted-foreground" data-testid="section-rail-screen-report">
+      {line}
+    </p>
+  );
+}
+
 export function SectionRailSettings() {
   const { setting, settingsOpen } = useSyncExternalStore(subscribeSectionRail, getSectionRailState, getSectionRailState);
   return (
@@ -46,6 +72,7 @@ export function SectionRailSettings() {
             </label>
           ))}
         </fieldset>
+        {settingsOpen && <ScreenReportLine />}
       </DialogContent>
     </Dialog>
   );

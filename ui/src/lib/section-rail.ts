@@ -285,6 +285,42 @@ export function swipeStartIsBlocked(target: EventTarget | null, x: number, viewp
   return false;
 }
 
+/** What the browser reports about the screen, shown in the rail setting so one capture gives the real sizes. */
+export interface RailScreenReport {
+  innerWidth: number;
+  innerHeight: number;
+  visualWidth: number | null;
+  visualHeight: number | null;
+  visualOffsetTop: number | null;
+  visualOffsetLeft: number | null;
+  screenWidth: number;
+  screenHeight: number;
+  displayMode: "home screen" | "browser";
+  segmentCount: number;
+  posture: string | null;
+  pixelRatio: number;
+  railActive: boolean;
+}
+
+const round1 = (value: number) => Math.round(value * 10) / 10;
+
+/** One line, short enough for a capture: "window 466×678 · visual 466×331 @0,0 · screen 466×1012 · …". */
+export function formatRailScreenReport(report: RailScreenReport): string {
+  const visual = report.visualWidth === null || report.visualHeight === null
+    ? "visual none"
+    : `visual ${round1(report.visualWidth)}×${round1(report.visualHeight)} @${round1(report.visualOffsetLeft ?? 0)},${round1(report.visualOffsetTop ?? 0)}`;
+  return [
+    `window ${report.innerWidth}×${report.innerHeight}`,
+    visual,
+    `screen ${report.screenWidth}×${report.screenHeight}`,
+    report.displayMode,
+    `segments ${report.segmentCount}`,
+    `posture ${report.posture ?? "none"}`,
+    `dpr ${round1(report.pixelRatio)}`,
+    `rail ${report.railActive ? "on" : "off"}`,
+  ].join(" · ");
+}
+
 export interface RailBox {
   top: number;
   height: number;
