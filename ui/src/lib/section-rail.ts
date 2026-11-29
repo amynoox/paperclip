@@ -34,7 +34,6 @@ import { PLUGIN_UI_SLOT_DEFAULT_ICON, type PluginUiSlotIcon } from "@paperclipai
 export type SectionRailSetting = "auto" | "on" | "off";
 
 export const SECTION_RAIL_SETTING_KEY = "paperclip.sectionRail.mode";
-export const SECTION_RAIL_ITEMS_KEY = "paperclip.sectionRail.items";
 /** Set once this device has shown a rail-shaped screen; Automatic then keeps the rail on its narrow screen too. */
 export const SECTION_RAIL_DEVICE_KEY = "paperclip.sectionRail.device";
 
@@ -115,24 +114,10 @@ export function parseSectionRailSetting(value: unknown): SectionRailSetting {
   return value === "on" || value === "off" ? value : "auto";
 }
 
-/** Stored section keys, or null for "the original sections". Unknown entries are dropped. */
-export function parseSectionRailItems(value: string | null): string[] | null {
-  if (!value) return null;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (!Array.isArray(parsed)) return null;
-    const keys = parsed.filter((item): item is string => typeof item === "string" && item.length > 0 && item.length < 200);
-    return [...new Set(keys)];
-  } catch {
-    return null;
-  }
-}
-
 interface SectionRailState {
   setting: SectionRailSetting;
-  items: string[] | null;
   knownDevice: boolean;
-  editorOpen: boolean;
+  settingsOpen: boolean;
 }
 
 let state: SectionRailState | null = null;
@@ -141,9 +126,8 @@ const listeners = new Set<() => void>();
 function load(): SectionRailState {
   return {
     setting: parseSectionRailSetting(readKey(SECTION_RAIL_SETTING_KEY)),
-    items: parseSectionRailItems(readKey(SECTION_RAIL_ITEMS_KEY)),
     knownDevice: readKey(SECTION_RAIL_DEVICE_KEY) === "1",
-    editorOpen: false,
+    settingsOpen: false,
   };
 }
 
@@ -161,7 +145,7 @@ export function subscribeSectionRail(listener: () => void) {
   listeners.add(listener);
   const onStorage = (event: StorageEvent) => {
     if (event.key && event.key.startsWith("paperclip.sectionRail.")) {
-      state = { ...load(), editorOpen: getSectionRailState().editorOpen };
+      state = { ...load(), settingsOpen: getSectionRailState().settingsOpen };
       listener();
     }
   };
@@ -177,11 +161,6 @@ export function setSectionRailSetting(setting: SectionRailSetting) {
   update({ setting });
 }
 
-export function setSectionRailItems(items: string[] | null) {
-  writeKey(SECTION_RAIL_ITEMS_KEY, items === null ? null : JSON.stringify(items));
-  update({ items: items === null ? null : [...new Set(items)] });
-}
-
 export function rememberSectionRailDevice() {
   if (getSectionRailState().knownDevice) return;
   writeKey(SECTION_RAIL_DEVICE_KEY, "1");
@@ -193,37 +172,14 @@ export function forgetSectionRailDevice() {
   update({ knownDevice: false });
 }
 
-export function setSectionRailEditorOpen(editorOpen: boolean) {
-  update({ editorOpen });
+/** Opens or closes the "Section rail" setting dialog (the rail's More menu and the account menu open it). */
+export function setSectionRailSettingsOpen(settingsOpen: boolean) {
+  update({ settingsOpen });
 }
 
 /** Test helper: forget the in-memory copy so the next read comes from storage. */
 export function resetSectionRailStateForTests() {
   state = null;
-}
-
-/** A section the rail may show. `key` is stored; `to` is where a link goes. */
-export interface SectionRailCandidate {
-  key: string;
-  label: string;
-  icon: LucideIcon;
-  /** Present for links; absent for the New task action. */
-  to?: string;
-}
-
-/** The rail's sections in the stored order, or the original ones when nothing is stored. */
-export function resolveSectionRailItems<T extends SectionRailCandidate>(
-  stored: readonly string[] | null,
-  defaults: readonly T[],
-  candidates: readonly T[],
-): T[] {
-  if (stored === null) return [...defaults];
-  const byKey = new Map<string, T>();
-  for (const item of [...defaults, ...candidates]) if (!byKey.has(item.key)) byKey.set(item.key, item);
-  return stored.flatMap(key => {
-    const item = byKey.get(key);
-    return item ? [item] : [];
-  });
 }
 
 const PLUGIN_ICON_COMPONENTS: Record<PluginUiSlotIcon, LucideIcon> = {
@@ -365,58 +321,3 @@ export function computeRailBox(viewport: { offsetTop: number; offsetLeft: number
   };
 }
 
-/** Pages a section may point to besides the original ones: the same list as the left menu's "More". */
-export const SECTION_RAIL_EXTRA_PAGES: readonly SectionRailCandidate[] = [
-  { key: "/search", to: "/search", label: "Search", icon: Search },
-  { key: "/dashboard", to: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { key: "/projects", to: "/projects", label: "Projects", icon: Folder },
-  { key: "/routines", to: "/routines", label: "Routines", icon: ListChecks },
-  { key: "/artifacts", to: "/artifacts", label: "Artifacts", icon: Database },
-  { key: "/agents/all", to: "/agents/all", label: "Agents", icon: Bot },
-  { key: "/skills", to: "/skills", label: "Skills", icon: BookOpen },
-  { key: "/apps", to: "/apps", label: "Connectors", icon: Network },
-  { key: "/activity", to: "/activity", label: "Audit", icon: Activity },
-  { key: "/settings", to: "/settings", label: "Settings", icon: Settings },
-];
-
-interface PluginPageSlot {
-  type?: unknown;
-  displayName?: unknown;
-  routePath?: unknown;
-  order?: unknown;
-  icon?: unknown;
-}
-
-/**
- * The pages plugins add (`page` slots with a `routePath`), as rail candidates: the slot's name, its declared
- * icon (default puzzle), and a link already carrying the company prefix (the router's own prefixing would
- * read a plugin route such as `/machines` as a company). A key another section already uses is skipped.
- * Without a company prefix there is no plugin candidate.
- */
-export function buildPluginRailSections(
-  contributions: readonly { displayName?: unknown; slots?: unknown }[] | undefined,
-  takenKeys: Iterable<string>,
-  companyPrefix: string | null | undefined,
-): SectionRailCandidate[] {
-  const prefix = typeof companyPrefix === "string" ? companyPrefix.trim().toUpperCase() : "";
-  if (!prefix) return [];
-  const used = new Set(takenKeys);
-  const entries: SectionRailCandidate[] = [];
-  for (const contribution of Array.isArray(contributions) ? contributions : []) {
-    const slots = Array.isArray(contribution?.slots) ? (contribution.slots as PluginPageSlot[]) : [];
-    const pages = slots
-      .filter(slot => slot && slot.type === "page" && typeof slot.routePath === "string" && slot.routePath.trim())
-      .sort((a, b) => (typeof a.order === "number" ? a.order : Number.MAX_SAFE_INTEGER) - (typeof b.order === "number" ? b.order : Number.MAX_SAFE_INTEGER));
-    for (const page of pages) {
-      const route = (page.routePath as string).trim().replace(/^\/+/, "");
-      const key = `/${route}`;
-      if (used.has(key)) continue;
-      const label = (typeof page.displayName === "string" && page.displayName.trim())
-        || (typeof contribution.displayName === "string" && contribution.displayName.trim())
-        || route;
-      used.add(key);
-      entries.push({ key, to: `/${prefix}${key}`, label, icon: pluginSlotIcon(page.icon) });
-    }
-  }
-  return entries.sort((a, b) => a.label.localeCompare(b.label));
-}

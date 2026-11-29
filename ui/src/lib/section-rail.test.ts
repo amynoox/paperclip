@@ -3,21 +3,16 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Monitor, Puzzle, Search } from "lucide-react";
 import {
   activeSectionIndex,
-  buildPluginRailSections,
   classifySectionSwipe,
   computeRailBox,
   getSectionRailState,
-  parseSectionRailItems,
   parseSectionRailSetting,
   pluginSlotIcon,
   resetSectionRailStateForTests,
-  resolveSectionRailItems,
   screenCallsForRail,
   screenMarksRailDevice,
-  SECTION_RAIL_ITEMS_KEY,
   SECTION_RAIL_SETTING_KEY,
   SECTION_SWIPE_MIN_DISTANCE,
-  setSectionRailItems,
   setSectionRailSetting,
   shouldUseSectionRail,
   swipeStartIsBlocked,
@@ -71,64 +66,28 @@ describe("section rail detection", () => {
   });
 });
 
-describe("section rail stored choices", () => {
-  it("reads the setting and the sections from the device, and survives broken values", () => {
+describe("section rail setting", () => {
+  it("reads the setting from the device and survives broken values", () => {
     expect(parseSectionRailSetting("on")).toBe("on");
     expect(parseSectionRailSetting("sideways")).toBe("auto");
-    expect(parseSectionRailItems("not json")).toBeNull();
-    expect(parseSectionRailItems(JSON.stringify(["/chats", 3, "/chats", "/machines"]))).toEqual(["/chats", "/machines"]);
   });
 
-  it("writes the setting and the sections to localStorage", () => {
+  it("writes the setting to localStorage (Automatic is the absence of a value)", () => {
     setSectionRailSetting("on");
-    setSectionRailItems(["/issues", "/machines"]);
     expect(localStorage.getItem(SECTION_RAIL_SETTING_KEY)).toBe("on");
-    expect(localStorage.getItem(SECTION_RAIL_ITEMS_KEY)).toBe(JSON.stringify(["/issues", "/machines"]));
     resetSectionRailStateForTests();
-    expect(getSectionRailState()).toMatchObject({ setting: "on", items: ["/issues", "/machines"] });
+    expect(getSectionRailState().setting).toBe("on");
     setSectionRailSetting("auto");
     expect(localStorage.getItem(SECTION_RAIL_SETTING_KEY)).toBeNull();
   });
-
-  it("shows the original sections when nothing is stored, else the stored ones in order", () => {
-    const chat = { key: "/chats", label: "Chat", icon: Search };
-    const tasks = { key: "/issues", label: "Tasks", icon: Search };
-    const machines = { key: "/machines", label: "Machines", icon: Monitor };
-    expect(resolveSectionRailItems(null, [chat, tasks], [machines])).toEqual([chat, tasks]);
-    expect(resolveSectionRailItems(["/machines", "/chats", "/gone"], [chat, tasks], [machines])).toEqual([machines, chat]);
-  });
 });
 
-describe("plugin pages as rail sections", () => {
-  const contributions = [
-    { displayName: "Worker Router", slots: [
-      { type: "page", id: "machines", displayName: "Machines", exportName: "Machines", routePath: "machines", icon: "monitor" },
-      { type: "sidebar", id: "nav", displayName: "Machines", exportName: "Nav" },
-    ] },
-    { displayName: "Memory", slots: [{ type: "page", id: "memory", displayName: "Prompt memory", exportName: "Memory", routePath: "prompt-memory" }] },
-    { displayName: "Odd", slots: [{ type: "page", id: "odd", displayName: "Odd", exportName: "Odd", routePath: "odd", icon: "rocket" }] },
-    { displayName: "Shadow", slots: [{ type: "page", id: "s", displayName: "Search again", exportName: "S", routePath: "search" }] },
-  ];
-
-  it("names each page after its slot, links it with the company prefix and maps its icon", () => {
-    const sections = buildPluginRailSections(contributions, ["/search"], "pap");
-    expect(sections.map(item => [item.key, item.label, item.to])).toEqual([
-      ["/machines", "Machines", "/PAP/machines"],
-      ["/odd", "Odd", "/PAP/odd"],
-      ["/prompt-memory", "Prompt memory", "/PAP/prompt-memory"],
-    ]);
-    expect(sections.find(item => item.key === "/machines")?.icon).toBe(Monitor);
-    expect(sections.find(item => item.key === "/prompt-memory")?.icon).toBe(Puzzle);
-    expect(sections.find(item => item.key === "/odd")?.icon).toBe(Puzzle);
-  });
-
-  it("has no plugin section before the company is known", () => {
-    expect(buildPluginRailSections(contributions, [], null)).toEqual([]);
-  });
-
-  it("maps only the closed list of icon names", () => {
+describe("plugin page icons", () => {
+  it("maps only the closed list of icon names, the puzzle otherwise", () => {
+    expect(pluginSlotIcon("monitor")).toBe(Monitor);
     expect(pluginSlotIcon("search")).toBe(Search);
     expect(pluginSlotIcon("constructor")).toBe(Puzzle);
+    expect(pluginSlotIcon("rocket")).toBe(Puzzle);
     expect(pluginSlotIcon(undefined)).toBe(Puzzle);
   });
 });

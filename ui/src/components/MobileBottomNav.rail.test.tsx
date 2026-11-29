@@ -4,9 +4,11 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MobileBottomNav } from "./MobileBottomNav";
+import { buildPluginMoreDestinations } from "./MoreDestinations";
 import { useSectionRailMode } from "@/hooks/useSectionRailMode";
 import { queryKeys } from "@/lib/queryKeys";
-import { resetSectionRailStateForTests, SECTION_RAIL_ITEMS_KEY, SECTION_RAIL_SETTING_KEY } from "@/lib/section-rail";
+import { resetSectionRailStateForTests, SECTION_RAIL_SETTING_KEY } from "@/lib/section-rail";
+import { Monitor, Puzzle } from "lucide-react";
 
 const navigate = vi.fn();
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ enabled: true }) }));
@@ -14,25 +16,32 @@ vi.mock("@/hooks/useAgentChatEnabled", () => ({ useAgentChatEnabled: () => ({ en
 vi.mock("@/hooks/useCombinedInboxTasksEnabled", () => ({ useCombinedInboxTasksEnabled: () => ({ enabled: false }) }));
 vi.mock("@/hooks/useInboxBadge", () => ({ useInboxBadge: () => ({ inbox: 0 }) }));
 vi.mock("@/hooks/useCoordinatorAttentionCount", () => ({ useCoordinatorAttentionCount: () => 2 }));
+vi.mock("@/hooks/useAgentChatNavigation", () => ({ useAgentChatNavigation: () => ({ userId: "reviewer", agents: { data: [] } }) }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company" }) }));
 vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({ openNewIssue: vi.fn() }) }));
 vi.mock("@/lib/router", () => ({
   useLocation: () => ({ pathname: "/PAP/issues" }),
   useNavigate: () => navigate,
   useActiveCompanyPrefix: () => "PAP",
-  NavLink: ({ to, children }: { to: string; children: (state: { isActive: boolean }) => ReactNode }) => <a href={to}>{children({ isActive: false })}</a>,
+  NavLink: ({ to, children }: { to: string; children: ReactNode | ((state: { isActive: boolean }) => ReactNode) }) =>
+    <a href={to}>{typeof children === "function" ? children({ isActive: false }) : children}</a>,
+  Link: ({ to, children, onClick }: { to: string; children: ReactNode; onClick?: () => void }) => <a href={to} onClick={onClick}>{children}</a>,
 }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+const PINS = "paperclip.coordinator.pinned-nav.v1:reviewer";
 const machinesPlugin = [{
   pluginId: "router", pluginKey: "worker-router", displayName: "Worker Router", version: "1.0.0", uiEntryFile: "index.js", launchers: [],
-  slots: [{ type: "page", id: "machines", displayName: "Machines", exportName: "MachinesPage", routePath: "machines", icon: "monitor" }],
+  slots: [
+    { type: "page", id: "machines", displayName: "Machines", exportName: "MachinesPage", routePath: "machines", icon: "monitor" },
+    { type: "sidebar", id: "machines-menu", displayName: "Machines", exportName: "MachinesMenu" },
+  ],
 }];
 
-async function render(node: ReactNode, seed?: (client: QueryClient) => void) {
+async function render(node: ReactNode, contributions: unknown[] = []) {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
-  client.setQueryData(queryKeys.plugins.uiContributions, []);
-  seed?.(client);
+  client.setQueryData(queryKeys.plugins.uiContributions, contributions);
+  client.setQueryData(queryKeys.instance.experimentalSettings, {});
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
@@ -49,6 +58,7 @@ afterEach(() => {
   localStorage.clear();
   resetSectionRailStateForTests();
   delete document.documentElement.dataset.sectionRail;
+  document.body.innerHTML = "";
   navigate.mockReset();
 });
 
@@ -64,33 +74,51 @@ describe("MobileBottomNav as a section rail (STUDIO-0115)", () => {
     } finally { await view.unmount(); }
   });
 
-  it("stacks the sections on the right edge and reserves the page's right side", async () => {
+  it("stacks the original sections on the right edge, More at the bottom, and reserves the page's right side", async () => {
     const view = await render(<MobileBottomNav visible rail />);
     try {
       const nav = view.host.querySelector("nav")!;
       expect(nav.className).toContain("section-rail");
       expect(nav.getAttribute("aria-label")).toBe("Mobile navigation");
-      expect([...nav.querySelectorAll("a")].map(a => a.getAttribute("href"))).toEqual(["/chats", "/issues", "/decisions"]);
-      expect(nav.querySelector('button[aria-label="Edit sections"]')).not.toBeNull();
+      expect([...nav.querySelectorAll(".section-rail-list a")].map(a => a.getAttribute("href"))).toEqual(["/chats", "/issues", "/decisions"]);
+      expect(nav.querySelector('.section-rail-list [role="separator"]')).toBeNull();
+      expect(nav.querySelector('.section-rail-footer button[aria-label="More workspace pages"]')).not.toBeNull();
       expect(document.documentElement.dataset.sectionRail).toBe("true");
     } finally { await view.unmount(); }
     expect(document.documentElement.dataset.sectionRail).toBeUndefined();
   });
 
-  it("shows a plugin page the owner added, with the plugin's declared icon and its prefixed link", async () => {
-    localStorage.setItem(SECTION_RAIL_ITEMS_KEY, JSON.stringify(["/chats", "/machines", "/search", "action:new-task"]));
-    const view = await render(<MobileBottomNav visible rail />, client => client.setQueryData(queryKeys.plugins.uiContributions, machinesPlugin));
+  it("adds every pinned page after a divider, a plugin page with its declared icon, a pinned core page once", async () => {
+    localStorage.setItem(PINS, JSON.stringify(["/machines", "/search", "/issues", "/projects"]));
+    const view = await render(<MobileBottomNav visible rail />, machinesPlugin);
     try {
-      const nav = view.host.querySelector("nav")!;
-      expect([...nav.querySelectorAll("a")].map(a => a.getAttribute("href"))).toEqual(["/chats", "/PAP/machines", "/search"]);
-      const machines = nav.querySelector('a[href="/PAP/machines"]')!;
-      expect(machines.textContent).toBe("Machines");
+      const list = view.host.querySelector(".section-rail-list")!;
+      expect([...list.querySelectorAll("li")].map(li => li.getAttribute("role") === "separator" ? "|" : li.textContent))
+        .toEqual(["Chat", "Tasks", "2Inbox", "New task", "|", "Machines", "Search", "Projects"]);
+      const machines = list.querySelector('a[href="/PAP/machines"]')!;
       expect(machines.querySelector("svg")?.getAttribute("class")).toContain("lucide-monitor");
-      expect([...nav.querySelectorAll("li")].map(li => li.textContent)).toEqual(["Chat", "Machines", "Search", "New task", "Edit"]);
     } finally { await view.unmount(); }
   });
 
-  it("moves to the next and previous section on a clear horizontal swipe", async () => {
+  it("opens the desktop's More menu from the rail, where a page is pinned and unpinned", async () => {
+    const view = await render(<MobileBottomNav visible rail />, machinesPlugin);
+    try {
+      await act(async () => view.host.querySelector<HTMLButtonElement>('.section-rail-footer button[aria-label="More workspace pages"]')!.click());
+      const menu = document.querySelector('[aria-label="More workspace pages"][data-slot="popover-content"]')!;
+      expect(menu).not.toBeNull();
+      const pages = [...menu.querySelectorAll("a")].map(a => a.textContent);
+      expect(pages).toEqual(["Search", "Dashboard", "Projects", "Routines", "Artifacts", "Agents", "Skills", "Connectors", "Audit", "Settings", "Machines"]);
+      await act(async () => menu.querySelector<HTMLButtonElement>('button[aria-label="Pin Machines"]')!.click());
+      expect(JSON.parse(localStorage.getItem(PINS)!)).toEqual(["/machines"]);
+      expect(view.host.querySelector('.section-rail-list a[href="/PAP/machines"]')).not.toBeNull();
+      await act(async () => menu.querySelector<HTMLButtonElement>('button[aria-label="Unpin Machines"]')!.click());
+      expect(JSON.parse(localStorage.getItem(PINS)!)).toEqual([]);
+      expect(view.host.querySelector('.section-rail-list a[href="/PAP/machines"]')).toBeNull();
+    } finally { await view.unmount(); }
+  });
+
+  it("moves to the next and previous section on a clear horizontal swipe, pinned pages included", async () => {
+    localStorage.setItem(PINS, JSON.stringify(["/search"]));
     setWindow(466, 678);
     const view = await render(<MobileBottomNav visible rail />);
     const swipe = (fromX: number, toX: number) => {
@@ -113,6 +141,15 @@ describe("MobileBottomNav as a section rail (STUDIO-0115)", () => {
       swipe(300, 260); // too short
       expect(navigate).not.toHaveBeenCalled();
     } finally { await view.unmount(); }
+  });
+});
+
+describe("plugin page icon in More (STUDIO-0115)", () => {
+  it("takes the page's declared icon, the menu entry's next, the puzzle otherwise", () => {
+    const withIcon = buildPluginMoreDestinations(machinesPlugin as never, [], "PAP");
+    expect(withIcon[0]).toMatchObject({ label: "Machines", to: "/machines", href: "/PAP/machines", icon: Monitor });
+    const plain = buildPluginMoreDestinations([{ ...machinesPlugin[0], slots: machinesPlugin[0]!.slots.map(({ icon: _icon, ...slot }) => slot) }] as never, [], "PAP");
+    expect(plain[0]?.icon).toBe(Puzzle);
   });
 });
 
