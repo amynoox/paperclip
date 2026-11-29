@@ -6,6 +6,7 @@ import {
   setSectionRailSetting,
   shouldUseSectionRail,
   subscribeSectionRail,
+  type RailScreenReport,
   type SegmentRect,
   type SectionRailSetting,
 } from "@/lib/section-rail";
@@ -57,6 +58,31 @@ function readPosture(): string | null {
   } catch {
     return null;
   }
+}
+
+function readDisplayMode(): RailScreenReport["displayMode"] {
+  const standalone = (navigator as unknown as { standalone?: boolean }).standalone === true;
+  return standalone || mediaMatches("(display-mode: standalone)") || mediaMatches("(display-mode: fullscreen)") ? "home screen" : "browser";
+}
+
+/** What the browser reports right now, for the diagnostic line of the rail setting. */
+export function readRailScreenReport(railActive: boolean): RailScreenReport {
+  const visual = window.visualViewport;
+  return {
+    innerWidth: window.innerWidth,
+    innerHeight: window.innerHeight,
+    visualWidth: visual ? visual.width : null,
+    visualHeight: visual ? visual.height : null,
+    visualOffsetTop: visual ? visual.offsetTop : null,
+    visualOffsetLeft: visual ? visual.offsetLeft : null,
+    screenWidth: window.screen?.width ?? 0,
+    screenHeight: window.screen?.height ?? 0,
+    displayMode: readDisplayMode(),
+    segmentCount: readSegmentCount(),
+    posture: readPosture(),
+    pixelRatio: window.devicePixelRatio || 1,
+    railActive,
+  };
 }
 
 function editingText(): boolean {
