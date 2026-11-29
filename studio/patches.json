@@ -3025,6 +3025,33 @@
       "origin": "What: the run query of taskInterruptionPresentations skips its two result_json expressions for done and cancelled tasks, one test file, and the existing query test reads the aliased column. Why: a list of 100 done tasks took 7.2 s on 27 Nov 2026, twenty decompressions of a stdout-heavy result_json per task, for values those tasks never present. Origin: the studio (no upstream change), written on the line in service (studio/lot-26-candidate-8, 94045d42)."
     },
     {
+      "id": "STUDIO-0111",
+      "title": "A copy-mode SSH run removes its remote run directory once its copy-back has succeeded",
+      "status": "implemented-not-deployed",
+      "problem": "For a copy-mode SSH run (syncWorkspace true), prepareRemoteManagedRuntime uploads the host working directory to <remoteCwd>/.paperclip-runtime/runs/<runId>/workspace on the remote machine, with the engine runtime root (for Codex, codex/home and its auth.json) nested inside it. restoreWorkspace copies the changes back and restores the engine assets but never removes runs/<runId>, and nothing else does: leasing back an SSH environment only updates the database, and the one existing removal (removeRuntimeRootOnRestore) only serves Claude in place. On the roles server on 29 Nov 2026 this left about 6,600 run directories since 4 Nov (hundreds of GB, /srv at 96 %), each with a copy of the engine credentials.",
+      "reason": "The work comes back to the host copy at the end of the run, and no later run reads an earlier run's directory (Codex resumes only in the same working directory, Claude keeps its config dir in the run root, workspace files are read on the host). restoreWorkspace therefore removes <base>/.paperclip-runtime/runs/<runId> in copy mode only, as its last step, after the workspace copy-back and every asset restore have succeeded; any throw before it keeps the directory, which may hold the only copy of the work. The path is guarded in TypeScript (run id one plain segment, absolute base, path ending in /.paperclip-runtime/runs/<runId>, workspace dir equal to <runDir>/workspace) and in the shell (test ! -L <dir> && rm -rf -- <dir>). A removal failure or a refused path only warns. The in_place mode is unchanged. A run cut before its teardown (process lost, server shutdown, power cut) never reaches restoreWorkspace and keeps its directory by construction.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "packages/adapter-utils/src/remote-managed-runtime.ts (prepareRemoteManagedRuntime, restoreWorkspace)",
+      "paths": [
+        "packages/adapter-utils/src/remote-managed-runtime.ts",
+        "packages/adapter-utils/src/remote-managed-runtime.test.ts",
+        "packages/adapters/codex-local/src/server/execute.remote.test.ts",
+        "packages/adapters/claude-local/src/server/execute.remote.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-11-29",
+        "repository": "paperclipai/paperclip",
+        "details": "Open upstream PR #18532 (fix(adapter-utils): remove the remote run directory after an SSH restore, Fixes #18420) removes the same directory, but from a finally block and also after an asset sync failure, so a failed copy-back loses the only copy of the work; it is not merged and not taken. Closed unmerged PR #9852 proposed a retention sweep of .paperclip-runtime/runs. No merged upstream change removes the directory."
+      },
+      "validation": "New tests in remote-managed-runtime.test.ts: copy mode issues exactly test ! -L '<base>/.paperclip-runtime/runs/<runId>' && rm -rf -- '<same>' after the workspace restore and after the auth.json read; a rejected workspace restore, a rejected asset restore and a rejected auth read issue no removal; another prepared run's id never appears; a run id with a slash or dot segments is refused without throwing; a failed removal only warns; in place only the existing runtime-root removal runs. The Codex and Claude remote execute tests assert the removal is the only rm -rf of a copy-mode run and comes after the copy-backs. The new tests fail on the base file. At the bench: one copy-mode SSH run leaves no runs/<runId> on the machine, and one run with a failed copy-back keeps it.",
+      "migration": "None for new runs. The directories left by earlier runs stay; their removal is a separate, bounded clean-up decided by the owner.",
+      "rollback": "Switch cli/current back to the previous install folder: copy-mode runs keep their remote run directory again.",
+      "retireWhen": "Upstream removes the copy-mode run directory after a successful restore only, keeping it when a copy-back fails.",
+      "upgradeDecisions": [],
+      "commits": [],
+      "origin": "What: restoreWorkspace of the SSH managed runtime removes the copy-mode run directory, guarded against a symlink and an unexpected path, after the workspace and asset restores have succeeded; one test file extended and the Codex and Claude remote execute tests assert the order. Why: on 29 Nov 2026 the roles server held about 6,600 run directories, hundreds of GB and a credential copy each, because nothing ever removed them. Origin: the studio; the open upstream PR #18532 removes the same directory but also after a failed restore, so it is not taken; written on the line in service (studio/lot-26-candidate-9, f851eb08)."
+    },
+    {
       "id": "STUDIO-0110",
       "title": "A scheduled retry its gate cancelled before any dispatch is not a cut execution, on reopen or on Retry",
       "status": "implemented-not-deployed",

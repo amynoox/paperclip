@@ -232,6 +232,14 @@ describe("claude remote execution", () => {
       localDir: workspaceDir,
       remoteDir: managedRemoteWorkspace,
     }));
+    // The copy-mode run directory is removed after the workspace copy-back.
+    const sshCommands = runSshCommand.mock.calls.map((entry) => String((entry as unknown[])[1]));
+    const removal =
+      "test ! -L '/remote/workspace/.paperclip-runtime/runs/run-1' && rm -rf -- '/remote/workspace/.paperclip-runtime/runs/run-1'";
+    expect(sshCommands.filter((command) => command.includes("rm -rf"))).toEqual([removal]);
+    expect(restoreWorkspaceFromSshExecution.mock.invocationCallOrder[0]!).toBeLessThan(
+      runSshCommand.mock.invocationCallOrder[sshCommands.indexOf(removal)]!,
+    );
   });
 
   it("runs in place at the authoritative root without archive prepare or restore", async () => {
@@ -294,6 +302,8 @@ describe("claude remote execution", () => {
       expect.anything(),
       expect.stringContaining("rm -rf -- '/app/.paperclip-runtime/runs/run-in-place/claude'"),
     );
+    // In place, only the run-scoped runtime root goes; no run directory removal.
+    expect(runSshCommand).not.toHaveBeenCalledWith(expect.anything(), expect.stringContaining("test ! -L"));
     const call = runChildProcess.mock.calls.find((c) => !(c[2] as string[]).includes("--version")) as unknown as
       | [string, string, string[], { env: Record<string, string>; remoteExecution?: { remoteCwd: string } | null }]
       | undefined;
