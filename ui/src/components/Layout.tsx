@@ -47,6 +47,7 @@ import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
 import { useMobileDrawerFocusAndEscape } from "../hooks/useMobileDrawerFocusAndEscape";
+import { useSectionRailMode } from "../hooks/useSectionRailMode";
 import { healthApi } from "../api/health";
 import { resolveArchivedCompanyBounce, shouldSyncCompanySelectionFromRoute } from "../lib/company-selection";
 import { useOptionalToastActions } from "../context/ToastContext";
@@ -179,6 +180,8 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     shellRef: mobileViewportRef,
     pathname: location.pathname,
   });
+  // STUDIO-0115: on a phone screen wider than usual (or a folding one) the sections are a rail on the right.
+  const sectionRail = useSectionRailMode(isMobile).active;
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const matchedCompany = useMemo(() => {
     if (!companyPrefix) return null;
@@ -642,7 +645,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               style={
                 isMobile
                   ? ({
-                      "--tc-composer-bottom": mobileNavVisible
+                      "--tc-composer-bottom": mobileNavVisible && !sectionRail
                         ? "var(--tc-composer-visible-nav-offset)"
                         : "var(--tc-composer-hidden-nav-offset)",
                       "--mobile-nav-motion-duration": mobileNavVisible
@@ -687,7 +690,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           </div>
         </div>
       </div>
-      {isMobile && <MobileBottomNav visible={mobileNavVisible && !sidebarOpen} />}
+      {isMobile && <MobileBottomNav visible={mobileNavVisible && !sidebarOpen} rail={sectionRail} swipeBlocked={sidebarOpen} />}
       {isMobile && sidebarOpen && (
         <button
           type="button"

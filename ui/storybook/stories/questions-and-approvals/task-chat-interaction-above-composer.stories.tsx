@@ -106,7 +106,7 @@ function InteractionAboveComposer({ interaction, mobile = false }: { interaction
   );
 
   if (mobile) return (
-    <div className="flex min-h-dvh flex-col bg-background text-foreground">
+    <div className="section-rail-inset flex min-h-dvh flex-col bg-background text-foreground">
       <header className="flex h-12 shrink-0 items-center gap-3 px-4 text-sm">
         <ChevronLeft className="size-4 text-muted-foreground" aria-hidden />
         <span className="min-w-0 flex-1 truncate font-medium">PAP-1715 · Interaction review</span>

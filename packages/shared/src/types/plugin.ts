@@ -4,6 +4,7 @@ import type {
   PluginCapability,
   PluginUiSlotType,
   PluginUiSlotEntityType,
+  PluginUiSlotIcon,
   PluginStateScopeKind,
   PluginLauncherPlacementZone,
   PluginLauncherAction,
@@ -535,6 +536,11 @@ export interface PluginUiSlotDeclaration {
    * Defaults to host-defined ordering if omitted.
    */
   order?: number;
+  /**
+   * STUDIO-0115: optional icon name (a lucide icon from `PLUGIN_UI_SLOT_ICONS`).
+   * The host shows `puzzle` when it is absent.
+   */
+  icon?: PluginUiSlotIcon;
 }
 
 /**
