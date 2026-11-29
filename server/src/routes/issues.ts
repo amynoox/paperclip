@@ -5855,7 +5855,7 @@ export function issueRoutes(
     }
     const decision = await decideTasksUnblock(req, issue);
     if (decision.allowed) return;
-    if (decision.reason === "deny_missing_grant" && !decision.code) {
+    if ((decision.reason === "deny_missing_grant" || decision.reason === "deny_missing_membership") && !decision.code) {
       if (boardOnlyMessage) throw forbidden(boardOnlyMessage);
       assertBoard(req);
     }

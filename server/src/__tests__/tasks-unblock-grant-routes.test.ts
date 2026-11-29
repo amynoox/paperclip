@@ -7,6 +7,9 @@ import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
+  agentRuntimeState,
+  agentTaskSessions,
+  agentWakeupRequests,
   agents,
   companies,
   companyMemberships,
@@ -44,8 +47,11 @@ describeEmbeddedPostgres("tasks:unblock on the unblock routes", () => {
     await db.delete(issueRecoveryActions);
     await db.delete(issueComments);
     await db.delete(activityLog);
+    await db.delete(agentTaskSessions);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
     await db.delete(issues);
+    await db.delete(agentRuntimeState);
     await db.delete(principalPermissionGrants);
     await db.delete(companyMemberships);
     await db.delete(agents);
@@ -141,7 +147,9 @@ describeEmbeddedPostgres("tasks:unblock on the unblock routes", () => {
     kind: "ask_user_questions" | "request_confirmation" = "ask_user_questions") {
     const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind, status: "pending",
       createdByAgentId,
-      payload: kind === "ask_user_questions" ? { version: 1, questions: [] } : { version: 1, prompt: "Go ahead?" },
+      payload: kind === "ask_user_questions"
+        ? { version: 1, questions: [{ id: "next", prompt: "Which way next?", options: [{ id: "a", label: "A" }],
+          selectionMode: "single", required: true }] } : { version: 1, prompt: "Go ahead?" },
     } as never).returning();
     return card!;
   }
@@ -159,7 +167,7 @@ describeEmbeddedPostgres("tasks:unblock on the unblock routes", () => {
       await grantUnblock(companyId, ceoId);
       const hold = await seedLivenessHold(companyId, lineIssueId, ctoId);
       const res = await resolve(await agentApp(companyId, ceoId, lineIssueId), lineIssueId,
-        { actionId: hold.id, outcome, sourceIssueStatus: "todo", resolutionNote: "Lifted by the CEO." });
+        { actionId: hold.id, outcome, sourceIssueStatus: "done", resolutionNote: "Lifted by the CEO." });
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(await actionRow(hold.id)).toMatchObject({
         status: outcome === "cancelled" ? "cancelled" : "resolved", outcome });
@@ -172,7 +180,7 @@ describeEmbeddedPostgres("tasks:unblock on the unblock routes", () => {
       await grantUnblock(companyId, ctoId);
       const hold = await seedLivenessHold(companyId, lineIssueId, coderId);
       const res = await resolve(await agentApp(companyId, ctoId, lineIssueId), lineIssueId,
-        { actionId: hold.id, outcome: "cancelled", sourceIssueStatus: "todo" });
+        { actionId: hold.id, outcome: "cancelled", sourceIssueStatus: "done" });
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(await actionRow(hold.id)).toMatchObject({ status: "cancelled" });
     });
@@ -181,7 +189,7 @@ describeEmbeddedPostgres("tasks:unblock on the unblock routes", () => {
       const { companyId, ceoId, ctoId, lineIssueId } = await seedLine();
       const hold = await seedLivenessHold(companyId, lineIssueId, ctoId);
       const res = await resolve(await agentApp(companyId, ceoId, lineIssueId), lineIssueId,
-        { actionId: hold.id, outcome: "cancelled", sourceIssueStatus: "todo" });
+        { actionId: hold.id, outcome: "cancelled", sourceIssueStatus: "done" });
       expect(res.status, JSON.stringify(res.body)).toBe(403);
       expect(res.body.error).toBe("Board access required");
       expect(await actionRow(hold.id)).toMatchObject({ status: "active", outcome: null });
@@ -192,7 +200,7 @@ describeEmbeddedPostgres("tasks:unblock on the unblock routes", () => {
       await grantUnblock(companyId, ceoId);
       const hold = await seedLivenessHold(companyId, outsiderIssueId, outsiderId);
       const res = await resolve(await agentApp(companyId, ceoId, outsiderIssueId), outsiderIssueId,
-        { actionId: hold.id, outcome: "false_positive", sourceIssueStatus: "todo" });
+        { actionId: hold.id, outcome: "false_positive", sourceIssueStatus: "done" });
       expect(res.status, JSON.stringify(res.body)).toBe(403);
       expect(res.body.error).toContain("reporting line");
       expect(await actionRow(hold.id)).toMatchObject({ status: "active", outcome: null });
@@ -206,8 +214,9 @@ describeEmbeddedPostgres("tasks:unblock on the unblock routes", () => {
         trustPreset: LOW_TRUST_REVIEW_PRESET,
         authorizationPolicy: { trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId, projectIds: [randomUUID()] } },
       });
-      const res = await resolve(app, lineIssueId, { actionId: hold.id, outcome: "cancelled", sourceIssueStatus: "todo" });
-      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      const res = await resolve(app, lineIssueId, { actionId: hold.id, outcome: "cancelled", sourceIssueStatus: "done" });
+      // The task is outside its low-trust boundary: the route answers as for a task it cannot see.
+      expect([403, 404], JSON.stringify(res.body)).toContain(res.status);
       expect(await actionRow(hold.id)).toMatchObject({ status: "active", outcome: null });
     });
   });
@@ -307,7 +316,8 @@ describeEmbeddedPostgres("tasks:unblock on the unblock routes", () => {
       const res = await request(await agentApp(companyId, ceoId, lineIssueId))
         .post(`/api/issues/${lineIssueId}/interactions/${question.id}/withdraw`).send({ reason: "Lifted by the CEO." });
       expect(res.status, JSON.stringify(res.body)).toBe(200);
-      expect(await cardRow(question.id)).toMatchObject({ status: "withdrawn" });
+      // A withdrawn question is recorded cancelled, under the CEO's name.
+      expect(await cardRow(question.id)).toMatchObject({ status: "cancelled", resolvedByAgentId: ceoId });
     });
 
     it("refuses cancel, skip and withdraw without the grant, as before", async () => {

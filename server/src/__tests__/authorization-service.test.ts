@@ -3150,7 +3150,9 @@ describeEmbeddedPostgres("authorization service", () => {
     });
 
     it("refuses without the grant, the CEO role included: no role exception", async () => {
-      const { ceo, manager, report, decideAs } = await seedLine("UnblockNoGrant");
+      const { company, ceo, manager, report, decideAs } = await seedLine("UnblockNoGrant");
+      await db.insert(companyMemberships).values([ceo.id, manager.id].map((principalId) => ({
+        companyId: company.id, principalType: "agent", principalId, status: "active", membershipRole: "member" })));
       await expect(decideAs(manager.id, report.id)).resolves.toMatchObject({ allowed: false, reason: "deny_missing_grant" });
       await expect(decideAs(ceo.id, report.id)).resolves.toMatchObject({ allowed: false, reason: "deny_missing_grant" });
     });
