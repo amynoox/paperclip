@@ -264,7 +264,8 @@ const SWIPE_BLOCKING_SELECTOR = [
   "[role='menu']",
   "[role='listbox']",
   "[data-no-section-swipe]",
-  "[data-section-rail]",
+  // The rail itself, not <html>: the page also carries data-section-rail="true" on the root while the rail is on.
+  "nav[data-section-rail]",
 ].join(",");
 
 /**
