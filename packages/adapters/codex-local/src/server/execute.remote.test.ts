@@ -214,6 +214,19 @@ describe("codex remote execution", () => {
       localDir: workspaceDir,
       remoteDir: managedRemoteWorkspace,
     }));
+    // The copy-mode run directory is removed last: after the workspace
+    // copy-back and after the auth copy-back has read the remote auth.json.
+    const sshCommands = runSshCommand.mock.calls.map((entry) => String((entry as unknown[])[1]));
+    const removal =
+      "test ! -L '/remote/workspace/.paperclip-runtime/runs/run-1' && rm -rf -- '/remote/workspace/.paperclip-runtime/runs/run-1'";
+    expect(sshCommands.filter((command) => command.includes("rm -rf"))).toEqual([removal]);
+    const authReadIndex = sshCommands.indexOf(`base64 < '${managedRemoteWorkspace}/.paperclip-runtime/codex/home/auth.json'`);
+    const removalIndex = sshCommands.indexOf(removal);
+    expect(authReadIndex).toBeGreaterThanOrEqual(0);
+    expect(authReadIndex).toBeLessThan(removalIndex);
+    expect(restoreWorkspaceFromSshExecution.mock.invocationCallOrder[0]!).toBeLessThan(
+      runSshCommand.mock.invocationCallOrder[removalIndex]!,
+    );
   });
 
   it("stages only the allowlist into the home asset: keeps config.toml/skills/auth, drops session+sqlite state, no exclude", async () => {
