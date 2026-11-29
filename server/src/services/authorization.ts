@@ -1358,7 +1358,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "inbox:manage" ||
       input.action === "runtime:manage" ||
       input.action === "secrets:read" ||
-      input.action === "secrets:propose"
+      input.action === "secrets:propose" ||
+      // STUDIO-0114: lifting another agent's holds is never inside a low-trust boundary.
+      input.action === "tasks:unblock"
     ) {
       return lowTrustDeny(
         `${LOW_TRUST_REVIEW_PRESET} agents cannot use company-wide or privileged ${input.action} APIs by default.`,
@@ -2140,6 +2142,25 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           });
         }
       }
+      // STUDIO-0114: these gestures were Board-only, and any non-viewer member of the company could make them.
+      // A user keeps exactly that; this decision is what an agent's run checks against its responsible user.
+      if (input.action === "tasks:unblock") {
+        const membership = await getActiveMembership(companyId, "user", input.actor.userId);
+        if (membership && membership.membershipRole !== "viewer") {
+          return allow({
+            action: input.action,
+            reason: "allow_company_member",
+            explanation: "Allowed by active non-viewer company membership, as for the Board gestures it covers.",
+          });
+        }
+        return deny({
+          action: input.action,
+          reason: membership ? "deny_missing_grant" : "deny_missing_membership",
+          explanation: membership
+            ? `Viewer membership does not grant ${input.action}.`
+            : `user principal ${input.actor.userId} is not an active member of company ${companyId}.`,
+        });
+      }
       if (input.action === "agent_config:read") {
         return decideWithAgentConfigReadGrant("user", input.actor.userId);
       }
@@ -2687,6 +2708,42 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         direct: "skills:create",
         suggest: "skills:suggest-changes",
       });
+    }
+
+    // STUDIO-0114: the named right to unblock the tasks of the actor's reporting line. Only an explicit grant
+    // opens it (no role exception, no ride on canCreateAgents), and only over a task whose assignee agent reports
+    // to the actor, directly or through the chain. The actor's own tasks are not its line: they stay with the
+    // Board, so a holder never lifts its own hold.
+    if (input.action === "tasks:unblock") {
+      if (!isSimpleAssignableAgentStatus(actorAgent.status)) {
+        return deny({
+          action: input.action,
+          reason: "deny_missing_membership",
+          explanation: "Actor agent is not active in the target company.",
+        });
+      }
+      const grantDecision = await decidePrincipalGrant({
+        companyId,
+        principalType: "agent",
+        principalId: actorAgentId,
+        action: input.action,
+        permissionKey: "tasks:unblock",
+        scope: input.scope,
+      });
+      if (!grantDecision.allowed) return grantDecision;
+      const assigneeAgentId = input.resource.type === "issue" ? input.resource.assigneeAgentId ?? null : null;
+      if (
+        !assigneeAgentId ||
+        assigneeAgentId === actorAgentId ||
+        !(await isManagerOf(companyId, actorAgentId, assigneeAgentId))
+      ) {
+        return deny({
+          action: input.action,
+          reason: "deny_scope",
+          explanation: "Permission tasks:unblock covers only the tasks of agents in the actor's reporting line.",
+        });
+      }
+      return grantDecision;
     }
 
     if (permissionKey) {

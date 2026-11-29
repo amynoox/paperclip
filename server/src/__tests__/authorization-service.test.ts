@@ -3120,4 +3120,94 @@ describeEmbeddedPostgres("authorization service", () => {
         .resolves.toMatchObject({ allowed: false, reason: "deny_scope" });
     }
   });
+
+  // STUDIO-0114: the named right to unblock the tasks of the actor's reporting line.
+  describe("tasks:unblock", () => {
+    async function seedLine(label: string) {
+      const company = await createCompany(db, label);
+      const ceo = await createAgent(db, company.id, { role: "ceo" });
+      const manager = await createAgent(db, company.id, { role: "cto", reportsTo: ceo.id });
+      const report = await createAgent(db, company.id, { reportsTo: manager.id });
+      const outsider = await createAgent(db, company.id);
+      const resourceFor = (assigneeAgentId: string | null) => ({
+        type: "issue" as const, companyId: company.id, issueId: randomUUID(), assigneeAgentId,
+      });
+      const decideAs = (agentId: string, assigneeAgentId: string | null) => authorizationService(db).decide({
+        actor: { type: "agent", agentId, companyId: company.id, source: "agent_jwt" },
+        action: "tasks:unblock",
+        resource: resourceFor(assigneeAgentId),
+      });
+      return { company, ceo, manager, report, outsider, resourceFor, decideAs };
+    }
+
+    it("allows a granted manager over its reports, and the granted CEO over the whole line", async () => {
+      const { company, ceo, manager, report, decideAs } = await seedLine("UnblockGranted");
+      await grantAgentPermission(db, company.id, manager.id, "tasks:unblock");
+      await grantAgentPermission(db, company.id, ceo.id, "tasks:unblock");
+      await expect(decideAs(manager.id, report.id)).resolves.toMatchObject({ allowed: true, reason: "allow_explicit_grant" });
+      await expect(decideAs(ceo.id, report.id)).resolves.toMatchObject({ allowed: true, reason: "allow_explicit_grant" });
+      await expect(decideAs(ceo.id, manager.id)).resolves.toMatchObject({ allowed: true, reason: "allow_explicit_grant" });
+    });
+
+    it("refuses without the grant, the CEO role included: no role exception", async () => {
+      const { ceo, manager, report, decideAs } = await seedLine("UnblockNoGrant");
+      await expect(decideAs(manager.id, report.id)).resolves.toMatchObject({ allowed: false, reason: "deny_missing_grant" });
+      await expect(decideAs(ceo.id, report.id)).resolves.toMatchObject({ allowed: false, reason: "deny_missing_grant" });
+    });
+
+    it("refuses a granted agent outside its line, on its own task and on a task with no agent assignee", async () => {
+      const { company, manager, ceo, outsider, decideAs } = await seedLine("UnblockOutsideLine");
+      await grantAgentPermission(db, company.id, manager.id, "tasks:unblock");
+      await expect(decideAs(manager.id, outsider.id)).resolves.toMatchObject({ allowed: false, reason: "deny_scope" });
+      await expect(decideAs(manager.id, ceo.id)).resolves.toMatchObject({ allowed: false, reason: "deny_scope" });
+      await expect(decideAs(manager.id, manager.id)).resolves.toMatchObject({ allowed: false, reason: "deny_scope" });
+      await expect(decideAs(manager.id, null)).resolves.toMatchObject({ allowed: false, reason: "deny_scope" });
+    });
+
+    it("refuses a low-trust agent holding the grant over its own report", async () => {
+      const { company, report } = await seedLine("UnblockLowTrust");
+      const project = await createProject(db, company.id, "Contained");
+      const lowTrust = await createAgent(db, company.id, {
+        permissions: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          authorizationPolicy: {
+            trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: company.id, projectIds: [project.id] },
+          },
+        },
+      });
+      await db.update(agents).set({ reportsTo: lowTrust.id }).where(eq(agents.id, report.id));
+      await grantAgentPermission(db, company.id, lowTrust.id, "tasks:unblock");
+      await expect(authorizationService(db).decide({
+        actor: { type: "agent", agentId: lowTrust.id, companyId: company.id, source: "agent_jwt" },
+        action: "tasks:unblock",
+        resource: { type: "issue", companyId: company.id, issueId: randomUUID(), projectId: project.id,
+          assigneeAgentId: report.id },
+      })).resolves.toMatchObject({ allowed: false, reason: "deny_low_trust_boundary" });
+    });
+
+    it("refuses a task bridge key and keeps a Board member's non-viewer default", async () => {
+      const { company, manager, report, resourceFor } = await seedLine("UnblockScopes");
+      await grantAgentPermission(db, company.id, manager.id, "tasks:unblock");
+      await expect(authorizationService(db).decide({
+        actor: { type: "agent", agentId: manager.id, companyId: company.id, source: "agent_jwt", keyId: randomUUID(),
+          keyScope: { kind: "task_bridge", parentIssueId: randomUUID() } },
+        action: "tasks:unblock",
+        resource: resourceFor(report.id),
+      })).resolves.toMatchObject({ allowed: false, reason: "deny_scope" });
+
+      const operator = await createUser(db);
+      const viewer = await createUser(db);
+      await db.insert(companyMemberships).values([
+        { companyId: company.id, principalType: "user", principalId: operator, status: "active", membershipRole: "operator" },
+        { companyId: company.id, principalType: "user", principalId: viewer, status: "active", membershipRole: "viewer" },
+      ]);
+      const asUser = (userId: string) => authorizationService(db).decide({
+        actor: { type: "board", userId, companyIds: [company.id], source: "session" },
+        action: "tasks:unblock",
+        resource: resourceFor(report.id),
+      });
+      await expect(asUser(operator)).resolves.toMatchObject({ allowed: true, reason: "allow_company_member" });
+      await expect(asUser(viewer)).resolves.toMatchObject({ allowed: false });
+    });
+  });
 });
