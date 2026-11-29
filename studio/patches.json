@@ -3023,6 +3023,34 @@
       "upgradeDecisions": [],
       "commits": [],
       "origin": "What: the run query of taskInterruptionPresentations skips its two result_json expressions for done and cancelled tasks, one test file, and the existing query test reads the aliased column. Why: a list of 100 done tasks took 7.2 s on 27 Nov 2026, twenty decompressions of a stdout-heavy result_json per task, for values those tasks never present. Origin: the studio (no upstream change), written on the line in service (studio/lot-26-candidate-8, 94045d42)."
+    },
+    {
+      "id": "STUDIO-0110",
+      "title": "A scheduled retry its gate cancelled before any dispatch is not a cut execution, on reopen or on Retry",
+      "status": "implemented-not-deployed",
+      "problem": "TR-3564, 28 Nov 2026: a scheduled disposition repair created two seconds after the role's run started never started and was cancelled by the retry gate as superseded (issue_disposition_repair_superseded, receipt scheduledRetrySuppression in result_json, no started_at, no process). It was the task's newest run. When a comment reopened the task (done -> todo), getLatestIssueRun took that repair as the task's run, legacyExecutionNeedsReconciliationWithEvidence classified it as a cut execution, and an active_run_watchdog hold (legacy_execution_requires_reconciliation) was settled blocked with replay not authorized: the comment's wake waited on execution_recovery and no run started. The Board's Retry from that hold waited for ever on process_identity_missing, since a run that never started has no process to prove stopped. TR-579 and TR-3598 were left in the same state.",
+      "reason": "isSuppressedScheduledRetryVerified (STUDIO-0095) already proves the gate's receipt and that nothing of an execution was retained (no start, process, session, lease, stage or execution event). Its predicate is now shared (suppressedScheduledRetryPredicate) and used three times: legacyExecutionNeedsReconciliationWithEvidence returns false first for such a run (so no hold is written, for every caller); getLatestIssueRun skips such a run, so the run before it stays the task's run as if the retry had never been scheduled; and explicit-native-continuation accepts it as an unused admission (alongside the never-started execution_reconciliation_required case), so a Retry from a hold written before the fix is admitted without a stop proof, the hold is settled (cancelled, replay explicit_user_continuation) and one run starts. The same receipt with a start, a process, a stage or an execution event, the same error code without the receipt, a legacy_disposition_repair_suppressed run and a run a person cancelled keep today's rule.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "server/src/services/legacy-execution-recovery.ts (legacyExecutionNeedsReconciliationWithEvidence), server/src/services/recovery/service.ts (getLatestIssueRun), server/src/services/explicit-native-continuation.ts (unusedAdmission)",
+      "paths": [
+        "server/src/services/suppressed-scheduled-retry.ts",
+        "server/src/services/legacy-execution-recovery.ts",
+        "server/src/services/recovery/service.ts",
+        "server/src/services/explicit-native-continuation.ts",
+        "server/src/__tests__/suppressed-repair-not-a-cut-run.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-11-29",
+        "repository": "paperclipai/paperclip",
+        "details": "paperclipai/paperclip#22756 (open, 24 Nov 2026) fixes the same hold for issue_disposition_repair_superseded only, without a receipt (upstream writes none): it adds that code to neverStartedDispatchCancellationPredicate when the retry chain is settled, which also makes a hold written before it stop blocking. It does not change getLatestIssueRun nor the Retry admission, and covers no other gate code. Refs #16339 (suppressed retries write no receipt) and #16816. No upstream change found for the reopen's choice of the task's run."
+      },
+      "validation": "New test file (7 cases, real heartbeat runs with a stand-in adapter): the classifier for the receipt alone (false) and its controls (start, process, execution event, no receipt, person-cancelled: true; legacy_disposition_repair_suppressed: false); (a) a done task whose newest run is such a repair is reopened by a comment: no hold, the task is not blocked, the comment's run starts; (c, e) with a process or without the receipt the hold is written and the comment's wake waits on execution_recovery; (d) a person-cancelled newest run: no hold, the role starts; (b) the Board's Retry from a hold settled blocked on such a repair is admitted, the hold is settled cancelled, the task leaves blocked and one Retry run starts; (b, e) without the receipt the Retry still waits on process_identity_missing. On f851eb08 the three new cases fail as in production (hold and execution_recovery wait; process_identity_missing); with only explicit-native-continuation.ts at f851eb08, (b) fails. Existing suites of the touched functions pass unchanged. At the bench: a reopened task over such a repair starts its role, and a Retry on a task held this way starts one run.",
+      "migration": "None. Holds already written stay as they are until a Retry (POST /api/issues/:id/retry) releases them; a Retry already waiting on process_identity_missing should be resumed by the periodic pass over waiting Retries (resumeExecutionWaitComments; read in the code, not tested).",
+      "rollback": "Switch cli/current back to the previous install folder: such a repair is held again when the task is reopened, and a Retry from its hold waits on a stop proof again.",
+      "retireWhen": "Upstream writes a receipt for gate-cancelled scheduled retries and exempts them from reconciliation, from the task's latest run and from the Retry's stop proof (for example #22756 merged together with a fix of #16339).",
+      "upgradeDecisions": [],
+      "commits": [],
+      "origin": "What: the shared suppressed-retry predicate, its use in legacyExecutionNeedsReconciliationWithEvidence, getLatestIssueRun and the unused admission of explicit-native-continuation, and one test file. Why: TR-3564 reopened on 28 Nov 2026 was blocked by a hold on a repair that never started, and the Board's Retry waited for ever on a process that never existed; TR-579 and TR-3598 were left the same. Origin: the studio (no upstream change), written on the line in service (studio/lot-26-candidate-9, f851eb08)."
     }
   ]
 }
