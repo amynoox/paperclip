@@ -1884,6 +1884,89 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     expect(rows[0]?.status).toBe("pending");
   });
 
+  async function seedAddressedQuestion(kind: "ask_user_questions" | "request_confirmation" = "ask_user_questions") {
+    const fixture = await seedSourceQuestionFixture({});
+    const ownerUserId = "paperclip-id:task-owner";
+    await seedQuestionUser(fixture.companyId, ownerUserId);
+    const scope = { id: fixture.issueId, companyId: fixture.companyId };
+    const input = kind === "ask_user_questions"
+      ? questionCreateInput(fixture.runId)
+      : { kind: "request_confirmation" as const, payload: { version: 1 as const, prompt: "Proceed?" } };
+    const created = await interactionsSvc.create(scope, { ...input, addresseeUserId: ownerUserId }, { agentId: fixture.agentId });
+    expect(created).toMatchObject({ kind, status: "pending", addresseeUserId: ownerUserId, payload: { supersedeOnUserComment: false } });
+    return { ...fixture, scope, ownerUserId, created };
+  }
+
+  it("closes a pending question card when its addressed user answers with an ordinary comment", async () => {
+    const { scope, ownerUserId, created } = await seedAddressedQuestion();
+    const commentId = randomUUID();
+
+    const expired = await interactionsSvc.expireRequestConfirmationsSupersededByComment(scope, {
+      id: commentId,
+      createdAt: new Date(new Date(created.createdAt).getTime() + 1_000),
+      authorUserId: ownerUserId,
+      createdByRunId: null,
+    }, { userId: ownerUserId });
+
+    expect(expired).toHaveLength(1);
+    expect(expired[0]).toMatchObject({
+      id: created.id,
+      kind: "ask_user_questions",
+      status: "expired",
+      continuationPolicy: "wake_assignee",
+      result: { version: 1, answers: [], expirationReason: "superseded_by_comment", commentId, summaryMarkdown: null },
+      resolvedByUserId: ownerUserId,
+    });
+    const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, created.id));
+    expect(row?.status).toBe("expired");
+  });
+
+  it.each([
+    "another user's comment",
+    "an agent's comment",
+    "a comment with a run id",
+    "a comment older than the card",
+    "a request_confirmation card",
+    "a native-runtime question card",
+    "a card addressed to an agent",
+    "a chat-conversation question card",
+  ] as const)("keeps an addressed question card pending for %s", async (variant) => {
+    const fixture = await seedAddressedQuestion(variant === "a request_confirmation card" ? "request_confirmation" : "ask_user_questions");
+    const { scope, ownerUserId, created } = fixture;
+    if (variant === "a native-runtime question card") {
+      await db.update(issueThreadInteractions)
+        .set({ payload: { ...(created.payload as Record<string, unknown>), runtimeRequestId: "runtime-request-1" } as never })
+        .where(eq(issueThreadInteractions.id, created.id));
+    }
+    if (variant === "a card addressed to an agent") {
+      await db.update(issueThreadInteractions)
+        .set({ addresseeUserId: null, addresseeAgentId: fixture.agentId })
+        .where(eq(issueThreadInteractions.id, created.id));
+    }
+    if (variant === "a chat-conversation question card") {
+      await db.update(issues).set({
+        conversationAgentId: fixture.agentId, conversationUserId: ownerUserId, conversationState: "active",
+        assigneeAgentId: fixture.agentId,
+      }).where(eq(issues.id, fixture.issueId));
+    }
+    const createdAtMs = new Date(created.createdAt).getTime();
+    const otherUserId = "paperclip-id:other-member";
+    const comment = {
+      id: randomUUID(),
+      createdAt: new Date(variant === "a comment older than the card" ? createdAtMs - 1_000 : createdAtMs + 1_000),
+      authorUserId: variant === "another user's comment" ? otherUserId : variant === "an agent's comment" ? null : ownerUserId,
+      createdByRunId: variant === "a comment with a run id" ? fixture.runId : null,
+    };
+    const actor = variant === "an agent's comment"
+      ? { agentId: fixture.agentId }
+      : { userId: variant === "another user's comment" ? otherUserId : ownerUserId };
+
+    await expect(interactionsSvc.expireRequestConfirmationsSupersededByComment(scope, comment, actor)).resolves.toHaveLength(0);
+    const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, created.id));
+    expect(row?.status).toBe("pending");
+    expect(row?.result ?? null).toBeNull();
+  });
+
   it("repairs historical ask_user_questions superseded by later user comments idempotently", async () => {
     const { companyId, issueId } = await seedConfirmationIssue("Historical question supersede");
     const commentId = randomUUID();

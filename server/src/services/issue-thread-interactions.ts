@@ -910,6 +910,21 @@ function shouldSupersedeInteractionOnUserComment(interaction: UserCommentSuperse
   return interaction.payload.supersedeOnUserComment === true;
 }
 
+// STUDIO-0112: a question card addressed to one human is answered when that
+// human replies with an ordinary comment on the task, even when the creator
+// left supersedeOnUserComment off. Native-runtime questions (runtimeRequestId)
+// still need their own answer: a plain comment cannot satisfy the provider.
+function isAddresseeCommentAnsweringQuestions(
+  interaction: UserCommentSupersedableInteraction,
+  commentAuthorUserId: string,
+) {
+  if (interaction.kind !== "ask_user_questions") return false;
+  if (interaction.addresseeAgentId) return false;
+  if (!interaction.addresseeUserId || interaction.addresseeUserId !== commentAuthorUserId) return false;
+  const runtimeRequestId = interaction.payload.runtimeRequestId;
+  return !(typeof runtimeRequestId === "string" && runtimeRequestId.length > 0);
+}
+
 function normalizeCreateInteractionInput(
   input: CreateIssueThreadInteraction,
 ): CreateIssueThreadInteraction {
@@ -4906,6 +4921,7 @@ export function issueThreadInteractionService(
       // Local-CLI adapters post under user auth, so authorUserId can't tell a human from a
       // machine; createdByRunId can. Only genuine human comments (no run context) supersede.
       if (comment.createdByRunId) return [];
+      const commentAuthorUserId = comment.authorUserId;
 
       const [scope] = await db.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
         .from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
@@ -4931,7 +4947,8 @@ export function issueThreadInteractionService(
           row,
         ) as UserCommentSupersedableInteraction;
         return (
-          shouldSupersedeInteractionOnUserComment(interaction) &&
+          (shouldSupersedeInteractionOnUserComment(interaction) ||
+            isAddresseeCommentAnsweringQuestions(interaction, commentAuthorUserId)) &&
           isCommentAtOrAfterInteraction({
             commentCreatedAt: comment.createdAt,
             interactionCreatedAt: row.createdAt,
