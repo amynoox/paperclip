@@ -949,6 +949,162 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   transition: bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
 
+/* STUDIO-0115: the section rail on the right edge. Its top, height and right
+   offset are written by the component from the visual viewport (and one
+   viewport segment on a folding screen); the defaults below only apply before
+   the first measure. The page reserves the rail's width on the right, and no
+   bottom space is reserved for a bar. */
+:root {
+  --section-rail-width: 3.75rem;
+  --section-rail-inset: calc(var(--section-rail-width) + env(safe-area-inset-right, 0px));
+}
+
+.section-rail {
+  position: fixed;
+  top: 0;
+  right: 0;
+  height: 100dvh;
+  z-index: 30;
+  width: var(--section-rail-inset);
+  padding-right: env(safe-area-inset-right, 0px);
+  display: flex;
+  flex-direction: column;
+}
+
+@media (min-width: 768px) {
+  .section-rail {
+    display: none;
+  }
+}
+
+/* The backdrop reaches the physical screen's bottom even if the browser reports
+   a shorter viewport, so the rail never shows an edge in mid-screen. */
+.section-rail::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: var(--section-rail-backdrop-height, 100%);
+  background: var(--muted);
+  border-left: 1px solid var(--border);
+  margin-left: -1px;
+  z-index: -1;
+  pointer-events: none;
+}
+
+.section-rail[data-segmented="true"]::before {
+  height: 100%;
+}
+
+.section-rail-list {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  gap: calc(var(--spacing) * 0.5);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: calc(env(safe-area-inset-top, 0px) + var(--spacing) * 2) calc(var(--spacing) * 0.5) calc(var(--spacing) * 2);
+  scrollbar-width: none;
+}
+
+/* More stays reachable below the scrolling sections. */
+.section-rail-footer {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
+  padding: calc(var(--spacing) * 1) calc(var(--spacing) * 0.5) calc(env(safe-area-inset-bottom, 0px) + var(--spacing) * 1);
+}
+
+.section-rail-divider {
+  flex-shrink: 0;
+  height: 1px;
+  margin: calc(var(--spacing) * 1) calc(var(--spacing) * 2);
+  background: var(--border);
+}
+
+.section-rail-pin-icon {
+  display: flex;
+  height: var(--sz-18px);
+  width: var(--sz-18px);
+  align-items: center;
+  justify-content: center;
+}
+
+.section-rail-pin-icon > * {
+  max-height: 100%;
+  max-width: 100%;
+}
+
+.section-rail-more-menu {
+  max-height: min(70dvh, 32rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.section-rail-list::-webkit-scrollbar {
+  display: none;
+}
+
+.section-rail-item {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-height: 3.25rem;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: calc(var(--spacing) * 1);
+  padding: calc(var(--spacing) * 1) 0;
+  font-size: var(--text-nano);
+  line-height: 1.1;
+  text-align: center;
+}
+
+.section-rail-item > span:last-child {
+  max-width: 100%;
+  padding: 0 2px;
+}
+
+.section-rail-item[aria-current="page"] {
+  background: color-mix(in oklab, var(--foreground) 8%, transparent);
+}
+
+html[data-section-rail="true"] .paperclip-app-shell[data-mobile="true"] {
+  padding-right: var(--section-rail-inset);
+}
+
+html[data-section-rail="true"] .paperclip-app-shell[data-mobile="true"] #main-content {
+  padding-bottom: calc(var(--spacing) * 4 + var(--sz-safe-bottom));
+}
+
+html[data-section-rail="true"] .paperclip-app-shell[data-mobile="true"]:has([data-task-chat-shell]) #main-content {
+  padding-bottom: var(--sz-safe-bottom);
+}
+
+html[data-section-rail="true"] .paperclip-app-shell[data-mobile="true"][data-keyboard-open="true"]:has([data-task-chat-shell]) #main-content {
+  padding-bottom: 0;
+}
+
+/* Floating cards on the phone keep clear of the rail and no longer wait above a bottom bar. */
+html[data-section-rail="true"] {
+  --announcement-available-width: calc(100vw - var(--spacing) * 6 - var(--section-rail-inset));
+  --announcement-mobile-bottom: calc(var(--spacing) * 3 + env(safe-area-inset-bottom, 0px));
+}
+
+/* Pages drawn outside the app shell (component sandboxes) reserve the rail the same way. */
+html[data-section-rail="true"] .section-rail-inset {
+  padding-right: var(--section-rail-inset);
+}
+
+.section-rail-editor-row {
+  min-height: 2.75rem;
+}
+
+.section-rail-editor {
+  max-height: calc(100dvh - var(--spacing) * 8);
+  overflow-y: auto;
+}
+
 /* Mobile conversations use the same single message scroller + normal footer as
    desktop. Opt in from the rendered task shell, so classic tasks, lists, and
    the empty agent-chat picker retain their existing document layout. */
