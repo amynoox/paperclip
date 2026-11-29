@@ -28,6 +28,10 @@ import {
 } from "./TaskChatComposerTakeoverContext";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { matchSafeQuestionValidationPattern } from "./question-validation-pattern";
+import {
+  RESPONSIVE_ACTION_BUTTON_CLASS,
+  RESPONSIVE_ACTION_ROW_CLASS,
+} from "./responsive-actions";
 
 type Question = PaperclipQuestionSet["questions"][number];
 type Answer = PaperclipQuestionResponse["answers"][string];
@@ -177,7 +181,8 @@ function SelectOption({
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium leading-5 text-foreground">
-          <span>{label}</span>
+          {/* STUDIO-0113: a long word, path or URL in a label wraps inside the option. */}
+          <span className="min-w-0 [overflow-wrap:anywhere]">{label}</span>
           {recommended ? (
             <span className="rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) font-medium text-muted-foreground">
               Recommended
@@ -185,7 +190,7 @@ function SelectOption({
           ) : null}
         </span>
         {description ? (
-          <span className="block text-xs leading-4 text-muted-foreground">
+          <span className="block text-xs leading-4 text-muted-foreground [overflow-wrap:anywhere]">
             {description}
           </span>
         ) : null}
@@ -708,11 +713,12 @@ function QuestionFormForRequest({
         ) : null}
       </div>
       <DecisionCardFooter leading={footerSlot} className="mt-3">
-        <div className={cn(!footerSlot && "mt-3", "flex flex-wrap items-center justify-end gap-2")}>
+        <div className={cn(!footerSlot && "mt-3", RESPONSIVE_ACTION_ROW_CLASS, "sm:justify-end")}>
           {cancelAction ? (
             <Button
               type="button"
               size="sm"
+              className={RESPONSIVE_ACTION_BUTTON_CLASS}
               variant="ghost"
               disabled={busy}
               onClick={cancelAction}
@@ -727,6 +733,7 @@ function QuestionFormForRequest({
             <Button
               type="button"
               size="sm"
+              className={RESPONSIVE_ACTION_BUTTON_CLASS}
               variant="outline"
               disabled={busy}
               onClick={skipQuestion}
@@ -738,6 +745,7 @@ function QuestionFormForRequest({
             type="button"
             size="sm"
             data-wrap-label
+            className={RESPONSIVE_ACTION_BUTTON_CLASS}
             disabled={busy}
             onClick={progressOrSubmit}
           >
