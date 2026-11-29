@@ -5,6 +5,7 @@ import {
   activeSectionIndex,
   classifySectionSwipe,
   computeRailBox,
+  formatRailScreenReport,
   getSectionRailState,
   parseSectionRailSetting,
   pluginSlotIcon,
@@ -154,5 +155,20 @@ describe("rail box", () => {
     expect(computeRailBox(viewport, 466, stacked)).toEqual({ top: 0, height: 330, right: 0 });
     const sideBySide = [{ top: 0, left: 0, width: 300, height: 678 }, { top: 0, left: 320, width: 300, height: 678 }];
     expect(computeRailBox({ ...viewport, width: 620 }, 620, sideBySide)).toEqual({ top: 0, height: 678, right: 0 });
+  });
+});
+
+describe("screen report line", () => {
+  it("gives the window, the visual viewport and its offset, the screen, the mode, segments, posture and density", () => {
+    const report = {
+      innerWidth: 466, innerHeight: 678, visualWidth: 466, visualHeight: 331.25, visualOffsetTop: 0, visualOffsetLeft: 0,
+      screenWidth: 466, screenHeight: 1012, displayMode: "home screen" as const, segmentCount: 1, posture: null,
+      pixelRatio: 3, railActive: true,
+    };
+    expect(formatRailScreenReport(report)).toBe(
+      "window 466×678 · visual 466×331.3 @0,0 · screen 466×1012 · home screen · segments 1 · posture none · dpr 3 · rail on",
+    );
+    expect(formatRailScreenReport({ ...report, visualWidth: null, visualHeight: null, displayMode: "browser", railActive: false }))
+      .toContain("visual none · screen 466×1012 · browser");
   });
 });
