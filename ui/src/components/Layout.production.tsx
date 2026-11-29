@@ -616,7 +616,9 @@ export function Layout() {
             </div>
           </div>
         </div>
-        {isMobile && <MobileBottomNav visible={mobileNavVisible} rail={sectionRail} swipeBlocked={sidebarOpen} />}
+        {(isMobile || sectionRail) && (
+        <MobileBottomNav visible={!isMobile || mobileNavVisible} rail={sectionRail} swipeBlocked={sidebarOpen || !isMobile} />
+      )}
         <CommandPalette />
         <BoardDialogs />
         <CloudTrialGate />

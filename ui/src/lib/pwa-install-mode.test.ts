@@ -19,11 +19,16 @@ describe("PWA install mode", () => {
     // when the launch is chromeless, which nothing could trigger before this.
     expect(manifest.display).toBe("standalone");
     // The legacy `mobile-web-app-capable` meta is unnecessary (Chrome reads the
-    // manifest) and the Apple metas stay out: iOS is not an install target for
-    // this change, because Safari needs those metas rather than the manifest.
+    // manifest).
     expect(html).not.toContain('name="mobile-web-app-capable"');
-    expect(html).not.toContain('name="apple-mobile-web-app-capable"');
-    expect(html).not.toContain('name="apple-mobile-web-app-status-bar-style"');
+    // STUDIO-0115: iOS is an install target in the studio (the instance runs
+    // from the Home Screen of a folding iPhone). Safari takes the full-screen
+    // app and its status bar style from the Apple metas: black-translucent lets
+    // the page reach the screen's edges (with viewport-fit=cover), where
+    // `default` leaves an empty band at the top.
+    expect(html).toContain('<meta name="apple-mobile-web-app-capable" content="yes" />');
+    expect(html).toContain('<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />');
+    expect(html).toContain('viewport-fit=cover');
   });
 
   it("fetches the manifest with credentials so authenticating proxies can serve it", () => {

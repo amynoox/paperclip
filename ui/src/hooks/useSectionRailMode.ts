@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import {
+  applyTestInsets,
   getSectionRailState,
+  readTestInsets,
+  SECTION_RAIL_SIDE_INSET_MIN,
   rememberSectionRailDevice,
   screenMarksRailDevice,
   setSectionRailSetting,
@@ -68,7 +71,13 @@ function readDisplayMode(): RailScreenReport["displayMode"] {
 /** What the browser reports right now, for the diagnostic line of the rail setting. */
 export function readRailScreenReport(railActive: boolean): RailScreenReport {
   const visual = window.visualViewport;
+  const safe = readSafeAreas();
   return {
+    safeTop: safe.top,
+    safeRight: safe.right,
+    safeBottom: safe.bottom,
+    safeLeft: safe.left,
+    simulatedSafeAreas: readTestInsets() !== null,
     innerWidth: window.innerWidth,
     innerHeight: window.innerHeight,
     visualWidth: visual ? visual.width : null,
@@ -95,21 +104,86 @@ interface ScreenShape {
   height: number;
   segmentCount: number;
   posture: string | null;
+  sideInset: number;
+}
+
+/**
+ * The safe areas, read from a hidden fixed probe whose padding is the rail's safe-area variables (each one
+ * env(safe-area-inset-*) unless a test value is stored). CSS cannot compare an env() value, so it is read
+ * back as computed padding.
+ */
+let probe: HTMLDivElement | null = null;
+let probeUsers = 0;
+
+function acquireProbe() {
+  probeUsers += 1;
+  if (probe || typeof document === "undefined" || !document.body) return;
+  probe = document.createElement("div");
+  probe.setAttribute("aria-hidden", "true");
+  probe.dataset.sectionRailProbe = "";
+  probe.style.cssText = "position:fixed;top:0;left:0;width:0;height:0;visibility:hidden;pointer-events:none;"
+    + "padding:var(--section-rail-safe-top) var(--section-rail-safe-right) var(--section-rail-safe-bottom) var(--section-rail-safe-left)";
+  document.body.appendChild(probe);
+}
+
+function releaseProbe() {
+  probeUsers = Math.max(0, probeUsers - 1);
+  if (probeUsers === 0 && probe) {
+    probe.remove();
+    probe = null;
+  }
+}
+
+export interface MeasuredSafeAreas {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+/** The safe areas as the rail uses them: the stored test values when there are some, else the probe's padding. */
+export function readSafeAreas(): MeasuredSafeAreas {
+  if (typeof document === "undefined") return { top: 0, right: 0, bottom: 0, left: 0 };
+  const test = readTestInsets();
+  applyTestInsets(document.documentElement, test);
+  if (test) return test;
+  if (!probe) return { top: 0, right: 0, bottom: 0, left: 0 };
+  const style = getComputedStyle(probe);
+  const px = (value: string) => {
+    const parsed = parseFloat(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  return { top: px(style.paddingTop), right: px(style.paddingRight), bottom: px(style.paddingBottom), left: px(style.paddingLeft) };
 }
 
 function readScreen(): ScreenShape {
-  if (typeof window === "undefined") return { width: 0, height: 0, segmentCount: 1, posture: null };
+  if (typeof window === "undefined") return { width: 0, height: 0, segmentCount: 1, posture: null, sideInset: 0 };
+  const safe = readSafeAreas();
+  // The rail's top padding clears the clock and status icons only when they stand in a side column.
+  const root = document.documentElement;
+  if (safe.right >= SECTION_RAIL_SIDE_INSET_MIN) root.dataset.sectionRailStatusColumn = "right";
+  else if (safe.left >= SECTION_RAIL_SIDE_INSET_MIN) root.dataset.sectionRailStatusColumn = "left";
+  else delete root.dataset.sectionRailStatusColumn;
   return {
     width: window.innerWidth,
     height: window.innerHeight,
     segmentCount: readSegmentCount(),
     posture: readPosture(),
+    sideInset: Math.max(safe.left, safe.right),
   };
 }
 
 function sameScreen(a: ScreenShape, b: ScreenShape) {
-  return a.width === b.width && a.height === b.height && a.segmentCount === b.segmentCount && a.posture === b.posture;
+  return a.width === b.width && a.height === b.height && a.segmentCount === b.segmentCount && a.posture === b.posture
+    && a.sideInset === b.sideInset;
 }
+
+/**
+ * iOS gives the safe areas of a Home Screen app only some frames after the first one (they read 0 first):
+ * the screen is read again after the first frame, at 250 ms, 1 s and 2.5 s, and on every event that can
+ * change it (resize, orientation, page shown again, the page becoming visible, the visual viewport).
+ */
+export const SECTION_RAIL_REMEASURE_DELAYS_MS = [250, 1000, 2500] as const;
 
 /**
  * STUDIO-0115: whether the section navigation is a rail on the right edge.
@@ -123,13 +197,25 @@ export function useSectionRailMode(isMobile: boolean) {
   const [screenShape, setScreenShape] = useState<ScreenShape>(readScreen);
 
   useEffect(() => {
-    if (!isMobile) return;
+    acquireProbe();
     const refresh = () => setScreenShape(previous => {
       const next = readScreen();
       return sameScreen(previous, next) ? previous : next;
     });
     refresh();
+    const frame = requestAnimationFrame(refresh);
+    const timers = SECTION_RAIL_REMEASURE_DELAYS_MS.map(ms => window.setTimeout(refresh, ms));
+    let visibleTimer: number | null = null;
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      refresh();
+      if (visibleTimer !== null) window.clearTimeout(visibleTimer);
+      visibleTimer = window.setTimeout(refresh, 400);
+    };
     window.addEventListener("resize", refresh);
+    window.addEventListener("orientationchange", refresh);
+    window.addEventListener("pageshow", refresh);
+    document.addEventListener("visibilitychange", onVisible);
     window.visualViewport?.addEventListener("resize", refresh);
     window.screen?.orientation?.addEventListener?.("change", refresh);
     const posture = (navigator as unknown as { devicePosture?: EventTarget }).devicePosture;
@@ -142,14 +228,24 @@ export function useSectionRailMode(isMobile: boolean) {
       }
     });
     for (const query of queries) query.addEventListener?.("change", refresh);
+    // A change of the setting or of the stored test values is applied at once.
+    const unsubscribe = subscribeSectionRail(refresh);
     return () => {
+      cancelAnimationFrame(frame);
+      for (const timer of timers) window.clearTimeout(timer);
+      if (visibleTimer !== null) window.clearTimeout(visibleTimer);
       window.removeEventListener("resize", refresh);
+      window.removeEventListener("orientationchange", refresh);
+      window.removeEventListener("pageshow", refresh);
+      document.removeEventListener("visibilitychange", onVisible);
       window.visualViewport?.removeEventListener("resize", refresh);
       window.screen?.orientation?.removeEventListener?.("change", refresh);
       posture?.removeEventListener?.("change", refresh);
       for (const query of queries) query.removeEventListener?.("change", refresh);
+      unsubscribe();
+      releaseProbe();
     };
-  }, [isMobile]);
+  }, []);
 
   const shape = { isMobile, ...screenShape };
   const marksDevice = screenMarksRailDevice(shape);

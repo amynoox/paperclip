@@ -690,7 +690,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           </div>
         </div>
       </div>
-      {isMobile && <MobileBottomNav visible={mobileNavVisible && !sidebarOpen} rail={sectionRail} swipeBlocked={sidebarOpen} />}
+      {(isMobile || sectionRail) && (
+        <MobileBottomNav visible={!isMobile || (mobileNavVisible && !sidebarOpen)} rail={sectionRail} swipeBlocked={sidebarOpen || !isMobile} />
+      )}
       {isMobile && sidebarOpen && (
         <button
           type="button"
