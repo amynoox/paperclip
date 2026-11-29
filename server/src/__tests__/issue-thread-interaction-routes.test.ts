@@ -1437,12 +1437,32 @@ describe("issue thread interaction routes", () => {
   });
 
   it("rejects withdrawal by an unrelated agent", async () => {
+    // STUDIO-0114: an unrelated agent holds no tasks:unblock over the task's assignee.
+    mockAccessDecide.mockImplementation(async (input: { action?: string }) => ({
+      allowed: input.action !== "tasks:unblock",
+      action: input.action,
+      reason: input.action === "tasks:unblock" ? "deny_missing_grant" : "allow_explicit_grant",
+      explanation: input.action === "tasks:unblock" ? "Missing permission: tasks:unblock." : "Allowed by test grant.",
+    }));
     const app = await createApp({ type: "agent", agentId: "33333333-3333-4333-8333-333333333333", companyId: "company-1", runId: RUN_3 });
     const res = await request(app)
       .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions/interaction-withdraw/withdraw")
       .send({});
     expect(res.status).toBe(403);
     expect(mockInteractionService.withdrawInteraction).not.toHaveBeenCalled();
+  });
+
+  it("lets an agent holding tasks:unblock over the assignee withdraw a card it did not create (STUDIO-0114)", async () => {
+    const agentId = "33333333-3333-4333-8333-333333333333";
+    const app = await createApp({ type: "agent", agentId, companyId: "company-1", runId: RUN_3 });
+    const res = await request(app)
+      .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions/interaction-withdraw/withdraw")
+      .send({});
+    expect(mockAccessDecide).toHaveBeenCalledWith(expect.objectContaining({ action: "tasks:unblock",
+      resource: expect.objectContaining({ type: "issue", issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }) }));
+    expect(mockInteractionService.withdrawInteraction).toHaveBeenCalledWith(
+      expect.anything(), "interaction-withdraw", {}, expect.objectContaining({ agentId, runId: RUN_3 }), expect.anything());
+    expect(res.status).toBe(200);
   });
 
   it("lets a watchdog-scoped assignee withdraw through ordinary containment", async () => {

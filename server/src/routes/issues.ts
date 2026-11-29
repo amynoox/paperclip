@@ -5820,6 +5820,48 @@ export function issueRoutes(
     return decision.allowed;
   }
 
+  // STUDIO-0114: the Board gestures that lift a hold on a task (a recovery hold settled as cancelled or as a false
+  // positive, an execution reconciliation the server re-verifies, a question or review card cancelled, skipped or
+  // withdrawn) are also open to an agent holding the named right `tasks:unblock` over the task's assignee. The
+  // decision reads the request's full actor, so key scopes, low trust and the responsible user still apply.
+  async function decideTasksUnblock(
+    req: Request,
+    issue: { id: string; companyId: string; projectId?: string | null; assigneeAgentId: string | null },
+  ) {
+    return access.decide({
+      actor: req.actor,
+      action: "tasks:unblock",
+      resource: {
+        type: "issue",
+        companyId: issue.companyId,
+        issueId: issue.id,
+        projectId: issue.projectId ?? null,
+        assigneeAgentId: issue.assigneeAgentId,
+      },
+    });
+  }
+
+  // A Board actor passes as before. An agent without the grant is refused as before (the Board-only refusal, or the
+  // route's own message); a granted agent refused for another reason (outside its line, low trust, responsible
+  // user) is told why.
+  async function assertBoardOrUnblock(
+    req: Request,
+    issue: { id: string; companyId: string; projectId?: string | null; assigneeAgentId: string | null },
+    boardOnlyMessage?: string,
+  ) {
+    if (req.actor.type !== "agent") {
+      assertBoard(req);
+      return;
+    }
+    const decision = await decideTasksUnblock(req, issue);
+    if (decision.allowed) return;
+    if ((decision.reason === "deny_missing_grant" || decision.reason === "deny_missing_membership") && !decision.code) {
+      if (boardOnlyMessage) throw forbidden(boardOnlyMessage);
+      assertBoard(req);
+    }
+    throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+  }
+
   // STUDIO-0083 (L12): in what capacity an agent settles a recovery action, read in the order the authority
   // check below uses. null: the actor is not an agent the check would let through.
   type RecoverySettlementCapacity = "assignee" | "recovery_owner" | "reporting_chain" | "ceo" | "direct_right";
@@ -6632,6 +6674,8 @@ export function issueRoutes(
     const isCreator = interaction.createdByAgentId === actorAgentId;
     const isAssignee = issue.assigneeAgentId === actorAgentId;
     if (!isCreator && !isAssignee) {
+      // STUDIO-0114: a holder of `tasks:unblock` withdraws a card on a task of its reporting line.
+      if ((await decideTasksUnblock(req, issue)).allowed) return assertIssueReadAllowed(req, res, issue);
       res.status(403).json({
         error:
           "Only the interaction creator, current issue assignee, or a board user may withdraw it",
@@ -10540,7 +10584,7 @@ export function issueRoutes(
         workspaceBaseRef,
       } = req.body;
       if (outcome === "false_positive" || outcome === "cancelled") {
-        assertBoard(req);
+        await assertBoardOrUnblock(req, existing);
       }
 
       if (workspaceBaseRef) {
@@ -10643,7 +10687,7 @@ export function issueRoutes(
             if (automatic?.replay === "blocked" && executionReconciliation) {
               // An automatic no-replay disposition is final until new evidence
               // arrives. Keep the supported evidence API usable without a dialog.
-              assertBoard(req);
+              await assertBoardOrUnblock(req, lockedIssue);
               // STUDIO-0048: a task that is still blocked by an unresolved
               // first-class blocker can be reconciled without leaving `blocked`:
               // the evidence is recorded and the hold lifted, no continuation is
@@ -10884,7 +10928,9 @@ export function issueRoutes(
           (sourceIssueStatus === "todo" || dependencyBlockedReconciliation) &&
           requiresExecutionReconciliation(activeRecoveryAction.cause)
         ) {
-          assertBoard(req);
+          // STUDIO-0114: the server re-verifies this evidence (the run, its local processes, the retained
+          // environments); the controller attestation above stays Board-only.
+          await assertBoardOrUnblock(req, lockedIssue);
           await validateExecutionReconciliation({
             db: tx as unknown as Db,
             companyId: lockedIssue.companyId,
@@ -19522,14 +19568,15 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
+      // STUDIO-0114: a holder of `tasks:unblock` over the assignee may skip the card; any other agent is refused
+      // as before. A holder then passes the same read, run and containment checks as a withdrawal.
+      await assertBoardOrUnblock(req, issue,
+        "Agent actors cannot skip issue-thread interactions through this board-only route");
       if (req.actor.type === "agent") {
-        res.status(403).json({
-          error:
-            "Agent actors cannot skip issue-thread interactions through this board-only route",
-        });
-        return;
+        if (!(await assertIssueReadAllowed(req, res, issue))) return;
+        if ((await assertAgentInteractionRunAttribution(req, res, issue)) === false) return;
+        if (!(await assertIssueThreadInteractionContainmentAllowed(req, res, issue))) return;
       }
-      assertBoard(req);
 
       const actor = getActorInfo(req);
       const interaction = await issueThreadInteractionService(
@@ -19580,14 +19627,15 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
+      // STUDIO-0114: a holder of `tasks:unblock` over the assignee may cancel the card; any other agent is refused
+      // as before. A holder then passes the same read, run and containment checks as a withdrawal.
+      await assertBoardOrUnblock(req, issue,
+        "Agent actors cannot cancel issue-thread interactions through this board-only route");
       if (req.actor.type === "agent") {
-        res.status(403).json({
-          error:
-            "Agent actors cannot cancel issue-thread interactions through this board-only route",
-        });
-        return;
+        if (!(await assertIssueReadAllowed(req, res, issue))) return;
+        if ((await assertAgentInteractionRunAttribution(req, res, issue)) === false) return;
+        if (!(await assertIssueThreadInteractionContainmentAllowed(req, res, issue))) return;
       }
-      assertBoard(req);
 
       const actor = getActorInfo(req);
       let nativeRunId: string | null = null;
@@ -19599,6 +19647,7 @@ export function issueRoutes(
         req.body,
         {
           agentId: actor.agentId,
+          runId: actor.runId,
           userId: actor.actorType === "user" ? actor.actorId : null,
         },
         {
