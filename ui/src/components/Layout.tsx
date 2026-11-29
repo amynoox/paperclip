@@ -769,7 +769,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           </div>
         </div>
       </div>
-      {isMobile && <MobileBottomNav visible={mobileNavVisible} rail={sectionRail} swipeBlocked={sidebarOpen} />}
+      {(isMobile || sectionRail) && (
+        <MobileBottomNav visible={!isMobile || mobileNavVisible} rail={sectionRail} swipeBlocked={sidebarOpen || !isMobile} />
+      )}
       <CommandPalette />
       <BoardDialogs />
       <KeyboardShortcutsCheatsheet open={shortcutsOpen} onOpenChange={setShortcutsOpen} />

@@ -6,6 +6,7 @@ import {
   classifySectionSwipe,
   computeRailBox,
   formatRailScreenReport,
+  parseTestInsets,
   getSectionRailState,
   parseSectionRailSetting,
   pluginSlotIcon,
@@ -42,8 +43,20 @@ describe("section rail detection", () => {
     expect(screenCallsForRail(phone(399, 678))).toBe(false); // ratio 0.588, under the threshold
   });
 
-  it("never shows the rail outside the phone layout, even forced on", () => {
+  it("never shows the rail at 1024 px or wider, even forced on", () => {
     expect(shouldUseSectionRail({ ...phone(1024, 768), isMobile: false }, "on")).toBe(false);
+    expect(shouldUseSectionRail({ ...phone(1180, 820), isMobile: false, sideInset: 80 }, "auto")).toBe(false);
+  });
+
+  it("puts the rail on a screen with a side status column, closed (443×900) and open (1000×720, desktop layout)", () => {
+    expect(shouldUseSectionRail(phone(443, 900, { sideInset: 80 }), "auto")).toBe(true);
+    expect(shouldUseSectionRail({ ...phone(1000, 720), isMobile: false, sideInset: 80 }, "auto")).toBe(true);
+    expect(shouldUseSectionRail(phone(443, 900, { sideInset: 19 }), "auto")).toBe(false);
+    expect(shouldUseSectionRail({ ...phone(1000, 720), isMobile: false, sideInset: 0 }, "auto")).toBe(false);
+    // Without a side column, the desktop layout keeps its menu; Off wins everywhere.
+    expect(shouldUseSectionRail({ ...phone(1000, 720), isMobile: false, knownRailDevice: true }, "auto")).toBe(false);
+    expect(shouldUseSectionRail({ ...phone(1000, 720), isMobile: false, sideInset: 80 }, "off")).toBe(false);
+    expect(shouldUseSectionRail({ ...phone(1000, 720), isMobile: false }, "on")).toBe(true);
   });
 
   it("puts the rail on a screen that reports viewport segments or a folded posture", () => {
@@ -158,6 +171,17 @@ describe("rail box", () => {
   });
 });
 
+describe("simulated safe areas", () => {
+  it("reads top,right,bottom,left, or one number for the right side, and refuses anything else", () => {
+    expect(parseTestInsets("0,80,0,0")).toEqual({ top: 0, right: 80, bottom: 0, left: 0 });
+    expect(parseTestInsets("80")).toEqual({ top: 0, right: 80, bottom: 0, left: 0 });
+    expect(parseTestInsets("")).toBeNull();
+    expect(parseTestInsets("0,80")).toBeNull();
+    expect(parseTestInsets("0,-1,0,0")).toBeNull();
+    expect(parseTestInsets("a,b,c,d")).toBeNull();
+  });
+});
+
 describe("screen report line", () => {
   it("gives the window, the visual viewport and its offset, the screen, the mode, segments, posture and density", () => {
     const report = {
@@ -166,9 +190,10 @@ describe("screen report line", () => {
       pixelRatio: 3, railActive: true,
     };
     expect(formatRailScreenReport(report)).toBe(
-      "window 466×678 · visual 466×331.3 @0,0 · screen 466×1012 · home screen · segments 1 · posture none · dpr 3 · rail on",
+      "window 466×678 · visual 466×331.3 @0,0 · screen 466×1012 · safe 0,0,0,0 · home screen · segments 1 · posture none · dpr 3 · rail on",
     );
     expect(formatRailScreenReport({ ...report, visualWidth: null, visualHeight: null, displayMode: "browser", railActive: false }))
-      .toContain("visual none · screen 466×1012 · browser");
+      .toContain("visual none · screen 466×1012 · safe 0,0,0,0 · browser");
+    expect(formatRailScreenReport({ ...report, safeRight: 80, simulatedSafeAreas: true })).toContain("safe 0,80,0,0 (test) · home screen");
   });
 });

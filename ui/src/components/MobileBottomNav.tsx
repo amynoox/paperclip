@@ -187,10 +187,10 @@ function PinnedRailItem({ to, label, icon }: { to: string; label: string; icon: 
 /**
  * STUDIO-0115: the sections as a column on the right edge: the original sections, a divider, every page
  * pinned from "More" (the same pinned list and the same More menu as the desktop's left menu), and More
- * itself kept at the bottom. The column scrolls when the sections do not fit. Its box follows the visual
- * viewport (and one viewport segment when the screen reports a fold), never the layout viewport's bottom,
- * so it cannot end up in the middle of a screen whose layout viewport is shorter than the screen. While it
- * is shown, the page reserves its width on the right (index.css).
+ * itself kept at the bottom. The column scrolls when the sections do not fit. It runs from the top of the
+ * screen to its bottom (fixed, top 0, bottom 0), in the status column on the right when the screen has
+ * one; only a screen that reports a fold keeps it inside one viewport segment. While it is shown, the page
+ * reserves its width on the right (index.css), in the phone layout and in the desktop layout below 1024 px.
  */
 function SectionRail({ items, swipeBlocked }: { items: MobileNavItem[]; swipeBlocked: boolean }) {
   const navRef = useRef<HTMLElement>(null);
@@ -231,6 +231,15 @@ function SectionRail({ items, swipeBlocked }: { items: MobileNavItem[]; swipeBlo
     const place = () => {
       frame = null;
       const segments = readViewportSegments();
+      if (segments.length < 2) {
+        // The stylesheet's box: the whole height of the screen, on the right edge.
+        nav.style.removeProperty("top");
+        nav.style.removeProperty("bottom");
+        nav.style.removeProperty("height");
+        nav.style.removeProperty("right");
+        delete nav.dataset.segmented;
+        return;
+      }
       const box = computeRailBox(
         viewport
           ? { offsetTop: viewport.offsetTop, offsetLeft: viewport.offsetLeft, width: viewport.width, height: viewport.height }
@@ -239,14 +248,10 @@ function SectionRail({ items, swipeBlocked }: { items: MobileNavItem[]; swipeBlo
         segments,
       );
       nav.style.top = `${box.top}px`;
+      nav.style.bottom = "auto";
       nav.style.height = `${box.height}px`;
       nav.style.right = `${box.right}px`;
-      if (segments.length > 1) nav.dataset.segmented = "true";
-      else delete nav.dataset.segmented;
-      // The rail's backdrop reaches the bottom of the physical screen even if the browser reports a
-      // shorter viewport; its sections stay inside the measured box.
-      const screenHeight = window.screen ? Math.max(window.screen.height, window.screen.width) : 0;
-      nav.style.setProperty("--section-rail-backdrop-height", `${Math.max(box.height, screenHeight)}px`);
+      nav.dataset.segmented = "true";
     };
     const schedule = () => {
       if (frame === null) frame = requestAnimationFrame(place);

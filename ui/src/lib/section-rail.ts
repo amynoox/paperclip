@@ -39,12 +39,28 @@ export const SECTION_RAIL_DEVICE_KEY = "paperclip.sectionRail.device";
 
 /** Window width / height at or above which a portrait phone-width window is wider than an ordinary phone. */
 export const SECTION_RAIL_ASPECT_THRESHOLD = 0.6;
+/**
+ * A side safe area (left or right) of this many CSS px or more on a screen narrower than
+ * SECTION_RAIL_MAX_WIDTH marks a screen with a side status column (a folding phone, closed and open, or a
+ * phone turned sideways): the rail goes in that column.
+ */
+export const SECTION_RAIL_SIDE_INSET_MIN = 20;
+/** At or above this window width the rail never shows, even forced on: the desktop menu is enough. */
+export const SECTION_RAIL_MAX_WIDTH = 1024;
+/**
+ * Test means for a browser that reports no safe areas (benches, desktop browsers): "top,right,bottom,left"
+ * in CSS px, read at load and on each measure; the rail and its probe then use these values instead of
+ * env(safe-area-inset-*). Absent: the browser's own values.
+ */
+export const SECTION_RAIL_TEST_INSETS_KEY = "paperclip.sectionRail.testInsets";
 
 export interface SectionRailScreen {
   /** The existing mobile layout decision (below the md breakpoint). */
   isMobile: boolean;
   width: number;
   height: number;
+  /** The larger of the left and right safe areas, measured by a hidden probe (0 when the browser gives none). */
+  sideInset?: number;
   /** Number of viewport segments the browser reports (1 when it reports none). */
   segmentCount: number;
   /** `navigator.devicePosture.type` when the browser has it. */
@@ -55,6 +71,8 @@ export interface SectionRailScreen {
 
 /** Whether the screen itself calls for the rail, before the setting and the device memory. */
 export function screenCallsForRail(screen: Omit<SectionRailScreen, "knownRailDevice">): boolean {
+  if (!(screen.width < SECTION_RAIL_MAX_WIDTH)) return false;
+  if ((screen.sideInset ?? 0) >= SECTION_RAIL_SIDE_INSET_MIN) return true;
   if (!screen.isMobile) return false;
   if (screen.segmentCount > 1) return true;
   if (screen.posture === "folded") return true;
@@ -75,12 +93,52 @@ export function screenMarksRailDevice(screen: Omit<SectionRailScreen, "knownRail
   return ratio >= SECTION_RAIL_ASPECT_THRESHOLD && ratio < 1;
 }
 
-/** The final decision: On and Off force it; Automatic follows the screen and the device memory. */
+/**
+ * The final decision. Never at SECTION_RAIL_MAX_WIDTH or wider. On and Off force it below that width, in the
+ * phone layout and in the desktop layout. Automatic follows the screen: a side safe area, then, in the phone
+ * layout only, segments, a folded posture, a portrait window wider than an ordinary phone, or the device memory.
+ */
 export function shouldUseSectionRail(screen: SectionRailScreen, setting: SectionRailSetting): boolean {
-  if (!screen.isMobile) return false;
+  if (!(screen.width < SECTION_RAIL_MAX_WIDTH)) return false;
   if (setting === "on") return true;
   if (setting === "off") return false;
-  return screenCallsForRail(screen) || Boolean(screen.knownRailDevice);
+  return screenCallsForRail(screen) || (screen.isMobile && Boolean(screen.knownRailDevice));
+}
+
+export interface SafeAreaInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+/** "top,right,bottom,left" in CSS px (or one number for the right side only); null when absent or malformed. */
+export function parseTestInsets(value: string | null | undefined): SafeAreaInsets | null {
+  if (!value) return null;
+  const parts = value.split(",").map(part => Number(part.trim()));
+  if (parts.some(part => !Number.isFinite(part) || part < 0)) return null;
+  if (parts.length === 1) return { top: 0, right: parts[0]!, bottom: 0, left: 0 };
+  if (parts.length !== 4) return null;
+  const [top, right, bottom, left] = parts as [number, number, number, number];
+  return { top, right, bottom, left };
+}
+
+/** The simulated safe areas stored on this device for tests, if any. */
+export function readTestInsets(): SafeAreaInsets | null {
+  return parseTestInsets(readKey(SECTION_RAIL_TEST_INSETS_KEY));
+}
+
+const INSET_VARIABLES = ["top", "right", "bottom", "left"] as const;
+
+/**
+ * Writes --section-rail-safe-<side> on the root: the simulated value when one is stored, else nothing, so
+ * the stylesheet's default, env(safe-area-inset-<side>), applies.
+ */
+export function applyTestInsets(root: HTMLElement, insets: SafeAreaInsets | null) {
+  for (const side of INSET_VARIABLES) {
+    if (insets) root.style.setProperty(`--section-rail-safe-${side}`, `${insets[side]}px`);
+    else root.style.removeProperty(`--section-rail-safe-${side}`);
+  }
 }
 
 function storage(): Storage | null {
@@ -300,6 +358,12 @@ export interface RailScreenReport {
   posture: string | null;
   pixelRatio: number;
   railActive: boolean;
+  /** The safe areas as the rail reads them (simulated when a test value is stored). */
+  safeTop?: number;
+  safeRight?: number;
+  safeBottom?: number;
+  safeLeft?: number;
+  simulatedSafeAreas?: boolean;
 }
 
 const round1 = (value: number) => Math.round(value * 10) / 10;
@@ -313,6 +377,7 @@ export function formatRailScreenReport(report: RailScreenReport): string {
     `window ${report.innerWidth}×${report.innerHeight}`,
     visual,
     `screen ${report.screenWidth}×${report.screenHeight}`,
+    `safe ${round1(report.safeTop ?? 0)},${round1(report.safeRight ?? 0)},${round1(report.safeBottom ?? 0)},${round1(report.safeLeft ?? 0)}${report.simulatedSafeAreas ? " (test)" : ""}`,
     report.displayMode,
     `segments ${report.segmentCount}`,
     `posture ${report.posture ?? "none"}`,
