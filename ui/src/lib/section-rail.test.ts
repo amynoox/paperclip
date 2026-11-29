@@ -121,6 +121,18 @@ describe("swipe between sections", () => {
     expect(swipeStartIsBlocked(document.getElementById("inside"), 200, 466)).toBe(true);
   });
 
+  it("lets a swipe start on the page while the rail marks the root, and blocks it on the rail", () => {
+    document.documentElement.dataset.sectionRail = "true";
+    try {
+      document.body.innerHTML = `<main><p id="text">Hello</p></main>
+        <nav data-section-rail=""><a id="link" href="/issues">Tasks</a></nav>`;
+      expect(swipeStartIsBlocked(document.getElementById("text"), 200, 466)).toBe(false);
+      expect(swipeStartIsBlocked(document.getElementById("link"), 200, 466)).toBe(true);
+    } finally {
+      delete document.documentElement.dataset.sectionRail;
+    }
+  });
+
   it("finds the current section from the page path, with or without the company prefix", () => {
     const links = [{ to: "/chats" }, { to: "/issues" }, { to: "/PAP/machines" }];
     expect(activeSectionIndex(links, "/PAP/issues/PAP-12", "PAP")).toBe(1);
