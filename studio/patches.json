@@ -3160,6 +3160,52 @@
       "upgradeDecisions": [],
       "commits": [],
       "origin": "What: the shared suppressed-retry predicate, its use in legacyExecutionNeedsReconciliationWithEvidence, getLatestIssueRun and the unused admission of explicit-native-continuation, and one test file. Why: TR-3564 reopened on 28 Nov 2026 was blocked by a hold on a repair that never started, and the Board's Retry waited for ever on a process that never existed; TR-579 and TR-3598 were left the same. Origin: the studio (no upstream change), written on the line in service (studio/lot-26-candidate-9, f851eb08)."
+    },
+    {
+      "id": "STUDIO-0115",
+      "title": "Section navigation as a rail on the right on wide phone and folding screens, its sections the pinned pages of More",
+      "status": "implemented-not-deployed",
+      "problem": "On the owner's folding phone (a phone-width window of about 466x678 CSS px, closed and open screen, in Safari and installed on the home screen) the section bar (Chat, Tasks, Inbox, New task) is position: fixed; bottom: 0 and follows the layout viewport: his capture shows it ending at about 347 CSS px, in the middle of the screen and over a decision card, about the height of an on-screen keyboard above the real bottom. The bar also takes 64 px plus the safe area from the height of every page, and the phone had no way to add other sections (Machines, Search) as the desktop's More menu and pinned list do.",
+      "reason": "The owner's rule of 29 November 2026 (every interface usable on this device, navigation on the right, sections added and pinned from More as on the desktop). On a phone-width layout (the existing isMobile) the sections become a vertical rail on the right edge when the window is wider than an ordinary phone (width/height >= 0.6), when the browser reports viewport segments (window.viewport.segments, visualViewport.segments, the horizontal/vertical-viewport-segments media features) or a folded posture (navigator.devicePosture), and, under Automatic, on a device that has shown such a portrait screen once (remembered in localStorage) so the closed screen keeps it; ordinary phones in portrait keep the bottom bar unchanged. A device setting 'Section rail on the right: Automatic / On / Off' (localStorage, read with try/catch) is opened from the account menu (phone layout) and from the rail's More menu. The rail is placed from window.visualViewport (offsetTop, height, updated on its resize and scroll) and, with segments, inside one segment (the top one when stacked, the right one side by side), never from the layout viewport's bottom; its sections start at the top and its backdrop reaches the physical screen's height, so it cannot end in mid-screen. It shows the original sections, a divider, every page pinned from More (the same pinned list, paperclip.coordinator.pinned-nav.v1:<user> in localStorage, and the same More menu with Pin/Unpin as the desktop's left menu, plugin pages included; a pinned core page appears once), and More kept at its bottom; the list scrolls. While it is shown the app shell reserves its width on the right and no bottom space is reserved for a bar (composer offset, page padding, chat shell padding, floating announcements). A clear horizontal swipe (at least 72 px, slope at most 0.5, within 800 ms, one finger, not within 32 px of a screen edge, not on editable text, code, tables, dialogs, the rail or anything that scrolls sideways) moves to the next or previous section of the rail. Plugin page slots may declare an optional icon from a closed list of lucide names (monitor, server, cpu, search, bot, activity, database, network, wrench, shield, book-open, bell, calendar, chart-column, layout-dashboard, list-checks, message-square, folder, users, settings, puzzle; default puzzle), shown in More and in the rail; the host returns the parsed manifest's slots unchanged, so no server code changes. Second version, from the device as measured on 29 November 2026 (an app in service on it, confirmed by the owner): closed, a portrait screen of about 458 CSS px; open, a landscape screen of about 1000 px (the desktop layout); on both, iOS keeps a status column of about 80 px on the right, and he opens the instance from the Home Screen. Automatic now first reads a side safe area of 20 px or more on a window under 1024 px, measured by a hidden probe and measured again after the first frame, at 250 ms, 1 s and 2.5 s, and on resize, orientationchange, pageshow, visibilitychange and the visual viewport's resize (iOS gives a Home Screen app its safe areas late); the other signs stay for the phone layout. The rail is shown in the desktop layout too below 1024 px (beside the left menu), runs from the top of the screen to its bottom inside the status column (max(68px, safe-area-inset-right) wide, its first section 160 px below the safe top), and the page keeps its width free. The Apple metas apple-mobile-web-app-capable and apple-mobile-web-app-status-bar-style black-translucent are added (with the existing viewport-fit=cover) so the Home Screen app reaches the screen's edges. paperclip.sectionRail.testInsets simulates the safe areas on a browser that has none (benches).",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "ui/src/components/MobileBottomNav.tsx (SectionRail), ui/src/components/MoreDestinations.tsx (More destinations and pins, shared with CoordinatorSidebar), ui/src/hooks/useSectionRailMode.ts, ui/src/lib/section-rail.ts, ui/src/index.css (.section-rail), packages/shared/src/validators/plugin.ts (slot icon)",
+      "paths": [
+        "packages/shared/src/constants.ts",
+        "packages/shared/src/index.ts",
+        "packages/shared/src/types/plugin.ts",
+        "packages/shared/src/validators/plugin.ts",
+        "packages/shared/src/validators/plugin.test.ts",
+        "ui/src/lib/section-rail.ts",
+        "ui/src/lib/section-rail.test.ts",
+        "ui/src/hooks/useSectionRailMode.ts",
+        "ui/src/hooks/useSectionSwipe.ts",
+        "ui/src/components/MobileBottomNav.tsx",
+        "ui/src/components/MobileBottomNav.rail.test.tsx",
+        "ui/src/components/MobileBottomNav.coordinator.test.tsx",
+        "ui/src/components/MoreDestinations.tsx",
+        "ui/src/components/CoordinatorSidebar.tsx",
+        "ui/src/components/SectionRailSettings.tsx",
+        "ui/src/components/SidebarAccountMenu.tsx",
+        "ui/src/components/Layout.tsx",
+        "ui/src/components/Layout.production.tsx",
+        "ui/src/index.css",
+        "ui/storybook/stories/inbox-search/decisions-desk.stories.tsx",
+        "ui/storybook/stories/questions-and-approvals/task-chat-interaction-above-composer.stories.tsx",
+        "ui/index.html",
+        "ui/src/lib/pwa-install-mode.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-11-29",
+        "repository": "paperclipai/paperclip",
+        "details": "Not searched on GitHub from this workspace (no network use in this task); the base 6eb8cd22 has no right-edge navigation, no viewport-segment handling and no slot icon."
+      },
+      "validation": "Linux (WSL), Node 24.22.2, a tree of the branch studio/side-section-rail, packages/shared rebuilt. Unit tests: section-rail.test.ts (15: detection at 466x678, 600x700, 700x560 rail and 390x844, 360x780 bottom bar; segments, folded posture, On/Off, device memory; setting storage; icon map; swipe thresholds and blocked starts; rail box in stacked and side-by-side segments), MobileBottomNav.rail.test.tsx (7: bottom bar unchanged, rail with More at the bottom, pinned pages after a divider with a plugin page's monitor icon and a pinned core page once, More's Pin/Unpin changing the rail, swipe next/previous/too short, plugin icon in More, useSectionRailMode), plugin.test.ts (+3: listed icon accepted, unlisted refused, absent left to the default); with MobileBottomNav.coordinator, SidebarAccountMenu, Layout, CoordinatorSidebar and CoordinatorSidebar.company tests: 140/140 in ui, 61/61 in shared. ui typecheck and vite build pass. Rendered in Storybook (no Paperclip server) and measured in the page: inbox desk with real cards (new story Phone desk with section navigation), the long decision and long questions cards with Other open, the mobile task chat shell, and the real Layout (06 Full product pages). At 466x678, 360x780 (device known), 600x700 and 700x560 the rail spans the full viewport height on the right edge (406-466, 300-360, 540-600, 640-700), More stays at the bottom, scrollWidth equals innerWidth, no element besides full-width backgrounds intersects the rail (the chat scroller's 16 px scrollbar gutter excepted), the shell reserves 60 px on the right, every card control lies inside its card; with the ten built-in pages pinned the list scrolls (781/617 px at 466x678) and the last item is reachable. At 390x844 and a fresh 360x780 the bottom bar is unchanged (0,780-390,844; main padding 80 px). Not proven: a real device, Safari standalone, viewport segments (unit-tested only), the task detail page of the real Layout (its Storybook fixture fails in useIssueHistoryWindow, before this change).",
+      "migration": "None. A plugin declaring an icon shows it after the host re-reads its manifest (reinstall or upgrade); a manifest parsed before this change kept no icon field.",
+      "rollback": "Switch cli/current back to the previous install folder: the bottom bar returns everywhere. The localStorage keys paperclip.sectionRail.mode and paperclip.sectionRail.device are then unused; the pinned list is the desktop's own. The key paperclip.sectionRail.testInsets is unused too.",
+      "retireWhen": "Upstream ships a right-edge or composable phone navigation that follows the visual viewport and viewport segments.",
+      "upgradeDecisions": [],
+      "commits": [],
+      "origin": "What: a section rail render mode of MobileBottomNav (visual-viewport and segment placement, pinned pages from More, More at the bottom, swipe between sections), a detection hook with a device setting, the More destinations moved to a shared module used by the left menu and the rail, CSS reserving the rail's width, an optional closed-list icon on plugin UI slots, tests and phone stories. Why: the owner's rule that every interface works on his folding phone with the navigation on the right, composed like the desktop's pinned list. Origin: the studio (no upstream change), written on the line in service (studio/lot-26-candidate-10, 6eb8cd22)."
     }
   ]
 }

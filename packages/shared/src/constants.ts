@@ -1544,6 +1544,37 @@ export const PLUGIN_UI_SLOT_TYPES = [
 ] as const;
 export type PluginUiSlotType = (typeof PLUGIN_UI_SLOT_TYPES)[number];
 
+/**
+ * STUDIO-0115: the icon names a plugin slot may declare (lucide icon names).
+ * A closed list, so the host maps each name to a component it ships; a slot
+ * without an icon is shown with `puzzle`.
+ */
+export const PLUGIN_UI_SLOT_ICONS = [
+  "monitor",
+  "server",
+  "cpu",
+  "search",
+  "bot",
+  "activity",
+  "database",
+  "network",
+  "wrench",
+  "shield",
+  "book-open",
+  "bell",
+  "calendar",
+  "chart-column",
+  "layout-dashboard",
+  "list-checks",
+  "message-square",
+  "folder",
+  "users",
+  "settings",
+  "puzzle",
+] as const;
+export type PluginUiSlotIcon = (typeof PLUGIN_UI_SLOT_ICONS)[number];
+export const PLUGIN_UI_SLOT_DEFAULT_ICON: PluginUiSlotIcon = "puzzle";
+
 export const WORKSPACE_OVERVIEW_DEFAULT_LIMIT = 50;
 export const HEARTBEAT_RUN_LIST_DEFAULT_LIMIT = 200;
 export const HEARTBEAT_RUN_LIST_MAX_LIMIT = 1000;

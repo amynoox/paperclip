@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PLUGIN_CAPABILITIES } from "../constants.js";
+import { PLUGIN_CAPABILITIES, PLUGIN_UI_SLOT_DEFAULT_ICON, PLUGIN_UI_SLOT_ICONS } from "../constants.js";
 import { resolveDeclaredSandboxCapabilities } from "../environment-support.js";
 import { pluginApiRouteDeclarationSchema, pluginManagedRoutineDeclarationSchema, pluginManifestV1Schema, pluginUiSlotDeclarationSchema } from "./plugin.js";
 
@@ -321,6 +321,27 @@ describe("plugin UI slot validators", () => {
     expect(parsed.success).toBe(false);
     if (parsed.success) return;
     expect(parsed.error.issues.some((issue) => issue.message.includes("reserved by the host"))).toBe(true);
+  });
+});
+
+describe("plugin UI slot icons (STUDIO-0115)", () => {
+  const page = { type: "page", id: "machines", displayName: "Machines", exportName: "MachinesPage", routePath: "machines" } as const;
+
+  it("accepts an icon from the closed list", () => {
+    expect(pluginUiSlotDeclarationSchema.parse({ ...page, icon: "monitor" }).icon).toBe("monitor");
+    expect(pluginUiSlotDeclarationSchema.parse({ ...page, icon: "chart-column" }).icon).toBe("chart-column");
+  });
+
+  it("refuses an icon outside the list", () => {
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...page, icon: "rocket" }).success).toBe(false);
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...page, icon: "Monitor" }).success).toBe(false);
+  });
+
+  it("leaves the icon absent when the slot declares none (the host shows the default)", () => {
+    const parsed = pluginUiSlotDeclarationSchema.parse(page);
+    expect(parsed.icon).toBeUndefined();
+    expect(PLUGIN_UI_SLOT_DEFAULT_ICON).toBe("puzzle");
+    expect(PLUGIN_UI_SLOT_ICONS).toContain(PLUGIN_UI_SLOT_DEFAULT_ICON);
   });
 });
 

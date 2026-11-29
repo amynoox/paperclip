@@ -44,6 +44,7 @@ import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
+import { useSectionRailMode } from "../hooks/useSectionRailMode";
 import { healthApi } from "../api/health";
 import { resolveArchivedCompanyBounce, shouldSyncCompanySelectionFromRoute } from "../lib/company-selection";
 import { useOptionalToastActions } from "../context/ToastContext";
@@ -154,6 +155,8 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const activeScrollKey = useRef<string>(location.key);
   const mobileNavVisible = useMobileNavVisibility(isMobile, location.pathname);
   const mobileViewportRef = useMobileVisualViewport(isMobile);
+  // STUDIO-0115: on a phone screen wider than usual (or a folding one) the sections are a rail on the right.
+  const sectionRail = useSectionRailMode(isMobile).active;
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const matchedCompany = useMemo(() => {
     if (!companyPrefix) return null;
@@ -722,7 +725,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               style={
                 isMobile
                   ? ({
-                      "--tc-composer-bottom": mobileNavVisible
+                      "--tc-composer-bottom": mobileNavVisible && !sectionRail
                         ? "var(--tc-composer-visible-nav-offset)"
                         : "var(--tc-composer-hidden-nav-offset)",
                       "--mobile-nav-motion-duration": mobileNavVisible
@@ -766,7 +769,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           </div>
         </div>
       </div>
-      {isMobile && <MobileBottomNav visible={mobileNavVisible} />}
+      {(isMobile || sectionRail) && (
+        <MobileBottomNav visible={!isMobile || mobileNavVisible} rail={sectionRail} swipeBlocked={sidebarOpen || !isMobile} />
+      )}
       <CommandPalette />
       <BoardDialogs />
       <KeyboardShortcutsCheatsheet open={shortcutsOpen} onOpenChange={setShortcutsOpen} />

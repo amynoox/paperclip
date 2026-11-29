@@ -1,7 +1,7 @@
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
-import { useMemo } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
-import { NavLink, useLocation } from "@/lib/router";
+import { NavLink, useActiveCompanyPrefix, useLocation, useNavigate } from "@/lib/router";
 import {
   House,
   CircleCheck,
@@ -9,6 +9,8 @@ import {
   Users,
   MessageCircle,
   Inbox,
+  MoreHorizontal,
+  SlidersHorizontal,
 } from "lucide-react";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
@@ -17,14 +19,27 @@ import { cn } from "../lib/utils";
 import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { useCombinedInboxTasksEnabled } from "@/hooks/useCombinedInboxTasksEnabled";
+import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
+import { usePinnedNavigation } from "@/hooks/usePinnedNavigation";
+import { useSectionRailMode, readViewportSegments } from "@/hooks/useSectionRailMode";
+import { useSectionSwipe } from "@/hooks/useSectionSwipe";
 import { Badge } from "@/components/ui/badge";
+import { Flyout, FlyoutContent, FlyoutTrigger } from "@/components/ui/flyout";
+import { activeSectionIndex, computeRailBox, setSectionRailSettingsOpen } from "@/lib/section-rail";
+import { buildPinnedNavigationItems, MoreDestinationsList, useMoreDestinations } from "./MoreDestinations";
+import { SectionRailSettings } from "./SectionRailSettings";
 
 interface MobileBottomNavProps {
   visible: boolean;
+  /** STUDIO-0115: the Layout's decision; when absent the component decides from the screen itself. */
+  rail?: boolean;
+  /** The swipe between sections is off while something covers the page (the mobile menu). */
+  swipeBlocked?: boolean;
 }
 
 interface MobileNavLinkItem {
   type: "link";
+  key: string;
   to: string;
   label: string;
   icon: typeof House;
@@ -33,6 +48,7 @@ interface MobileNavLinkItem {
 
 interface MobileNavActionItem {
   type: "action";
+  key: string;
   label: string;
   icon: typeof SquarePen;
   onClick: () => void;
@@ -40,7 +56,13 @@ interface MobileNavActionItem {
 
 type MobileNavItem = MobileNavLinkItem | MobileNavActionItem;
 
-export function MobileBottomNav({ visible }: MobileBottomNavProps) {
+const NEW_TASK_KEY = "action:new-task";
+
+function link(to: string, label: string, icon: typeof House, badge?: number): MobileNavLinkItem {
+  return { type: "link", key: to, to, label, icon, badge };
+}
+
+export function MobileBottomNav({ visible, rail: railProp, swipeBlocked = false }: MobileBottomNavProps) {
   const location = useLocation();
   const { selectedCompanyId } = useCompany();
   const { openNewIssue } = useDialogActions();
@@ -49,6 +71,8 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
   const inboxBadge = useInboxBadge(coordinatorWorkspaceEnabled ? null : selectedCompanyId);
   const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
   const attentionCount = useCoordinatorAttentionCount(selectedCompanyId, coordinatorWorkspaceEnabled);
+  const detectedRail = useSectionRailMode(true).active;
+  const rail = railProp ?? detectedRail;
 
   // PAP-670: with both flags off the bar is the original Home · Tasks · + ·
   // Agents · Inbox. Agent Chat adds Chat in the second slot (Home · Chat · + ·
@@ -57,109 +81,244 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
   // tracks the live count, so the bar stays evenly divided in every mix.
   const items = useMemo<MobileNavItem[]>(
     () => coordinatorWorkspaceEnabled ? [
-      { type: "link", to: "/chats", label: "Chat", icon: MessageCircle },
-      { type: "link", to: "/issues", label: "Tasks", icon: CircleCheck },
-      { type: "link", to: "/decisions", label: "Inbox", icon: Inbox, badge: attentionCount },
-      { type: "action", label: "New task", icon: SquarePen, onClick: () => openNewIssue() },
+      link("/chats", "Chat", MessageCircle),
+      link("/issues", "Tasks", CircleCheck),
+      link("/decisions", "Inbox", Inbox, attentionCount),
+      { type: "action", key: NEW_TASK_KEY, label: "New task", icon: SquarePen, onClick: () => openNewIssue() },
     ] : !agentChatEnabled && !combinedInboxTasksEnabled ? [
-      { type: "link", to: "/dashboard", label: "Home", icon: House },
-      { type: "link", to: "/issues", label: "Tasks", icon: CircleCheck },
-      { type: "action", label: "New Task", icon: SquarePen, onClick: () => openNewIssue() },
-      { type: "link", to: "/agents/all", label: "Agents", icon: Users },
-      {
-        type: "link",
-        to: "/inbox",
-        label: "Inbox",
-        icon: Inbox,
-        badge: inboxBadge.inbox,
-      },
+      link("/dashboard", "Home", House),
+      link("/issues", "Tasks", CircleCheck),
+      { type: "action", key: NEW_TASK_KEY, label: "New Task", icon: SquarePen, onClick: () => openNewIssue() },
+      link("/agents/all", "Agents", Users),
+      link("/inbox", "Inbox", Inbox, inboxBadge.inbox),
     ] : [
-      { type: "link", to: "/dashboard", label: "Home", icon: House },
-      ...(agentChatEnabled
-        ? [{ type: "link", to: "/chats", label: "Chat", icon: MessageCircle } as MobileNavItem]
-        : []),
-      { type: "action", label: "New Task", icon: SquarePen, onClick: () => openNewIssue() },
-      {
-        type: "link",
-        to: "/issues",
-        label: "Tasks",
-        icon: CircleCheck,
-        badge: combinedInboxTasksEnabled ? inboxBadge.inbox : undefined,
-      },
-      { type: "link", to: "/agents/all", label: "Agents", icon: Users },
-      ...(!combinedInboxTasksEnabled
-        ? [{ type: "link", to: "/inbox", label: "Inbox", icon: Inbox, badge: inboxBadge.inbox } as MobileNavItem]
-        : []),
+      link("/dashboard", "Home", House),
+      ...(agentChatEnabled ? [link("/chats", "Chat", MessageCircle)] : []),
+      { type: "action", key: NEW_TASK_KEY, label: "New Task", icon: SquarePen, onClick: () => openNewIssue() },
+      link("/issues", "Tasks", CircleCheck, combinedInboxTasksEnabled ? inboxBadge.inbox : undefined),
+      link("/agents/all", "Agents", Users),
+      ...(!combinedInboxTasksEnabled ? [link("/inbox", "Inbox", Inbox, inboxBadge.inbox)] : []),
     ],
     [openNewIssue, inboxBadge.inbox, agentChatEnabled, combinedInboxTasksEnabled, coordinatorWorkspaceEnabled, attentionCount],
   );
 
-  return (
-    <nav
-      className={cn(
-        "mobile-bottom-nav fixed bottom-0 left-0 right-0 z-30 bg-muted md:hidden pb-(--sz-safe-bottom)",
-      )}
-      data-visible={visible}
-      inert={!visible}
-      aria-label="Mobile navigation"
-    >
-      <div
-        className="grid h-16 px-1"
-        style={{ gridTemplateColumns: `repeat(${items.length}, minmax(0, 1fr))` }}
-      >
-        {items.map((item) => {
-          if (item.type === "action") {
-            const Icon = item.icon;
-            const active = /\/issues\/new(?:\/|$)/.test(location.pathname);
-            return (
-              <button
-                key={item.label}
-                type="button"
-                onClick={item.onClick}
-                className={cn(
-                  "relative flex min-w-0 flex-col items-center justify-center gap-1 rounded-md text-(length:--text-nano) font-medium transition-colors",
-                  active
-                    ? "text-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <Icon className="h-(--sz-18px) w-(--sz-18px)" />
-                <span className="truncate">{item.label}</span>
-              </button>
-            );
-          }
+  if (rail) {
+    return (
+      <>
+        <SectionRail items={items} swipeBlocked={swipeBlocked} />
+        <SectionRailSettings />
+      </>
+    );
+  }
 
-          const Icon = item.icon;
-          return (
-            <NavLink
-              key={item.label}
-              to={item.to}
-              state={SIDEBAR_SCROLL_RESET_STATE}
-              className={({ isActive }) =>
-                cn(
-                  "relative flex min-w-0 flex-col items-center justify-center gap-1 rounded-md text-(length:--text-nano) font-medium transition-colors",
-                  isActive
-                    ? "text-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )
-              }
+  return (
+    <>
+      <nav
+        className={cn(
+          "mobile-bottom-nav fixed bottom-0 left-0 right-0 z-30 bg-muted md:hidden pb-(--sz-safe-bottom)",
+        )}
+        data-visible={visible}
+        inert={!visible}
+        aria-label="Mobile navigation"
+      >
+        <div
+          className="grid h-16 px-1"
+          style={{ gridTemplateColumns: `repeat(${items.length}, minmax(0, 1fr))` }}
+        >
+          {items.map((item) => <NavItem key={item.key} item={item} pathname={location.pathname} className="relative flex min-w-0 flex-col items-center justify-center gap-1 rounded-md text-(length:--text-nano) font-medium transition-colors" />)}
+        </div>
+      </nav>
+      <SectionRailSettings />
+    </>
+  );
+}
+
+function NavItem({ item, pathname, className }: { item: MobileNavItem; pathname: string; className: string }) {
+  const Icon = item.icon;
+  if (item.type === "action") {
+    const active = /\/issues\/new(?:\/|$)/.test(pathname);
+    return (
+      <button
+        type="button"
+        onClick={item.onClick}
+        className={cn(className, active ? "text-foreground" : "text-muted-foreground hover:text-foreground")}
+      >
+        <Icon className="h-(--sz-18px) w-(--sz-18px)" />
+        <span className="truncate">{item.label}</span>
+      </button>
+    );
+  }
+  return (
+    <NavLink
+      to={item.to}
+      state={SIDEBAR_SCROLL_RESET_STATE}
+      className={({ isActive }) => cn(className, isActive ? "text-foreground" : "text-muted-foreground hover:text-foreground")}
+    >
+      {({ isActive }) => (
+        <>
+          <span className="relative">
+            <Icon className={cn("h-(--sz-18px) w-(--sz-18px)", isActive && "stroke-(length:--sw-2_3)")} />
+            {item.badge != null && item.badge > 0 && (
+              <Badge variant="ghost" className="absolute -right-2 -top-2 bg-primary px-1.5 text-(length:--text-nano) leading-none text-primary-foreground">
+                {item.badge > 99 ? "99+" : item.badge}
+              </Badge>
+            )}
+          </span>
+          <span className="truncate">{item.label}</span>
+        </>
+      )}
+    </NavLink>
+  );
+}
+
+function PinnedRailItem({ to, label, icon }: { to: string; label: string; icon: ReactNode }) {
+  return (
+    <NavLink
+      to={to}
+      state={SIDEBAR_SCROLL_RESET_STATE}
+      className={({ isActive }) => cn("section-rail-item rounded-md font-medium transition-colors", isActive ? "text-foreground" : "text-muted-foreground hover:text-foreground")}
+    >
+      <span className="section-rail-pin-icon" aria-hidden>{icon}</span>
+      <span className="truncate">{label}</span>
+    </NavLink>
+  );
+}
+
+/**
+ * STUDIO-0115: the sections as a column on the right edge: the original sections, a divider, every page
+ * pinned from "More" (the same pinned list and the same More menu as the desktop's left menu), and More
+ * itself kept at the bottom. The column scrolls when the sections do not fit. It runs from the top of the
+ * screen to its bottom (fixed, top 0, bottom 0), in the status column on the right when the screen has
+ * one; only a screen that reports a fold keeps it inside one viewport segment. While it is shown, the page
+ * reserves its width on the right (index.css), in the phone layout and in the desktop layout below 1024 px.
+ */
+function SectionRail({ items, swipeBlocked }: { items: MobileNavItem[]; swipeBlocked: boolean }) {
+  const navRef = useRef<HTMLElement>(null);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const companyPrefix = useActiveCompanyPrefix();
+  const { userId, agents } = useAgentChatNavigation();
+  const pinnedNavigation = usePinnedNavigation(userId);
+  const { builtInDestinations, pluginDestinations, destinations } = useMoreDestinations();
+  const [moreOpen, setMoreOpen] = useState(false);
+
+  // A pinned page that is already an original section appears once.
+  const pinned = useMemo(() => {
+    const core = new Set(items.map(item => item.key));
+    return buildPinnedNavigationItems(pinnedNavigation.pins, agents.data ?? [], destinations)
+      .filter(item => !core.has(item.key) && !core.has(item.to));
+  }, [items, pinnedNavigation.pins, agents.data, destinations]);
+
+  const links = useMemo(() => [
+    ...items.flatMap(item => item.type === "link" ? [{ to: item.to }] : []),
+    ...pinned.map(item => ({ to: item.to })),
+  ], [items, pinned]);
+  const onSwipe = useCallback((direction: "next" | "previous") => {
+    const index = activeSectionIndex(links, location.pathname, companyPrefix);
+    if (index < 0) return;
+    const target = links[direction === "next" ? index + 1 : index - 1];
+    if (target) navigate(target.to, { state: SIDEBAR_SCROLL_RESET_STATE });
+  }, [links, location.pathname, companyPrefix, navigate]);
+  useSectionSwipe(!swipeBlocked && !moreOpen, onSwipe);
+
+  useLayoutEffect(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+    const root = document.documentElement;
+    root.dataset.sectionRail = "true";
+    const viewport = window.visualViewport;
+    let frame: number | null = null;
+    const place = () => {
+      frame = null;
+      const segments = readViewportSegments();
+      if (segments.length < 2) {
+        // The stylesheet's box: the whole height of the screen, on the right edge.
+        nav.style.removeProperty("top");
+        nav.style.removeProperty("bottom");
+        nav.style.removeProperty("height");
+        nav.style.removeProperty("right");
+        delete nav.dataset.segmented;
+        return;
+      }
+      const box = computeRailBox(
+        viewport
+          ? { offsetTop: viewport.offsetTop, offsetLeft: viewport.offsetLeft, width: viewport.width, height: viewport.height }
+          : { offsetTop: 0, offsetLeft: 0, width: window.innerWidth, height: window.innerHeight },
+        root.clientWidth || window.innerWidth,
+        segments,
+      );
+      nav.style.top = `${box.top}px`;
+      nav.style.bottom = "auto";
+      nav.style.height = `${box.height}px`;
+      nav.style.right = `${box.right}px`;
+      nav.dataset.segmented = "true";
+    };
+    const schedule = () => {
+      if (frame === null) frame = requestAnimationFrame(place);
+    };
+    place();
+    viewport?.addEventListener("resize", schedule);
+    viewport?.addEventListener("scroll", schedule);
+    window.addEventListener("resize", schedule);
+    window.screen?.orientation?.addEventListener?.("change", schedule);
+    return () => {
+      if (frame !== null) cancelAnimationFrame(frame);
+      viewport?.removeEventListener("resize", schedule);
+      viewport?.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      window.screen?.orientation?.removeEventListener?.("change", schedule);
+      delete root.dataset.sectionRail;
+    };
+  }, []);
+
+  return (
+    <nav ref={navRef} className="section-rail bg-muted" data-section-rail="" aria-label="Mobile navigation">
+      <ul className="section-rail-list">
+        {items.map(item => (
+          <li key={item.key}>
+            <NavItem item={item} pathname={location.pathname} className="section-rail-item rounded-md font-medium transition-colors" />
+          </li>
+        ))}
+        {pinned.length > 0 ? <li role="separator" aria-label="Pinned" className="section-rail-divider" /> : null}
+        {pinned.map(item => (
+          <li key={item.key}>
+            <PinnedRailItem to={item.to} label={item.label} icon={item.icon} />
+          </li>
+        ))}
+      </ul>
+      <div className="section-rail-footer">
+        <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
+          <FlyoutTrigger asChild>
+            <button type="button" aria-label="More workspace pages" className="section-rail-item rounded-md text-muted-foreground transition-colors hover:text-foreground">
+              <MoreHorizontal className="h-(--sz-18px) w-(--sz-18px)" aria-hidden />
+              <span className="truncate">More</span>
+            </button>
+          </FlyoutTrigger>
+          <FlyoutContent side="left" align="end" sideOffset={6} collisionPadding={8} className="section-rail-more-menu w-56 p-1" aria-label="More workspace pages">
+            <MoreDestinationsList
+              destinations={destinations}
+              builtInCount={builtInDestinations.length}
+              pluginCount={pluginDestinations.length}
+              pins={pinnedNavigation.pins}
+              canPin={pinnedNavigation.canPin}
+              onTogglePin={pinnedNavigation.toggle}
+              onNavigate={() => setMoreOpen(false)}
+            />
+            {pinnedNavigation.error ? <p role="alert" className="px-2 py-1.5 text-xs text-destructive">{pinnedNavigation.error}</p> : null}
+            <div role="separator" className="my-1 border-t border-border" />
+            <button
+              type="button"
+              className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => {
+                setMoreOpen(false);
+                setSectionRailSettingsOpen(true);
+              }}
             >
-              {({ isActive }) => (
-                <>
-                  <span className="relative">
-                    <Icon className={cn("h-(--sz-18px) w-(--sz-18px)", isActive && "stroke-(length:--sw-2_3)")} />
-                    {item.badge != null && item.badge > 0 && (
-                      <Badge variant="ghost" className="absolute -right-2 -top-2 bg-primary px-1.5 text-(length:--text-nano) leading-none text-primary-foreground">
-                        {item.badge > 99 ? "99+" : item.badge}
-                      </Badge>
-                    )}
-                  </span>
-                  <span className="truncate">{item.label}</span>
-                </>
-              )}
-            </NavLink>
-          );
-        })}
+              <SlidersHorizontal className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+              Section rail settings
+            </button>
+          </FlyoutContent>
+        </Flyout>
       </div>
     </nav>
   );

@@ -46,6 +46,7 @@ import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
+import { useSectionRailMode } from "../hooks/useSectionRailMode";
 import { healthApi } from "../api/health";
 import {
   resolveArchivedCompanyBounce,
@@ -180,6 +181,8 @@ export function Layout() {
   const activeScrollKey = useRef<string>(location.key);
   const mobileNavVisible = useMobileNavVisibility(isMobile, location.pathname);
   const mobileViewportRef = useMobileVisualViewport(isMobile);
+  // STUDIO-0115: on a phone screen wider than usual (or a folding one) the sections are a rail on the right.
+  const sectionRail = useSectionRailMode(isMobile).active;
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const matchedCompany = useMemo(() => {
     if (!companyPrefix) return null;
@@ -698,7 +701,7 @@ export function Layout() {
                 style={
                   isMobile
                     ? ({
-                      "--tc-composer-bottom": mobileNavVisible
+                      "--tc-composer-bottom": mobileNavVisible && !sectionRail
                           ? "var(--tc-composer-visible-nav-offset)"
                           : "var(--sz-calc-8)",
                       "--mobile-nav-motion-duration": mobileNavVisible
@@ -739,7 +742,9 @@ export function Layout() {
             </div>
           </div>
         </div>
-        {isMobile && <MobileBottomNav visible={mobileNavVisible} />}
+        {(isMobile || sectionRail) && (
+        <MobileBottomNav visible={!isMobile || mobileNavVisible} rail={sectionRail} swipeBlocked={sidebarOpen || !isMobile} />
+      )}
         <CommandPalette />
         <BoardDialogs />
         <KeyboardShortcutsCheatsheet
