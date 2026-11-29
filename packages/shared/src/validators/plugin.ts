@@ -5,6 +5,7 @@ import {
   PLUGIN_CAPABILITIES,
   PLUGIN_UI_SLOT_TYPES,
   PLUGIN_UI_SLOT_ENTITY_TYPES,
+  PLUGIN_UI_SLOT_ICONS,
   PLUGIN_RESERVED_COMPANY_ROUTE_SEGMENTS,
   PLUGIN_RESERVED_COMPANY_SETTINGS_ROUTE_SEGMENTS,
   PLUGIN_LAUNCHER_PLACEMENT_ZONES,
@@ -403,6 +404,8 @@ export const pluginUiSlotDeclarationSchema = z.object({
     message: "routePath must be a lowercase single-segment slug (letters, numbers, hyphens)",
   }).optional(),
   order: z.number().int().optional(),
+  /** STUDIO-0115: optional icon from a closed list; the host shows `puzzle` when it is absent. */
+  icon: z.enum(PLUGIN_UI_SLOT_ICONS).optional(),
 }).superRefine((value, ctx) => {
   if (value.taskSidePanel && (value.type !== "detailTab" || !value.entityTypes?.includes("agent"))) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "taskSidePanel requires an agent detailTab", path: ["taskSidePanel"] });

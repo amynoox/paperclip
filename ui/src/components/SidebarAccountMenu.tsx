@@ -4,6 +4,7 @@ import {
   BookOpen,
   Flag,
   LogOut,
+  PanelRight,
   Settings,
   type LucideIcon,
   UserPlus,
@@ -18,6 +19,7 @@ import { useCanInviteCompanyMembers } from "@/hooks/useCompanyInviteAccess";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useSignOut } from "@/hooks/useSignOut";
 import { useStagingCommit } from "@/hooks/useStagingCommit";
+import { setSectionRailEditorOpen } from "@/lib/section-rail";
 import { userProfilePath } from "@/lib/userProfileLinks";
 import { useSidebar } from "../context/SidebarContext";
 import { Popover, PopoverTrigger } from "@/components/ui/popover";
@@ -258,6 +260,17 @@ export function SidebarAccountMenu({
                 onClick={() => setOpen(false)}
               />
               <ThemeToggle variant="compact-menu-action" onAfterToggle={() => setOpen(false)} />
+              {isMobile ? (
+                // STUDIO-0115: a device preference, next to the theme: where the sections go and which ones.
+                <MenuAction
+                  label="Section rail"
+                  icon={PanelRight}
+                  onClick={() => {
+                    closeNavigationChrome();
+                    setSectionRailEditorOpen(true);
+                  }}
+                />
+              ) : null}
               {deploymentMode === "authenticated" ? (
                 <button
                   type="button"

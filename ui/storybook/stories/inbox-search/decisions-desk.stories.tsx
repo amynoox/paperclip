@@ -12,6 +12,7 @@ import { Routes, Route } from "@/lib/router";
 import { WhatNeedsMe } from "@/pages/WhatNeedsMe";
 import { DecisionQueuePage } from "@/pages/DecisionQueuePage";
 import { AttentionQueueRow } from "@/components/AttentionQueueRow";
+import { MobileBottomNav } from "@/components/MobileBottomNav";
 import type { DecisionQueueDto } from "@/api/decisionQueues";
 import { queryKeys } from "@/lib/queryKeys";
 
@@ -595,6 +596,25 @@ export const CardTriageStrip: Story = {
           onDismiss={() => {}}
           onSnooze={() => {}}
         />
+      </div>
+    </PrimeDeskFixtures>
+  ),
+};
+
+/**
+ * STUDIO-0115 phone check: the desk inside the phone app shell with the section
+ * navigation. At a phone width wider than an ordinary phone (466×678, a folding
+ * screen) the sections are a rail on the right and the page keeps clear of it; on
+ * an ordinary phone (390×844) the bar stays at the bottom.
+ */
+export const PhoneDeskWithSectionNavigation: Story = {
+  render: () => (
+    <PrimeDeskFixtures items={DESK_ITEMS}>
+      <div className="paperclip-app-shell min-h-dvh overflow-x-clip bg-background text-foreground" data-mobile="true">
+        <main id="main-content" className="p-4 pb-(--sz-calc-14)">
+          <WhatNeedsMe />
+        </main>
+        <MobileBottomNav visible />
       </div>
     </PrimeDeskFixtures>
   ),
