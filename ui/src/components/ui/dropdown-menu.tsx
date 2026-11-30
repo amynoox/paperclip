@@ -7,6 +7,8 @@ import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui"
 import { cn } from "@/lib/utils"
 import { useFlyoutAppearance } from "./flyout-appearance"
 
+import { railCollisionPadding } from "@/lib/section-rail"
+
 function DropdownMenu({
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
@@ -49,6 +51,7 @@ function DropdownMenuContent({
           className
         )}
         {...props}
+        collisionPadding={railCollisionPadding(props.collisionPadding)}
       />
     </DropdownMenuPrimitive.Portal>
   )
@@ -240,6 +243,7 @@ function DropdownMenuSubContent({
         className
       )}
       {...props}
+      collisionPadding={railCollisionPadding(props.collisionPadding)}
     />
   )
 }

@@ -5,6 +5,8 @@ import { Tooltip as TooltipPrimitive } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 
+import { railCollisionPadding } from "@/lib/section-rail"
+
 function TooltipProvider({
   delayDuration = 0,
   ...props
@@ -46,6 +48,7 @@ function TooltipContent({
           className
         )}
         {...props}
+        collisionPadding={railCollisionPadding(props.collisionPadding)}
       >
         {children}
         <TooltipPrimitive.Arrow className="bg-foreground fill-foreground z-50 size-2.5 translate-y-(--sz-calc-28) rotate-45 rounded-(--rad-2)" />

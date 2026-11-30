@@ -51,7 +51,7 @@ export function SectionRailSettings() {
       <DialogContent className="section-rail-editor gap-3">
         <DialogHeader>
           <DialogTitle>Section rail</DialogTitle>
-          <DialogDescription>Remembered on this device. Pin pages from More to add them to the rail.</DialogDescription>
+          <DialogDescription>Remembered on this device. Pin pages from More to add them to the rail; hold a section, then drag it to change the order.</DialogDescription>
         </DialogHeader>
         <fieldset className="grid gap-1">
           <legend className="mb-1 text-sm font-medium">Section rail on the right</legend>
