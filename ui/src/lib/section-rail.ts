@@ -316,6 +316,9 @@ const SWIPE_BLOCKING_SELECTOR = [
   "pre",
   "code",
   "table",
+  // The whole code block, its copy and wrap buttons included (they sit outside the <pre>), and any button.
+  ".paperclip-markdown-codeblock",
+  "button",
   "[contenteditable]:not([contenteditable='false'])",
   "[role='slider']",
   "[role='dialog']",
