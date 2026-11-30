@@ -177,8 +177,8 @@ export function ProfileSettings() {
         <Card className="block relative overflow-hidden rounded-(--rad-28) border-border/70">
           <div className="absolute inset-x-0 top-0 h-32 bg-(image:--gradient-extract-26)" />
           <div className="absolute inset-0 bg-(image:--gradient-extract-7)" />
-          <div className="relative p-6 pt-10">
-            <div className="flex flex-wrap items-end gap-5 rounded-(--rad-24) border border-border/70 bg-background/92 p-5 shadow-(--shadow-extract-18) backdrop-blur-sm">
+          <div className="relative p-3 pt-10 sm:p-6 sm:pt-10">
+            <div className="flex flex-wrap items-end gap-5 rounded-(--rad-24) border border-border/70 bg-background/92 p-4 sm:p-5 shadow-(--shadow-extract-18) backdrop-blur-sm">
               <div className="space-y-3">
                 <label
                   htmlFor={avatarInputId}
@@ -231,10 +231,10 @@ export function ProfileSettings() {
                 </div>
               </div>
 
-              <div className="min-w-0 flex-1 space-y-2 pb-1">
+              <div data-profile-identity className="min-w-0 grow basis-48 space-y-2 pb-1">
                 <div>
-                  <h2 className="truncate text-2xl font-semibold text-foreground">{currentName}</h2>
-                  <p className="truncate text-sm text-muted-foreground">{sessionQuery.data.user.email ?? "No email"}</p>
+                  <h2 className="text-2xl font-semibold text-foreground wrap-anywhere">{currentName}</h2>
+                  <p className="text-sm text-muted-foreground wrap-anywhere">{sessionQuery.data.user.email ?? "No email"}</p>
                 </div>
                 <p className="max-w-2xl text-sm leading-6 text-muted-foreground">
                   Click the avatar to upload a new image. {uploadHint}

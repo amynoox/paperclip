@@ -130,7 +130,7 @@ export function Approvals() {
       )}
 
       {filtered.length > 0 && (
-        <div className="grid gap-3">
+        <div className="grid grid-cols-1 gap-3">
           {filtered.map((approval) => (
             <ApprovalCard
               key={approval.id}

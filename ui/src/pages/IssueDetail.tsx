@@ -5989,7 +5989,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       return;
     }
 
-    setBreadcrumbPanelControl({
+    // The phone layout has no side panel beside the thread: the header's
+    // properties button opens the full-screen task panel sheet instead.
+    setBreadcrumbPanelControl(isMobile ? {
+      open: mobilePropsOpen,
+      onToggle: () => setMobilePropsOpen((open) => !open),
+    } : {
       open: panelVisible && !suppressPanelUntilPlan,
       onToggle: toggleTaskSidePanel,
     });
@@ -5997,6 +6002,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return () => setBreadcrumbPanelControl(null);
   }, [
     issue?.id,
+    isMobile,
+    mobilePropsOpen,
     panelVisible,
     setBreadcrumbPanelControl,
     streamlinedTaskDetailEnabled,

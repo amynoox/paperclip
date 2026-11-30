@@ -763,7 +763,7 @@ export function Costs({
             <p className="text-sm text-destructive">Cost data could not be loaded. Please try again shortly.</p>
           ) : (
             <>
-              <div className="grid gap-4 xl:grid-cols-(--gtc-32)">
+              <div data-costs-overview-grid className="grid grid-cols-1 gap-4 xl:grid-cols-(--gtc-32)">
                 <div className="min-w-0 space-y-4">
                   <Card className="gap-3 py-4">
                     <CardHeader className="gap-0 px-5">
@@ -861,7 +861,7 @@ export function Costs({
                   {userSpendData && <CostByUserTable report={userSpendData} />}
                 </div>
 
-                <div className="space-y-4">
+                <div className="min-w-0 space-y-4">
                   <Card className="gap-3 py-4">
                     <CardHeader className="gap-0 px-5">
                       <CardTitle className="text-base">By project</CardTitle>
@@ -1170,8 +1170,8 @@ export function Costs({
                 eventCount={financeData?.summary.eventCount ?? 0}
               />
 
-              <div className="grid gap-4 xl:grid-cols-(--gtc-33)">
-                <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 xl:grid-cols-(--gtc-33)">
+                <div className="min-w-0 space-y-4">
                   <Card>
                     <CardHeader className="px-5 pt-5 pb-2">
                       <CardTitle className="text-base">By biller</CardTitle>

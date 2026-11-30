@@ -57,6 +57,15 @@ describe("pending agent roster display", () => {
 
   const editButton = () => [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Bulk actions"] button')].find(b => b.textContent?.includes("Edit connection & model"))!;
 
+  it("marks every roster column so a narrow container can lay each agent out as a card", () => {
+    const row = render({});
+    const frame = container.querySelector(".agent-roster-frame");
+    expect(frame?.querySelector("table.agent-roster")).not.toBeNull();
+    expect([...row.querySelectorAll("td")].map(cell => cell.dataset.col)).toEqual(["select", "agent", "status", "harness", "connection", "model"]);
+    expect([...container.querySelectorAll<HTMLElement>("thead th")].map(cell => cell.dataset.col)).toEqual(["select", "agent", "status", "harness", "connection", "model"]);
+    expect(row.querySelector('td[data-col="connection"]')?.className).toContain("whitespace-nowrap");
+  });
+
   it("loads complete current agents before opening bulk edits from a restored roster", async () => {
     const display = renderEditable();
     let finish!: (value: Agent) => void;
