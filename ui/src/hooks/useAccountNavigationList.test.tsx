@@ -46,9 +46,14 @@ function ThreeConsumers() {
   return <Harness />;
 }
 
+/** Lets queries, mutations and the query client's batched notifications (timers) settle. */
+async function flush(rounds = 6) {
+  for (let i = 0; i < rounds; i += 1) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+}
+
 async function mount(node: React.ReactNode = <Harness />) {
   await act(async () => root.render(<QueryClientProvider client={client}>{node}</QueryClientProvider>));
-  for (let i = 0; i < 4; i += 1) await act(async () => {});
+  await flush();
 }
 
 const stored = (key: string | null) => JSON.parse(localStorage.getItem(key!) ?? "null");
@@ -136,22 +141,22 @@ it("writes toggles, reorders, rail saves and resets to the account and the devic
   await mount();
 
   await act(async () => pins.toggle("/b"));
-  await act(async () => {});
+  await flush();
   expect(pins.pins).toEqual(["/a", "/b"]);
   expect(sidebarApi.updateCompanyOrder).toHaveBeenLastCalledWith({ pinnedNavigation: ["/a", "/b"] });
   expect(stored(pinnedNavigationKey(userId))).toEqual(["/a", "/b"]);
 
   await act(async () => pins.reorder(["/b", "/a"]));
-  await act(async () => {});
+  await flush();
   expect(sidebarApi.updateCompanyOrder).toHaveBeenLastCalledWith({ pinnedNavigation: ["/b", "/a"] });
 
   await act(async () => rail.save(["y", "x"]));
-  await act(async () => {});
+  await flush();
   expect(rail.order).toEqual(["y", "x"]);
   expect(sidebarApi.updateCompanyOrder).toHaveBeenLastCalledWith({ sectionRailOrder: ["y", "x"] });
 
   await act(async () => rail.reset());
-  await act(async () => {});
+  await flush();
   expect(rail.order).toEqual([]);
   expect(sidebarApi.updateCompanyOrder).toHaveBeenLastCalledWith({ sectionRailOrder: [] });
   expect(pins.pins).toEqual(["/b", "/a"]);
@@ -165,11 +170,11 @@ it("rolls back an account write the server refuses and says so", async () => {
   sidebarApi.updateCompanyOrder.mockReturnValue(new Promise((_resolve, reject) => { fail = reject; }));
 
   await act(async () => pins.toggle("/b"));
-  await act(async () => {});
+  await flush();
   expect(pins.pins).toEqual(["/a", "/b"]);
 
   await act(async () => fail(new Error("server down")));
-  for (let i = 0; i < 3; i += 1) await act(async () => {});
+  await flush();
   expect(pins.pins).toEqual(["/a"]);
   expect(stored(pinnedNavigationKey(userId))).toEqual(["/a"]);
   expect(pins.error).toBe("Couldn’t save pinned items to your account. Try again.");
