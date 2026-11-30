@@ -3206,6 +3206,62 @@
       "upgradeDecisions": [],
       "commits": [],
       "origin": "What: a section rail render mode of MobileBottomNav (visual-viewport and segment placement, pinned pages from More, More at the bottom, swipe between sections), a detection hook with a device setting, the More destinations moved to a shared module used by the left menu and the rail, CSS reserving the rail's width, an optional closed-list icon on plugin UI slots, tests and phone stories. Why: the owner's rule that every interface works on his folding phone with the navigation on the right, composed like the desktop's pinned list. Origin: the studio (no upstream change), written on the line in service (studio/lot-26-candidate-10, 6eb8cd22)."
+    },
+    {
+      "id": "STUDIO-0116",
+      "title": "An orphaned ssh run lease is released by the cleanup sweep instead of failing for ever, so a pause can conclude",
+      "status": "implemented-not-deployed",
+      "problem": "29 Nov 2026: environment lease f69dc179 (provider ssh, lease_policy ephemeral, metadata.driver ssh) of heartbeat run 11c1f695, a run cut by a Board pause, stayed pending_cleanup with cleanup_status failed, and its agent stayed `pausing`: agentExecutionsHaveStopped refuses while any lease of the agent's runs is pending_cleanup or has a failed cleanup. Orphan run-lease settlement (environment-run-lease-settlement.ts) moves an active ssh lease whose run ended to pending_cleanup; the cleanup sweep (heartbeat/recovery.ts sweepPendingCleanupLeases) sends every ephemeral lease to the recorded teardown, retryPendingSandboxTeardown; the built-in ssh driver had none, so the dispatcher threw \"does not support orphan sandbox teardown\" and the sweep wrote the lease back pending_cleanup with a failed cleanup on every pass.",
+      "reason": "An ssh lease holds nothing remote to tear down: the remote command lives only as long as the run's local ssh client. The ssh driver now has retryPendingSandboxTeardown: it refuses a lease that is not an ssh lease or that carries a stop-only cleanup, and it waits (throws, so the sweep retries later) while the lease's run is not terminal or while the run's recorded local ssh client, or its process group, is alive (absent, or its pid now used by another program, counts as gone: the reading of STUDIO-0043). A lease with no run, or whose run row is gone, is released. It returns no receipt, so the sweep releases the lease as expired with cleanup_status success and no remote termination receipt is granted: termination and the pause keep their own stop proof (STUDIO-0043, STUDIO-0097). The stale comment of getLeaseDriverKey (only sandbox leases record orphan cleanup) is corrected.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "server/src/services/environment-runtime.ts (createSshEnvironmentDriver)",
+      "paths": [
+        "server/src/services/environment-runtime.ts",
+        "server/src/__tests__/environment-run-lease-ownership.test.ts",
+        "server/src/__tests__/pause-pre-dispatch-cancellation.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-11-30",
+        "repository": "paperclipai/paperclip",
+        "details": "Not searched: written without network access. To be searched before deployment."
+      },
+      "validation": "Embedded Postgres tests: an orphaned active ssh lease of a cancelled run whose ssh client is gone goes active -> pending_cleanup on the ownership pass and -> expired with cleanup_status success in one sweep, without a remote termination receipt; with the run's ssh client alive (this process) it stays pending_cleanup; an agent `pausing` behind a pending_cleanup ssh lease with a failed cleanup (the production state) stays pending, and after one sweep the lifecycle driver completes the pause. Negative control: the first and third tests fail on the base.",
+      "migration": "None. A lease left pending_cleanup with a failed cleanup (f69dc179) is released by the next sweep pass once this is deployed; the agent's pause then concludes on the next lifecycle pass.",
+      "rollback": "Switch cli/current back to the previous install folder: an orphaned ssh lease fails its cleanup again and keeps its agent `pausing`.",
+      "retireWhen": "Upstream gives the built-in ssh driver an orphan teardown, or stops sending bookkeeping-only leases to the recorded teardown.",
+      "upgradeDecisions": [],
+      "commits": [],
+      "origin": "What: retryPendingSandboxTeardown on the ssh driver, a comment, and three tests. Why: lease f69dc179 held an agent `pausing` on 29 Nov 2026 after a Board pause. Origin: the studio (no upstream change known), written on the line in service (studio/lot-26-candidate-11)."
+    },
+    {
+      "id": "STUDIO-0117",
+      "title": "A dependency wake held behind a recovery action is kept and admitted once the hold settles, and logged as deferred",
+      "status": "implemented-not-deployed",
+      "problem": "29 Nov 2026: TR-3243 (assignee the Game Tester role) was blocked by TR-4096. TR-4096 went done at 12:16:59; at 12:17:00 the dependency wake (issue_blockers_resolved, key issue_blockers_resolved:state:<issue>:1:<hash>) was written skipped, reason execution_reconciliation_required, no run: a recovery action (legacy_execution_requires_reconciliation, from a run of that role a Board pause cut earlier that day) held the task. Nothing replays such a skipped row (execution-wait.ts: diagnostics), nothing moves blocked -> todo when blockers resolve (the woken run is expected to), and issue.blockers_resolved_wake_emitted was logged with wakeupRunId null, which read as delivered. The task stayed blocked.",
+      "reason": "1. heartbeat/queue.ts deferBlockedExecution: a wake with reason issue_blockers_resolved for the task's assignee, held by a recovery action, is kept as a durable deferred wake (deferred_issue_execution, executionWait {recoveryActionId, reason execution_recovery, cause}), one per assignee and task (a later one is counted on it), as STUDIO-0066 keeps a hand-over wake. 2. resumeDeferredExecutionReceipts (the sweep of STUDIO-0041) also selects such a wake once its recovery action is no longer active or escalated; the sweep's own checks still apply (execution blocker, dependency readiness, a queued wake of the same role, ordinary admission). A kept wake is in the idempotent statuses of the ready-state dedup, so the route and the backstop do not wake again for the same state. 3. The two routes that log the dependency wake (issue update, issue comment) and the liveness backstop use one helper (issue-dependency-wakeups.ts logIssueBlockersResolvedWakeOutcome): _emitted only with a run; with no run, the request row is read back by idempotency key (or the key a coalesced wait kept) and issue.blockers_resolved_wake_deferred is logged with its status, reason and executionWait reason, cause and recoveryActionId; the backstop logs it once per ready-state key. Out of scope: issue_children_completed wakes keep the old path.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "server/src/services/heartbeat/queue.ts (deferBlockedExecution, resumeDeferredExecutionReceipts), server/src/services/issue-dependency-wakeups.ts, server/src/routes/issues.ts, server/src/services/recovery/service.ts (reconcileResolvedDependencyWakeBackstop)",
+      "paths": [
+        "server/src/services/heartbeat/queue.ts",
+        "server/src/services/issue-dependency-wakeups.ts",
+        "server/src/routes/issues.ts",
+        "server/src/services/recovery/service.ts",
+        "server/src/__tests__/heartbeat-dependency-scheduling.test.ts",
+        "server/src/__tests__/issue-dependency-wakeups-routes.test.ts",
+        "server/src/__tests__/heartbeat-issue-liveness-escalation.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-11-30",
+        "repository": "paperclipai/paperclip",
+        "details": "Not searched: written without network access. To be searched before deployment."
+      },
+      "validation": "Embedded Postgres: a dependency wake behind an active legacy_execution_requires_reconciliation hold is kept deferred with its wait, stays kept through a sweep while the hold is active, and once the hold is resolved the sweep starts one run with wakeReason issue_blockers_resolved. Routes (mocked services): a wake with no run logs _deferred with the request's status, reason and wait and never _emitted; a wake with a run logs _emitted with it. Liveness backstop (test updated): behind an active or a blocking resolved hold, three passes keep one deferred dependency wake and log _deferred once and _emitted never; once the hold clears, the sweep (not the backstop) starts the one run. Negative control: the new tests fail on the base.",
+      "migration": "None for new wakes. A dependency wake already written skipped (TR-3243) is not replayed by this change; such a task needs one manual wake or status change, or the liveness backstop's next attempt for its ready state.",
+      "rollback": "Switch cli/current back to the previous install folder: such wakes are written skipped again and logged _emitted with a null run.",
+      "retireWhen": "Upstream keeps or replays a dependency wake refused by an execution hold, or moves a blocked task when its blockers resolve.",
+      "upgradeDecisions": [],
+      "commits": [],
+      "origin": "What: a kept-wake branch in deferBlockedExecution, one selection clause in the deferred-receipt sweep, one logging helper used by two routes and the backstop, and tests. Why: TR-3243 stayed blocked on 29 Nov 2026 after its blocker TR-4096 was done. Origin: the studio (no upstream change known), written on the line in service (studio/lot-26-candidate-11)."
     }
   ]
 }
