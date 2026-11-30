@@ -197,6 +197,7 @@ import {
   upsertSidebarOrderPreferenceSchema,
   recordRecentTaskSchema,
   importRecentTasksSchema,
+  upsertUserSidebarPreferenceSchema,
   // Announcements
   announcementIdSchema,
   announcementSchema,
@@ -7537,8 +7538,8 @@ registry.registerPath({
   method: "put",
   path: "/api/sidebar-preferences/me",
   tags: ["sidebar"],
-  summary: "Update current user sidebar preferences",
-  request: { body: jsonBody(upsertSidebarOrderPreferenceSchema) },
+  summary: "Update current user sidebar preferences (company order, pinned pages, section rail order)",
+  request: { body: jsonBody(upsertUserSidebarPreferenceSchema) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
 });
 
