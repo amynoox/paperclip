@@ -1,7 +1,8 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests } from "@paperclipai/db";
+import type { LogActivityInput } from "./activity-log.js";
 
 export const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";
 
@@ -282,4 +283,139 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
     }),
   );
   return covering ?? null;
+}
+
+export const ISSUE_BLOCKERS_RESOLVED_WAKE_EMITTED_ACTION = "issue.blockers_resolved_wake_emitted";
+export const ISSUE_BLOCKERS_RESOLVED_WAKE_DEFERRED_ACTION = "issue.blockers_resolved_wake_deferred";
+
+/**
+ * STUDIO-0117: the request row a dependency wake wrote when it started no run,
+ * found by its idempotency key (a coalesced execution wait keeps the key it was
+ * asked with in `executionWait.requestedIdempotencyKey`). The latest one wins.
+ */
+export async function readIssueBlockersResolvedWakeRequest(
+  db: Db,
+  input: { companyId: string; agentId: string; idempotencyKey: string },
+) {
+  const rows = await db
+    .select({
+      id: agentWakeupRequests.id,
+      status: agentWakeupRequests.status,
+      reason: agentWakeupRequests.reason,
+      payload: agentWakeupRequests.payload,
+      createdAt: agentWakeupRequests.createdAt,
+    })
+    .from(agentWakeupRequests)
+    .where(
+      and(
+        eq(agentWakeupRequests.companyId, input.companyId),
+        eq(agentWakeupRequests.agentId, input.agentId),
+        or(
+          eq(agentWakeupRequests.idempotencyKey, input.idempotencyKey),
+          sql`${agentWakeupRequests.payload}->'executionWait'->>'requestedIdempotencyKey' = ${input.idempotencyKey}`,
+        ),
+      ),
+    );
+  const latest = [...rows].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
+  return latest ?? null;
+}
+
+/**
+ * STUDIO-0117: production, 29 Nov 2026 (TR-3243). A dependency wake that
+ * started no run was logged `issue.blockers_resolved_wake_emitted` with a null
+ * run, which read as delivered while the wake had been held. Log
+ * `issue.blockers_resolved_wake_emitted` only for a wake that started a run;
+ * otherwise read the request row back and log
+ * `issue.blockers_resolved_wake_deferred` with its status, its reason and what
+ * it waits for. With `once`, the deferred row is written once per
+ * idempotency key (the periodic backstop retries the same ready state).
+ */
+export async function logIssueBlockersResolvedWakeOutcome(
+  db: Db,
+  log: (db: Db, input: LogActivityInput) => Promise<unknown>,
+  input: {
+    companyId: string;
+    agentId: string;
+    dependentIssueId: string;
+    wakeupRunId: string | null;
+    idempotencyKey: string | null;
+    actorId: string;
+    runId?: string | null;
+    agentApiKeyId?: string | null;
+    source: unknown;
+    resolvedBlockerIssueId: string | null;
+    blockerIssueIds: unknown[];
+    once?: boolean;
+  },
+) {
+  const base = {
+    companyId: input.companyId,
+    actorType: "system" as const,
+    actorId: input.actorId,
+    agentId: input.agentId,
+    runId: input.runId ?? null,
+    ...(input.agentApiKeyId !== undefined ? { agentApiKeyId: input.agentApiKeyId } : {}),
+    entityType: "issue",
+    entityId: input.dependentIssueId,
+  };
+  if (input.wakeupRunId) {
+    return log(db, {
+      ...base,
+      action: ISSUE_BLOCKERS_RESOLVED_WAKE_EMITTED_ACTION,
+      details: {
+        source: input.source,
+        wakeupRunId: input.wakeupRunId,
+        idempotencyKey: input.idempotencyKey,
+        resolvedBlockerIssueId: input.resolvedBlockerIssueId,
+        blockerIssueIds: input.blockerIssueIds,
+      },
+    });
+  }
+  if (input.once && input.idempotencyKey) {
+    const [logged] = await db
+      .select({ id: activityLog.id })
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, input.companyId),
+          eq(activityLog.action, ISSUE_BLOCKERS_RESOLVED_WAKE_DEFERRED_ACTION),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, input.dependentIssueId),
+          sql`${activityLog.details}->>'idempotencyKey' = ${input.idempotencyKey}`,
+        ),
+      )
+      .limit(1);
+    if (logged) return null;
+  }
+  const request = input.idempotencyKey
+    ? await readIssueBlockersResolvedWakeRequest(db, {
+        companyId: input.companyId,
+        agentId: input.agentId,
+        idempotencyKey: input.idempotencyKey,
+      })
+    : null;
+  const wait = request?.payload?.executionWait;
+  const executionWait = wait && typeof wait === "object" && !Array.isArray(wait)
+    ? (wait as Record<string, unknown>)
+    : null;
+  return log(db, {
+    ...base,
+    action: ISSUE_BLOCKERS_RESOLVED_WAKE_DEFERRED_ACTION,
+    details: {
+      source: input.source,
+      idempotencyKey: input.idempotencyKey,
+      resolvedBlockerIssueId: input.resolvedBlockerIssueId,
+      blockerIssueIds: input.blockerIssueIds,
+      wakeupRequestId: request?.id ?? null,
+      status: request?.status ?? null,
+      reason: request?.reason ?? null,
+      executionWait: executionWait
+        ? {
+            reason: executionWait.reason ?? null,
+            cause: executionWait.cause ?? null,
+            recoveryActionId: executionWait.recoveryActionId ?? null,
+          }
+        : null,
+    },
+  });
 }

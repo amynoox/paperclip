@@ -2345,6 +2345,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // STUDIO-0100: and a wake held behind the hold of a FORMER assignee's cut run, which no longer holds the
         // task's new assignee (execution-blocker.ts): whatever the wait says (a person's message refused because the
         // stopped run is not the assignee's waits as `source_unavailable`), nothing else would ever start it.
+        // STUDIO-0117: and a dependency wake (its blockers are resolved) kept behind a recovery action, once that
+        // action is no longer active or escalated; the blocker check below still applies every other hold.
         sql`((${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'
           and (jsonb_typeof(${agentWakeupRequests.payload}->'executionWait'->'recoveryActionId') = 'null'
             or exists (select 1 from issue_recovery_actions reconciled_hold
@@ -2354,6 +2356,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 and reconciled_hold.evidence ? 'executionReconciliation'
                 and reconciled_hold.evidence->>'continuationDelivery' in ('not_requested', 'satisfied')
                 and reconciled_hold.evidence->>'awaitingResponseReconciliation' = 'true')))
+          or (${agentWakeupRequests.reason} = ${ISSUE_BLOCKERS_RESOLVED_WAKE_REASON}
+            and ${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'
+            and jsonb_typeof(${agentWakeupRequests.payload}->'executionWait'->'recoveryActionId') = 'string'
+            and not exists (select 1 from issue_recovery_actions dependency_hold
+              where dependency_hold.company_id = ${agentWakeupRequests.companyId}
+                and dependency_hold.id::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId'
+                and dependency_hold.status in ('active', 'escalated')))
           or exists (select 1 from issue_recovery_actions former_hold
             where former_hold.company_id = ${agentWakeupRequests.companyId}
               and former_hold.id::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId'
@@ -4367,6 +4376,42 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     executionWait: { ...condition, reason: "execution_recovery" },
                   },
                   status: "deferred_issue_execution",
+                  requestedByActorType: opts.requestedByActorType ?? null,
+                  requestedByActorId: opts.requestedByActorId ?? null,
+                  idempotencyKey: opts.idempotencyKey ?? null,
+                }).returning({ id: agentWakeupRequests.id });
+                await notifyDeferredExecutionWork(tx, { companyId: agent.companyId, requestId: saved.id });
+              }
+            } else if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && executionBlocker.recoveryActionId
+                && issue.assigneeAgentId === agentId && !OWNERSHIP_HOLD_UNSWEPT_KEY_RE.test(opts.idempotencyKey ?? "")) {
+              // STUDIO-0117: production, 29 Nov 2026 (TR-3243). The wake that says the task's blockers are resolved
+              // arrived while a recovery action held the task (a run cut by a Board pause). Saved as a skipped
+              // diagnostic, it was read by nobody, and nothing else moves a blocked task once its blockers resolve:
+              // the task stayed blocked. Keep it as a deferred wake instead; the sweep of STUDIO-0041
+              // (resumeDeferredExecutionReceipts) re-admits it through ordinary admission once the recovery action
+              // no longer holds the task. One kept dependency wake per assignee and task: a later one is counted on it.
+              const [kept] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+                eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agentId),
+                eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+                eq(agentWakeupRequests.reason, ISSUE_BLOCKERS_RESOLVED_WAKE_REASON),
+                sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+              )).limit(1);
+              if (kept) {
+                await tx.update(agentWakeupRequests).set({ coalescedCount: sql`${agentWakeupRequests.coalescedCount} + 1` })
+                  .where(and(eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.id, kept.id)));
+              } else {
+                const [saved] = await tx.insert(agentWakeupRequests).values({
+                  ...durableReceiptFields,
+                  companyId: agent.companyId, agentId, source, triggerDetail, reason,
+                  payload: {
+                    ...payload,
+                    issueId: issue.id,
+                    [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot,
+                    // The sweep selects on this reason; the hold is the recovery action, whatever else waits.
+                    executionWait: { ...condition, reason: "execution_recovery", cause: executionBlocker.cause },
+                  },
+                  status: "deferred_issue_execution",
+                  error: executionBlocker.nextAction,
                   requestedByActorType: opts.requestedByActorType ?? null,
                   requestedByActorId: opts.requestedByActorId ?? null,
                   idempotencyKey: opts.idempotencyKey ?? null,

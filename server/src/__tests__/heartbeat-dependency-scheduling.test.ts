@@ -45,6 +45,7 @@ import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapte
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import * as workspacePreparation from "../services/heartbeat/workspace-preparation.js";
 import { WorkspaceBusyDeferral } from "../services/heartbeat/retries.js";
+import { buildIssueBlockersResolvedWakeStateKey } from "../services/issue-dependency-wakeups.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -1025,6 +1026,60 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     // Once the stall's action is no longer current, the retry waits for the blocker like any other.
     await db.update(issueRecoveryActions).set({ outcome: "restored" }).where(eq(issueRecoveryActions.id, action.id));
     expect(await retryGate(replacement)).toMatchObject({ allowed: false, errorCode: "issue_dependencies_blocked" });
+  });
+
+  // STUDIO-0117: production, 29 Nov 2026 (TR-3243). Its blocker TR-4096 went done while a recovery action
+  // (legacy_execution_requires_reconciliation, from a run a Board pause cut) held the task. The dependency wake was
+  // written `skipped` as a diagnostic, nothing replayed it, and the task stayed blocked.
+  it("keeps a dependency wake behind a legacy reconciliation hold deferred and admits it once the hold settles", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), blockerId = randomUUID(), issueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Paperclip",
+      issuePrefix: `H${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`, requireBoardApprovalForNewAgents: false });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user",
+      status: "active", membershipRole: "member" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Game Tester", role: "engineer", status: "active",
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+      permissions: {} });
+    await db.insert(issues).values([
+      { id: blockerId, companyId, title: "Blocker", status: "done", priority: "medium", responsibleUserId: "responsible-user" },
+      { id: issueId, companyId, title: "Waits on the blocker", status: "blocked", priority: "medium",
+        assigneeAgentId: agentId, responsibleUserId: "responsible-user" },
+    ]);
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
+      kind: "active_run_watchdog", status: "active", ownerType: "board", returnOwnerAgentId: agentId,
+      cause: "legacy_execution_requires_reconciliation", fingerprint: randomUUID(), evidence: {},
+      nextAction: "Automatic recovery stopped. Recorded work is preserved." }).returning();
+    const idempotencyKey = buildIssueBlockersResolvedWakeStateKey({ dependentIssueId: issueId, blockerIssueIds: [blockerId] });
+    const context = { issueId, taskId: issueId, wakeReason: "issue_blockers_resolved", source: "issue.update",
+      resolvedBlockerIssueId: blockerId, blockerIssueIds: [blockerId] };
+    const wake = await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system",
+      reason: "issue_blockers_resolved", payload: { issueId, resolvedBlockerIssueId: blockerId, blockerIssueIds: [blockerId] },
+      idempotencyKey, requestedByActorType: "system", requestedByActorId: "issue_update", contextSnapshot: context });
+    expect(wake).toBeNull();
+    const requests = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    expect(await requests()).toEqual([expect.objectContaining({
+      status: "deferred_issue_execution", runId: null, reason: "issue_blockers_resolved", idempotencyKey,
+      payload: expect.objectContaining({ issueId, executionWait: expect.objectContaining({
+        reason: "execution_recovery", cause: "legacy_execution_requires_reconciliation", recoveryActionId: hold!.id }) }),
+    })]);
+
+    // While the hold is active, the sweep keeps the wake.
+    await heartbeat.resumeQueuedRuns();
+    expect(await runs()).toHaveLength(0);
+    expect((await requests())[0]).toMatchObject({ status: "deferred_issue_execution", runId: null });
+
+    // The Board settles the hold: the sweep admits the kept wake through ordinary admission.
+    await db.update(issueRecoveryActions).set({ status: "resolved", resolvedAt: new Date() })
+      .where(eq(issueRecoveryActions.id, hold!.id));
+    await heartbeat.resumeQueuedRuns();
+    expect(await waitForCondition(async () => (await runs()).length === 1)).toBe(true);
+    const [run] = await runs();
+    expect(run.contextSnapshot).toMatchObject({ issueId, wakeReason: "issue_blockers_resolved" });
+    await heartbeat.drainActiveRunExecutions();
+    expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+    expect((await requests()).filter(row => row.status === "deferred_issue_execution")).toHaveLength(0);
   });
 
   it("defers issue_blockers_resolved as a follow-up when the same issue is already running", async () => {
