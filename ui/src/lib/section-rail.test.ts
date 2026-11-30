@@ -6,6 +6,13 @@ import {
   classifySectionSwipe,
   computeRailBox,
   formatRailScreenReport,
+  getRailReservedEdges,
+  moveSectionRailKey,
+  orderSectionRailKeys,
+  parseSectionRailOrder,
+  railCollisionPadding,
+  sectionRailOrderKey,
+  setRailReservedEdges,
   parseTestInsets,
   getSectionRailState,
   parseSectionRailSetting,
@@ -135,6 +142,17 @@ describe("swipe between sections", () => {
     expect(swipeStartIsBlocked(document.getElementById("inside"), 200, 466)).toBe(true);
   });
 
+  it("leaves a code block alone, its copy and wrap buttons outside the <pre> included, and any button (studio.37)", () => {
+    document.body.innerHTML = `<main><p id="text">Hello</p>
+      <div class="paperclip-markdown-codeblock"><div class="paperclip-markdown-codeblock-actions">
+      <button id="copy" type="button"><span id="copy-label">Copy</span></button></div><pre><code>x</code></pre></div>
+      <button id="action" type="button">Send</button></main>`;
+    expect(swipeStartIsBlocked(document.getElementById("text"), 200, 466)).toBe(false);
+    expect(swipeStartIsBlocked(document.getElementById("copy-label"), 200, 466)).toBe(true);
+    expect(swipeStartIsBlocked(document.getElementById("copy"), 200, 466)).toBe(true);
+    expect(swipeStartIsBlocked(document.getElementById("action"), 200, 466)).toBe(true);
+  });
+
   it("lets a swipe start on the page while the rail marks the root, and blocks it on the rail", () => {
     document.documentElement.dataset.sectionRail = "true";
     try {
@@ -195,5 +213,47 @@ describe("screen report line", () => {
     expect(formatRailScreenReport({ ...report, visualWidth: null, visualHeight: null, displayMode: "browser", railActive: false }))
       .toContain("visual none · screen 466×1012 · safe 0,0,0,0 · browser");
     expect(formatRailScreenReport({ ...report, safeRight: 80, simulatedSafeAreas: true })).toContain("safe 0,80,0,0 (test) · home screen");
+  });
+});
+
+describe("section order (studio.37)", () => {
+  const defaults = ["/chats", "/issues", "/decisions", "action:new-task", "pin:/machines", "pin:/search"];
+
+  it("puts the stored order first and every other section after it, in its default place", () => {
+    expect(orderSectionRailKeys(defaults, [])).toEqual(defaults);
+    expect(orderSectionRailKeys(defaults, ["pin:/machines", "/decisions"]))
+      .toEqual(["pin:/machines", "/decisions", "/chats", "/issues", "action:new-task", "pin:/search"]);
+    // A section that is gone (unpinned) is dropped; a new pin comes last.
+    expect(orderSectionRailKeys(["/chats", "/issues", "pin:/agents"], ["pin:/machines", "/issues", "/chats"]))
+      .toEqual(["/issues", "/chats", "pin:/agents"]);
+  });
+
+  it("moves a dragged section to the place of the one it is dropped on", () => {
+    expect(moveSectionRailKey(defaults, "pin:/machines", "/chats"))
+      .toEqual(["pin:/machines", "/chats", "/issues", "/decisions", "action:new-task", "pin:/search"]);
+    expect(moveSectionRailKey(defaults, "/chats", "/decisions"))
+      .toEqual(["/issues", "/decisions", "/chats", "action:new-task", "pin:/machines", "pin:/search"]);
+    expect(moveSectionRailKey(defaults, "/chats", "/gone")).toEqual(defaults);
+  });
+
+  it("stores the order per account and survives broken values", () => {
+    expect(sectionRailOrderKey("user 1")).toBe("paperclip.sectionRail.order.v1:user%201");
+    expect(sectionRailOrderKey(null)).toBeNull();
+    expect(parseSectionRailOrder('["/chats","/chats",3,"/issues"]')).toEqual(["/chats", "/issues"]);
+    expect(parseSectionRailOrder("not json")).toEqual([]);
+  });
+});
+
+describe("floating menus keep clear of the rail (studio.37)", () => {
+  it("adds the rail's edges to the collision padding only while the rail is shown", () => {
+    setRailReservedEdges(0, 0);
+    expect(railCollisionPadding(undefined)).toBeUndefined();
+    expect(railCollisionPadding(8)).toBe(8);
+    setRailReservedEdges(80, 12);
+    expect(getRailReservedEdges()).toEqual({ right: 80, left: 12 });
+    expect(railCollisionPadding(undefined)).toEqual({ top: 0, right: 80, bottom: 0, left: 12 });
+    expect(railCollisionPadding(8)).toEqual({ top: 8, right: 88, bottom: 8, left: 20 });
+    expect(railCollisionPadding({ top: 4 })).toEqual({ top: 4, right: 80, bottom: 0, left: 12 });
+    setRailReservedEdges(0, 0);
   });
 });

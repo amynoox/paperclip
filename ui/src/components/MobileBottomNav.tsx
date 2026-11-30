@@ -1,5 +1,5 @@
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { NavLink, useActiveCompanyPrefix, useLocation, useNavigate } from "@/lib/router";
 import {
@@ -11,6 +11,7 @@ import {
   Inbox,
   MoreHorizontal,
   SlidersHorizontal,
+  RotateCcw,
 } from "lucide-react";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
@@ -21,11 +22,24 @@ import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { useCombinedInboxTasksEnabled } from "@/hooks/useCombinedInboxTasksEnabled";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { usePinnedNavigation } from "@/hooks/usePinnedNavigation";
-import { useSectionRailMode, readViewportSegments } from "@/hooks/useSectionRailMode";
+import { useSectionRailMode, readSafeAreas, readViewportSegments } from "@/hooks/useSectionRailMode";
 import { useSectionSwipe } from "@/hooks/useSectionSwipe";
 import { Badge } from "@/components/ui/badge";
 import { Flyout, FlyoutContent, FlyoutTrigger } from "@/components/ui/flyout";
-import { activeSectionIndex, computeRailBox, setSectionRailSettingsOpen } from "@/lib/section-rail";
+import {
+  activeSectionIndex,
+  computeRailBox,
+  moveSectionRailKey,
+  orderSectionRailKeys,
+  SECTION_RAIL_DRAG_DELAY_MS,
+  SECTION_RAIL_DRAG_TOLERANCE_PX,
+  setRailReservedEdges,
+  setSectionRailSettingsOpen,
+} from "@/lib/section-rail";
+import { useSectionRailOrder } from "@/hooks/useSectionRailOrder";
+import { DndContext, MouseSensor, TouchSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
+import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { buildPinnedNavigationItems, MoreDestinationsList, useMoreDestinations } from "./MoreDestinations";
 import { SectionRailSettings } from "./SectionRailSettings";
 
@@ -171,6 +185,28 @@ function NavItem({ item, pathname, className }: { item: MobileNavItem; pathname:
   );
 }
 
+/**
+ * Studio.37: one section of the rail that can be dragged to a new place. A short tap opens it, a swipe scrolls
+ * the rail; only a finger (or the mouse button) resting SECTION_RAIL_DRAG_DELAY_MS on it lifts it. It moves
+ * along the rail only.
+ */
+function SortableRailEntry({ id, children }: { id: string; children: ReactNode }) {
+  const sortable = useSortable({ id, transition: null });
+  const transform = sortable.transform ? { ...sortable.transform, x: 0, scaleX: 1, scaleY: 1 } : null;
+  return (
+    <li
+      ref={sortable.setNodeRef}
+      data-rail-entry={id}
+      data-dragging={sortable.isDragging ? "true" : undefined}
+      style={{ transform: CSS.Transform.toString(transform) }}
+      className="section-rail-entry"
+      {...sortable.listeners}
+    >
+      {children}
+    </li>
+  );
+}
+
 function PinnedRailItem({ to, label, icon }: { to: string; label: string; icon: ReactNode }) {
   return (
     <NavLink
@@ -199,8 +235,11 @@ function SectionRail({ items, swipeBlocked }: { items: MobileNavItem[]; swipeBlo
   const companyPrefix = useActiveCompanyPrefix();
   const { userId, agents } = useAgentChatNavigation();
   const pinnedNavigation = usePinnedNavigation(userId);
+  const railOrder = useSectionRailOrder(userId);
   const { builtInDestinations, pluginDestinations, destinations } = useMoreDestinations();
   const [moreOpen, setMoreOpen] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const justDragged = useRef(false);
 
   // A pinned page that is already an original section appears once.
   const pinned = useMemo(() => {
@@ -209,17 +248,48 @@ function SectionRail({ items, swipeBlocked }: { items: MobileNavItem[]; swipeBlo
       .filter(item => !core.has(item.key) && !core.has(item.to));
   }, [items, pinnedNavigation.pins, agents.data, destinations]);
 
-  const links = useMemo(() => [
-    ...items.flatMap(item => item.type === "link" ? [{ to: item.to }] : []),
-    ...pinned.map(item => ({ to: item.to })),
+  // The sections in the owner's order (studio.37): the original ones and the pinned ones in one list.
+  type RailEntry = { key: string; core: MobileNavItem } | { key: string; pin: (typeof pinned)[number] };
+  const entries = useMemo<RailEntry[]>(() => [
+    ...items.map(item => ({ key: item.key, core: item })),
+    ...pinned.map(item => ({ key: item.key, pin: item })),
   ], [items, pinned]);
+  const order = useMemo(
+    () => orderSectionRailKeys(entries.map(entry => entry.key), railOrder.order),
+    [entries, railOrder.order],
+  );
+  const ordered = useMemo(() => {
+    const byKey = new Map(entries.map(entry => [entry.key, entry]));
+    return order.flatMap(key => byKey.get(key) ?? []);
+  }, [entries, order]);
+  const customOrder = railOrder.order.length > 0;
+
+  const links = useMemo(() => ordered.flatMap(entry =>
+    "core" in entry ? (entry.core.type === "link" ? [{ to: entry.core.to }] : []) : [{ to: entry.pin.to }],
+  ), [ordered]);
+
+  const sensors = useSensors(
+    useSensor(TouchSensor, { activationConstraint: { delay: SECTION_RAIL_DRAG_DELAY_MS, tolerance: SECTION_RAIL_DRAG_TOLERANCE_PX } }),
+    useSensor(MouseSensor, { activationConstraint: { delay: SECTION_RAIL_DRAG_DELAY_MS, tolerance: SECTION_RAIL_DRAG_TOLERANCE_PX } }),
+  );
+  const endDrag = () => {
+    setDragging(false);
+    // The tap that ends a drag must not open the section it ends on.
+    justDragged.current = true;
+    window.setTimeout(() => { justDragged.current = false; }, 350);
+  };
+  const onDragEnd = ({ active, over }: DragEndEvent) => {
+    endDrag();
+    if (!over || active.id === over.id) return;
+    railOrder.save(moveSectionRailKey(order, String(active.id), String(over.id)));
+  };
   const onSwipe = useCallback((direction: "next" | "previous") => {
     const index = activeSectionIndex(links, location.pathname, companyPrefix);
     if (index < 0) return;
     const target = links[direction === "next" ? index + 1 : index - 1];
     if (target) navigate(target.to, { state: SIDEBAR_SCROLL_RESET_STATE });
   }, [links, location.pathname, companyPrefix, navigate]);
-  useSectionSwipe(!swipeBlocked && !moreOpen, onSwipe);
+  useSectionSwipe(!swipeBlocked && !moreOpen && !dragging, onSwipe);
 
   useLayoutEffect(() => {
     const nav = navRef.current;
@@ -253,10 +323,13 @@ function SectionRail({ items, swipeBlocked }: { items: MobileNavItem[]; swipeBlo
       nav.style.right = `${box.right}px`;
       nav.dataset.segmented = "true";
     };
+    // Floating menus keep clear of the rail and of a status column on the left (studio.37).
+    const reserve = () => setRailReservedEdges(nav.getBoundingClientRect().width, readSafeAreas().left);
     const schedule = () => {
-      if (frame === null) frame = requestAnimationFrame(place);
+      if (frame === null) frame = requestAnimationFrame(() => { place(); reserve(); });
     };
     place();
+    reserve();
     viewport?.addEventListener("resize", schedule);
     viewport?.addEventListener("scroll", schedule);
     window.addEventListener("resize", schedule);
@@ -267,25 +340,48 @@ function SectionRail({ items, swipeBlocked }: { items: MobileNavItem[]; swipeBlo
       viewport?.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
       window.screen?.orientation?.removeEventListener?.("change", schedule);
+      setRailReservedEdges(0, 0);
       delete root.dataset.sectionRail;
     };
   }, []);
 
   return (
     <nav ref={navRef} className="section-rail bg-muted" data-section-rail="" aria-label="Mobile navigation">
-      <ul className="section-rail-list">
-        {items.map(item => (
-          <li key={item.key}>
-            <NavItem item={item} pathname={location.pathname} className="section-rail-item rounded-md font-medium transition-colors" />
-          </li>
-        ))}
-        {pinned.length > 0 ? <li role="separator" aria-label="Pinned" className="section-rail-divider" /> : null}
-        {pinned.map(item => (
-          <li key={item.key}>
-            <PinnedRailItem to={item.to} label={item.label} icon={item.icon} />
-          </li>
-        ))}
-      </ul>
+      <DndContext
+        sensors={sensors}
+        collisionDetection={closestCenter}
+        onDragStart={() => setDragging(true)}
+        onDragEnd={onDragEnd}
+        onDragCancel={endDrag}
+      >
+        <SortableContext items={order} strategy={verticalListSortingStrategy}>
+          <ul
+            className="section-rail-list"
+            data-dragging={dragging ? "true" : undefined}
+            onClickCapture={event => {
+              if (!justDragged.current) return;
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            onContextMenu={event => event.preventDefault()}
+          >
+            {ordered.map((entry, index) => {
+              // The divider between the original sections and the pinned ones stays while the order is the default.
+              const divider = !customOrder && "pin" in entry && index > 0 && "core" in ordered[index - 1]!;
+              return (
+                <Fragment key={entry.key}>
+                  {divider ? <li role="separator" aria-label="Pinned" className="section-rail-divider" /> : null}
+                  <SortableRailEntry id={entry.key}>
+                    {"core" in entry
+                      ? <NavItem item={entry.core} pathname={location.pathname} className="section-rail-item rounded-md font-medium transition-colors" />
+                      : <PinnedRailItem to={entry.pin.to} label={entry.pin.label} icon={entry.pin.icon} />}
+                  </SortableRailEntry>
+                </Fragment>
+              );
+            })}
+          </ul>
+        </SortableContext>
+      </DndContext>
       <div className="section-rail-footer">
         <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
           <FlyoutTrigger asChild>
@@ -305,6 +401,7 @@ function SectionRail({ items, swipeBlocked }: { items: MobileNavItem[]; swipeBlo
               onNavigate={() => setMoreOpen(false)}
             />
             {pinnedNavigation.error ? <p role="alert" className="px-2 py-1.5 text-xs text-destructive">{pinnedNavigation.error}</p> : null}
+            {railOrder.error ? <p role="alert" className="px-2 py-1.5 text-xs text-destructive">{railOrder.error}</p> : null}
             <div role="separator" className="my-1 border-t border-border" />
             <button
               type="button"
@@ -317,6 +414,19 @@ function SectionRail({ items, swipeBlocked }: { items: MobileNavItem[]; swipeBlo
               <SlidersHorizontal className="size-4 shrink-0 text-muted-foreground" aria-hidden />
               Section rail settings
             </button>
+            {customOrder ? (
+              <button
+                type="button"
+                className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                onClick={() => {
+                  railOrder.reset();
+                  setMoreOpen(false);
+                }}
+              >
+                <RotateCcw className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                Reset section order
+              </button>
+            ) : null}
           </FlyoutContent>
         </Flyout>
       </div>

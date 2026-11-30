@@ -3206,6 +3206,41 @@
       "upgradeDecisions": [],
       "commits": [],
       "origin": "What: a section rail render mode of MobileBottomNav (visual-viewport and segment placement, pinned pages from More, More at the bottom, swipe between sections), a detection hook with a device setting, the More destinations moved to a shared module used by the left menu and the rail, CSS reserving the rail's width, an optional closed-list icon on plugin UI slots, tests and phone stories. Why: the owner's rule that every interface works on his folding phone with the navigation on the right, composed like the desktop's pinned list. Origin: the studio (no upstream change), written on the line in service (studio/lot-26-candidate-10, 6eb8cd22)."
+    },
+    {
+      "id": "STUDIO-0119",
+      "title": "Nothing floats under the section rail or a status column; the rail's sections are ordered by drag and drop",
+      "status": "implemented-not-deployed",
+      "problem": "On the owner's folding phone (studio.36 in service, 30 Nov 2026), the New task window (NewIssueDialog, a DialogContent centred over the full width) ran under the iOS status column on the right and under the camera: its round send button was hidden behind the column. Every dialog, alert dialog and full-screen panel (sheet) did the same, their close button included; the toasts (bottom left, up to 24rem wide) and Radix menus, popovers, selects and tooltips could open under the rail too. The owner also asked to order the rail's sections himself by drag and drop, the order remembered.",
+      "reason": "The owner's rule for every interface on this device (drafts/regles/INTERFACES-IPHONE-DUO.md) and his requests of 29 and 30 November 2026. While the rail is shown (html[data-section-rail=true]), index.css centres dialogs and alert dialogs in the room between the left safe area and the rail and makes them at most that wide; sheets stop at the rail, a full-screen sheet keeps its left edge and stops at the rail; the toast viewport stays inside that room. The rail records the width it reserves and the left safe area (setRailReservedEdges); the popover, dropdown menu (and sub-menu), select and tooltip wrappers add them to their collision padding (railCollisionPadding), so Radix keeps them clear. The rail's sections (the original ones and the pinned pages) become one sortable list (@dnd-kit, as the desktop's pinned list): a finger or the mouse button resting 400 ms on a section lifts it (a tap opens it, a swipe scrolls the rail, the section swipe stays off during a drag); the order is stored per account on the device (paperclip.sectionRail.order.v1:<user>), new pins come after the ordered sections, More offers Reset section order; the swipe between sections follows the order. iOS link callout and text selection are off on the rail's sections. The swipe between sections no longer starts on a code block (its copy and wrap buttons sit outside the <pre>) nor on any button.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "ui/src/index.css (rail overlays block, .section-rail-entry), ui/src/lib/section-rail.ts (order, reserved edges, railCollisionPadding), ui/src/hooks/useSectionRailOrder.ts, ui/src/components/MobileBottomNav.tsx (SectionRail, SortableRailEntry), ui/src/components/ui/{popover,dropdown-menu,select,tooltip}.tsx, ui/src/components/ToastViewport.tsx",
+      "paths": [
+        "ui/src/index.css",
+        "ui/src/lib/section-rail.ts",
+        "ui/src/lib/section-rail.test.ts",
+        "ui/src/hooks/useSectionRailOrder.ts",
+        "ui/src/components/MobileBottomNav.tsx",
+        "ui/src/components/MobileBottomNav.rail.test.tsx",
+        "ui/src/components/SectionRailSettings.tsx",
+        "ui/src/components/ToastViewport.tsx",
+        "ui/src/components/ui/popover.tsx",
+        "ui/src/components/ui/dropdown-menu.tsx",
+        "ui/src/components/ui/select.tsx",
+        "ui/src/components/ui/tooltip.tsx"
+      ],
+      "upstreamSearch": {
+        "date": "2026-11-30",
+        "repository": "paperclipai/paperclip",
+        "details": "Not searched on GitHub from this workspace; the base has no section rail (STUDIO-0115 is the studio's)."
+      },
+      "validation": "Linux (WSL), Node 24.22.2: the full UI suite (928 files) and the UI typecheck pass. New unit tests: the order (stored first, new sections after, gone ones dropped, move), its storage key and parsing, the collision padding with and without a rail; the rail renders the stored order without the default divider and keeps the divider in the default order. The bench checks the New task window, a dialog, a panel, a menu and the toasts at 443x900 and 1000x720 with a simulated right status column, and the drag on a touch device emulation.",
+      "migration": "None. A device without a stored order shows the default order.",
+      "rollback": "Switch cli/current back to the previous install folder: dialogs and panels take the full width again and the rail shows the default order. The key paperclip.sectionRail.order.v1:<user> is then unused.",
+      "retireWhen": "Upstream ships a right-edge navigation with its own safe-area handling for overlays and an ordered section list.",
+      "upgradeDecisions": [],
+      "commits": [],
+      "origin": "What: CSS that keeps dialogs, alert dialogs, sheets and toasts clear of the section rail and of a left status column; a collision padding for Radix floating content; a sortable rail with a per-account device order. Why: the owner's capture of the New task window under the iPhone Duo status column (drafts/etape-2/S14-iphone-duo/capture-amyne-nouvelle-tache.png) and his request to order the rail's sections. Written on studio/lot-26-candidate-11 be96ae8a (studio.36)."
     }
   ]
 }

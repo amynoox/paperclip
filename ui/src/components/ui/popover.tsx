@@ -4,6 +4,8 @@ import { Popover as PopoverPrimitive } from "radix-ui"
 import { cn } from "@/lib/utils"
 import { useFlyoutAppearance } from "./flyout-appearance"
 
+import { railCollisionPadding } from "@/lib/section-rail"
+
 function Popover({
   ...props
 }: React.ComponentProps<typeof PopoverPrimitive.Root>) {
@@ -35,6 +37,7 @@ function PopoverContent({
         className
       )}
       {...props}
+      collisionPadding={railCollisionPadding(props.collisionPadding)}
     />
   )
   if (disablePortal) return content

@@ -5,6 +5,8 @@ import { Select as SelectPrimitive } from "radix-ui"
 import { cn } from "@/lib/utils"
 import { Popover, PopoverContent, PopoverTrigger } from "./popover"
 
+import { railCollisionPadding } from "@/lib/section-rail"
+
 export const nativeSelectClassName = "w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm leading-5 outline-none focus-visible:ring-2 focus-visible:ring-ring"
 
 export function NativeSelect({ className, ...props }: React.ComponentProps<"select">) {
@@ -181,6 +183,7 @@ function SelectContent({
         position={position}
         align={align}
         {...props}
+        collisionPadding={railCollisionPadding(props.collisionPadding)}
       >
         <SelectScrollUpButton />
         <SelectPrimitive.Viewport

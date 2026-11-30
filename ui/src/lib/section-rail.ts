@@ -316,6 +316,9 @@ const SWIPE_BLOCKING_SELECTOR = [
   "pre",
   "code",
   "table",
+  // The whole code block, its copy and wrap buttons included (they sit outside the <pre>), and any button.
+  ".paperclip-markdown-codeblock",
+  "button",
   "[contenteditable]:not([contenteditable='false'])",
   "[role='slider']",
   "[role='dialog']",
@@ -384,6 +387,79 @@ export function formatRailScreenReport(report: RailScreenReport): string {
     `dpr ${round1(report.pixelRatio)}`,
     `rail ${report.railActive ? "on" : "off"}`,
   ].join(" · ");
+}
+
+/**
+ * Studio.37: the order of the rail's sections, chosen by the owner by drag and drop and kept on the device
+ * for his account. Stored as the list of section keys; a section absent from it (a new pin) comes after the
+ * ordered ones, in its default place; a key that no longer matches a section is dropped.
+ */
+export const SECTION_RAIL_ORDER_KEY_PREFIX = "paperclip.sectionRail.order.v1:";
+
+export function sectionRailOrderKey(userId: string | null | undefined): string | null {
+  return userId ? SECTION_RAIL_ORDER_KEY_PREFIX + encodeURIComponent(userId) : null;
+}
+
+export function parseSectionRailOrder(value: string | null | undefined): string[] {
+  if (!value) return [];
+  try {
+    const entries: unknown = JSON.parse(value);
+    return Array.isArray(entries) ? [...new Set(entries.filter((entry): entry is string => typeof entry === "string"))] : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The keys in the stored order first, then every other section in its default order. */
+export function orderSectionRailKeys(defaultKeys: readonly string[], stored: readonly string[]): string[] {
+  const known = new Set(defaultKeys);
+  const ordered = [...new Set(stored)].filter(key => known.has(key));
+  const placed = new Set(ordered);
+  return [...ordered, ...defaultKeys.filter(key => !placed.has(key))];
+}
+
+/** Moves one key to the place of another (the drop target), as a drag and drop does. */
+export function moveSectionRailKey(keys: readonly string[], activeKey: string, overKey: string): string[] {
+  const from = keys.indexOf(activeKey);
+  const to = keys.indexOf(overKey);
+  if (from < 0 || to < 0 || from === to) return [...keys];
+  const next = [...keys];
+  const [moved] = next.splice(from, 1);
+  next.splice(to, 0, moved!);
+  return next;
+}
+
+/** How long a finger (or the mouse button) rests on a section before it can be dragged. */
+export const SECTION_RAIL_DRAG_DELAY_MS = 400;
+/** How far it may move during that rest: more, and it is a scroll of the rail, not a drag. */
+export const SECTION_RAIL_DRAG_TOLERANCE_PX = 8;
+
+/**
+ * STUDIO-0115 (studio.37): the width the rail reserves on the right and the safe area it leaves on the left,
+ * while it is shown (0 otherwise). Floating content that Radix places itself (menus, popovers, selects,
+ * tooltips) adds them to its collision padding, so it never opens under the rail or a status column.
+ */
+let railReservedRight = 0;
+let railReservedLeft = 0;
+
+export function setRailReservedEdges(right: number, left: number) {
+  railReservedRight = Number.isFinite(right) && right > 0 ? right : 0;
+  railReservedLeft = Number.isFinite(left) && left > 0 ? left : 0;
+}
+
+export function getRailReservedEdges() {
+  return { right: railReservedRight, left: railReservedLeft };
+}
+
+type CollisionPadding = number | Partial<Record<"top" | "right" | "bottom" | "left", number>>;
+
+/** The caller's collision padding plus the rail's reserved edges; unchanged while no rail is shown. */
+export function railCollisionPadding(padding?: CollisionPadding): CollisionPadding | undefined {
+  if (!railReservedRight && !railReservedLeft) return padding;
+  const base = typeof padding === "number"
+    ? { top: padding, right: padding, bottom: padding, left: padding }
+    : { top: 0, right: 0, bottom: 0, left: 0, ...(padding ?? {}) };
+  return { ...base, right: (base.right ?? 0) + railReservedRight, left: (base.left ?? 0) + railReservedLeft };
 }
 
 export interface RailBox {
