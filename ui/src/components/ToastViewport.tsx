@@ -113,6 +113,7 @@ export function ToastViewport() {
     <aside
       aria-live="polite"
       aria-atomic="false"
+      data-toast-viewport=""
       className="pointer-events-none fixed bottom-3 left-3 z-(--z-120) w-full max-w-sm px-1"
     >
       <ol className="flex w-full flex-col-reverse gap-2">

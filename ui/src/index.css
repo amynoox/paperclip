@@ -1043,6 +1043,25 @@ html[data-section-rail-status-column="right"] .section-rail-list {
   display: none;
 }
 
+/* Studio.37: a section is held to be dragged; iOS must not open its link menu or select its text meanwhile. */
+.section-rail-entry {
+  position: relative;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.section-rail-entry[data-dragging="true"] {
+  z-index: 1;
+  border-radius: var(--radius-md);
+  background: var(--background);
+  box-shadow: 0 0 0 2px var(--ring), 0 6px 16px color-mix(in oklab, var(--foreground) 18%, transparent);
+}
+
+.section-rail-list[data-dragging="true"] {
+  cursor: grabbing;
+}
+
 .section-rail-item {
   position: relative;
   display: flex;
@@ -1095,6 +1114,31 @@ html[data-section-rail="true"] {
 /* Pages drawn outside the app shell (component sandboxes) reserve the rail the same way. */
 html[data-section-rail="true"] .section-rail-inset {
   padding-right: var(--section-rail-inset);
+}
+
+/* Studio.37: while the rail is shown, nothing that floats over the page reaches under it (nor under a status
+   column on the left). Dialogs are centred in the room left between the two, at most that wide; panels stop at
+   the rail; toasts stay narrower than that room. The rail itself sits under their backdrop. Their send and
+   close buttons, placed inside their box, stay clear of the iOS clock and camera. */
+html[data-section-rail="true"] :is([data-slot="dialog-content"], [data-slot="alert-dialog-content"]) {
+  left: calc(var(--section-rail-safe-left) + (100% - var(--section-rail-safe-left) - var(--section-rail-inset)) / 2);
+  width: calc(100% - var(--section-rail-safe-left) - var(--section-rail-inset) - 2rem);
+}
+
+html[data-section-rail="true"] [data-slot="sheet-content"] {
+  right: var(--section-rail-inset);
+}
+
+/* A panel that fills the screen (inset-0, inset-x-0, w-full, w-screen) keeps its left edge and stops at the rail. */
+html[data-section-rail="true"] [data-slot="sheet-content"]:is([class*="inset-0"], [class*="inset-x-0"], [class*="w-full"], [class*="w-screen"]) {
+  left: var(--section-rail-safe-left);
+  width: auto;
+  max-width: none;
+}
+
+html[data-section-rail="true"] [data-toast-viewport] {
+  left: calc(var(--section-rail-safe-left) + var(--spacing) * 3);
+  max-width: min(24rem, calc(100% - var(--section-rail-safe-left) - var(--section-rail-inset) - var(--spacing) * 6));
 }
 
 /* Installed on the Home Screen: the page fills the screen to its edges (viewport-fit=cover and the
