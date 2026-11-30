@@ -60,7 +60,6 @@ import {
 } from "./issues.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
-import { listBlockerAttentionRoleWokenIssueIds } from "./recovery/blocker-attention-wakes.js";
 import { authorizationService, canActorReadApproval, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { humanCreatedIssueCondition } from "./issue-participation.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
@@ -1921,10 +1920,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           state: "stalled" | "needs_attention";
         }>>();
 
-        // STUDIO-0121: a needs_attention state for which a role was woken (recovery/blocker-attention-wakes.ts) is that
-        // role's to move; the entry stays only when nobody could be woken, or when the owner must decide (below).
-        const roleWokenIssueIds = await listBlockerAttentionRoleWokenIssueIds(readDb, companyId,
-          blockedIssues.map((issue) => ({ ...issue, blockerAttention: blockerAttentionOf(issue) })));
         for (const issue of blockedIssues) {
           const descriptor = issue.unblockDescriptor;
           const humanOwnerMatches = descriptor?.owner === "board"
@@ -1975,7 +1970,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           }
           const blockerAttention = blockerAttentionOf(issue);
           if (!terminalBlockerRequiresAttention(blockerAttention)) continue;
-          if (blockerAttention.state === "needs_attention" && roleWokenIssueIds.has(issue.id)) continue;
           const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
           const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
           const terminalSummary = (countsOnly && terminalIssueId === issue.id
