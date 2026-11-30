@@ -4383,13 +4383,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 await notifyDeferredExecutionWork(tx, { companyId: agent.companyId, requestId: saved.id });
               }
             } else if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && executionBlocker.recoveryActionId
-                && issue.assigneeAgentId === agentId && !OWNERSHIP_HOLD_UNSWEPT_KEY_RE.test(opts.idempotencyKey ?? "")) {
+                && issue.assigneeAgentId === agentId && !OWNERSHIP_HOLD_UNSWEPT_KEY_RE.test(opts.idempotencyKey ?? "")
+                && (await issuesSvc.listDependencyReadiness(issue.companyId, [issue.id], tx)).get(issue.id)?.isDependencyReady === true) {
               // STUDIO-0117: production, 29 Nov 2026 (TR-3243). The wake that says the task's blockers are resolved
               // arrived while a recovery action held the task (a run cut by a Board pause). Saved as a skipped
               // diagnostic, it was read by nobody, and nothing else moves a blocked task once its blockers resolve:
               // the task stayed blocked. Keep it as a deferred wake instead; the sweep of STUDIO-0041
               // (resumeDeferredExecutionReceipts) re-admits it through ordinary admission once the recovery action
-              // no longer holds the task. One kept dependency wake per assignee and task: a later one is counted on it.
+              // no longer holds the task. Only while the task's dependencies are ready: a wake whose blockers are open
+              // again stays a diagnostic, as before. One kept dependency wake per assignee and task: a later one is
+              // counted on it.
               const [kept] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
                 eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agentId),
                 eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
