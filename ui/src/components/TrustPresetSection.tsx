@@ -242,7 +242,7 @@ export function TrustPresetSection({
   if (layout === "cards") {
     return (
       <div className="flex flex-col gap-(--agent-detail-module-gap)">
-        <div className="grid gap-(--agent-detail-module-gap) sm:grid-cols-3">
+        <div data-trust-preset-tiles className="grid grid-cols-(--gtc-tiles-12rem) gap-(--agent-detail-module-gap)">
           <div role="radiogroup" aria-label="Trust preset" className="contents">
             {(["low_trust_review", "standard"] as const).map((value) => {
               const selected = preset === value;

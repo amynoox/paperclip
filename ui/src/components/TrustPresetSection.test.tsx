@@ -44,6 +44,24 @@ afterEach(() => {
 });
 
 describe("TrustPresetSection", () => {
+  it("lays the agent-page preset cards out as tiles that stack when the page is narrow", () => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    const createdRoot = createRoot(container);
+    root = createdRoot;
+    flushSync(() => {
+      createdRoot.render(
+        <TooltipProvider>
+          <TrustPresetSection layout="cards" permissions={{ trustPreset: "standard" }} onChange={vi.fn()} aside={<section>Allowed connectors</section>} />
+        </TooltipProvider>,
+      );
+    });
+    const tiles = container.querySelector<HTMLElement>("[data-trust-preset-tiles]");
+    expect(tiles?.className).toContain("grid-cols-(--gtc-tiles-12rem)");
+    expect(tiles?.className).not.toContain("sm:grid-cols-3");
+    expect(tiles?.textContent).toContain("Allowed connectors");
+  });
+
   it("hides the CE boundary editor under Standard", () => {
     const view = renderSection({ canCreateAgents: false, trustPreset: "standard" });
 

@@ -1240,7 +1240,7 @@ export function ConnectorCard({
           darkLogoUrl={row.darkLogoUrl}
           size={36}
         />
-        <div className="min-w-0 flex-1">
+        <div data-connector-card-text className="min-w-0 grow basis-48">
           <div className="flex items-center gap-2">
             <h2 className="text-sm font-semibold text-foreground">{row.name}</h2>
             {row.aggregatorApp?.routes.map((route) => {
@@ -1540,8 +1540,8 @@ function ConnectionAccountRowLayout({ state, accountName, afterName, owner, sour
   openLabel: string; onOpen: () => void; children: ReactNode;
 }) {
   return (
-    <div className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center">
-      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+    <div className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:flex-wrap sm:items-center">
+      <div className="flex min-w-0 grow items-start gap-2.5 sm:basis-48">
         <ConnectionStatusIcon state={state} />
         <div className="min-w-0">
           <div className="flex min-w-0 items-center gap-2"><button
@@ -1567,7 +1567,7 @@ function ConnectionAccountRowLayout({ state, accountName, afterName, owner, sour
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+      <div className="flex flex-wrap items-center gap-2 sm:ml-auto sm:justify-end">
         <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
           {source ?? <ConnectionOwnerIdentity owner={owner ?? null} />}
         </div>
@@ -1633,7 +1633,7 @@ function CustomConnectorCard({
         <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
           <Link2 className="h-4 w-4" />
         </div>
-        <div className="min-w-0 flex-1">
+        <div data-connector-card-text className="min-w-0 grow basis-48">
           <h2 className="text-sm font-semibold text-foreground">
             Connect your own tool
           </h2>

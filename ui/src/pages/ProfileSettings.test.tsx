@@ -244,6 +244,19 @@ describe("ProfileSettings", () => {
     await act(async () => root.unmount());
   });
 
+  it("lets the name, email and upload hint wrap under the avatar instead of squeezing beside it", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = await renderPage(queryClient);
+    const identity = container.querySelector<HTMLElement>("[data-profile-identity]");
+    expect(identity?.className).toContain("basis-48");
+    expect(identity?.className).not.toContain("flex-1");
+    expect(identity?.parentElement?.className).toContain("flex-wrap");
+    const email = [...identity!.querySelectorAll("p")].find(p => p.textContent?.includes("@"));
+    expect(email?.className).toContain("wrap-anywhere");
+    expect(email?.className).not.toContain("truncate");
+    await act(async () => root.unmount());
+  });
+
   it("shows readable copy and a Retry button when the session fails to load", async () => {
     mockAuthApi.getSession.mockRejectedValueOnce(new ApiError("Boom", 500, { error: "Boom" }));
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });

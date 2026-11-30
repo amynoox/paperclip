@@ -54,9 +54,9 @@ export function ApprovalCard({
   const hasFooter = showResolutionButtons || Boolean(detailLink || onOpen);
 
   return (
-    <Card className="block border-border/70 p-4">
-      <div className="flex items-start justify-between gap-4">
-        <div className="min-w-0 flex-1">
+    <Card className="block min-w-0 border-border/70 p-4">
+      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+        <div className="min-w-0 grow basis-56">
           <div className="flex items-start gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border/70 bg-background/80">
               <Icon className="h-4 w-4 text-muted-foreground" />
@@ -87,7 +87,7 @@ export function ApprovalCard({
             </div>
           </div>
         </div>
-        <div className="shrink-0">
+        <div className="ml-auto shrink-0">
           <div className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-background/80 px-2.5 py-1 text-xs text-muted-foreground">
             {statusIcon(approval.status)}
             <span className="capitalize">{approval.status.replace(/_/g, " ")}</span>

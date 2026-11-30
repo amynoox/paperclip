@@ -68,8 +68,8 @@ function AdapterRow({
 }) {
   return (
     <li>
-      <div className="flex items-center gap-4 px-4 py-3">
-        <div className="min-w-0 flex-1">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3">
+        <div className="min-w-0 grow basis-48">
           <div className="flex flex-wrap items-center gap-2">
             <span className={cn("font-medium", adapter.disabled && "text-muted-foreground line-through")}>
               {/* The server reports label = raw type id, so prefer the display
@@ -94,7 +94,7 @@ function AdapterRow({
               </Badge>
             )}
             {overriddenBy && (
-              <Badge variant="secondary" className="text-blue-600 border-blue-400">
+              <Badge variant="secondary" data-adapter-overridden-by className="min-w-0 max-w-full shrink justify-start rounded-md whitespace-normal text-left text-blue-600 border-blue-400 wrap-anywhere">
                 Overridden by {overriddenBy}
               </Badge>
             )}
@@ -104,7 +104,7 @@ function AdapterRow({
               </Badge>
             )}
           </div>
-          <p className="text-xs text-muted-foreground mt-0.5">
+          <p className="text-xs text-muted-foreground mt-0.5 wrap-anywhere">
             {adapter.type}
             {adapter.packageName && adapter.packageName !== adapter.type && (
               <> · {adapter.packageName}</>
@@ -112,7 +112,7 @@ function AdapterRow({
             {" · "}{adapter.modelsCount} models
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="ml-auto flex items-center gap-2 shrink-0">
           {onReinstall && (
             <Button
               variant="outline"

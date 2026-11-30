@@ -826,8 +826,8 @@ export function RoutineDetail() {
           scroll, no competing sticky points). */}
       <div className="-m-4 flex h-full min-h-0 flex-col overflow-hidden md:-m-6">
         {/* Slim page header — fixed at the top of the routine layout. */}
-        <header className="flex h-14 shrink-0 items-center gap-3 border-b border-border bg-background px-6">
-          <div className="flex min-w-0 flex-1 items-center gap-3">
+        <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-3 border-b border-border bg-background px-4 py-2 md:px-6">
+          <div className="flex min-w-0 grow basis-56 items-center gap-3">
             <textarea
               ref={titleInputRef}
               data-autosize-title
@@ -858,7 +858,7 @@ export function RoutineDetail() {
               </Badge>
             ) : null}
           </div>
-          <div className="ml-auto flex shrink-0 items-center gap-3">
+          <div data-routine-header-actions className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-3">
             <RunButton onClick={() => setRunVariablesOpen(true)} disabled={runRoutine.isPending} />
             <div className="flex items-center gap-2">
               <ToggleSwitch

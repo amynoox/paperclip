@@ -87,12 +87,17 @@ describe("Coordinator Needs You", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></QueryClientProvider>));
     await flush();
+    // The agent filter never grows past the phone column for a long agent name.
+    expect(container.querySelector("select[aria-label=\"Filter decisions by agent\"]")?.className).toContain("max-w-full");
     for (const label of ["Decision history", "Open decision history"]) {
       const trigger = [...container.querySelectorAll("button")].find(button => button.textContent?.trim() === label);
       expect(trigger).toBeTruthy();
       await act(async () => trigger!.click()); await flush();
       const dialog = document.querySelector('[role="dialog"]');
       expect(dialog).not.toBeNull();
+      // A full-screen sheet: the section rail rules of index.css stop it at the rail.
+      expect(dialog!.getAttribute("data-slot")).toBe("sheet-content");
+      expect(dialog!.className).toMatch(/(^| )inset-0( |$)/);
       expect(dialog!.querySelector('[aria-label="Search decision history"]')).not.toBeNull();
       expect(dialog!.textContent).toContain("Earlier launch");
       expect(fixture.openPanel).not.toHaveBeenCalled();
