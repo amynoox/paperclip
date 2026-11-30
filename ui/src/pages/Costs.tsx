@@ -806,7 +806,7 @@ export function Costs({
             <p className="text-sm text-destructive">Cost data could not be loaded. Please try again shortly.</p>
           ) : (
             <>
-              <div className="grid min-w-0 gap-4 xl:grid-cols-(--gtc-32)">
+              <div data-costs-overview-grid className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-(--gtc-32)">
                 <div className="min-w-0 max-w-full space-y-4">
                   <Card className="gap-3 py-4">
                     <CardHeader className="gap-0 px-5">
@@ -1238,7 +1238,7 @@ export function Costs({
                 eventCount={financeData?.summary.eventCount ?? 0}
               />
 
-              <div className="grid min-w-0 gap-4 xl:grid-cols-(--gtc-33)">
+              <div className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-(--gtc-33)">
                 <div className="min-w-0 space-y-4">
                   <Card>
                     <CardHeader className="px-5 pt-5 pb-2">

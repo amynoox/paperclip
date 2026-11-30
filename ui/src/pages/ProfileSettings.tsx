@@ -233,10 +233,10 @@ export function ProfileSettings() {
                 </div>
               </div>
 
-              <div className="min-w-0 flex-1 space-y-2 pb-1">
+              <div data-profile-identity className="min-w-0 grow basis-48 space-y-2 pb-1">
                 <div>
-                  <h2 className="truncate text-2xl font-semibold text-foreground">{currentName}</h2>
-                  <p className="truncate text-sm text-muted-foreground">{sessionQuery.data.user.email ?? "No email"}</p>
+                  <h2 className="text-2xl font-semibold text-foreground wrap-anywhere">{currentName}</h2>
+                  <p className="text-sm text-muted-foreground wrap-anywhere">{sessionQuery.data.user.email ?? "No email"}</p>
                 </div>
                 <p className="max-w-2xl text-sm leading-6 text-muted-foreground">
                   Click the avatar to upload a new image. {uploadHint}
