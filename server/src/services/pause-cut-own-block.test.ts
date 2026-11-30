@@ -15,6 +15,7 @@ import { PAUSE_CUT_WORK_CONTINUED, PAUSE_CUT_WORK_KEPT, PAUSE_CUT_WORK_NOT_CONTI
 
 /** Written as text, so that these cases also run, and fail on their behaviour, against a server without the entry. */
 const PAUSE_CUT_WORK_UNBLOCKED = "agent.pause_cut_work_unblocked";
+const PAUSE_CUT_HOLD_SETTLED = "agent.pause_cut_hold_settled";
 
 // STUDIO-0107: production, 26 Nov 2026. The Board paused every role for a pose window; the cut runs' holds then
 // blocked their tasks (receipt legacyCancellationBlock), and at the resume the continuation of STUDIO-0074 refused
@@ -36,7 +37,7 @@ describe("a task the hold of a run cut by a pause blocked, when the role resumes
   const HOUR = 3600_000;
   const PERSON = { userId: "board", source: "local_implicit" };
   const TRACES = [PAUSE_CUT_WORK_CONTINUED, PAUSE_CUT_WORK_KEPT, PAUSE_CUT_WORK_NOT_CONTINUED, PAUSE_CUT_WORK_REQUEST_FILED,
-    PAUSE_CUT_WORK_UNBLOCKED];
+    PAUSE_CUT_WORK_UNBLOCKED, PAUSE_CUT_HOLD_SETTLED];
   const pauseStop = (at: Date) => ({
     cancellation: { reason: "Cancelled due to agent pause", source: "control_plane", expected: true,
       initiator: { type: "system" }, recordedAt: at.toISOString() },
@@ -176,12 +177,16 @@ describe("a task the hold of a run cut by a pause blocked, when the role resumes
     } finally { child.kill("SIGKILL"); await gone; }
   });
 
-  it("a block the role set after the hold's (the status moved since the receipt): left alone", async () => {
+  it("a block the role set after the hold's (the status moved since the receipt): left alone, only the proven hold goes", async () => {
     const f = await fixture();
     await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
     await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
     await roleResumes(f);
-    await expectHeld(f);
-    expect(await traceList(f)).toEqual([`${PAUSE_CUT_WORK_NOT_CONTINUED}:task_blocked`]);
+    // STUDIO-0118: the role's block stays, nothing is filed; the cut run's own hold is settled on the server's proof.
+    expect((await task(f)).status).toBe("blocked");
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    expect(await continuations(f)).toHaveLength(0);
+    expect(await retries(f)).toHaveLength(0);
+    expect(await traceList(f)).toEqual([`${PAUSE_CUT_HOLD_SETTLED}:pause_stop_proven_at_resume`, `${PAUSE_CUT_WORK_NOT_CONTINUED}:task_blocked`]);
   });
 });

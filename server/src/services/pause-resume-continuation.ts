@@ -30,6 +30,9 @@ import type { PauseResumeOperation, ResumeRequester } from "../modules/agent-lif
  * STUDIO-0107: a task blocked by that hold itself (its receipt names the cut run and the status has not moved since)
  * gets its previous status back in the transaction that files the Retry, once the server proves the stop on the
  * facts of the Board's reconciliation (`agent.pause_cut_work_unblocked`); without that proof it keeps its hold.
+ * STUDIO-0118: when nothing is filed because no person asked, the source is refused, the task is blocked for another
+ * reason or waits for a blocker, the cut run's own hold is settled, on the same server proof, as the Board's
+ * reconciliation settles it (`agent.pause_cut_hold_settled`); the task's status is not touched.
  *
  * The task's activity says what happened, with who asked and how that person was signed in:
  * - `agent.pause_cut_work_not_continued`: nothing was filed, with the reason;
@@ -51,6 +54,8 @@ export const PAUSE_CUT_WORK_REQUEST_FILED = "agent.pause_cut_work_request_filed"
 export const PAUSE_CUT_WORK_KEPT = "agent.pause_cut_work_kept";
 /** STUDIO-0107: the cut run's own hold had blocked the task; the resume gave it back its status, on the server's stop proof. */
 export const PAUSE_CUT_WORK_UNBLOCKED = "agent.pause_cut_work_unblocked";
+/** STUDIO-0118: nothing continues the cut run now, and its own hold was settled on the server's stop proof. */
+export const PAUSE_CUT_HOLD_SETTLED = "agent.pause_cut_hold_settled";
 export const PAUSE_RESUME_ACTOR_ID = "pause-resume";
 const RETRY_KEY = "pause-resume:";
 /** The idempotency key of the filed Retry, as task-retry.ts stores it: this prefix, the cut run, the ready operation. */
@@ -212,9 +217,17 @@ async function continueOne(db: Db, input: PauseResumeContinuation, issueId: stri
     return "notContinued" as const;
   };
 
-  if (!person) return refuse("resumed_without_a_person");
-  if (!RETRY_ACTOR_SOURCES.includes(person.source)) return refuse("resume_source_not_allowed");
   const blocker = await getExecutionBlocker(db, companyId, issueId);
+  // STUDIO-0118: when nothing will continue the cut run now, its own hold must not outlive the pause. Settling it
+  // is the system's act, on the server's proof that the run stopped: no person is needed, the task's status stays.
+  const ownHoldId = blocker?.recoveryActionId && blocker.runId === cut.id ? blocker.recoveryActionId : null;
+  const refuseAfterSettlingOwnHold = async (reason: string, details: Record<string, unknown> = {}) => {
+    if (ownHoldId) await settleProvenOwnHold(db, write, { companyId, agentId, issueId, cutRunId: cut.id,
+      recoveryActionId: ownHoldId, entry: settled => entry(PAUSE_CUT_HOLD_SETTLED, settled) });
+    return refuse(reason, details);
+  };
+  if (!person) return refuseAfterSettlingOwnHold("resumed_without_a_person");
+  if (!RETRY_ACTOR_SOURCES.includes(person.source)) return refuseAfterSettlingOwnHold("resume_source_not_allowed");
   // No hold: a run cut before it started, a reconciled run, or a task a person's request already released. The
   // task's ordinary wakes start it; this files nothing.
   if (!blocker?.recoveryActionId) return refuse("not_held");
@@ -225,10 +238,10 @@ async function continueOne(db: Db, input: PauseResumeContinuation, issueId: stri
   const ownBlock = task.status === "blocked"
     ? await ownCancellationBlock(db, { companyId, agentId, cutRunId: cut.id, recoveryActionId: blocker.recoveryActionId, task })
     : null;
-  if (task.status === "blocked" && !ownBlock) return refuse("task_blocked");
+  if (task.status === "blocked" && !ownBlock) return refuseAfterSettlingOwnHold("task_blocked");
   const dependencyReady = input.dependencyReady ?? (async (id: string) =>
     (await (await import("./issues.js")).issueService(db).getDependencyReadiness(id)).isDependencyReady);
-  if (!await dependencyReady(issueId)) return refuse("blocked_by_dependency");
+  if (!await dependencyReady(issueId)) return refuseAfterSettlingOwnHold("blocked_by_dependency");
   const [waiting] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
     inArray(agentWakeupRequests.status, LIVE_WAKE_STATUSES), eq(agentWakeupRequests.requestedByActorType, "user"),
@@ -357,13 +370,74 @@ async function stopNotProvenByServer(db: Db, input: { companyId: string; issueId
   const { validateExecutionReconciliation } = await import("./execution-recovery-resolution.js");
   try {
     await validateExecutionReconciliation({ db, companyId: input.companyId, issueId: input.issueId, agentId: input.agentId,
-      sourceRunId: input.cutRunId, decision: { runId: input.cutRunId, providerStopped: true, actionOutcome: "mixed",
-        outcomeEvidence: "Cut by a pause of the role; the server checks the stop before the resume continues the work." } });
+      sourceRunId: input.cutRunId, decision: pauseStopDecision(input.cutRunId) });
     return null;
   } catch (error) {
     if (error instanceof HttpError && error.status >= 400 && error.status < 500) return error.message;
     throw error;
   }
+}
+
+const pauseStopDecision = (cutRunId: string) => ({ runId: cutRunId, providerStopped: true, actionOutcome: "mixed" as const,
+  outcomeEvidence: "Cut by a pause of the role; the server checks the stop before the resume continues the work." });
+
+/** STUDIO-0118: the reason a settlement of the cut run's own hold records on the task. */
+const HOLD_SETTLED_REASON = "pause_stop_proven_at_resume";
+
+/**
+ * STUDIO-0118. Production, 29 Nov 2026 (TR-3243): a Board pause for a deploy cut a run; at the resume its task was
+ * blocked for another reason, so nothing was filed, and the cut run's hold stayed. The task's blocker was done two
+ * hours later; its dependency wake was skipped (`execution_reconciliation_required`) and the task stayed blocked for
+ * hours, with another role waiting on it. Only a person could settle that hold, although the stop was expected and
+ * the server proves it.
+ *
+ * Settles the cut run's own legacy hold as the Board's reconciliation of a blocked task does (STUDIO-0048,
+ * routes/issues.ts): the server's stop proof (validateExecutionReconciliation), the reconciliation recorded without
+ * a continuation (markExecutionReconciliation, `dependencyBlockedOnly`: the task's next wake starts the work, with a
+ * fresh session), then the action resolved `restored` (resolveActiveForIssue). The task's status is not touched.
+ * In the task's lock, with its entry, all or nothing. Left alone: a hold that is no longer this cut run's own, one
+ * that keeps files to repair or recover, one already reconciled (so one settlement per hold), one a request waits
+ * behind (a person's request, or a wake kept behind this hold: their own path settles it), and a stop not proven.
+ */
+async function settleProvenOwnHold(db: Db, write: Record_, input: { companyId: string; agentId: string; issueId: string;
+  cutRunId: string; recoveryActionId: string; entry: (details: Record<string, unknown>) => LogActivityInput }) {
+  const { companyId, agentId, issueId, cutRunId } = input;
+  const publications: ActivityPublication[] = [];
+  const settled = await db.transaction(async tx => {
+    const txDb = tx as unknown as Db;
+    const [locked] = await tx.select({ assigneeAgentId: issues.assigneeAgentId }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+    if (!locked || locked.assigneeAgentId !== agentId) return false;
+    const [hold] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+      eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.id, input.recoveryActionId))).for("update");
+    const evidence = record(hold?.evidence);
+    if (!hold || hold.cause !== LEGACY_HOLD_CAUSE || hold.fingerprint !== `legacy-execution:${cutRunId}` || evidence.runId !== cutRunId
+      || ["executionReconciliation", "workspaceRestoreFailure", "workspaceRestoreRecovery", "systemRecovery"].some(key => key in evidence)) return false;
+    const open = ["active", "escalated"].includes(hold.status);
+    if (!open && record(evidence.automaticRecovery).replay !== "blocked") return false;
+    const [waiting] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+      or(and(inArray(agentWakeupRequests.status, LIVE_WAKE_STATUSES), eq(agentWakeupRequests.requestedByActorType, "user")),
+        and(eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          sql`${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId' = ${hold.id}`)))).limit(1);
+    if (waiting) return false;
+    if (await stopNotProvenByServer(txDb, { companyId, issueId, agentId, cutRunId })) return false;
+    const { markExecutionReconciliation } = await import("./execution-recovery-resolution.js");
+    const { issueRecoveryActionService } = await import("./issue-recovery-actions.js");
+    // As the Board does for a hold automatic recovery already settled: reopened, then resolved with the evidence.
+    if (!open) await tx.update(issueRecoveryActions).set({ status: "active", outcome: null, resolvedAt: null })
+      .where(eq(issueRecoveryActions.id, hold.id));
+    await markExecutionReconciliation(txDb, hold, pauseStopDecision(cutRunId), PAUSE_RESUME_ACTOR_ID, undefined,
+      { dependencyBlockedOnly: true });
+    const resolved = await issueRecoveryActionService(txDb).resolveActiveForIssue({ companyId, sourceIssueId: issueId,
+      actionId: hold.id, status: "resolved", outcome: "restored",
+      resolutionNote: "The run a pause cut is proven stopped by the server; its hold was settled at the resume. No work was replayed." }, txDb);
+    if (!resolved) throw new Error(`the hold ${hold.id} of a run cut by a pause could not be resolved`);
+    await write(txDb, input.entry({ reason: HOLD_SETTLED_REASON, recoveryActionId: hold.id, previousHoldStatus: hold.status }), publications);
+    return true;
+  });
+  for (const publication of publications) publishActivity(publication);
+  return settled;
 }
 
 /** Gives the task back the status the hold took, under the task's lock, only if nothing moved since the check. */
