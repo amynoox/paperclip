@@ -153,6 +153,26 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await driver.runHost({ ...agent, lifecycleState: "terminating" } as never)).toEqual({ pending: "remote_stop_unconfirmed" });
   });
 
+  // STUDIO-0116: production, 29 Nov 2026. The ssh lease f69dc179 of run 11c1f695, cut by a Board pause, was left
+  // pending_cleanup with a failed cleanup: the ssh driver had no orphan teardown, so the sweep failed it forever
+  // and the stop proof (no lease pending_cleanup or failed) kept the agent `pausing`.
+  it("completes a pause held by an orphaned ssh lease once the cleanup sweep releases it", async () => {
+    const f = await seed({ errorCode: "issue_reassigned", processPid: 2_000_000_000,
+      startedAt: new Date(Date.now() - 20 * 60_000), finishedAt: new Date(Date.now() - 15 * 60_000) });
+    const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: f.run.id, provider: "ssh",
+      providerLeaseId: `ssh://worker@mac-worker:22/w/${f.run.id}`, status: "pending_cleanup", cleanupStatus: "failed",
+      failureReason: "pending_cleanup_retry", leasePolicy: "ephemeral",
+      metadata: { agentId: f.agentId, driver: "ssh", pendingCleanupRecoveredAtMs: Date.now() - 60 * 60_000 } }).returning();
+    await db.update(agents).set({ status: "paused", lifecycleState: "pausing" }).where(eq(agents.id, f.agentId));
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const driver = createLifecycleDriver(db, {} as never);
+    expect(await driver.runHost(agent as never)).toBe("pending");
+    await heartbeatService(db).sweepPendingCleanupLeases({ backoffMs: 0 });
+    const [released] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
+    expect(released).toMatchObject({ status: "expired", cleanupStatus: "success" });
+    expect(await driver.runHost(agent as never)).toBe("complete");
+  });
+
   // STUDIO-0053: production, 15 Nov 2026. d1389345 (no lease) and f410e11a (ssh lease, expired) were stopped by the
   // Board during their preparation: started, no process identity, no execution event, cancellation "requested".
   async function boardStopBeforeAdapter(input: { ssh: boolean; minutesAgo?: number }) {
