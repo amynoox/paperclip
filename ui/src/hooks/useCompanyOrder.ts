@@ -66,7 +66,9 @@ export function useCompanyOrder({ companies, userId }: UseCompanyOrderParams) {
   const mutation = useAccountBoundMutation({
     mutationFn: (nextIds: string[]) => sidebarPreferencesApi.updateCompanyOrder({ orderedIds: nextIds }),
     onMutate: (nextIds) => {
+      // The same read carries the pinned pages and the section rail order (STUDIO-0120): keep them.
       queryClient.setQueryData(queryKey, (current: { orderedIds?: string[]; updatedAt?: Date | null } | undefined) => ({
+        ...current,
         orderedIds: nextIds,
         updatedAt: current?.updatedAt ?? null,
       }));

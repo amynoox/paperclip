@@ -1325,6 +1325,7 @@ export type {
   UserProfileWindowStats,
   SidebarBadges,
   SidebarOrderPreference,
+  UserSidebarPreference,
   InboxDismissal,
   InboxDismissalKind,
   AccessUserProfile,
@@ -1737,6 +1738,9 @@ export {
   sidebarOrderPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   type UpsertSidebarOrderPreference,
+  sidebarNavigationKeysSchema,
+  upsertUserSidebarPreferenceSchema,
+  type UpsertUserSidebarPreference,
 } from "./validators/sidebar-preferences.js";
 export {
   resourceMembershipStateSchema,
