@@ -1,51 +1,31 @@
-import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback } from "react";
 import { parseSectionRailOrder, sectionRailOrderKey } from "@/lib/section-rail";
+import { useAccountNavigationList } from "./useAccountNavigationList";
 
 const UPDATED = "paperclip:section-rail-order-updated";
-const EMPTY = "[]";
-
-function read(key: string | null) {
-  try {
-    return key ? localStorage.getItem(key) ?? EMPTY : EMPTY;
-  } catch {
-    return EMPTY;
-  }
-}
 
 /**
- * Studio.37: the order of the rail's sections for this account, on this device (localStorage). Empty means
- * the default order. `save` writes a full list of keys; `reset` goes back to the default order.
+ * Studio.37: the order of the rail's sections for this account. Empty means the default order. `save` writes a
+ * full list of keys; `reset` goes back to the default order. STUDIO-0120: kept on the account (the same on every
+ * device); this browser's copy is the cache and the offline fallback.
  */
 export function useSectionRailOrder(userId: string | null | undefined) {
-  const key = sectionRailOrderKey(userId);
-  const [error, setError] = useState<string | null>(null);
-  const subscribe = useCallback((notify: () => void) => {
-    const storage = (event: StorageEvent) => { if (event.key === key || event.key === null) notify(); };
-    const updated = (event: Event) => { if ((event as CustomEvent<string>).detail === key) notify(); };
-    window.addEventListener("storage", storage);
-    window.addEventListener(UPDATED, updated);
-    return () => { window.removeEventListener("storage", storage); window.removeEventListener(UPDATED, updated); };
-  }, [key]);
-  const snapshot = useSyncExternalStore(subscribe, () => read(key), () => EMPTY);
-  const order = useMemo(() => parseSectionRailOrder(snapshot), [snapshot]);
-
-  const write = useCallback((value: string[] | null) => {
-    if (!key) return;
-    try {
-      if (value === null) localStorage.removeItem(key);
-      else localStorage.setItem(key, JSON.stringify(value));
-      setError(null);
-      window.dispatchEvent(new CustomEvent(UPDATED, { detail: key }));
-    } catch {
-      setError("Couldn\u2019t save the section order. Allow browser storage and try again.");
-    }
-  }, [key]);
+  const list = useAccountNavigationList({
+    userId,
+    field: "sectionRailOrder",
+    storageKey: sectionRailOrderKey(userId),
+    eventName: UPDATED,
+    parse: parseSectionRailOrder,
+    storageErrorMessage: "Couldn\u2019t save the section order. Allow browser storage and try again.",
+    accountErrorMessage: "Couldn\u2019t save the section order to your account. Try again.",
+  });
+  const { commit } = list;
 
   return {
-    order,
-    canOrder: !!key,
-    save: useCallback((keys: string[]) => write(keys), [write]),
-    reset: useCallback(() => write(null), [write]),
-    error,
+    order: list.value,
+    canOrder: list.enabled,
+    save: useCallback((keys: string[]) => commit(keys), [commit]),
+    reset: useCallback(() => commit(null), [commit]),
+    error: list.error,
   };
 }

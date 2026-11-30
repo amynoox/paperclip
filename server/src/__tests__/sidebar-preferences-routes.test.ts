@@ -7,6 +7,7 @@ const mockSidebarPreferenceService = vi.hoisted(() => ({
   upsertCompanyOrder: vi.fn(),
   getProjectOrder: vi.fn(),
   upsertProjectOrder: vi.fn(),
+  upsertUserPreferences: vi.fn(),
 }));
 const mockLogActivity = vi.hoisted(() => vi.fn());
 
@@ -97,6 +98,68 @@ describe("sidebar preference routes", () => {
 
     expect(res.status).toBe(200);
     expect(mockSidebarPreferenceService.upsertCompanyOrder).toHaveBeenCalledWith("user-1", ORDERED_IDS);
+  });
+
+  it("returns the pinned pages and the section rail order with the company order", async () => {
+    mockSidebarPreferenceService.getCompanyOrder.mockResolvedValue({
+      orderedIds: ORDERED_IDS,
+      updatedAt: null,
+      pinnedNavigation: ["/issues", "agent-chat:company-1:agent-1"],
+      sectionRailOrder: null,
+    });
+    const app = await createApp({ type: "board", userId: "user-1", source: "session", isInstanceAdmin: false, companyIds: [] });
+
+    const res = await request(app).get("/api/sidebar-preferences/me");
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      orderedIds: ORDERED_IDS,
+      updatedAt: null,
+      pinnedNavigation: ["/issues", "agent-chat:company-1:agent-1"],
+      sectionRailOrder: null,
+    });
+  });
+
+  it("writes the pinned pages and the section rail order for the signed-in user only", async () => {
+    mockSidebarPreferenceService.upsertUserPreferences.mockResolvedValue({
+      orderedIds: ORDERED_IDS,
+      updatedAt: null,
+      pinnedNavigation: ["/issues"],
+      sectionRailOrder: ["more", "issues"],
+    });
+    const app = await createApp({ type: "board", userId: "user-1", source: "session", isInstanceAdmin: false, companyIds: [] });
+
+    const res = await request(app)
+      .put("/api/sidebar-preferences/me")
+      .send({ pinnedNavigation: ["/issues"], sectionRailOrder: ["more", "issues"] });
+
+    expect(res.status).toBe(200);
+    expect(res.body.pinnedNavigation).toEqual(["/issues"]);
+    expect(mockSidebarPreferenceService.upsertUserPreferences).toHaveBeenCalledWith("user-1", {
+      pinnedNavigation: ["/issues"],
+      sectionRailOrder: ["more", "issues"],
+    });
+    expect(mockSidebarPreferenceService.upsertCompanyOrder).not.toHaveBeenCalled();
+
+    await request(app).put("/api/sidebar-preferences/me").send({ sectionRailOrder: [] });
+    expect(mockSidebarPreferenceService.upsertUserPreferences).toHaveBeenLastCalledWith("user-1", { sectionRailOrder: [] });
+  });
+
+  it.each([
+    { pinnedNavigation: [1, 2] },
+    { pinnedNavigation: "issues" },
+    { sectionRailOrder: [{ key: "issues" }] },
+    { sectionRailOrder: [""] },
+    { pinnedNavigation: null },
+    {},
+  ])("rejects a navigation payload that is not a list of keys (%j)", async (body) => {
+    const app = await createApp({ type: "board", userId: "user-1", source: "session", isInstanceAdmin: false, companyIds: [] });
+
+    const res = await request(app).put("/api/sidebar-preferences/me").send(body);
+
+    expect(res.status).toBe(400);
+    expect(mockSidebarPreferenceService.upsertUserPreferences).not.toHaveBeenCalled();
+    expect(mockSidebarPreferenceService.upsertCompanyOrder).not.toHaveBeenCalled();
   });
 
   it("returns project order for companies the board user can access", async () => {

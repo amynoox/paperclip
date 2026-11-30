@@ -130,6 +130,9 @@ export {
   sidebarOrderPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   type UpsertSidebarOrderPreference,
+  sidebarNavigationKeysSchema,
+  upsertUserSidebarPreferenceSchema,
+  type UpsertUserSidebarPreference,
 } from "./sidebar-preferences.js";
 export {
   resourceMembershipStateSchema,

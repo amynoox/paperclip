@@ -3241,6 +3241,45 @@
       "upgradeDecisions": [],
       "commits": [],
       "origin": "What: CSS that keeps dialogs, alert dialogs, sheets and toasts clear of the section rail and of a left status column; a collision padding for Radix floating content; a sortable rail with a per-account device order. Why: the owner's capture of the New task window under the iPhone Duo status column (drafts/etape-2/S14-iphone-duo/capture-amyne-nouvelle-tache.png) and his request to order the rail's sections. Written on studio/lot-26-candidate-11 be96ae8a (studio.36)."
+    },
+    {
+      "id": "STUDIO-0120",
+      "title": "The pinned pages and the order of the section rail are kept on the account, the same on every device",
+      "status": "implemented-not-deployed",
+      "problem": "The pinned pages of the More menu (desktop left menu, phone section rail) and the order of the rail's sections lived only in the browser's localStorage (paperclip.coordinator.pinned-nav.v1:<user>, paperclip.sectionRail.order.v1:<user>), so the owner's folding phone and his desktop each had their own.",
+      "reason": "The owner's request of 30 November 2026: both choices on his account, the same on every device. No schema change and no migration (the deploy tool cannot run one): the two lists ride in the existing jsonb column user_sidebar_preferences.company_order (one row per user, across companies, the scope of the old localStorage keys), as one object {\"studioNavigation\": {\"pinnedNavigation\": [...], \"sectionRailOrder\": [...]}} after the company ids. Every reader of that column keeps only its string entries, so the company order is unchanged, also for a build without this change. GET /api/sidebar-preferences/me also returns pinnedNavigation and sectionRailOrder (null while the account has none); PUT takes any of orderedIds, pinnedNavigation, sectionRailOrder (lists of non-empty strings, at most 2000 of at most 512 characters), replaces the fields given and keeps the others under a row lock. The UI hooks (useAccountNavigationList behind usePinnedNavigation and useSectionRailOrder) read the same query as the company order (sidebar-preferences/company-order/<user>, already kept in the persisted query cache): the account value wins and is copied to localStorage; an account without a value receives the device value once (checked against a fresh read first, so a value another device wrote first wins); toggles, reorders, rail saves and resets go to localStorage and, when the account value is known, to the account (optimistic, rolled back with an error message on refusal). When the account cannot be read (server unreachable) or there is no query client, the device value is used and writes stay on the device.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "server/src/services/sidebar-preferences.ts (navigation lists in company_order), server/src/routes/sidebar-preferences.ts (PUT /sidebar-preferences/me), packages/shared/src/validators/sidebar-preferences.ts (upsertUserSidebarPreferenceSchema), ui/src/hooks/useAccountNavigationList.ts, ui/src/hooks/usePinnedNavigation.ts, ui/src/hooks/useSectionRailOrder.ts",
+      "paths": [
+        "packages/shared/src/types/sidebar-preferences.ts",
+        "packages/shared/src/types/index.ts",
+        "packages/shared/src/validators/sidebar-preferences.ts",
+        "packages/shared/src/validators/index.ts",
+        "packages/shared/src/index.ts",
+        "server/src/services/sidebar-preferences.ts",
+        "server/src/routes/sidebar-preferences.ts",
+        "server/src/routes/openapi.ts",
+        "server/src/__tests__/sidebar-preferences-routes.test.ts",
+        "server/src/__tests__/sidebar-preferences-service.test.ts",
+        "ui/src/api/sidebarPreferences.ts",
+        "ui/src/hooks/useAccountNavigationList.ts",
+        "ui/src/hooks/useAccountNavigationList.test.tsx",
+        "ui/src/hooks/usePinnedNavigation.ts",
+        "ui/src/hooks/useSectionRailOrder.ts",
+        "ui/src/hooks/useCompanyOrder.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-11-30",
+        "repository": "paperclipai/paperclip",
+        "details": "Not searched on GitHub from this workspace; the base keeps the pinned pages in the browser only and has no section rail (STUDIO-0115 is the studio's)."
+      },
+      "validation": "",
+      "migration": "None in the database. Per user, on the first load after the update: if the account has no value and the device has one, the device value is written to the account once; if both exist, the account wins.",
+      "rollback": "Switch cli/current back to the previous install folder: the pins and the rail order come from localStorage again (each device keeps the last value it cached). The navigation object stays in company_order and is ignored by the previous build, until the next company reorder there rewrites the list without it.",
+      "retireWhen": "Upstream keeps pinned navigation per account, or the studio adds proper columns for these lists with a migration.",
+      "upgradeDecisions": [],
+      "commits": [],
+      "origin": "What: the pinned pages and the rail order stored on the person's account through the existing user sidebar preferences. Why: the owner's request to have the same navigation on his folding phone and on his desktop. Written on studio/rail-pins-on-account, based on studio/rail-overlays-and-order (STUDIO-0119)."
     }
   ]
 }

@@ -980,7 +980,7 @@ export type {
   UserProfileWindowStats,
 } from "./user-profile.js";
 export type { SidebarBadges } from "./sidebar-badges.js";
-export type { SidebarOrderPreference } from "./sidebar-preferences.js";
+export type { SidebarOrderPreference, UserSidebarPreference } from "./sidebar-preferences.js";
 export type {
   ResourceMembershipResourceType,
   ResourceMembershipState,

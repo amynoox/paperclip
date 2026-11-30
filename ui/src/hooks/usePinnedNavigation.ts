@@ -1,60 +1,51 @@
-import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback } from "react";
+import { useAccountNavigationList } from "./useAccountNavigationList";
 
 const UPDATED = "paperclip:pinned-navigation-updated";
-const EMPTY = "[]";
 
-function read(key: string | null) {
-  try { return key ? localStorage.getItem(key) ?? EMPTY : EMPTY; }
-  catch { return EMPTY; }
-}
-
-function parse(value: string): string[] {
+function parse(value: string | null): string[] {
+  if (!value) return [];
   try {
     const entries: unknown = JSON.parse(value);
     return Array.isArray(entries) ? [...new Set(entries.filter((entry): entry is string => typeof entry === "string"))] : [];
   } catch { return []; }
 }
 
-/** Personal browser navigation preference. Stores route names, never work data. */
+export function pinnedNavigationKey(userId: string | null | undefined) {
+  return userId ? `paperclip.coordinator.pinned-nav.v1:${encodeURIComponent(userId)}` : null;
+}
+
+/**
+ * Personal navigation preference. Stores route names, never work data. STUDIO-0120: kept on the
+ * account (the same on every device); this browser's copy is the cache and the offline fallback.
+ */
 export function usePinnedNavigation(userId: string | null | undefined) {
-  const key = userId ? `paperclip.coordinator.pinned-nav.v1:${encodeURIComponent(userId)}` : null;
-  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
-  const subscribe = useCallback((notify: () => void) => {
-    const storage = (event: StorageEvent) => { if (event.key === key || event.key === null) notify(); };
-    const updated = (event: Event) => { if ((event as CustomEvent<string>).detail === key) notify(); };
-    window.addEventListener("storage", storage);
-    window.addEventListener(UPDATED, updated);
-    return () => { window.removeEventListener("storage", storage); window.removeEventListener(UPDATED, updated); };
-  }, [key]);
-  const snapshot = useSyncExternalStore(subscribe, () => read(key), () => EMPTY);
-  const pins = useMemo(() => parse(snapshot), [snapshot]);
+  const list = useAccountNavigationList({
+    userId,
+    field: "pinnedNavigation",
+    storageKey: pinnedNavigationKey(userId),
+    eventName: UPDATED,
+    parse,
+    storageErrorMessage: "Couldn’t save pinned items. Allow browser storage and try again.",
+    accountErrorMessage: "Couldn’t save pinned items to your account. Try again.",
+  });
+  const { current, commit } = list;
 
-  function save(next: string[]) {
-    if (!key) return;
-    try {
-      localStorage.setItem(key, JSON.stringify(next));
-      setFailure(null);
-      window.dispatchEvent(new CustomEvent(UPDATED, { detail: key }));
-    } catch {
-      setFailure({ key, message: "Couldn’t save pinned items. Allow browser storage and try again." });
-    }
-  }
+  const toggle = useCallback((to: string) => {
+    if (!list.enabled) return;
+    const pins = current();
+    commit(pins.includes(to) ? pins.filter(entry => entry !== to) : [...pins, to]);
+  }, [list.enabled, current, commit]);
 
-  function toggle(to: string) {
-    if (!key) return;
-    const current = parse(read(key));
-    save(current.includes(to) ? current.filter(entry => entry !== to) : [...current, to]);
-  }
-
-  function reorder(visibleOrder: string[]) {
-    if (!key) return;
-    const current = parse(read(key));
-    const currentKeys = new Set(current);
+  const reorder = useCallback((visibleOrder: string[]) => {
+    if (!list.enabled) return;
+    const pins = current();
+    const currentKeys = new Set(pins);
     const ordered = [...new Set(visibleOrder)].filter(entry => currentKeys.has(entry));
     const visible = new Set(ordered);
     let index = 0;
-    save(current.map(entry => visible.has(entry) ? ordered[index++] : entry));
-  }
+    commit(pins.map(entry => visible.has(entry) ? ordered[index++] : entry));
+  }, [list.enabled, current, commit]);
 
-  return { pins, toggle, reorder, canPin: !!key, error: failure?.key === key ? failure.message : null };
+  return { pins: list.value, toggle, reorder, canPin: list.enabled, error: list.error };
 }
