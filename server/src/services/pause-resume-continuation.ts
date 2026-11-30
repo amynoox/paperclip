@@ -383,6 +383,8 @@ const pauseStopDecision = (cutRunId: string) => ({ runId: cutRunId, providerStop
 
 /** STUDIO-0118: the reason a settlement of the cut run's own hold records on the task. */
 const HOLD_SETTLED_REASON = "pause_stop_proven_at_resume";
+/** The reason of the system wake the dependency changes send (dependency-change-wakes.ts). */
+const DEPENDENCY_WAKE_REASON = "issue_blockers_resolved";
 
 /**
  * STUDIO-0118. Production, 29 Nov 2026 (TR-3243): a Board pause for a deploy cut a run; at the resume its task was
@@ -398,6 +400,8 @@ const HOLD_SETTLED_REASON = "pause_stop_proven_at_resume";
  * In the task's lock, with its entry, all or nothing. Left alone: a hold that is no longer this cut run's own, one
  * that keeps files to repair or recover, one already reconciled (so one settlement per hold), one a request waits
  * behind (a person's request, or a wake kept behind this hold: their own path settles it), and a stop not proven.
+ * A system dependency wake (`issue_blockers_resolved`) kept behind the hold does not stop the settlement: it waits
+ * for it, and the deferred-receipt sweep admits it once the hold is resolved.
  */
 async function settleProvenOwnHold(db: Db, write: Record_, input: { companyId: string; agentId: string; issueId: string;
   cutRunId: string; recoveryActionId: string; entry: (details: Record<string, unknown>) => LogActivityInput }) {
@@ -418,8 +422,11 @@ async function settleProvenOwnHold(db: Db, write: Record_, input: { companyId: s
     const [waiting] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
       or(and(inArray(agentWakeupRequests.status, LIVE_WAKE_STATUSES), eq(agentWakeupRequests.requestedByActorType, "user")),
+        // A system dependency wake kept behind this hold waits for its settlement: the deferred-receipt sweep admits
+        // it once the hold is resolved. Waiting for it here would hold both for ever.
         and(eq(agentWakeupRequests.status, "deferred_issue_execution"),
-          sql`${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId' = ${hold.id}`)))).limit(1);
+          sql`${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId' = ${hold.id}`,
+          sql`${agentWakeupRequests.reason} is distinct from ${DEPENDENCY_WAKE_REASON}`)))).limit(1);
     if (waiting) return false;
     if (await stopNotProvenByServer(txDb, { companyId, issueId, agentId, cutRunId })) return false;
     const { markExecutionReconciliation } = await import("./execution-recovery-resolution.js");
