@@ -142,6 +142,17 @@ describe("swipe between sections", () => {
     expect(swipeStartIsBlocked(document.getElementById("inside"), 200, 466)).toBe(true);
   });
 
+  it("leaves a code block alone, its copy and wrap buttons outside the <pre> included, and any button (studio.37)", () => {
+    document.body.innerHTML = `<main><p id="text">Hello</p>
+      <div class="paperclip-markdown-codeblock"><div class="paperclip-markdown-codeblock-actions">
+      <button id="copy" type="button"><span id="copy-label">Copy</span></button></div><pre><code>x</code></pre></div>
+      <button id="action" type="button">Send</button></main>`;
+    expect(swipeStartIsBlocked(document.getElementById("text"), 200, 466)).toBe(false);
+    expect(swipeStartIsBlocked(document.getElementById("copy-label"), 200, 466)).toBe(true);
+    expect(swipeStartIsBlocked(document.getElementById("copy"), 200, 466)).toBe(true);
+    expect(swipeStartIsBlocked(document.getElementById("action"), 200, 466)).toBe(true);
+  });
+
   it("lets a swipe start on the page while the rail marks the root, and blocks it on the rail", () => {
     document.documentElement.dataset.sectionRail = "true";
     try {
