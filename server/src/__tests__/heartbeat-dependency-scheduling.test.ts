@@ -1070,7 +1070,13 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     expect(await runs()).toHaveLength(0);
     expect((await requests())[0]).toMatchObject({ status: "deferred_issue_execution", runId: null });
 
-    // The Board settles the hold: the sweep admits the kept wake through ordinary admission.
+    // The Board settles the hold: the sweep admits the kept wake through ordinary admission. The woken run finishes
+    // the task, so no disposition repair follows it.
+    mockAdapterExecute.mockImplementationOnce(async () => {
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+      return { exitCode: 0, signal: null, timedOut: false, errorMessage: null,
+        summary: "Finished the dependency-ready task.", provider: "test", model: "test-model" };
+    });
     await db.update(issueRecoveryActions).set({ status: "resolved", resolvedAt: new Date() })
       .where(eq(issueRecoveryActions.id, hold!.id));
     await heartbeat.resumeQueuedRuns();
