@@ -1,4 +1,5 @@
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import { wakeRolesForBlockerAttention, type BlockerAttentionWakeup } from "./blocker-attention-wakes.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
@@ -962,6 +963,8 @@ export function recoveryService(
   const treeControlSvc = issueTreeControlService(db);
   const budgets = budgetService(db);
   let resolvedDependencyWakeBackstopCandidateCursor: string | null = null;
+  /** STUDIO-0121: a blocked task's blocker attention is evaluated at most this often (the worker visits it every pass). */
+  const blockerAttentionPacing = { lastEvaluatedAt: new Map<string, number>(), recheckMs: 5 * 60_000 };
 
   async function getAgent(agentId: string, database: DbOrTransaction = db) {
     return database
@@ -6657,6 +6660,22 @@ export function recoveryService(
       // Counted with the dependency wakes, so the worker retries a failed one.
       result.enqueueFailed += stalls.failed;
       if (stalls.retryAt !== null) opts?.onDeferredDeadline?.(stalls.retryAt);
+      // STUDIO-0121: a blocked task whose blocker needs attention wakes one role per blocking state
+      // (blocker-attention-wakes.ts): the stuck blocker's assignee, else the blocked assignee's manager, else the CEO.
+      // A failure here never fails the dependency wakes above: the next pass evaluates the task again.
+      const attention = await wakeRolesForBlockerAttention(db, {
+        enqueueWakeup: deps.enqueueWakeup as BlockerAttentionWakeup,
+        isSuppressed: (companyId, issueId) => isAutomaticRecoverySuppressedByPauseHold(db, companyId, issueId, treeControlSvc),
+      }, { companyId: opts?.companyId ?? null, issueId: opts?.issueId ?? null, pacing: blockerAttentionPacing })
+        .catch((err: unknown) => {
+          logger.warn({ err, companyId: opts?.companyId ?? null, issueId: opts?.issueId ?? null },
+            "blocker attention role wake pass failed");
+          return null;
+        });
+      if (attention) {
+        result.enqueueFailed += attention.failed;
+        if (attention.retryAt !== null) opts?.onDeferredDeadline?.(attention.retryAt);
+      }
     }
     return result;
   }
