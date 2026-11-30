@@ -62,6 +62,7 @@ import {
 import { attentionIssueCondition, executionIssueCondition } from "./issue-visibility.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
+import { listBlockerAttentionRoleWokenIssueIds } from "./recovery/blocker-attention-wakes.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
@@ -1501,6 +1502,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         ),
         blockingIssueMap(db, companyId, blockedIssues.map((issue) => issue.id), readCondition),
       ]);
+      // STUDIO-0121: a needs_attention state for which a role was woken (recovery/blocker-attention-wakes.ts) is that
+      // role's to move; the entry stays only when nobody could be woken, or when the owner must decide (above).
+      const roleWokenIssueIds = await listBlockerAttentionRoleWokenIssueIds(db, companyId, typedBlockedIssues);
       const terminalCandidates = new Map<string, {
         issue: BlockedAttentionIssue;
         issueSummary: IssueSummaryRow | null;
@@ -1542,6 +1546,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
         const blockerAttention = issue.blockerAttention;
         if (!terminalBlockerRequiresAttention(blockerAttention)) continue;
+        if (blockerAttention.state === "needs_attention" && roleWokenIssueIds.has(issue.id)) continue;
         const issueSummary = blockedIssueSummaries.get(issue.id) ?? null;
         const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
         const terminalSummary = terminalBlockerSummaries.get(terminalIssueId)
