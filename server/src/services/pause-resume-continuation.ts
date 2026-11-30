@@ -378,7 +378,7 @@ async function stopNotProvenByServer(db: Db, input: { companyId: string; issueId
   }
 }
 
-const pauseStopDecision = (cutRunId: string) => ({ runId: cutRunId, providerStopped: true, actionOutcome: "mixed" as const,
+const pauseStopDecision = (cutRunId: string) => ({ runId: cutRunId, providerStopped: true as const, actionOutcome: "mixed" as const,
   outcomeEvidence: "Cut by a pause of the role; the server checks the stop before the resume continues the work." });
 
 /** STUDIO-0118: the reason a settlement of the cut run's own hold records on the task. */

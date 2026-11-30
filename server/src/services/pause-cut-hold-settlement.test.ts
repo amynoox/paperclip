@@ -184,8 +184,9 @@ describe("the hold of a run a pause cut, when the role resumes and nothing conti
   it("the task's blocker then done: its dependency wake is no longer skipped for the reconciliation", async () => {
     const f = await fixture({ taskStatus: "blocked", dependency: true });
     await roleResumes(f);
-    await expectSettled(f, "task_blocked");
     await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.blockerId!));
+    // The person the task's runs answer to, as on a task a person created.
+    await db.update(issues).set({ responsibleUserId: PERSON.userId }).where(eq(issues.id, f.issueId));
     await heartbeatService(db).wakeup(f.agentId, { source: "automation", triggerDetail: "system",
       reason: "issue_blockers_resolved", requestedByActorType: "system", requestedByActorId: null,
       payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId, wakeReason: "issue_blockers_resolved" } });
@@ -196,6 +197,7 @@ describe("the hold of a run a pause cut, when the role resumes and nothing conti
       .filter(run => run.contextSnapshot?.issueId === f.issueId && run.id !== f.cut.id);
     expect(started).toMatchObject([{ agentId: f.agentId, status: "queued",
       contextSnapshot: { wakeReason: "issue_blockers_resolved" } }]);
+    expect(await traceList(f)).toEqual([SETTLED, `${PAUSE_CUT_WORK_NOT_CONTINUED}:task_blocked`]);
   });
 
   it("once: the ready hook called again, then another evaluation, settle nothing more", async () => {
