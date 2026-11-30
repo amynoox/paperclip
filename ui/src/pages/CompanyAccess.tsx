@@ -397,7 +397,7 @@ export function CompanyAccess() {
                         <span className="truncate font-medium">{displayName}</span>
                       </div>
                     </td>
-                    <td className="px-3 py-3 text-muted-foreground">
+                    <td className="whitespace-nowrap px-3 py-3 text-muted-foreground">
                       {member.user?.email || member.principalId}
                     </td>
                     <td className="px-3 py-3">

@@ -51,7 +51,7 @@ function PayloadField({ label, value }: { label: string; value: unknown }) {
   return (
     <div className="flex items-center gap-2">
       <span className="text-muted-foreground w-20 sm:w-24 shrink-0 text-xs">{label}</span>
-      <span>{String(value)}</span>
+      <span className="min-w-0 wrap-anywhere">{String(value)}</span>
     </div>
   );
 }
@@ -67,7 +67,7 @@ function SkillList({ values }: { values: unknown }) {
   return (
     <div className="flex items-start gap-2">
       <span className="text-muted-foreground w-20 sm:w-24 shrink-0 text-xs pt-0.5">Skills</span>
-      <div className="flex flex-wrap gap-1.5">
+      <div className="flex min-w-0 flex-wrap gap-1.5">
         {items.map((item) => (
           <span
             key={item}
@@ -86,7 +86,7 @@ export function HireAgentPayload({ payload }: { payload: Record<string, unknown>
     <div className="mt-3 space-y-1.5 text-sm">
       <div className="flex items-center gap-2">
         <span className="text-muted-foreground w-20 sm:w-24 shrink-0 text-xs">Name</span>
-        <span className="font-medium">{String(payload.name ?? "—")}</span>
+        <span className="min-w-0 font-medium wrap-anywhere">{String(payload.name ?? "—")}</span>
       </div>
       <PayloadField label="Role" value={payload.role} />
       <PayloadField label="Title" value={payload.title} />
@@ -94,13 +94,13 @@ export function HireAgentPayload({ payload }: { payload: Record<string, unknown>
       {!!payload.capabilities && (
         <div className="flex items-start gap-2">
           <span className="text-muted-foreground w-20 sm:w-24 shrink-0 text-xs pt-0.5">Capabilities</span>
-          <span className="text-muted-foreground">{String(payload.capabilities)}</span>
+          <span className="min-w-0 text-muted-foreground wrap-anywhere">{String(payload.capabilities)}</span>
         </div>
       )}
       {!!payload.adapterType && (
         <div className="flex items-center gap-2">
           <span className="text-muted-foreground w-20 sm:w-24 shrink-0 text-xs">Adapter</span>
-          <span className="font-mono text-xs bg-muted px-1.5 py-0.5 rounded">
+          <span className="min-w-0 font-mono text-xs bg-muted px-1.5 py-0.5 rounded wrap-anywhere">
             {String(payload.adapterType)}
           </span>
         </div>

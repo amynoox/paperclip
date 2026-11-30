@@ -237,6 +237,49 @@ describe("BreadcrumbBar", () => {
     expect(identifier?.previousElementSibling?.textContent).toBe("Hire your first engineer and create a hiring plan");
     expect(identifier?.previousElementSibling?.className).toContain("truncate");
     expect(container.querySelector('button[aria-label="Open sidebar"]')).not.toBeNull();
+    // Without a page panel control the phone header has no properties button.
+    expect(container.querySelector('button[aria-label="Show properties"]')).toBeNull();
+  });
+
+  it("keeps the task properties reachable from the phone header when the page publishes a panel control", async () => {
+    viewport.isMobile = true;
+    const onToggle = vi.fn();
+    const panelControl = { open: false, onToggle };
+    await act(async () => {
+      root.render(
+        <BreadcrumbProvider>
+          <TaskBreadcrumbs identifier="TES-3" sourceHref="/TES/issues" panelControl={panelControl} />
+        </BreadcrumbProvider>,
+      );
+    });
+
+    const toggle = container.querySelector<HTMLButtonElement>('button[aria-label="Show properties"]');
+    expect(toggle).not.toBeNull();
+    expect(toggle?.className).toContain("size-10");
+    expect(toggle?.closest(".h-\\(--sz-60px\\)")?.textContent).toContain("TES-3");
+    act(() => toggle?.click());
+    expect(onToggle).toHaveBeenCalledOnce();
+  });
+
+  it("shows the phone properties button on a multi-crumb task header too", async () => {
+    viewport.isMobile = true;
+    function ProjectTaskHeader() {
+      const { setBreadcrumbs, setBreadcrumbPanelControl } = useBreadcrumbs();
+      useEffect(() => {
+        setBreadcrumbs([{ label: "Projects", href: "/TES/projects" }, { label: "Task title", identifier: "TES-3" }]);
+        setBreadcrumbPanelControl({ open: true, onToggle: () => {} });
+        return () => setBreadcrumbPanelControl(null);
+      }, [setBreadcrumbPanelControl, setBreadcrumbs]);
+      return <BreadcrumbBar />;
+    }
+    await act(async () => {
+      root.render(
+        <BreadcrumbProvider>
+          <ProjectTaskHeader />
+        </BreadcrumbProvider>,
+      );
+    });
+    expect(container.querySelector('button[aria-label="Hide properties"]')).not.toBeNull();
   });
 
   it("renders a page toolbar in the same persistent row as the task breadcrumb", async () => {

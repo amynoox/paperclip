@@ -66,11 +66,14 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   const { selectedCompanyId, selectedCompany } = useCompany();
   const taskPanelOpen = breadcrumbPanelControl?.open ?? panelVisible;
   const toggleTaskPanel = breadcrumbPanelControl?.onToggle ?? togglePanelVisible;
-  const propertiesToggle = showPropertiesToggle ? (
+  // On the phone layout a page that publishes a panel control (the task page)
+  // keeps its properties reachable from the header: the side panel is hidden there.
+  const mobilePanelToggle = isMobile && breadcrumbPanelControl !== null;
+  const propertiesToggle = showPropertiesToggle || mobilePanelToggle ? (
     <Button
       variant="ghost"
       size="icon-sm"
-      className="ml-5 size-9 shrink-0 text-muted-foreground"
+      className={cn("shrink-0 text-muted-foreground", isMobile ? "ml-1 size-10" : "ml-5 size-9")}
       onClick={toggleTaskPanel}
       aria-label={taskPanelOpen ? "Hide properties" : "Show properties"}
       title={taskPanelOpen ? "Hide properties" : "Show properties"}
@@ -135,6 +138,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
           <CrumbIdentifier identifier={currentCrumb.identifier} />
         </h1>
         {globalToolbarSlots}
+        {propertiesToggle}
       </div>
     );
   }

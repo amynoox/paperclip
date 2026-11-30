@@ -3463,8 +3463,8 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --gtc-29: minmax(0,1fr) 18rem; /* Extracted from ui/src/pages/CompanySkills.tsx (grid-cols-[minmax(0,1fr)_18rem]). */
   --gtc-30: 14rem minmax(0,1fr); /* Extracted from ui/src/pages/CompanySkills.tsx (grid-cols-[14rem_minmax(0,1fr)]). */
   --gtc-31: 1.3fr,1fr; /* Extracted from ui/src/pages/Costs.tsx (grid-cols-[1.3fr,1fr]). */
-  --gtc-32: 1.25fr,0.95fr; /* Extracted from ui/src/pages/Costs.tsx (grid-cols-[1.25fr,0.95fr]). */
-  --gtc-33: 1.2fr,0.95fr; /* Extracted from ui/src/pages/Costs.tsx (grid-cols-[1.2fr,0.95fr]). */
+  --gtc-32: minmax(0,1.25fr) minmax(0,0.95fr); /* Studio: the comma form was no valid track list. */ /* Extracted from ui/src/pages/Costs.tsx (grid-cols-[1.25fr,0.95fr]). */
+  --gtc-33: minmax(0,1.2fr) minmax(0,0.95fr); /* Studio: the comma form was no valid track list. */ /* Extracted from ui/src/pages/Costs.tsx (grid-cols-[1.2fr,0.95fr]). */
   --gtc-34: 320px minmax(0,1fr); /* Extracted from ui/src/pages/InstanceAccess.tsx (grid-cols-[320px_minmax(0,1fr)]). */
   --gtc-35: minmax(10rem,14rem) 1fr; /* Extracted from ui/src/pages/InstanceExperimentalSettings.tsx (grid-cols-[minmax(10rem,14rem)_1fr]). */
   --gtc-36: minmax(0,1.15fr) minmax(360px,0.85fr); /* Extracted from ui/src/pages/InviteLanding.tsx (grid-cols-[minmax(0,1.15fr)_minmax(360px,0.85fr)]). */
@@ -3492,6 +3492,8 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --gtc-runner-inspector-fields: 8rem 1fr;
   --gtc-runner-inspector-presentation: minmax(18rem,0.8fr) minmax(20rem,1.2fr);
   --gtc-runner-inspector-trace: 20rem minmax(0,1fr);
+  /* Tiles side by side while each keeps 12rem, stacked otherwise (narrow agent pages, the phone layout). */
+  --gtc-tiles-12rem: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
   --gtr-1: auto auto; /* Extracted from ui/src/components/ui/card.tsx (grid-rows-[auto_auto]). */
   --gtr-2: 1fr; /* Extracted from ui/src/pages/CompanySkills.tsx (grid-rows-[1fr]). */
   --gtr-3: 0fr; /* Extracted from ui/src/pages/CompanySkills.tsx (grid-rows-[0fr]). */
@@ -5590,6 +5592,36 @@ html:not(.dark) .coordinator-sidebar {
 .inline-editor-fit > textarea { width: 0; min-width: calc(100% + var(--spacing) * 2); }
 .agent-roster .agent-roster-identity { padding-inline: 0; background: transparent; border: 0; }
 .agent-roster [scope="col"] { vertical-align: middle; }
+/* Studio: the roster sizes to its column, never to its table, and below 48rem of room (the phone layout, the
+   desktop layout beside the section rail) each agent reads as a card: name and status on the first line, harness,
+   connection and model on the second. Nothing scrolls sideways. */
+.agent-roster-frame { container: agent-roster / inline-size; }
+@container agent-roster (max-width: 47.99rem) {
+  .agent-roster, .agent-roster > tbody { display: block; }
+  .agent-roster > thead > tr { display: flex; align-items: center; }
+  .agent-roster > thead th:not([data-col="select"], [data-col="agent"]) { display: none; }
+  .agent-roster > tbody > tr { display: flex; flex-wrap: wrap; align-items: center; padding-bottom: calc(var(--spacing) * 3); }
+  .agent-roster > tbody > tr::before { content: ""; order: 5; flex-basis: 100%; height: 0; }
+  .agent-roster > tbody > tr > td[data-col="select"] { order: 1; flex: none; width: calc(var(--spacing) * 10); }
+  .agent-roster > tbody > tr > td[data-col="agent"] { order: 2; flex: 1 1 0; min-width: 0; padding-inline: 0; }
+  .agent-roster > tbody > tr > td[data-col="status"] { order: 4; flex: none; }
+  /* The hover-only Chat button goes to the end of the second line; a touch screen never shows it, so it takes no room there. */
+  .agent-roster > tbody > tr > td[data-col="chat"] { order: 7; flex: none; margin-left: auto; padding: 0; }
+  @media (hover: none) {
+    .agent-roster > tbody > tr > td[data-col="chat"] { display: none; }
+  }
+  .agent-roster > tbody > tr > td:is([data-col="harness"], [data-col="connection"], [data-col="model"]) {
+    order: 6;
+    padding: 0;
+    color: var(--muted-foreground);
+  }
+  .agent-roster > tbody > tr > td[data-col="harness"] { margin-left: calc(var(--spacing) * 21); }
+  .agent-roster > tbody > tr > td:is([data-col="connection"], [data-col="model"])::before {
+    content: "·";
+    margin-inline: calc(var(--spacing) * 1.5);
+  }
+  .agent-roster > tbody > tr > td[data-col="model"] { min-width: 0; overflow-wrap: anywhere; }
+}
 [data-canonical-toolbar="agent-filters"], [data-canonical-toolbar="gateways"] { justify-content: space-between; }
 [data-canonical-toolbar="audit-activity"], [data-canonical-toolbar="audit-runs"] { align-items: flex-end; }
 @media (prefers-reduced-motion: reduce) {

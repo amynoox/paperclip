@@ -72,7 +72,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
     } finally { openingRef.current = false; setOpening(false); }
   }
 
-  return <div className="space-y-4">
+  return <div className="agent-roster-frame space-y-4">
     {createPortal(<div role="region" aria-label="Bulk actions" aria-hidden={selectedAgents.length === 0} inert={selectedAgents.length === 0}
       data-state={selectedAgents.length > 0 ? "open" : "closed"} className="agent-selection-bar flex flex-wrap items-center gap-3 rounded-lg border bg-background p-3">
       <span className="text-sm font-medium">{actionAgents.length} selected</span>
@@ -87,19 +87,19 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
     {notice && <p role="status" className="flex items-center gap-2 text-sm"><Check className="size-4" aria-hidden />{notice}</p>}
     <div className="overflow-x-auto"><table aria-label="Agent roster" className="agent-roster w-full text-left text-sm">
       <thead className="text-xs text-muted-foreground [&_th]:px-3 [&_th]:py-3 [&_th]:font-normal"><tr>
-        <th className="w-10"><Checkbox aria-label="Select all visible editable agents" checked={all ? true : some ? "indeterminate" : false} disabled={!selectable.length} onCheckedChange={toggleAll} /></th>
-        <th scope="col">Agent</th>{renderChat && <th scope="col"><span className="sr-only">Chat</span></th>}<th scope="col">Status</th><th scope="col">Harness</th><th scope="col">Connection</th><th scope="col">Default model</th>
+        <th data-col="select" className="w-10"><Checkbox aria-label="Select all visible editable agents" checked={all ? true : some ? "indeterminate" : false} disabled={!selectable.length} onCheckedChange={toggleAll} /></th>
+        <th data-col="agent" scope="col">Agent</th>{renderChat && <th data-col="chat" scope="col"><span className="sr-only">Chat</span></th>}<th data-col="status" scope="col">Status</th><th data-col="harness" scope="col">Harness</th><th data-col="connection" scope="col">Connection</th><th data-col="model" scope="col">Default model</th>
       </tr></thead>
       <tbody>{visible.map(agent => {
         const metadata = rosterIndex.byAgentId.get(agent.id)!;
         return <tr key={agent.id} data-state={selected.includes(agent.id) ? "selected" : undefined} className="group/agent-row border-t border-border data-[state=selected]:bg-accent/30 hover:bg-accent/50 focus-within:bg-accent/50 [&_td]:px-3 [&_td]:align-middle">
-        <td title={bulkAgentDisabledReason(agent)}><Checkbox aria-label={`Select ${agent.name}`} checked={selectedAgents.some(a => a.id === agent.id)} disabled={!!bulkAgentDisabledReason(agent)} onCheckedChange={value => changeSelection(value ? [...new Set([...selected, agent.id])] : selected.filter(id => id !== agent.id))} /></td>
-        <td className="min-w-64 p-0">{renderAgent(agent)}</td>
-        {renderChat && <td>{renderChat(agent)}</td>}
-        <td>{renderStatus ? renderStatus(agent) : <AgentStatusBadge status={agent.status} />}</td>
-        <td className="whitespace-nowrap text-xs">{metadata.harness.label}</td>
-        <td className="text-xs">{metadata.connection.label}</td>
-        <td className="font-mono text-xs">{metadata.model.label}</td>
+        <td data-col="select" title={bulkAgentDisabledReason(agent)}><Checkbox aria-label={`Select ${agent.name}`} checked={selectedAgents.some(a => a.id === agent.id)} disabled={!!bulkAgentDisabledReason(agent)} onCheckedChange={value => changeSelection(value ? [...new Set([...selected, agent.id])] : selected.filter(id => id !== agent.id))} /></td>
+        <td data-col="agent" className="min-w-64 p-0">{renderAgent(agent)}</td>
+        {renderChat && <td data-col="chat">{renderChat(agent)}</td>}
+        <td data-col="status" className="whitespace-nowrap">{renderStatus ? renderStatus(agent) : <AgentStatusBadge status={agent.status} />}</td>
+        <td data-col="harness" className="whitespace-nowrap text-xs">{metadata.harness.label}</td>
+        <td data-col="connection" className="whitespace-nowrap text-xs">{metadata.connection.label}</td>
+        <td data-col="model" className="font-mono text-xs">{metadata.model.label}</td>
       </tr>;
       })}</tbody>
     </table></div>

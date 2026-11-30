@@ -434,6 +434,21 @@ describe("FolderControls", () => {
     expect(document.querySelector('[data-folder-id="engineering"] > .pl-3 [data-folder-id="code-review"]')).not.toBeNull();
   });
 
+  it("keeps the AllUnfiledBanner sentence at least 12rem wide, moving the button to the next line on a phone", () => {
+    const storageKey = "paperclip:test-folder-nudge-wrap";
+    window.localStorage.removeItem(storageKey);
+    root = createRoot(container);
+    act(() => {
+      root?.render(
+        <AllUnfiledBanner storageKey={storageKey} itemLabelPlural="routines" onCreateFolder={() => {}} />,
+      );
+    });
+    const sentence = [...container.querySelectorAll("span")].find(span => span.textContent?.includes("into folders"));
+    expect(sentence?.className).toContain("basis-48");
+    expect(sentence?.className).not.toContain("flex-1");
+    expect(sentence?.parentElement?.className).toContain("flex-wrap");
+  });
+
   it("persists AllUnfiledBanner dismissal across mounts", () => {
     const storageKey = "paperclip:test-folder-nudge";
     window.localStorage.removeItem(storageKey);
