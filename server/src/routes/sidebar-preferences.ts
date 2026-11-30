@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { upsertSidebarOrderPreferenceSchema } from "@paperclipai/shared";
+import { upsertSidebarOrderPreferenceSchema, upsertUserSidebarPreferenceSchema } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { logActivity, sidebarPreferenceService } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
@@ -24,10 +24,29 @@ export function sidebarPreferenceRoutes(db: Db) {
     res.json(await svc.getCompanyOrder(userId));
   });
 
-  router.put("/sidebar-preferences/me", validate(upsertSidebarOrderPreferenceSchema), async (req, res) => {
+  // The company order and (STUDIO-0120) the pinned pages and the section rail order, per user across
+  // companies: each field given is replaced, each field left out is kept.
+  router.put("/sidebar-preferences/me", validate(upsertUserSidebarPreferenceSchema), async (req, res) => {
     const userId = requireBoardUserId(req, res);
     if (!userId) return;
-    res.json(await svc.upsertCompanyOrder(userId, req.body.orderedIds));
+    const { orderedIds, pinnedNavigation, sectionRailOrder } = req.body as {
+      orderedIds?: string[];
+      pinnedNavigation?: string[];
+      sectionRailOrder?: string[];
+    };
+    if (pinnedNavigation === undefined && sectionRailOrder === undefined) {
+      if (orderedIds === undefined) {
+        res.status(400).json({ error: "Nothing to update" });
+        return;
+      }
+      res.json(await svc.upsertCompanyOrder(userId, orderedIds));
+      return;
+    }
+    res.json(await svc.upsertUserPreferences(userId, {
+      ...(orderedIds !== undefined ? { orderedIds } : {}),
+      ...(pinnedNavigation !== undefined ? { pinnedNavigation } : {}),
+      ...(sectionRailOrder !== undefined ? { sectionRailOrder } : {}),
+    }));
   });
 
   router.get("/companies/:companyId/sidebar-preferences/me", async (req, res) => {
