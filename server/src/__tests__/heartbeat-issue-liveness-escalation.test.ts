@@ -930,6 +930,14 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(await db.select().from(activityLog).where(and(
       eq(activityLog.companyId, companyId), eq(activityLog.action, "issue.blockers_resolved_wake_emitted"),
     ))).toHaveLength(0);
+    // STUDIO-0117: the backstop says once, over its three passes, that its wake started no run.
+    const deferredLogs = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, companyId), eq(activityLog.action, "issue.blockers_resolved_wake_deferred"),
+    ));
+    expect(deferredLogs).toHaveLength(1);
+    expect(deferredLogs[0]).toMatchObject({ actorId: "issue_graph_liveness_backstop", entityId: blockedIssueId,
+      details: { source: "issue_graph_liveness.backstop", blockerIssueIds: [expect.any(String)],
+        idempotencyKey: expect.stringMatching(/^issue_blockers_resolved:state:/) } });
 
     mockAdapterExecute.mockImplementationOnce(async () => {
       await db.update(issues).set({ status: "done" }).where(eq(issues.id, blockedIssueId));

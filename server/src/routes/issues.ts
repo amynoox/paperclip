@@ -382,6 +382,7 @@ import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   buildIssueBlockersResolvedWakeStateKey,
   findExistingIssueBlockersResolvedWakeForReadyState,
+  logIssueBlockersResolvedWakeOutcome,
   shouldWakeOnRestoredBlockedDependency,
 } from "../services/issue-dependency-wakeups.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
@@ -18414,28 +18415,24 @@ export function issueRoutes(
                 typeof payload.issueId === "string"
                   ? payload.issueId
                   : issue.id;
-              return logActivity(db, {
+              // STUDIO-0117: a wake that started no run is logged as deferred, with what it waits for.
+              return logIssueBlockersResolvedWakeOutcome(db, logActivity, {
                 companyId: issue.companyId,
-                actorType: "system",
                 actorId: "issue_update",
                 agentId,
                 runId: actor.runId,
                 agentApiKeyId: actor.agentApiKeyId,
-                action: "issue.blockers_resolved_wake_emitted",
-                entityType: "issue",
-                entityId: dependentIssueId,
-                details: {
-                  source: wakeup.contextSnapshot?.source ?? "issue.update",
-                  wakeupRunId: wakeRun?.id ?? null,
-                  idempotencyKey: wakeup.idempotencyKey ?? null,
-                  resolvedBlockerIssueId:
-                    typeof payload.resolvedBlockerIssueId === "string"
-                      ? payload.resolvedBlockerIssueId
-                      : null,
-                  blockerIssueIds: Array.isArray(payload.blockerIssueIds)
-                    ? payload.blockerIssueIds
-                    : [],
-                },
+                dependentIssueId,
+                source: wakeup.contextSnapshot?.source ?? "issue.update",
+                wakeupRunId: wakeRun?.id ?? null,
+                idempotencyKey: wakeup.idempotencyKey ?? null,
+                resolvedBlockerIssueId:
+                  typeof payload.resolvedBlockerIssueId === "string"
+                    ? payload.resolvedBlockerIssueId
+                    : null,
+                blockerIssueIds: Array.isArray(payload.blockerIssueIds)
+                  ? payload.blockerIssueIds
+                  : [],
               });
             })
             .catch((err) =>
@@ -21926,28 +21923,24 @@ export function issueRoutes(
                 typeof payload.issueId === "string"
                   ? payload.issueId
                   : currentIssue.id;
-              return logActivity(db, {
+              // STUDIO-0117: a wake that started no run is logged as deferred, with what it waits for.
+              return logIssueBlockersResolvedWakeOutcome(db, logActivity, {
                 companyId: currentIssue.companyId,
-                actorType: "system",
                 actorId: "issue_comment",
                 agentId,
                 runId: actor.runId,
                 agentApiKeyId: actor.agentApiKeyId,
-                action: "issue.blockers_resolved_wake_emitted",
-                entityType: "issue",
-                entityId: dependentIssueId,
-                details: {
-                  source: wakeup.contextSnapshot?.source ?? "issue.comment",
-                  wakeupRunId: wakeRun?.id ?? null,
-                  idempotencyKey: wakeup.idempotencyKey ?? null,
-                  resolvedBlockerIssueId:
-                    typeof payload.resolvedBlockerIssueId === "string"
-                      ? payload.resolvedBlockerIssueId
-                      : null,
-                  blockerIssueIds: Array.isArray(payload.blockerIssueIds)
-                    ? payload.blockerIssueIds
-                    : [],
-                },
+                dependentIssueId,
+                source: wakeup.contextSnapshot?.source ?? "issue.comment",
+                wakeupRunId: wakeRun?.id ?? null,
+                idempotencyKey: wakeup.idempotencyKey ?? null,
+                resolvedBlockerIssueId:
+                  typeof payload.resolvedBlockerIssueId === "string"
+                    ? payload.resolvedBlockerIssueId
+                    : null,
+                blockerIssueIds: Array.isArray(payload.blockerIssueIds)
+                  ? payload.blockerIssueIds
+                  : [],
               });
             })
             .catch((err) =>

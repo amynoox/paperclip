@@ -186,6 +186,7 @@ import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   buildIssueBlockersResolvedWakeStateKey,
   findExistingIssueBlockersResolvedWakeForReadyState,
+  logIssueBlockersResolvedWakeOutcome,
 } from "../issue-dependency-wakeups.js";
 import { evaluateAgentInvokabilityFromDb, type AgentOrgRow } from "../agent-invokability.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
@@ -7080,6 +7081,21 @@ export function recoveryService(
             // such as disabled wake-on-demand or concurrency gating. That is
             // not an enqueue error, but the backstop still did not heal now.
             result.deferredOrFailed += 1;
+            // STUDIO-0117: say what the wake waits for, once per ready state.
+            await logIssueBlockersResolvedWakeOutcome(db, logActivity, {
+              companyId,
+              actorId: "issue_graph_liveness_backstop",
+              agentId,
+              runId: opts?.runId ?? null,
+              dependentIssueId: candidate.id,
+              source,
+              wakeupRunId: null,
+              idempotencyKey,
+              resolvedBlockerIssueId,
+              blockerIssueIds: readiness.blockerIssueIds,
+              once: true,
+            }).catch(err => logger.warn({ err, issueId: candidate.id, agentId, idempotencyKey },
+              "failed to log a deferred dependency wake from issue graph liveness backstop"));
             continue;
           }
 
