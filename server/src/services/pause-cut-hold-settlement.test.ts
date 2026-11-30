@@ -200,6 +200,31 @@ describe("the hold of a run a pause cut, when the role resumes and nothing conti
     expect(await traceList(f)).toEqual([SETTLED, `${PAUSE_CUT_WORK_NOT_CONTINUED}:task_blocked`]);
   });
 
+  it("a dependency wake kept behind the hold does not keep it: the hold is settled, the wake left for the sweep", async () => {
+    // As the queue keeps it: a system issue_blockers_resolved wake that hit the hold, waiting for its settlement.
+    const keptBehind = async (f: Fixture, reason: string) => (await db.insert(agentWakeupRequests).values({
+      companyId: f.companyId, agentId: f.agentId, source: "automation", triggerDetail: "system", reason,
+      requestedByActorType: "system", status: "deferred_issue_execution",
+      payload: { issueId: f.issueId, executionWait: { recoveryActionId: f.hold.id, reason: "execution_recovery",
+        cause: "legacy_execution_requires_reconciliation" } } }).returning())[0]!;
+    const f = await fixture({ taskStatus: "blocked" });
+    const wake = await keptBehind(f, "issue_blockers_resolved");
+    await roleResumes(f);
+    await expectSettled(f, "task_blocked");
+    const [after] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+    // Left for the sweep: the same kept wake, at most made due at once by the hold's release (work-intent-outbox.ts).
+    const { updatedAt, ...kept } = wake;
+    expect(after).toMatchObject({ ...kept, status: "deferred_issue_execution", runId: null });
+    expect(after!.updatedAt.getTime()).toBeLessThanOrEqual(updatedAt.getTime());
+
+    // Any other kind of wake kept behind the hold still keeps it, as before: its own path settles it.
+    const other = await fixture({ taskStatus: "blocked" });
+    await keptBehind(other, "issue_commented");
+    await roleResumes(other);
+    await expectHoldKept(other);
+    expect(await traceList(other)).toEqual([`${PAUSE_CUT_WORK_NOT_CONTINUED}:task_blocked`]);
+  });
+
   it("once: the ready hook called again, then another evaluation, settle nothing more", async () => {
     const f = await fixture({ taskStatus: "blocked" });
     await roleResumes(f);
