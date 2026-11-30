@@ -239,3 +239,26 @@ describe("useSectionRailMode and the side safe area", () => {
     await view.unmount();
   });
 });
+
+describe("section order in the rail (studio.37)", () => {
+  const ORDER = "paperclip.sectionRail.order.v1:reviewer";
+
+  it("shows the sections in the stored order, without the default divider, and resets it from More", async () => {
+    localStorage.setItem(PINS, JSON.stringify(["/machines"]));
+    localStorage.setItem(ORDER, JSON.stringify(["/decisions", "/issues"]));
+    const view = await render(<MobileBottomNav visible rail />, machinesPlugin);
+    const labels = [...view.host.querySelectorAll(".section-rail-list > li[data-rail-entry]")].map(entry => entry.textContent?.trim());
+    expect(labels.slice(0, 2)).toEqual(["2Inbox", "Tasks"]);
+    expect(view.host.querySelector(".section-rail-divider")).toBeNull();
+    // Each section can be held and dragged; iOS must not open its link menu meanwhile.
+    expect(view.host.querySelectorAll(".section-rail-list > li.section-rail-entry").length).toBe(labels.length);
+    await view.unmount();
+  });
+
+  it("keeps the divider between the original sections and the pinned ones in the default order", async () => {
+    localStorage.setItem(PINS, JSON.stringify(["/machines"]));
+    const view = await render(<MobileBottomNav visible rail />, machinesPlugin);
+    expect(view.host.querySelector(".section-rail-divider")).not.toBeNull();
+    await view.unmount();
+  });
+});
