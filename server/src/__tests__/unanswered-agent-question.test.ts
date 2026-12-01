@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueThreadInteractions, issues, projects,
+import { activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueThreadInteractions, issues, projects,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { updateCompanySchema } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { addresseeWakeTarget, readOwnIssueInteractionWake } from "../services/addressee-wake-issue.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import {
+  QUESTION_REDELIVERY_PENDING, QUESTION_REDELIVERY_SOURCE, questionRedeliveryKey, saveQuestionRedelivery,
+} from "../services/recovery/question-redelivery.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import {
   UNANSWERED_QUESTION_MANAGER_ACTION, UNANSWERED_QUESTION_RELAUNCHED_ACTION, UNANSWERED_QUESTION_RELAUNCH_REASON,
@@ -89,6 +93,196 @@ describe("a question between roles left without an answer", () => {
   const saidOf = async (f: Fixture, action: string) => (await db.select().from(activityLog).where(and(
     eq(activityLog.companyId, f.companyId), eq(activityLog.entityId, f.issueId), eq(activityLog.action, action)))).map(row => row.details);
   const wakesTo = (wake: ReturnType<typeof spy>, agentId: string) => wake.mock.calls.filter(call => call[0] === agentId).map(call => call[1]);
+
+  async function completedCardRuns(f: Fixture, card: Card) {
+    await ran(f, card, "succeeded", { startedAt: after(card, 0.5) });
+    await ran(f, card, "succeeded", {
+      startedAt: after(card, 6), finishedAt: after(card, 7),
+      contextSnapshot: { issueId: f.issueId, interactionId: card.id, wakeReason: "interaction_pending", interactionRelaunch: 1 },
+    });
+  }
+  const redeliver = (f: Fixture, card: Card) => saveQuestionRedelivery(db, {
+    companyId: f.companyId, issueId: f.issueId, interactionId: card.id,
+  });
+  const redeliveryRows = (f: Fixture, card: Card) => db.select().from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.idempotencyKey, questionRedeliveryKey(f.issueId, card.id))));
+  const configureProcess = async (f: Fixture) => {
+    const id = `owner-${f.companyId}`;
+    await db.insert(authUsers).values({ id, name: "Question owner", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalId: id, principalType: "user",
+      status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultResponsibleUserId: id }).where(eq(companies.id, f.companyId));
+    await db.update(agents).set({ adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"], cwd: process.cwd() },
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, f.addressee));
+  };
+  async function drainRedelivery(check: (heartbeat: ReturnType<typeof heartbeatService>) => Promise<void>) {
+    const heartbeat = heartbeatService(db);
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, canReconcile: () => true,
+      onError: error => errors.push(error) });
+    try {
+      await heartbeat.registerDeferredReceiptWork(coordinator, () => true).ready;
+      await check(heartbeat);
+      expect(errors).toEqual([]);
+    } finally {
+      await coordinator.stop();
+      await heartbeat.drainActiveRunExecutions();
+    }
+  }
+
+  it("reconstructs one durable redelivery after a stop and keeps the same receipt across concurrent requests", async () => {
+    const f = await seed();
+    await configureProcess(f);
+    const card = await ask(f);
+    await completedCardRuns(f, card);
+    const [one, two] = await Promise.all([redeliver(f, card), redeliver(f, card)]);
+    expect([one.outcome, two.outcome].sort()).toEqual(["existing", "saved"]);
+    const [saved] = await redeliveryRows(f, card);
+    expect(saved).toMatchObject({ status: QUESTION_REDELIVERY_PENDING, runId: null, agentId: f.addressee,
+      requestedByActorId: f.asker, payload: { interactionId: card.id, issueId: f.issueId } });
+    // The saving process owns no worker. A new worker reconstructs from the database.
+    await drainRedelivery(async heartbeat => {
+      await vi.waitFor(async () => {
+        const [wake] = await redeliveryRows(f, card);
+        expect(wake.id).toBe(saved.id);
+        expect(wake.runId).toBeTruthy();
+      }, { timeout: 15_000 });
+      await heartbeat.drainActiveRunExecutions();
+    });
+    const [delivered] = await redeliveryRows(f, card);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, delivered.runId!));
+    expect(run).toMatchObject({ status: "succeeded", agentId: f.addressee, wakeupRequestId: saved.id,
+      contextSnapshot: { interactionId: card.id, issueId: f.issueId, wakeReason: "interaction_pending", source: QUESTION_REDELIVERY_SOURCE } });
+    expect(run.contextSnapshot).not.toHaveProperty("interactionRelaunch");
+    expect(await redeliver(f, card)).toMatchObject({ outcome: "existing", wake: { id: saved.id, runId: run.id } });
+    expect(await redeliveryRows(f, card)).toHaveLength(1);
+    expect(await cardsOf(f)).toEqual([card]);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(issue.assigneeAgentId).toBe(f.asker);
+  });
+
+  it("saves the redelivery when the ordinary relaunch finishes", async () => {
+    const f = await seed();
+    await configureProcess(f);
+    const initialCard = await ask(f);
+    const [card] = await db.update(issueThreadInteractions).set({ createdAt: after(initialCard, -10) })
+      .where(eq(issueThreadInteractions.id, initialCard.id)).returning();
+    await firstWake(f, card, "completed");
+    await ran(f, card, "succeeded", { startedAt: after(card, 0.5) });
+    const heartbeat = heartbeatService(db);
+    const wake = vi.fn(heartbeat.wakeup);
+    expect(await relaunchUnansweredAgentQuestions(db, {
+      companyId: f.companyId, issueId: f.issueId, now: after(card, 5), wake,
+    })).toEqual([{ interactionId: card.id, outcome: "relaunched" }]);
+    const run = await wake.mock.results[0]?.value;
+    expect(run?.contextSnapshot).toMatchObject({
+      issueId: f.issueId, interactionId: card.id, interactionRelaunch: 1, wakeReason: "interaction_pending",
+    });
+    await heartbeat.drainActiveRunExecutions();
+    const [finalRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+    expect(finalRun).toMatchObject({ status: "succeeded", agentId: f.addressee });
+    const [saved] = await redeliveryRows(f, card);
+    expect(saved).toMatchObject({ status: QUESTION_REDELIVERY_PENDING, agentId: f.addressee });
+    // This test owns only the producer. Retire the receipt before other tests start their worker.
+    await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, saved.id));
+  });
+
+  it("waits for an existing redelivery before asking the manager", async () => {
+    const f = await seed();
+    const card = await ask(f);
+    await completedCardRuns(f, card);
+    await firstWake(f, card, "completed");
+    const wake = spy();
+    expect(await pass(f, card, 5, wake)).toBe("relaunched");
+    expect(await redeliver(f, card)).toMatchObject({ outcome: "saved" });
+    expect(await pass(f, card, 15, wake)).toBe("redelivery_pending");
+    expect(await pass(f, card, 16, wake)).toBe("redelivery_pending");
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(await redeliveryRows(f, card)).toHaveLength(1);
+    expect(await cardsOf(f)).toEqual([card]);
+  });
+
+  it("does not redeliver older exhausted questions during the regular scan", async () => {
+    const f = await seed();
+    const card = await ask(f);
+    await completedCardRuns(f, card);
+    await firstWake(f, card, "completed");
+    const wake = spy();
+    expect(await pass(f, card, 5, wake)).toBe("relaunched");
+    expect(await pass(f, card, 15, wake)).toBe("manager_asked");
+    expect(await redeliveryRows(f, card)).toEqual([]);
+  });
+
+  it.each(["answered", "withdrawn"])("creates no wake when the card was already %s", async status => {
+    const f = await seed();
+    const card = await ask(f);
+    await completedCardRuns(f, card);
+    await db.update(issueThreadInteractions).set({ status, resolvedAt: after(card, 8) }).where(eq(issueThreadInteractions.id, card.id));
+    expect(await redeliver(f, card)).toEqual({ outcome: "ineligible" });
+    expect(await redeliveryRows(f, card)).toEqual([]);
+    expect(await cardsOf(f)).toEqual([expect.objectContaining({ id: card.id, status, resolvedAt: after(card, 8) })]);
+  });
+
+  it.each(["answered", "withdrawn"])("cancels the saved receipt if the card is %s before admission", async status => {
+    const f = await seed();
+    const card = await ask(f);
+    await completedCardRuns(f, card);
+    expect(await redeliver(f, card)).toMatchObject({ outcome: "saved" });
+    await db.update(issueThreadInteractions).set({ status, resolvedAt: after(card, 8) }).where(eq(issueThreadInteractions.id, card.id));
+    await drainRedelivery(async () => {
+      await vi.waitFor(async () => expect(await redeliveryRows(f, card)).toEqual([
+        expect.objectContaining({ status: "cancelled", runId: null, error: "question_redelivery_no_longer_pending" }),
+      ]), { timeout: 15_000 });
+    });
+    expect(await cardsOf(f)).toEqual([expect.objectContaining({ id: card.id, status, resolvedAt: after(card, 8) })]);
+  });
+
+  it.each(["answered", "withdrawn"])("never starts a queued redelivery after the card is %s", async status => {
+    const f = await seed();
+    await configureProcess(f);
+    const card = await ask(f);
+    await completedCardRuns(f, card);
+    // Exercise the claim guard even when the named recipient already owns the issue.
+    await db.update(issues).set({ assigneeAgentId: f.addressee }).where(eq(issues.id, f.issueId));
+    const busyIssue = await ownTaskOfAddressee(f);
+    const [busy] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.addressee,
+      issueId: busyIssue, status: "running", startedAt: new Date(), contextSnapshot: { issueId: busyIssue } }).returning();
+    expect(await redeliver(f, card)).toMatchObject({ outcome: "saved" });
+    await drainRedelivery(async heartbeat => {
+      const [runId] = await vi.waitFor(async () => {
+        const [queued] = await redeliveryRows(f, card);
+        expect(queued).toMatchObject({ status: "queued", runId: expect.any(String) });
+        return [queued.runId!];
+      }, { timeout: 15_000 });
+      await db.update(issueThreadInteractions).set({ status, resolvedAt: after(card, 8) }).where(eq(issueThreadInteractions.id, card.id));
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
+      await heartbeat.resumeQueuedRunsAfterDrain({ companyId: f.companyId });
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run).toMatchObject({ status: "cancelled", startedAt: null });
+    });
+    expect(await cardsOf(f)).toEqual([expect.objectContaining({ id: card.id, status, resolvedAt: after(card, 8) })]);
+  });
+
+  it("requires two exact passages and an eligible agent audience", async () => {
+    const f = await seed();
+    const other = await seed();
+    const card = await ask(f);
+    await ran(f, card, "succeeded", { startedAt: after(card, 0.5) });
+    const deferred = await firstWake(f, card, "deferred_issue_execution");
+    expect(await redeliver(f, card)).toMatchObject({ outcome: "live", wake: { id: deferred.id } });
+    await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, deferred.id));
+    expect(await redeliver(f, card)).toEqual({ outcome: "ineligible" });
+    await completedCardRuns(f, card);
+    expect(await saveQuestionRedelivery(db, { companyId: f.companyId, issueId: other.issueId, interactionId: card.id }))
+      .toEqual({ outcome: "ineligible" });
+    expect(await saveQuestionRedelivery(db, { companyId: other.companyId, issueId: f.issueId, interactionId: card.id }))
+      .toEqual({ outcome: "ineligible" });
+    await db.update(issueThreadInteractions).set({ effectiveResolverPolicy: "human_only" }).where(eq(issueThreadInteractions.id, card.id));
+    expect(await redeliver(f, card)).toEqual({ outcome: "ineligible" });
+    expect(await redeliveryRows(f, card)).toEqual([]);
+  });
 
   it("the addressee read and did not answer: it is woken again once the delay is over, through the real queue", async () => {
     const f = await seed();

@@ -1746,7 +1746,7 @@ export function createFreshIssueRunStore(
         eq(agentWakeupRequests.id, input.wakeId),
         eq(agentWakeupRequests.companyId, companyId),
         eq(agentWakeupRequests.agentId, input.agentId),
-        eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        eq(agentWakeupRequests.status, input.savedStatus ?? "deferred_issue_execution"),
         isNull(agentWakeupRequests.runId),
       )).returning();
       return receipt;

@@ -30,7 +30,9 @@ type QueuedRunSeed = {
 
 type SaveWakeReceipt =
   | { kind: "insert"; seed: WakeReceiptSeed & Partial<DurableWakeAdmissionReceipt> }
-  | { kind: "promote"; wakeId: string; agentId: string; payload: WakeReceiptSeed["payload"] };
+  | { kind: "promote"; wakeId: string; agentId: string; payload: WakeReceiptSeed["payload"];
+      /** STUDIO-0123: the status the saved receipt waits in; `deferred_issue_execution` when absent. */
+      savedStatus?: string };
 
 type DeferredCommentCandidate = {
   id: string;
@@ -69,6 +71,8 @@ type FreshIssueRunInput = {
   executionWaitRequestId?: string;
   /** A saved adapter interaction wait resumes as its own receipt, never a replacement. */
   adapterWaitReceiptId?: string;
+  /** STUDIO-0123: a saved question redelivery resumes as its own receipt, from the status it waits in. */
+  questionRedelivery?: { receiptId: string; savedStatus: string };
   queuedCommentInterruptId?: string;
   queuedCommentRequestId?: string;
   boardRetryReceiptId?: string;
@@ -119,7 +123,8 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const canCoalesceComments = !durableChatReceiptId && !issue.isConversation && input.allowRunCoalescing !== false &&
       !carriesPluginBlockedWake(contextSnapshot);
     const isPromotedDurableChat = Boolean(durableChatReceiptId && durableChatReceiptId === executionWaitRequestId);
-    const promotedReceiptId = input.adapterWaitReceiptId ?? (isPromotedDurableChat ? durableChatReceiptId! : null);
+    const promotedReceiptId = input.adapterWaitReceiptId ?? input.questionRedelivery?.receiptId
+      ?? (isPromotedDurableChat ? durableChatReceiptId! : null);
     const rawRequiredReceiptId = input.queuedCommentInterruptId ?? input.queuedCommentRequestId ?? input.boardRetryReceiptId ?? null;
     if (promotedReceiptId && rawRequiredReceiptId && rawRequiredReceiptId !== promotedReceiptId) {
       throw new Error("wake-queue: promoted durable chat wake cannot require a separate resumed receipt");
@@ -142,7 +147,8 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     // candidates. Every other fresh run reads candidates first so a missing or
     // blocked required receipt aborts before writing a wake or doomed run.
     const promotedPrimary = promotedReceiptId
-      ? await store.saveReceipt({ kind: "promote", wakeId: promotedReceiptId, agentId, payload })
+      ? await store.saveReceipt({ kind: "promote", wakeId: promotedReceiptId, agentId, payload,
+        ...(input.questionRedelivery?.receiptId === promotedReceiptId ? { savedStatus: input.questionRedelivery.savedStatus } : {}) })
       : undefined;
     if (promotedReceiptId && !promotedPrimary) return undefined;
 

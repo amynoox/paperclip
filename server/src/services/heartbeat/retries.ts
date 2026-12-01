@@ -75,6 +75,7 @@ import {
 import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
 import { logActivity } from "../activity-log.js";
+import { QUESTION_REDELIVERY_SOURCE } from "../recovery/question-redelivery.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
@@ -518,6 +519,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       forceFreshSession?: boolean;
     },
   ) {
+    if (run.contextSnapshot?.source === QUESTION_REDELIVERY_SOURCE) {
+      return { outcome: "not_scheduled" as const, reason: "The question has used its final redelivery.",
+        issueId: readNonEmptyString(run.contextSnapshot.issueId) };
+    }
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
