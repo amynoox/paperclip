@@ -260,22 +260,34 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
       const managerAt = Math.max(card.createdAt.getTime() + settings.managerAfterMs,
         relaunchDone.getTime() + settings.managerAfterMs - settings.relaunchAfterMs);
       if (now.getTime() < managerAt) { input.onDeferredDeadline?.(managerAt); return "manager_not_due"; }
+      // A last delivery kept behind a temporary gate holds the manager back for at most the company's manager delay,
+      // counted from the receipt: past it, the manager is asked anyway and told the delivery is held (and by what).
+      let redeliveryHeld: { wakeupRequestId: string; since: string; gate: string | null } | null = null;
       if (!about && card.kind === "ask_user_questions") {
         // The historical recovery command selects a single card. This scan
         // only waits on a receipt already saved by that command or run completion.
-        const [receipt] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        const [receipt] = await db.select({ id: agentWakeupRequests.id, createdAt: agentWakeupRequests.createdAt,
+          error: agentWakeupRequests.error }).from(agentWakeupRequests).where(and(
           eq(agentWakeupRequests.companyId, input.companyId),
           eq(agentWakeupRequests.reason, QUESTION_REDELIVERY_REASON),
           eq(agentWakeupRequests.idempotencyKey, questionRedeliveryKey(input.issueId, card.id)),
           eq(agentWakeupRequests.status, QUESTION_REDELIVERY_PENDING),
         )).limit(1);
-        if (receipt) return "redelivery_pending";
+        if (receipt) {
+          const heldUntil = receipt.createdAt.getTime() + settings.managerAfterMs;
+          if (now.getTime() < heldUntil) { input.onDeferredDeadline?.(heldUntil); return "redelivery_pending"; }
+          redeliveryHeld = { wakeupRequestId: receipt.id, since: receipt.createdAt.toISOString(), gate: receipt.error ?? null };
+        }
       }
       const [manager] = addressee.reportsTo && addressee.reportsTo !== addressee.id ? await db.select().from(agents)
         .where(and(eq(agents.companyId, input.companyId), eq(agents.id, addressee.reportsTo))) : [];
       const refusal = !manager ? "no_manager"
         : !(await evaluateAgentAddressabilityFromDb(db, manager)).invokable ? "manager_not_addressable" : null;
-      if (refusal) { await say(card, UNANSWERED_QUESTION_MANAGER_ACTION, { addresseeAgentId, asked: false, reason: refusal }); return "manager_not_asked"; }
+      if (refusal) {
+        await say(card, UNANSWERED_QUESTION_MANAGER_ACTION, { addresseeAgentId, asked: false, reason: refusal,
+          ...(redeliveryHeld ? { redeliveryHeld } : {}) });
+        return "manager_not_asked";
+      }
       const title = titleOf(card);
       let managerCard: Awaited<ReturnType<typeof interactions.create>>;
       try {
@@ -283,17 +295,20 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
           kind: "ask_user_questions", addresseeAgentId: manager!.id, idempotencyKey: unansweredQuestionManagerKey(card.id),
           title: `No answer: ${title}`, continuationPolicy: "none",
           payload: { version: 1, questions: [{ id: "decision", selectionMode: "single", required: true,
-            prompt: `${addressee.name} has not answered the question "${title}" asked on this task. What do you decide?`,
+            prompt: `${addressee.name} has not answered the question "${title}" asked on this task.${redeliveryHeld
+              ? ` A last delivery of the question to ${addressee.name} has been held since ${redeliveryHeld.since}${
+                redeliveryHeld.gate ? ` (${redeliveryHeld.gate})` : ""}.` : ""} What do you decide?`,
             options: [{ id: "take_over", label: "I take it from here" }, { id: "leave_waiting", label: "Leave it waiting" }] }] },
         } as never, { systemId: UNANSWERED_QUESTION_ACTOR_ID }, { supersedePendingSiblingInteractions: false });
       } catch (err) {
         logger.warn({ err, issueId: input.issueId, interactionId: card.id, managerAgentId: manager!.id },
           "the card to the manager of an unanswered question could not be written");
-        await say(card, UNANSWERED_QUESTION_MANAGER_ACTION, { addresseeAgentId, managerAgentId: manager!.id, asked: false, reason: "card_refused" });
+        await say(card, UNANSWERED_QUESTION_MANAGER_ACTION, { addresseeAgentId, managerAgentId: manager!.id, asked: false, reason: "card_refused",
+          ...(redeliveryHeld ? { redeliveryHeld } : {}) });
         return "manager_not_asked";
       }
       await say(card, UNANSWERED_QUESTION_MANAGER_ACTION, { addresseeAgentId, managerAgentId: manager!.id, asked: true,
-        managerInteractionId: managerCard.id });
+        managerInteractionId: managerCard.id, ...(redeliveryHeld ? { redeliveryHeld } : {}) });
       if (managerCard.status === "pending") {
         await input.wake(manager!.id, cardWake({ id: managerCard.id, issueId: input.issueId, kind: managerCard.kind,
           sourceCommentId: null, sourceRunId: null },
