@@ -189,7 +189,7 @@ describe("a question between roles left without an answer", () => {
     await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, saved.id));
   });
 
-  it("waits for an existing redelivery before asking the manager, no longer than the manager delay", async () => {
+  it("asks the manager at its due time while a redelivery waits, as without the redelivery, and names it", async () => {
     const f = await seed();
     const card = await ask(f);
     await completedCardRuns(f, card);
@@ -198,37 +198,37 @@ describe("a question between roles left without an answer", () => {
     expect(await pass(f, card, 5, wake)).toBe("relaunched");
     expect(await redeliver(f, card)).toMatchObject({ outcome: "saved" });
     const [saved] = await redeliveryRows(f, card);
-    // The receipt was saved when the relaunch ended, six minutes after the card.
-    await db.update(agentWakeupRequests).set({ createdAt: after(card, 6) }).where(eq(agentWakeupRequests.id, saved.id));
-    const deadlines: number[] = [];
-    expect(await pass(f, card, 15, wake, deadlines)).toBe("redelivery_pending");
-    expect(await pass(f, card, 20, wake, deadlines)).toBe("redelivery_pending");
-    expect(deadlines.at(-1)).toBe(after(card, 21).getTime());
-    expect(wake).toHaveBeenCalledTimes(1);
-    expect(await redeliveryRows(f, card)).toHaveLength(1);
-    expect(await cardsOf(f)).toEqual([card]);
-  });
-
-  it("asks the manager anyway when the redelivery stays held past the manager delay, and says by what", async () => {
-    const f = await seed();
-    const card = await ask(f);
-    await completedCardRuns(f, card);
-    await firstWake(f, card, "completed");
-    const wake = spy();
-    expect(await pass(f, card, 5, wake)).toBe("relaunched");
-    expect(await redeliver(f, card)).toMatchObject({ outcome: "saved" });
-    const [saved] = await redeliveryRows(f, card);
-    // Held behind a gate for more than a day: the escalation does not wait for it past the manager delay.
-    await db.update(agentWakeupRequests).set({ createdAt: after(card, 6), error: "issue_dependencies_blocked" })
+    // Held behind a gate (here a tree hold, as the bench measured): the escalation does not wait for it at all.
+    await db.update(agentWakeupRequests).set({ createdAt: after(card, 6), error: "issue_tree_hold_active" })
       .where(eq(agentWakeupRequests.id, saved.id));
-    expect(await pass(f, card, 22, wake)).toBe("manager_asked");
+    expect(await pass(f, card, 14, wake)).toBe("manager_not_due");
+    expect(await pass(f, card, 15, wake)).toBe("manager_asked");
     const said = await saidOf(f, UNANSWERED_QUESTION_MANAGER_ACTION);
-    expect(said.at(-1)).toMatchObject({ asked: true, redeliveryHeld: { wakeupRequestId: saved.id, gate: "issue_dependencies_blocked" } });
+    expect(said.at(-1)).toMatchObject({ asked: true, redeliveryHeld: { wakeupRequestId: saved.id, gate: "issue_tree_hold_active" } });
     const managerCard = (await cardsOf(f)).find(row => row.id !== card.id)!;
     expect(JSON.stringify(managerCard.payload)).toContain("A last delivery of the question");
-    expect(JSON.stringify(managerCard.payload)).toContain("issue_dependencies_blocked");
-    // The receipt itself stays: it is delivered when its gate clears.
+    expect(JSON.stringify(managerCard.payload)).toContain("issue_tree_hold_active");
+    // The delivery itself goes on: it is admitted when its gate clears.
     expect((await redeliveryRows(f, card))[0]).toMatchObject({ status: QUESTION_REDELIVERY_PENDING });
+  });
+
+  it("asks the manager at the same due time with or without a waiting redelivery", async () => {
+    const without = await seed();
+    const plain = await ask(without);
+    await completedCardRuns(without, plain);
+    await firstWake(without, plain, "completed");
+    const wake = spy();
+    expect(await pass(without, plain, 5, wake)).toBe("relaunched");
+    expect(await pass(without, plain, 15, wake)).toBe("manager_asked");
+
+    const withIt = await seed();
+    const card = await ask(withIt);
+    await completedCardRuns(withIt, card);
+    await firstWake(withIt, card, "completed");
+    const wake2 = spy();
+    expect(await pass(withIt, card, 5, wake2)).toBe("relaunched");
+    expect(await redeliver(withIt, card)).toMatchObject({ outcome: "saved" });
+    expect(await pass(withIt, card, 15, wake2)).toBe("manager_asked");
   });
 
   it("does not redeliver older exhausted questions during the regular scan", async () => {

@@ -260,12 +260,11 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
       const managerAt = Math.max(card.createdAt.getTime() + settings.managerAfterMs,
         relaunchDone.getTime() + settings.managerAfterMs - settings.relaunchAfterMs);
       if (now.getTime() < managerAt) { input.onDeferredDeadline?.(managerAt); return "manager_not_due"; }
-      // A last delivery kept behind a temporary gate holds the manager back for at most the company's manager delay,
-      // counted from the receipt: past it, the manager is asked anyway and told the delivery is held (and by what).
+      // The manager is asked at this due time exactly as before the last delivery existed, whatever that delivery's
+      // state: a manager told once too often while a delivery waits costs nothing, a manager never told is a silent
+      // block (bench of 1 Dec 2026). A delivery still waiting is named on the manager's card, never waited for.
       let redeliveryHeld: { wakeupRequestId: string; since: string; gate: string | null } | null = null;
       if (!about && card.kind === "ask_user_questions") {
-        // The historical recovery command selects a single card. This scan
-        // only waits on a receipt already saved by that command or run completion.
         const [receipt] = await db.select({ id: agentWakeupRequests.id, createdAt: agentWakeupRequests.createdAt,
           error: agentWakeupRequests.error }).from(agentWakeupRequests).where(and(
           eq(agentWakeupRequests.companyId, input.companyId),
@@ -273,11 +272,7 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
           eq(agentWakeupRequests.idempotencyKey, questionRedeliveryKey(input.issueId, card.id)),
           eq(agentWakeupRequests.status, QUESTION_REDELIVERY_PENDING),
         )).limit(1);
-        if (receipt) {
-          const heldUntil = receipt.createdAt.getTime() + settings.managerAfterMs;
-          if (now.getTime() < heldUntil) { input.onDeferredDeadline?.(heldUntil); return "redelivery_pending"; }
-          redeliveryHeld = { wakeupRequestId: receipt.id, since: receipt.createdAt.toISOString(), gate: receipt.error ?? null };
-        }
+        if (receipt) redeliveryHeld = { wakeupRequestId: receipt.id, since: receipt.createdAt.toISOString(), gate: receipt.error ?? null };
       }
       const [manager] = addressee.reportsTo && addressee.reportsTo !== addressee.id ? await db.select().from(agents)
         .where(and(eq(agents.companyId, input.companyId), eq(agents.id, addressee.reportsTo))) : [];
@@ -296,7 +291,7 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
           title: `No answer: ${title}`, continuationPolicy: "none",
           payload: { version: 1, questions: [{ id: "decision", selectionMode: "single", required: true,
             prompt: `${addressee.name} has not answered the question "${title}" asked on this task.${redeliveryHeld
-              ? ` A last delivery of the question to ${addressee.name} has been held since ${redeliveryHeld.since}${
+              ? ` A last delivery of the question to ${addressee.name} has been waiting since ${redeliveryHeld.since}${
                 redeliveryHeld.gate ? ` (${redeliveryHeld.gate})` : ""}.` : ""} What do you decide?`,
             options: [{ id: "take_over", label: "I take it from here" }, { id: "leave_waiting", label: "Leave it waiting" }] }] },
         } as never, { systemId: UNANSWERED_QUESTION_ACTOR_ID }, { supersedePendingSiblingInteractions: false });
