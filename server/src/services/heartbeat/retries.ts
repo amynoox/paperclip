@@ -67,6 +67,7 @@ import {
 import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
 import { logActivity } from "../activity-log.js";
+import { QUESTION_REDELIVERY_SOURCE } from "../recovery/question-redelivery.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
@@ -476,6 +477,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       delayMs?: number;
     },
   ) {
+    if (run.contextSnapshot?.source === QUESTION_REDELIVERY_SOURCE) {
+      return { outcome: "not_scheduled" as const, reason: "The question has used its final redelivery.",
+        issueId: readNonEmptyString(run.contextSnapshot.issueId) };
+    }
     const preparation = parseObject(run.resultJson?.executionRecovery);
     if (typeof preparation.preparationSettledAt === "string" && await isInterruptedNativePreparation(db, run)) {
       const children = await db.select().from(heartbeatRuns).where(and(

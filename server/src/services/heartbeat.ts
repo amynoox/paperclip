@@ -514,7 +514,9 @@ import {
 } from "./recovery/stranded-notice.js";
 
 import { reconcileHeldCommentHandover as reconcileHeldCommentHandoverForIssue } from "./recovery/held-comment-handover-backstop.js";
-import { relaunchUnansweredAgentQuestions as relaunchUnansweredAgentQuestionsForIssue } from "./recovery/unanswered-agent-question.js";
+import {
+  redeliverAfterQuestionRelaunch, relaunchUnansweredAgentQuestions as relaunchUnansweredAgentQuestionsForIssue,
+} from "./recovery/unanswered-agent-question.js";
 import { recoveryService } from "./recovery/service.js";
 import {
   createRunDispatch,
@@ -4017,6 +4019,10 @@ export function heartbeatService(
       // it, to the Board). A hand-over another agent's run held is asked again here, at the end of each run on the
       // issue.
       if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) await relaunchLoopHandoverAtRunEnd(latestRun);
+      if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
+        await redeliverAfterQuestionRelaunch(db, latestRun).catch(err =>
+          logger.warn({ err, runId: run.id }, "question redelivery could not be saved after the relaunch"));
+      }
       try {
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
           await writeExecutionControl(db, DELIVERY_QUEUES.executionFinalization, tx => tx
