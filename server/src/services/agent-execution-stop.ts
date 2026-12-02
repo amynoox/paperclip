@@ -121,6 +121,21 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[], opt
     const ended = run.finishedAt ?? run.updatedAt;
     return Boolean(pausedAt && ended && ended.getTime() >= pausedAt.getTime());
   };
+  // STUDIO-0125: production, 30 Nov 2026, 18:56-19:00 UTC. After a pause of all roles and a resume, the Quality
+  // Manager stayed `pausing` (every resume answered `resumeDeferred`): one of its OLD runs, cancelled by an earlier
+  // pause on an ssh lease without a termination receipt and without a recorded ssh client, could never meet the ssh
+  // client rule above, and it held every later pause. The stop proof of a pause is now asked only of the runs this
+  // pause cut and of what still lives: a run that was already terminal when this pause began (`paused_at`, written
+  // when the agent enters `pausing`, before the pause cancels anything; the bound cutByThisPause reads) is not asked
+  // for a proof of absence (receipt, ssh client rule, engine observation, startup or acknowledgement proofs). What
+  // still lives keeps holding the pause, whatever run it belongs to: a run not terminal, a live controller lease, a
+  // lease not released (above), a finalization owner, a recorded local process (or ssh client) still alive.
+  // Without a known `paused_at` every run is read as before.
+  const endedBeforeThisPause = (run: StopProofRun) => {
+    const pausedAt = pausedAtOf.get(run.agentId);
+    const ended = run.finishedAt ?? run.updatedAt;
+    return Boolean(pausedAt && ended && ended.getTime() < pausedAt.getTime());
+  };
   const abandoned = coordinators.filter(row => row.leaseOwner);
   if (abandoned.some(row => !row.leaseExpiresAt || row.leaseExpiresAt > now || row.resultId ||
       runs.find(run => run.id === row.runId)?.status !== "cancelled")) return false;
@@ -137,7 +152,9 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[], opt
     // STUDIO-0043: cancelled by the server before its adapter was entered, so
     // no process ran and no remote command was sent on its lease.
     const cancelledBeforeDispatch = isPreDispatchCancellation(run);
-    if (runLeases.some(lease => lease.provider && lease.provider !== "local")) {
+    // STUDIO-0125: a run that ended before this pause began; only its live process is read below.
+    const earlierRun = options.pauseStop === true && endedBeforeThisPause(run);
+    if (!earlierRun && runLeases.some(lease => lease.provider && lease.provider !== "local")) {
       // STUDIO-0097: a pause also concludes on the proof of the engine's stop: the server's own observation of the
       // machine (provider-stop-proof.ts), asked here for a steered run the pause cut, without the delay of the ssh
       // client rule: every lease is released (above). The observation goes on in the background when it does not
@@ -163,7 +180,7 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[], opt
       }
     }
     if (processAlive || groupAlive) return false;
-    if (run.status !== "cancelled" || !run.startedAt) continue;
+    if (earlierRun || run.status !== "cancelled" || !run.startedAt) continue;
     if (run.runtimeMode === "native" && !run.processPid && !run.processGroupId &&
         !await hasNativeLocalProcessStop(db, run.companyId, run.id)) {
       const whole = await readWholeRun(run.id);

@@ -788,15 +788,16 @@ const support = await getEmbeddedPostgresTestSupport();
     looks.set(current.id, input => askedDuringThePause().some(call => Date.now() - (call.at ?? 0) < OBSERVATION_RETRY_AFTER_MS)
       ? observed(input.runId, "alive", { since: [CHILD], sinceCount: 1 }) : observed(input.runId, "absent"));
     // Were the earlier run within the ssh client rule's ten minutes (it ended five minutes ago), it would not be asked
-    // of either: the pause waits for it, as before this patch.
+    // of either. STUDIO-0125: it ended before this pause began, so it no longer holds this pause (before, the pause
+    // waited for the ssh client rule's ten minutes): this pause's run is proven at once.
     await heldLease(f, earlier.id, "ssh", 5 * 60);
     // The earlier run was last asked of at the resume's start; its spacing is forgotten, as when that was long ago
     // (otherwise the spacing alone would keep it from being asked during this pause).
     forgetProviderStopObservationAttempts();
     pauseStarted = Date.now();
-    expect(await pauseConcludes(f, 1)).toBe("pending");
+    expect(await pauseConcludes(f, 1)).toBe("complete");
     expect(askedDuringThePause()).toEqual([]);
-    // Eleven minutes: the ssh client rule stops it without a question, and this pause's run is proven at once.
+    // Eleven minutes: the same, without a question.
     await heldLease(f, earlier.id, "ssh", ELEVEN_MINUTES);
     expect(await pauseConcludes(f, 1)).toBe("complete");
     expect(askedDuringThePause()).toEqual([]);

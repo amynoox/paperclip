@@ -467,8 +467,9 @@ describe("the runs a pause cut, when the role resumes", () => {
       await idle(f);
       await createAgentLifecycle(db).pauseAgent(f.agentId);
       await work.process(f.agentId);
-      // The new pause waits for the same proof before it completes.
-      expect((await state(f.agentId)).lifecycleState).toBe("pausing");
+      // STUDIO-0125: the new pause no longer waits for the proof of a run the earlier pause cut (it ended before this
+      // pause began): it completes at once. The work of that run still waits for the proof before it continues (below).
+      expect((await state(f.agentId)).lifecycleState).toBe("paused");
       const proven = new Date(Date.now() - 13 * HOUR);
       await db.update(heartbeatRuns).set({ finishedAt: proven }).where(eq(heartbeatRuns.id, f.cut.id));
       await db.update(environmentLeases).set({ releasedAt: proven }).where(eq(environmentLeases.heartbeatRunId, f.cut.id));
