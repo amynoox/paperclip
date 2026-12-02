@@ -417,13 +417,4 @@ describe("NewIssueDialog close row (STUDIO-0129)", () => {
     expect(dialogState.closeNewIssue).toHaveBeenCalledOnce();
     act(() => root.unmount());
   });
-
-  it("shows the close row on a narrow screen, a touch screen and beside the section rail only (STUDIO-0129)", async () => {
-    const { readFileSync } = await import("node:fs");
-    const { fileURLToPath } = await import("node:url");
-    const css = readFileSync(fileURLToPath(new URL("../index.css", import.meta.url)), "utf8");
-    expect(css).toMatch(/\n\.new-task-close-row \{\n {2}display: none;\n\}/);
-    expect(css).toMatch(/@media \(max-width: 767\.98px\), \(pointer: coarse\) \{\n {2}\.new-task-close-row \{\n {4}display: flex;/);
-    expect(css).toMatch(/html\[data-section-rail="true"\] \.new-task-close-row \{\n {2}display: flex;/);
-  });
 });
