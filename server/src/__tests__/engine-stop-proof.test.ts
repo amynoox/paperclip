@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { and, asc, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -476,24 +478,22 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(folderOf(next.run)).toBe(folderOf(cancelled));
   });
 
-  it("the machine does not answer: the pause concludes ten minutes later as before, the run is marked and said once on its task, and the resume starts in a new conversation and a new folder", async () => {
+  // STUDIO-0130: before, this pause waited for the ssh client rule's ten minutes (production, 2 Dec 2026: the CTO and
+  // the Quality Manager stayed `pausing` about ten minutes) and marked the run only then. The mark is what protects the
+  // work; nothing of the run is live (its link is gone, its lease released): the pause marks it and concludes at once.
+  it("the machine does not answer: the pause concludes at once, the run is marked and said once on its task, and the resume starts at once in a new conversation and a new folder", async () => {
     const f = await seed(true);
     const cancelled = await pauseCutRun(f);
     await heldLease(f, cancelled.id, "ssh");
-    // The run has just ended: the link's absence is not accepted yet, and the machine proves nothing.
-    expect(await pauseRead(f)).toBe(false);
-    expect(await pauseConcludes(f, 1)).toBe("pending");
-    expect(await unprovenLinesOf(f)).toEqual([]);
-    // A state read again and again asks the machine once, then leaves it the delay before the next question.
+    // The run has just ended: the machine proves nothing, and nothing of the run is live. The pause's reading concludes.
+    expect(await pauseRead(f)).toBe(true);
+    // The machine was asked once; the state read again leaves it the delay before the next question.
     expect(askedFor(cancelled.id)).toHaveLength(1);
     expect(await eventsOf(cancelled.id, PROVIDER_STOP_OBSERVATION_RECORDED)).toMatchObject([{ outcome: "unreadable", reason: "machine_unreachable" }]);
     expect(await hasEngineStopProof(db, f.companyId, cancelled.id)).toBe(false);
-    // Ten minutes later the pause concludes on the link's absence, as before this patch.
-    forgetProviderStopObservationAttempts();
-    await heldLease(f, cancelled.id, "ssh", ELEVEN_MINUTES);
     expect(await pauseCutEngineStopUnproven(db, scopeOf(f, cancelled.id))).toBe(true);
-    expect(await pauseConcludes(f, 12)).toBe("complete");
-    // Past the ten minutes the ssh client rule is read first and concludes: the machine is not asked again.
+    expect(await pauseConcludes(f, 1)).toBe("complete");
+    expect(Date.now() - (await reread(cancelled.id)).finishedAt!.getTime()).toBeLessThan(60_000);
     expect(askedFor(cancelled.id)).toHaveLength(1);
     expect((await reread(cancelled.id)).resultJson?.[ENGINE_STOP_UNPROVEN_KEY]).toMatchObject({ version: 1, reason: "no_engine_stop_proof" });
     const lines = await unprovenLinesOf(f);
@@ -522,6 +522,65 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await workspaceChoiceOf(f, next.run.id)).toEqual([["issue.fresh_workspace_selected", "fresh_isolated_workspace", "no_engine_stop_proof"]]);
     expect(folderOf(next.run)).not.toBe(folderOf(cancelled));
     expect(folderOf(next.run)).toContain("isolated-workspace-attempts");
+  });
+
+  // STUDIO-0130: the measure. The pause's own reading (the lifecycle worker takes it again and again while the agent is
+  // `pausing`), taken as the cut run's age grows: when does it first conclude? What held it before this patch: the
+  // remote-lease check of agentExecutionsHaveStopped (no termination receipt on an ssh lease; the ssh client rule,
+  // SSH_CLIENT_STOP_PAUSE_PROOF_DELAY_MS, accepts the link's absence ten minutes after the run ended; the machine's
+  // observation proves nothing). Measured on the tree before the patch: first concluded at 10 minutes.
+  it("measure: a pause that cut a steered run without a proof of its engine's stop concludes at its first reading", async () => {
+    const f = await seed(true);
+    const cancelled = await pauseCutRun(f);
+    await heldLease(f, cancelled.id, "ssh");
+    const ended = (await reread(cancelled.id)).finishedAt!;
+    await db.update(agents).set({ pausedAt: new Date(ended.getTime() - 60_000) }).where(eq(agents.id, f.agentId));
+    const readings: Array<[number, boolean]> = [];
+    try {
+      for (const minutes of [0, 1, 5, 9, 9.9, 10, 11])
+        readings.push([minutes, await agentExecutionsHaveStopped(db, [f.agentId],
+          { pauseStop: true, now: new Date(ended.getTime() + minutes * 60_000 + 1_000) })]);
+    } finally {
+      await db.update(agents).set({ pausedAt: null }).where(eq(agents.id, f.agentId));
+    }
+    const concludedAfterMinutes = readings.find(([, concluded]) => concluded)?.[0] ?? null;
+    console.info(`STUDIO-0130 measure (${adapterType}): pausing until the reading at ${concludedAfterMinutes} min after the run ended;`,
+      `readings [minutes, concluded] ${JSON.stringify(readings)}`);
+    expect(concludedAfterMinutes).toBe(0);
+  });
+
+  it("something of the cut run still live keeps holding the pause: its link alive, its lease not released, its adapter execution not returned", async () => {
+    const f = await seed(true);
+    const cancelled = await pauseCutRun(f);
+    await heldLease(f, cancelled.id, "ssh");
+    // The steering link, still alive under the number the run recorded.
+    const link = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore" });
+    const gone = once(link, "exit");
+    try {
+      await db.update(heartbeatRuns).set({ processPid: link.pid!, processStartedAt: null }).where(eq(heartbeatRuns.id, cancelled.id));
+      expect(await pauseRead(f)).toBe(false);
+      expect(await pauseConcludes(f, 1)).toBe("pending");
+      expect(await unprovenLinesOf(f)).toEqual([]);
+    } finally {
+      link.kill("SIGKILL");
+      await gone;
+    }
+    expect(await pauseRead(f)).toBe(true);
+    // The lease of the run not released yet.
+    await db.update(environmentLeases).set({ status: "active", releasedAt: null }).where(eq(environmentLeases.heartbeatRunId, cancelled.id));
+    expect(await pauseRead(f)).toBe(false);
+    await db.update(environmentLeases).set({ status: "expired", releasedAt: new Date() }).where(eq(environmentLeases.heartbeatRunId, cancelled.id));
+    // The adapter's execution of the run has not returned.
+    adapterExecutionControls.set(cancelled.id, createAdapterExecutionControl());
+    try {
+      expect(await pauseRead(f)).toBe(false);
+    } finally {
+      adapterExecutionControls.delete(cancelled.id);
+    }
+    // Nothing live is left: the pause concludes, and marks the run once.
+    expect(await pauseRead(f)).toBe(true);
+    expect(await pauseConcludes(f, 1)).toBe("complete");
+    expect(await unprovenLinesOf(f)).toHaveLength(1);
   });
 
   it("no proof: a person's message after the pause does not go on in the cut run's conversation nor in its folder, and the run after that one never goes back to its folder", async () => {
@@ -608,7 +667,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(folderOf(next.run)).not.toBe(folderOf(cancelled));
   });
 
-  it("what the adapter itself says at the stop proves nothing: it is kept as a trace, and the pause still waits for the observation", async () => {
+  it("what the adapter itself says at the stop proves nothing: it is kept as a trace, and the run stays without a proof", async () => {
     const f = await seed(true);
     const cancelled = await pauseCutRun(f, { afterCut: async context => {
       await context.onProviderStopProof?.(agreed(context.runId, protocol));
@@ -623,7 +682,9 @@ const support = await getEmbeddedPostgresTestSupport();
       agreed(cancelled.id, protocol, { launcherVerified: false }))).toEqual({ recorded: false, refusal: "stop_not_verified" });
     await heldLease(f, cancelled.id, "ssh");
     expect(await hasEngineStopProof(db, f.companyId, cancelled.id)).toBe(false);
-    expect(await pauseRead(f)).toBe(false);
+    // STUDIO-0130: the pause no longer waits for a proof when nothing of the run is live: it concludes, and the run is
+    // marked as one without a proof.
+    expect(await pauseRead(f)).toBe(true);
     expect(await pauseCutEngineStopUnproven(db, scopeOf(f, cancelled.id))).toBe(true);
   });
 
@@ -674,7 +735,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const cancelled = await pauseCutRun(f, { announce: false });
     looks.set(cancelled.id, input => observed(input.runId, "absent"));
     await heldLease(f, cancelled.id, "ssh", 30);
-    expect(await pauseRead(f)).toBe(false);
+    // STUDIO-0130: no proof, and nothing of the run is live: the pause concludes all the same (the run is marked).
+    expect(await pauseRead(f)).toBe(true);
     expect(askedFor(cancelled.id)).toEqual([]);
     expect(await eventsOf(cancelled.id, PROVIDER_STOP_OBSERVATION_RECORDED)).toEqual([]);
     // An announcement that is not the agreed form is refused, and changes nothing.

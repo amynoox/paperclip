@@ -6,13 +6,14 @@ import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.
 import { readTaskRetryIntent } from "./task-retry.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import { isSuppressedScheduledRetryVerified } from "./suppressed-scheduled-retry.js";
+import { isPauseCancelledBeforeLaunchVerified } from "./pause-cancelled-before-launch.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-migration.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
-import { sshClientStopProvesPause } from "./agent-execution-stop.js";
-import { hasEngineStopProof } from "./provider-stop-proof.js";
+import { sshClientStopProvesPause, steeredPauseCutConcludesUnproven } from "./agent-execution-stop.js";
+import { ENGINE_STOP_UNPROVEN_KEY, hasEngineStopProof } from "./provider-stop-proof.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter } from "./native-runtime/native-failed-workspace-recovery.js";
 import { createHash } from "node:crypto";
@@ -354,11 +355,14 @@ export async function admitExplicitNativeContinuation(input: {
     const failedPreparation = await isFailedNativePreparation(db, run, coordinator);
     // STUDIO-0110: a scheduled retry its gate cancelled before any dispatch never had a process either. A hold
     // written on such a run before the fix is released by the next request, without waiting for a stop proof.
+    // STUDIO-0130: and a queued run a pause cancelled before any launch (production, 2 Dec 2026: five tasks of a role
+    // kept their resume's Retry for ever on `process_identity_missing`). A request kept that way before the fix is
+    // released at its next look, without any gesture.
     const unusedAdmission = run.status === "cancelled" && !run.startedAt &&
       !run.processPid && !run.processGroupId && !run.nativeSessionId &&
       ((run.errorCode === "execution_reconciliation_required" &&
         (!taskRetry || await isPreDispatchExecutionWaitVerified(db, run))) ||
-        await isSuppressedScheduledRetryVerified(db, run));
+        await isSuppressedScheduledRetryVerified(db, run) || await isPauseCancelledBeforeLaunchVerified(db, run));
     const sourceRunId = run.id;
     const strategyRequestId = input.taskRetryRequestId ?? input.queuedCommentRequestId ?? savedChatRequestId;
     const strategyEvidence = strategyRequestId && !Object.hasOwn(action.evidence, "systemRecovery")
@@ -518,7 +522,11 @@ export async function admitExplicitNativeContinuation(input: {
           // STUDIO-0097: or on the proof of the engine's verified stop, as the pause itself does.
           && !(isGovernancePauseStop(run) && agent.lifecycleState !== "pausing"
             && (await sshClientStopProvesPause(run, leases, new Date())
-              || await hasEngineStopProof(db, companyId, run.id)))) return blocked("remote_cleanup", "Waiting for the previous environment to stop. Your message will start automatically.");
+              || await hasEngineStopProof(db, companyId, run.id)
+              // STUDIO-0130: or, for a steered run the pause marked without that proof, on what concluded the pause:
+              // nothing of it still live. The run that starts opens a new conversation in a new folder.
+              || (Boolean(run.resultJson?.[ENGINE_STOP_UNPROVEN_KEY])
+                && await steeredPauseCutConcludesUnproven(db, run, leases))))) return blocked("remote_cleanup", "Waiting for the previous environment to stop. Your message will start automatically.");
       if (run.runtimeMode === "native" && !input.dryRun && !leases.every(lease => completeTerminatedRemoteNativeSessionCleanup({
         companyId, runId: run.id, remoteCleanupScope: remoteLeaseCleanupScope(lease)!,
       }))) return null;

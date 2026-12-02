@@ -59,6 +59,10 @@ describe("the runs a pause cut, when the role resumes", () => {
     noProcess?: boolean;
     /** The environment of the cut run is not released yet: the resume follows the pause closely. */
     leaseNotReleased?: boolean;
+    /** STUDIO-0130: with `neverStarted`, a hold holds the task all the same (production, 2 Dec 2026). */
+    held?: boolean;
+    /** With `neverStarted`: an execution-start event recorded on the run all the same (it launched, no identity written). */
+    launchEvent?: string;
   };
   const pauseStop = (at: Date, holds: string[] = ["manual"]) => ({
     cancellation: { reason: "Cancelled due to agent pause", source: "control_plane", expected: true,
@@ -83,11 +87,20 @@ describe("the runs a pause cut, when the role resumes", () => {
       ...(options.neverStarted ? {} : { startedAt: new Date(finishedAt.getTime() - 356_000),
         ...(options.noProcess ? {} : { processPid: GONE_PID, ...(options.group ? { processGroupId: GONE_PID } : {}) }) }),
       resultJson: options.resultJson ?? pauseStop(finishedAt, options.holds) }).returning();
-    if (options.neverStarted) return { issueId, cut: cut!, hold: null };
+    if (options.neverStarted && !options.held) return { issueId, cut: cut!, hold: null };
     const [hold] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: issueId,
       kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${cutRunId}`,
       status: "resolved", outcome: "blocked", ownerType: "board", nextAction: "Automatic recovery stopped.",
       evidence: { runId: cutRunId, automaticRecovery: { policy: "preserve_without_replay_v1", runId: cutRunId, replay: "blocked", actionOutcome: "unknown" } } }).returning();
+    if (options.neverStarted) {
+      // As production recorded it: a few lifecycle events, no lease, no process; a launch event only when asked.
+      for (const [seq, message] of [[1, "run queued"], [2, "run cancelled"]] as const)
+        await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId, runId: cutRunId, seq,
+          eventType: "lifecycle", stream: "system", level: "info", message });
+      if (options.launchEvent) await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId,
+        runId: cutRunId, seq: 3, eventType: options.launchEvent, stream: "system", level: "info", message: "launch" });
+      return { issueId, cut: cut!, hold: hold! };
+    }
     const environment = await environmentService(db).ensureLocalEnvironment(f.companyId);
     const provider = options.lease ?? "local";
     await db.insert(environmentLeases).values({ companyId: f.companyId, environmentId: environment.id, heartbeatRunId: cutRunId, issueId,
@@ -274,6 +287,22 @@ describe("the runs a pause cut, when the role resumes", () => {
       await expectContinued(f);
     });
 
+    // STUDIO-0130: production, 2 Dec 2026. A pause of all roles cut five queued runs of the Game Integrator that had
+    // never launched (legacy, cancelled `agent_paused`, stopReason `paused`, no start, no process, no lease, only
+    // lifecycle events), yet held: the resume's Retry waited for ever on `process_identity_missing`. Nothing ran, so
+    // there is nothing to prove: the work starts at the resume. The lifecycle's own stop record is read the same way.
+    it.each<[string, CutOptions]>([
+      ["the pause route's cancellation (agent_paused)", {}],
+      ["the lifecycle's stop of a pause", { errorCode: "cancelled", resultJson: { ...pauseStop(new Date()),
+        cancellation: { reason: "Agent lifecycle stop requested", source: "control_plane", expected: true, initiator: { type: "system" } } } }],
+    ])("a queued run the pause cut before it ever launched, held all the same: the work starts at the resume (%s)", async (_form, options) => {
+      const f = await fixture({ neverStarted: true, held: true, ...options });
+      expect(f.hold).not.toBeNull();
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ recoveryActionId: f.hold!.id });
+      await roleResumes(f);
+      await expectContinued(f);
+    });
+
     it("every task the pause cut, in one resume", async () => {
       const f = await fixture();
       const second = { ...f, ...await cutTask(f) }, third = { ...f, ...await cutTask(f, { lease: "ssh" }) };
@@ -443,6 +472,35 @@ describe("the runs a pause cut, when the role resumes", () => {
       const f = await fixture({ noProcess: true });
       await roleResumes(f);
       await expectKept(f, "stop_not_proven", "process_identity_missing");
+    });
+
+    // STUDIO-0130: a run that did launch keeps the proof it needs, even when no start and no identity were written on it.
+    it.each([["a process start", "native.process_start_requested"], ["an adapter invocation", "adapter.invoke"]])(
+      "a run the pause cut without a recorded start but with %s recorded: the request is kept, the wait names the missing proof", async (_what, launchEvent) => {
+        const f = await fixture({ neverStarted: true, held: true, launchEvent });
+        await roleResumes(f);
+        await expectKept(f, "stop_not_proven", "process_identity_missing");
+      });
+
+    // STUDIO-0130: the requests production already keeps for such runs settle by themselves at the first look after
+    // the fix, without any gesture. The request is kept here by the gate itself, on a launch event; once that event is
+    // gone the run is exactly the production row (never launched), and the kept request is in production's state:
+    // filed, kept, its wait `process_identity_missing`.
+    it("a request already kept on process_identity_missing for a run the pause cut before any launch starts at its next look", async () => {
+      const f = await fixture({ neverStarted: true, held: true, launchEvent: "native.process_start_requested" });
+      await roleResumes(f);
+      await expectKept(f, "stop_not_proven", "process_identity_missing");
+      expect((await retries(f))[0]!.payload?.executionWait).toMatchObject({ reason: "process_identity_missing" });
+      await db.delete(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, f.cut.id), eq(heartbeatRunEvents.seq, 3)));
+      await keptRequestsAreLookedAtAgain(f);
+      const started = await continuations(f);
+      expect(started).toHaveLength(1);
+      expect(started[0]).toMatchObject({ status: "queued", contextSnapshot: { previousRunId: f.cut.id } });
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+      expect(await traceList(f)).toEqual([PAUSE_CUT_WORK_REQUEST_FILED, `${PAUSE_CUT_WORK_KEPT}:stop_not_proven`, PAUSE_CUT_WORK_CONTINUED]);
+      // Looked at again: one run continues the cut run, not two.
+      await keptRequestsAreLookedAtAgain(f);
+      expect(await continuations(f)).toHaveLength(1);
     });
 
     it("a run whose stop is not proven: nothing starts until the proof comes", async () => {
