@@ -3355,6 +3355,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       queuedCommentIdsFromRunContext(enrichedContextSnapshot).length === 0 &&
       !isInteractionResolutionWakePayload(payload ?? {}) &&
       !hasInteractionContinuationWakeContext(enrichedContextSnapshot);
+    // STUDIO-0124: every postponement of a saved last delivery says why on its receipt (`error`), as the refusals
+    // already did: the manager's card and the Board read the gate there (bench of 1 Dec 2026: behind a live run on
+    // the task, the receipt waited with no reason written). The receipt stays pending; its next check is 30 s on.
+    const deferQuestionRedelivery = async (runner: Db, gate: string) => {
+      if (questionRedeliveryId) await runner.update(agentWakeupRequests).set({ error: gate, updatedAt: new Date() }).where(and(
+        eq(agentWakeupRequests.id, questionRedeliveryId), eq(agentWakeupRequests.status, QUESTION_REDELIVERY_PENDING),
+      ));
+      return { kind: "deferred" as const };
+    };
     const writeSkippedRequest = async (
       skipReason: string,
       patch: Partial<typeof agentWakeupRequests.$inferInsert> = {},
@@ -3860,7 +3869,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             if (await findLiveQuestionWake(tx as unknown as Db, {
               companyId: agent.companyId, interactionId, agentId, exceptId: saved.id,
-            })) return { kind: "deferred" as const };
+            })) return deferQuestionRedelivery(tx as unknown as Db, "question_wake_live");
           }
 
           if (adapterWaitRequestId) {
@@ -4380,7 +4389,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const deferBlockedExecution = async (
             executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">,
           ) => {
-            if (questionRedeliveryId) return { kind: "deferred" as const };
+            if (questionRedeliveryId) return deferQuestionRedelivery(tx as unknown as Db, `execution_blocked:${executionBlocker.cause}`);
             if (caseRequest) waitForCaseAdmission("execution_reconciliation_required", executionBlocker.nextAction);
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause);
             const condition = { recoveryActionId: executionBlocker.recoveryActionId, ...continuationWait };
@@ -4517,7 +4526,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ? await readAdapterTaskWait(tx as unknown as Db, { companyId: agent.companyId, agentId,
                 issueId: issue.id, context: enrichedContextSnapshot }) : null;
           if (adapterWait) {
-            if (questionRedeliveryId) return { kind: "deferred" as const };
+            if (questionRedeliveryId) return deferQuestionRedelivery(tx as unknown as Db, "adapter_interaction_pending");
             if (caseRequest) waitForCaseAdmission("adapter_interaction_pending", "Required task interactions are still pending.");
             const waitPayload = adapterWaitPayload(payload, enrichedContextSnapshot, adapterWait);
             if (executionWaitRequestId) {
@@ -4580,7 +4589,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             worktreeExecutionCutoff &&
             issue.createdAt < worktreeExecutionCutoff
           ) {
-            if (questionRedeliveryId) return { kind: "deferred" as const };
+            if (questionRedeliveryId) return deferQuestionRedelivery(tx as unknown as Db, "worktree_execution_cutoff");
             if (caseRequest) waitForCaseAdmission("heartbeat.worktree_execution_cutoff", "Case handoff is waiting for workspace execution to be enabled");
             await tx.insert(agentWakeupRequests).values({
               ...durableReceiptFields,
@@ -4876,7 +4885,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Availability is advisory: competing clicks may both read it before
           // admission. The existing issue lock serializes the run and deferred
           // receipt checks with the admission below, without another lock owner.
-          if ((adapterWaitRequestId || questionRedeliveryId) && activeExecutionRun) return { kind: "deferred" as const };
+          if (questionRedeliveryId && activeExecutionRun) return deferQuestionRedelivery(tx as unknown as Db, `issue_execution_run_active:${activeExecutionRun.id}`);
+          if (adapterWaitRequestId && activeExecutionRun) return { kind: "deferred" as const };
           if (isManualContextCompactionWake()) {
             if (activeExecutionRun) {
               const compacting = isContextCompactionRun(activeExecutionRun.contextSnapshot);
@@ -4965,7 +4975,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !(await verifyNonAssigneeAddresseeInteractionWake(tx as unknown as Db, { companyId: issue.companyId,
               issueId: issue.id, agentId, contextSnapshot: enrichedContextSnapshot }))
           ) {
-            if (questionRedeliveryId) return { kind: "deferred" as const };
+            if (questionRedeliveryId) return deferQuestionRedelivery(tx as unknown as Db, "issue_dependencies_blocked");
             if (caseRequest) waitForCaseAdmission("issue_dependencies_blocked", "Case handoff is waiting for task dependencies to resolve");
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
@@ -5471,7 +5481,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             tx,
           );
           if (dailyCapBlock) {
-            if (questionRedeliveryId) return { kind: "deferred" as const };
+            if (questionRedeliveryId) return deferQuestionRedelivery(tx as unknown as Db, dailyCapBlock.reason);
             if (caseRequest) waitForCaseAdmission(dailyCapBlock.reason, "Case handoff is waiting for the agent's daily limit to clear");
             if (executionWaitRequestId && executionBlocker) {
               continuationWait = { reason: dailyCapBlock.reason,

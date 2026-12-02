@@ -3475,6 +3475,36 @@
       "upgradeDecisions": [],
       "commits": [],
       "origin": "Studio correction approved for this specific question-delivery failure. Implemented on the fork candidate containing the existing unanswered-question relaunch. Prepared by the studio's CTO role (TR-4134, TR-4240) as STUDIO-0116 on be96ae8a; renumbered STUDIO-0123 because studio.37 took STUDIO-0116 (orphaned ssh lease), and applied on studio.37 (15133183)."
+    },
+    {
+      "id": "STUDIO-0124",
+      "title": "The manager of an unanswered question is never left without its card or its wake",
+      "status": "implemented-not-deployed",
+      "problem": "Bench of 1 Dec 2026, identical on studio.37. (1) A live run or wake of the addressee on the task holds the manager escalation back for as long as it lives (\"not read yet\"), with no bound. (2) The manager's card is written, its wake is skipped by a tree hold, and nothing wakes the manager once the hold is lifted: a skipped wake is a finished row that the hold's release does not promote. (3) A saved last delivery postponed behind a live run, a dependency, an adapter wait or a limit leaves no reason on its receipt, so the manager's card cannot name the gate. Production, TR-4654, 1 Dec 2026: the blocker-attention notice \"CEO, you are woken once\" was written three times (20:40, 20:50, 21:01) while the CEO's wake was refused.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The unanswered agent question recovery service, the native heartbeat queue and the blocker-attention wakes.",
+      "paths": [
+        "server/src/services/recovery/unanswered-agent-question.ts",
+        "server/src/services/recovery/blocker-attention-wakes.ts",
+        "server/src/services/heartbeat.ts",
+        "server/src/services/heartbeat/queue.ts",
+        "server/src/__tests__/unanswered-agent-question.test.ts",
+        "server/src/__tests__/issue-blocker-attention-wakes.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-02",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "not_read_yet",
+          "tree hold skipped wake",
+          "issue_tree_hold_active replay",
+          "blocker attention notice"
+        ],
+        "details": "The unanswered-question escalation, the saved last delivery and the blocker-attention wakes are downstream pieces (STUDIO-0089, STUDIO-0121, STUDIO-0123). Upstream promotes deferred work intents on a hold release, not skipped interaction wakes. This patch extends the downstream pieces."
+      },
+      "validation": "Embedded PostgreSQL: a live run (running or queued) or a waiting wake of the addressee holds the manager back until the manager's due time only, then the manager is asked once and its card names the run or the wake; the relaunch held back is sent once the run ends; a wake of a card's addressee skipped by a tree hold is sent again once no hold covers the task, once per skipped wake, including the manager's own card; a saved last delivery behind a live execution run on the task writes `issue_execution_run_active:<run>` on its receipt (real queue); three refused blocker-attention wakes leave one notice, reused by each attempt. The four earlier \"not read yet\" cases are kept before the manager's due time.",
+      "migration": "None. Existing columns only (the receipt's `error`, wake payloads, activity rows). The replayed wake has its own idempotency key naming the skipped wake.",
+      "rollback": "Replace the server with the previous install. Rows written by this patch (replayed wakes, receipt reasons, one activity action) are read as ordinary rows by the previous code."
     }
   ]
 }
