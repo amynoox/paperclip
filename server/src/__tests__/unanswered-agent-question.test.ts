@@ -14,7 +14,8 @@ import {
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import {
   UNANSWERED_QUESTION_MANAGER_ACTION, UNANSWERED_QUESTION_RELAUNCHED_ACTION, UNANSWERED_QUESTION_RELAUNCH_REASON,
-  readUnansweredQuestionSettings, relaunchUnansweredAgentQuestions, unansweredQuestionManagerKey, unansweredQuestionRelaunchKey,
+  UNANSWERED_QUESTION_WAKE_REPLAYED_ACTION, readUnansweredQuestionSettings, relaunchUnansweredAgentQuestions,
+  unansweredQuestionManagerKey, unansweredQuestionRelaunchKey, unansweredQuestionReplayKey,
 } from "../services/recovery/unanswered-agent-question.js";
 
 // STUDIO-0089: production, 22 Nov 2026, TR-2394. A card addressed to the CTO; the CTO was woken once, its run
@@ -436,7 +437,7 @@ describe("a question between roles left without an answer", () => {
       const first = await firstWake(f, card, status);
       const wake = spy();
       expect(await pass(f, card, 6, wake)).toBe("not_read_yet");
-      expect(await pass(f, card, 60, wake)).toBe("not_read_yet");
+      expect(await pass(f, card, 14, wake)).toBe("not_read_yet");
       expect(wake).not.toHaveBeenCalled();
       expect(await saidOf(f, UNANSWERED_QUESTION_RELAUNCHED_ACTION)).toHaveLength(0);
       await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: after(card, 61) }).where(eq(agentWakeupRequests.id, first.id));
@@ -446,14 +447,14 @@ describe("a question between roles left without an answer", () => {
     });
 
   it.each(["queued", "running", "scheduled_retry"])(
-    "a run of the addressee is %s on the task: neither the relaunch nor, later, the card to its manager", async status => {
+    "a run of the addressee is %s on the task: neither the relaunch nor the card to its manager before the manager's due time", async status => {
       const f = await seed();
       const card = await ask(f);
       await firstWake(f, card, "completed");
       const run = await ran(f, card, status);
       const wake = spy();
       expect(await pass(f, card, 5, wake)).toBe("not_read_yet");
-      expect(await pass(f, card, 60, wake)).toBe("not_read_yet");
+      expect(await pass(f, card, 14, wake)).toBe("not_read_yet");
       expect(wake).not.toHaveBeenCalled();
       expect(await cardsOf(f)).toHaveLength(1);
       // The run ends without an answer: the addressee first, its manager only after that relaunch is spent.
@@ -465,6 +466,129 @@ describe("a question between roles left without an answer", () => {
       expect(deadlines).toEqual([after(card, 72).getTime()]);
       expect(await pass(f, card, 72, wake)).toBe("manager_asked");
     });
+
+  // STUDIO-0124, bench of 1 Dec 2026: a live run of the addressee on the task held the manager back as long as it lived.
+  it.each(["running", "queued"])(
+    "a run of the addressee still %s on the task at the manager's due time: the manager is asked anyway, once, and its card says the run",
+    async status => {
+      const f = await seed();
+      const card = await ask(f);
+      await firstWake(f, card, "completed");
+      const run = await ran(f, card, status, status === "running" ? { startedAt: after(card, 0.5) } : {});
+      const wake = spy();
+      const deadlines: number[] = [];
+      expect(await pass(f, card, 5, wake, deadlines)).toBe("not_read_yet");
+      expect(deadlines).toEqual([after(card, 15).getTime()]);
+      expect(await pass(f, card, 15, wake)).toBe("manager_asked");
+      expect(wakesTo(wake, f.manager)).toHaveLength(1);
+      expect(wakesTo(wake, f.addressee)).toHaveLength(0);
+      expect(await saidOf(f, UNANSWERED_QUESTION_MANAGER_ACTION)).toEqual([expect.objectContaining({ asked: true,
+        addresseeBusy: expect.objectContaining({ runId: run.id, status }) })]);
+      expect(await saidOf(f, UNANSWERED_QUESTION_RELAUNCHED_ACTION)).toHaveLength(0);
+      const managerCard = (await cardsOf(f)).find(row => row.id !== card.id)!;
+      expect(JSON.stringify(managerCard.payload)).toContain(`CTO has a run on this task (${status} since `);
+      // Once: the run still lives, nothing more.
+      expect(await pass(f, card, 16, wake)).toBe("not_read_yet");
+      expect(await cardsOf(f)).toHaveLength(2);
+      // The run ends without an answer: the relaunch it held back is sent then, and that is all.
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: after(card, 20) }).where(eq(heartbeatRuns.id, run.id));
+      expect(await pass(f, card, 21, wake)).toBe("relaunched");
+      expect(await pass(f, card, 40, wake)).toBe("done");
+      expect(wakesTo(wake, f.manager)).toHaveLength(1);
+      expect(await cardsOf(f)).toHaveLength(2);
+    });
+
+  it("a wake of the addressee for the card still waits at the manager's due time: the manager is asked anyway, and its card says the wake", async () => {
+    const f = await seed();
+    const card = await ask(f);
+    const first = await firstWake(f, card, "deferred_issue_execution");
+    const wake = spy();
+    expect(await pass(f, card, 14, wake)).toBe("not_read_yet");
+    expect(await pass(f, card, 15, wake)).toBe("manager_asked");
+    expect(await saidOf(f, UNANSWERED_QUESTION_MANAGER_ACTION)).toEqual([expect.objectContaining({ asked: true,
+      addresseeBusy: expect.objectContaining({ wakeupRequestId: first.id, status: "deferred_issue_execution" }) })]);
+    const managerCard = (await cardsOf(f)).find(row => row.id !== card.id)!;
+    expect(JSON.stringify(managerCard.payload)).toContain("A wake of CTO for this task has been waiting since");
+  });
+
+  // STUDIO-0124, bench of 1 Dec 2026: a wake skipped by a tree hold is a finished row; nothing woke its addressee after the
+  // hold was lifted.
+  it("a wake of the card's addressee skipped by a tree hold is sent again once no hold covers the task, and only once", async () => {
+    const f = await seed();
+    const card = await ask(f);
+    const [skipped] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.addressee, source: "automation",
+      triggerDetail: "system", reason: "issue_tree_hold_active", status: "skipped", requestedAt: after(card, 0.1),
+      payload: { issueId: f.issueId, interactionId: card.id, interactionKind: card.kind, mutation: "interaction" } }).returning();
+    let held = true;
+    const wake = spy();
+    const at = async (minutes: number) => (await relaunchUnansweredAgentQuestions(db, { companyId: f.companyId, issueId: f.issueId,
+      now: after(card, minutes), wake: wake as never, treeHoldActive: async () => held }))
+      .find(outcome => outcome.interactionId === card.id)?.outcome ?? null;
+    expect(await at(1)).toBe("not_due");
+    expect(wake).not.toHaveBeenCalled();
+    held = false;
+    expect(await at(2)).toBe("wake_replayed");
+    expect(wakesTo(wake, f.addressee)).toEqual([expect.objectContaining({ reason: "interaction_pending",
+      idempotencyKey: unansweredQuestionReplayKey(card.id, skipped.id),
+      payload: expect.objectContaining({ issueId: f.issueId, interactionId: card.id }),
+      contextSnapshot: expect.objectContaining({ wakeReason: "interaction_pending", interactionId: card.id }) })]);
+    expect(await saidOf(f, UNANSWERED_QUESTION_WAKE_REPLAYED_ACTION)).toEqual([expect.objectContaining({ interactionId: card.id,
+      skippedWakeId: skipped.id, reason: "issue_tree_hold_active" })]);
+    // The queue wrote the replayed wake: it is the card's last wake now, nothing is sent twice.
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.addressee, source: "automation",
+      triggerDetail: "system", reason: "interaction_pending", status: "completed", requestedAt: after(card, 2),
+      idempotencyKey: unansweredQuestionReplayKey(card.id, skipped.id),
+      payload: { issueId: f.issueId, interactionId: card.id, interactionKind: card.kind, mutation: "interaction" } });
+    expect(await at(3)).toBe("not_due");
+    expect(wakesTo(wake, f.addressee)).toHaveLength(1);
+  });
+
+  it("the manager's card whose wake a tree hold skipped: the manager is woken once the hold is lifted (the bench's case 2)", async () => {
+    const f = await seed();
+    const card = await ask(f);
+    await readAndDidNotAnswer(f, card);
+    const wake = spy();
+    expect(await pass(f, card, 5, wake)).toBe("relaunched");
+    expect(await pass(f, card, 15, wake)).toBe("manager_asked");
+    const managerCard = (await cardsOf(f)).find(row => row.id !== card.id)!;
+    // The queue skipped the manager's wake: a tree hold covered the task.
+    const [skipped] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.manager, source: "automation",
+      triggerDetail: "system", reason: "issue_tree_hold_active", status: "skipped",
+      payload: { issueId: f.issueId, interactionId: managerCard.id, interactionKind: managerCard.kind, mutation: "interaction" } }).returning();
+    let held = true;
+    const at = async (minutes: number) => (await relaunchUnansweredAgentQuestions(db, { companyId: f.companyId, issueId: f.issueId,
+      now: after(card, minutes), wake: wake as never, treeHoldActive: async () => held }))
+      .find(outcome => outcome.interactionId === managerCard.id)?.outcome ?? null;
+    // While held, its relaunch finds no run the first wake reached: not sent, as in studio.37.
+    expect(await at(21)).toBe("relaunch_not_sent");
+    held = false;
+    expect(await at(22)).toBe("wake_replayed");
+    expect(wakesTo(wake, f.manager).at(-1)).toMatchObject({ idempotencyKey: unansweredQuestionReplayKey(managerCard.id, skipped.id),
+      payload: expect.objectContaining({ interactionId: managerCard.id }) });
+  });
+
+  it("a saved last delivery held behind a live run on the task writes that gate on its receipt", async () => {
+    const f = await seed();
+    await configureProcess(f);
+    const card = await ask(f);
+    await completedCardRuns(f, card);
+    expect(await redeliver(f, card)).toMatchObject({ outcome: "saved" });
+    const [saved] = await redeliveryRows(f, card);
+    expect(saved.error).toBeNull();
+    // The task's assignee is at work on it: its run holds the task's execution.
+    const [live] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.asker, status: "running",
+      startedAt: new Date(), contextSnapshot: { issueId: f.issueId } } as never).returning();
+    await db.update(issues).set({ executionRunId: live.id }).where(eq(issues.id, f.issueId));
+    try {
+      await heartbeatService(db).resumeQueuedRuns();
+      const [held] = await redeliveryRows(f, card);
+      expect(held).toMatchObject({ status: QUESTION_REDELIVERY_PENDING, runId: null, error: `issue_execution_run_active:${live.id}` });
+    } finally {
+      await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, saved.id));
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, live.id));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    }
+  });
 
   it.each([
     { label: "its run was refused or failed", prepare: async (f: Fixture, card: Card) => { await firstWake(f, card, "completed");
@@ -515,7 +639,7 @@ describe("a question between roles left without an answer", () => {
     const wake = spy();
     // The addressee is at work for this card, on its own task: nothing is said, nobody is asked.
     expect(await pass(f, card, 5, wake)).toBe("not_read_yet");
-    expect(await pass(f, card, 60, wake)).toBe("not_read_yet");
+    expect(await pass(f, card, 14, wake)).toBe("not_read_yet");
     expect(wake).not.toHaveBeenCalled();
     expect(await saidOf(f, UNANSWERED_QUESTION_RELAUNCHED_ACTION)).toHaveLength(0);
     expect(await cardsOf(f)).toHaveLength(1);
@@ -571,14 +695,14 @@ describe("a question between roles left without an answer", () => {
   });
 
   it.each(["queued", "deferred_issue_execution", "claimed"])(
-    "a card whose wake, on the addressee's own task, is still %s: not read yet, no relaunch and no card to the manager", async status => {
+    "a card whose wake, on the addressee's own task, is still %s: not read yet, no relaunch and no card to the manager before its due time", async status => {
       const f = await seed();
       const own = await ownTaskOfAddressee(f);
       const card = await ask(f);
       const first = await firstWake(f, card, status, own);
       const wake = spy();
       expect(await pass(f, card, 6, wake)).toBe("not_read_yet");
-      expect(await pass(f, card, 60, wake)).toBe("not_read_yet");
+      expect(await pass(f, card, 14, wake)).toBe("not_read_yet");
       expect(wake).not.toHaveBeenCalled();
       expect(await saidOf(f, UNANSWERED_QUESTION_RELAUNCHED_ACTION)).toHaveLength(0);
       expect(await cardsOf(f)).toHaveLength(1);
