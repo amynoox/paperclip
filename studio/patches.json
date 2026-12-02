@@ -3674,6 +3674,100 @@
         "732384622f"
       ],
       "origin": "Studio.39 interface points ordered by the owner (2 Dec 2026), from the studio.37 bench and his phone. Branch studio/iphone-duo-menus-and-swipe, based on studio.38 (03c3daaa)."
+    },
+    {
+      "id": "STUDIO-0130",
+      "title": "Continue at the resume a queued run a pause cut before any launch; conclude a pause at once on a steered run whose engine stop is not proven when nothing of it is live",
+      "status": "implemented-not-deployed",
+      "problem": "Production, 2 Dec 2026. (a) A pause of all roles at 05:30 UTC cut queued legacy runs that had never launched (cancelled agent_paused, stopReason paused, no start, no process, no lease, only lifecycle events). Their tasks were held; the resume filed its Retry, and the continuation gate demanded a stop proof that cannot exist for a run never launched (process_identity_missing), so five tasks of the Game Integrator (TR-4892, TR-4900, TR-4909, TR-4910, TR-4912) stayed with nobody and every later Retry attached to the kept request; same on TR-4376 earlier. (b) The CTO and the Quality Manager stayed pausing about ten minutes: a steered run the pause cut without a proof of its engine's stop held the pause until the ssh client rule (10 min), and only then was it marked (STUDIO-0097), although the mark, not the wait, protects the work.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The explicit continuation gate, the agent execution stop proof of a pause, and the provider stop proof.",
+      "paths": [
+        "server/src/services/pause-cancelled-before-launch.ts",
+        "server/src/services/explicit-native-continuation.ts",
+        "server/src/services/agent-execution-stop.ts",
+        "server/src/services/provider-stop-proof.ts",
+        "server/src/services/pause-resume-continuation.test.ts",
+        "server/src/__tests__/engine-stop-proof.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-02",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched. The code extends downstream STUDIO-0074, STUDIO-0097, STUDIO-0110 and STUDIO-0125."
+      },
+      "validation": "Embedded PostgreSQL. (a) The real lifecycle pause and resume: a held queued run the pause cut before any launch (agent_paused, or the lifecycle stop) continues at the resume; a run with a process start or adapter invocation recorded but no start or identity is still kept on process_identity_missing; a request kept by the gate on process_identity_missing in production's state starts at the next deferred-receipt pass. (b) Real heartbeat runs with a stand-in steered adapter: measured on studio.39 the pause first concludes 10 minutes after the cut run ended, on the head at its first reading; the run is marked once, its Retry starts at once in a new conversation and a new folder; a live link process, an unreleased lease, an unreturned adapter execution, or an observation seeing the engine or a later-born process alive keep holding. The same new cases fail on studio.39 (13) as production did. Neighbours unchanged apart from the known environment-dependent failures, which also fail on the untouched studio.39 tree.",
+      "migration": "None. Requests already kept on process_identity_missing for such runs settle by themselves at the first deferred-receipt pass after the pose.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. No database change; runs marked engineStopUnproven keep their mark, which the previous version reads the same way.",
+      "retireWhen": "A pinned upstream release lets a run cancelled before any launch be continued without a stop proof, and lets a pause conclude on a steered run whose engine stop is unproven while it marks it for a fresh conversation and folder.",
+      "upgradeDecisions": [],
+      "commits": [
+        "fd4a19bbe4"
+      ],
+      "origin": "Correction for the 2 Dec 2026 pause window (tickets left with nobody after the resume; roles held in pausing about ten minutes). Branch studio/resume-after-pause, on studio.39 (e66379d3)."
+    },
+    {
+      "id": "STUDIO-0131",
+      "title": "Keep system attention wakes behind the assignee's run, wake the CEO once per blocker state, cite the live run on the manager's card, and name an expired Board key",
+      "status": "implemented-not-deployed",
+      "problem": "Bench of studio.39, 2 Dec 2026 (O1, O3, A1) and production. (1) The owner-attention and blocker-attention wakes start a role on a task it is not assigned to as a comment wake. Deferred behind the assignee's live run, they were cancelled at that run's release as a former owner's task messages, and the CEO was woken only by the piece's retry ten minutes later. Both pieces also read the queue's deferred answer (no run) as a refusal. (2) A blocker held by a person or by nobody in todo/backlog woke the CEO through owner-attention and again through blocker-attention. (3) The unanswered-question manager card cited the claimed wake instead of the running run. (4) An expired Board API key fell through to the agent paths and got 'Agent token did not verify' (production, 2 Dec 2026 03:51, key expired at 02:23).",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The wake-queue release drain, the owner-attention and blocker-attention recovery pieces, the unanswered agent question recovery, and the actor middleware.",
+      "paths": [
+        "server/src/modules/wake-queue/application/use-cases.ts",
+        "server/src/modules/wake-queue/adapters/postgres.test.ts",
+        "server/src/services/recovery/owner-attention.ts",
+        "server/src/services/recovery/blocker-attention-wakes.ts",
+        "server/src/services/recovery/unanswered-agent-question.ts",
+        "server/src/services/board-auth.ts",
+        "server/src/middleware/auth.ts",
+        "server/src/__tests__/owner-attention.test.ts",
+        "server/src/__tests__/issue-blocker-attention-wakes.test.ts",
+        "server/src/__tests__/unanswered-agent-question.test.ts",
+        "server/src/services/board-auth.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-02",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched: the behaviours belong to downstream pieces (STUDIO-0121, STUDIO-0124, STUDIO-0127, STUDIO-0128) and to the fork's Board key lookup."
+      },
+      "validation": "Embedded PostgreSQL through the real release drain: owner_attention and blocker_attention wakes deferred behind the assignee's run (recognised by their system requester and payload mutation, since the queue rewrites the row reason) are promoted at its release, while an ordinary non-assignee comment wake and the same mutation requested by a user are still retired. Owner-attention and blocker-attention count a wake the queue keeps as deferred as woken and do not resend it. Blocker-attention stands down for a blocker state owner-attention woke the CEO for, hides its Board entry, and still wakes for a new state. The manager card cites a running run whose wake is still claimed. The actor middleware answers an expired or revoked Board key with its state and date, and an unknown token with the generic message. 640 of 641 tests pass; the remaining CLI shared-IP test fails the same way on trees without this patch.",
+      "migration": "None. Wake requests written before this patch stay readable (reason or payload mutation).",
+      "rollback": "Restore the previous tested application payload with the deployment procedure. No database rollback is necessary; activity rows with keptBehindLiveRun stay as audit.",
+      "retireWhen": "Upstream supplies a wake queue that keeps a system wake addressed to a non-assignee behind a live run, and the attention pieces are retired or merged.",
+      "upgradeDecisions": [],
+      "commits": [
+        "2517f49647"
+      ],
+      "origin": "Correction for the studio.39 bench findings O1, O3 and A1 of 2 Dec 2026 and the expired Board key seen in production the same day. Branch studio/attention-wakes-kept, on studio.39 (e66379d3)."
+    },
+    {
+      "id": "STUDIO-0132",
+      "title": "Keep probe process keys out of the stranded agent status reconciliation",
+      "status": "implemented-not-deployed",
+      "problem": "The stranded-agent-status reconciliation excludes agents whose run still executes in this process by casting every key of the in-process registries to uuid. The adapter process registry also holds keys that are not run ids, such as the Codex observability version probe (<runId>-observability-version) and the environment-test and model-discovery keys. On 2 Dec 2026 (03:34:03 and 04:50 UTC, studio.38) one such key made every reconciliation query fail with 'invalid input syntax for type uuid', so the queue settled no stranded running agent while the key was present.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The heartbeat agent status reconciliation (stranded-agent-status delivery queue and the reaper sweep).",
+      "paths": [
+        "server/src/services/heartbeat/agent-status.ts",
+        "server/src/services/heartbeat/agent-status.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-02",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched upstream. Local history: the uuid list came with #16791 (2f6ad2226a), the observability probe key with #16874 (ac9459bae3), and the registry feed to the durable queue with #18419 (9ca9af544a); none of them filters the keys."
+      },
+      "validation": "Embedded PostgreSQL: a live set holding <uuid>-observability-version, an envtest key and a busy run's probe key settles the free stranded agent, keeps the agent whose run id is live in running (unscoped and agent-scoped passes) and settles it once the run id leaves. The same test fails on studio.39 with the production uuid error. agent-status, live-recovery-work and legacy-controller-lease tests: 127 passed.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. No database rollback is necessary.",
+      "retireWhen": "A pinned upstream release keeps non-run process keys out of the reconciliation's run id list, or stops registering probes under derived keys.",
+      "upgradeDecisions": [],
+      "commits": [
+        "b5382da24a"
+      ],
+      "origin": "Correction for the stranded-agent-status reconciliation failure seen in production on 2 Dec 2026 (studio.38). Branch studio/stranded-status-run-ids, on studio.39 (e66379d3)."
     }
   ]
 }
