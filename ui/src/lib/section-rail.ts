@@ -319,6 +319,22 @@ const SWIPE_BLOCKING_SELECTOR = [
   // The whole code block, its copy and wrap buttons included (they sit outside the <pre>), and any button.
   ".paperclip-markdown-codeblock",
   "button",
+  // STUDIO-0129: every other control inside the content: the code block toolbar by name, controls drawn
+  // by role (buttons, tabs, switches, check boxes, radios, menu entries, options, toolbars), labels and
+  // disclosure summaries, and links inside rendered text (comments, descriptions, documents). Whole-row
+  // links of a list (Tasks, Inbox) are not excluded: the swipe must still start on a list section.
+  ".paperclip-markdown-codeblock-actions",
+  "[role='button']",
+  "[role='tab']",
+  "[role='switch']",
+  "[role='checkbox']",
+  "[role='radio']",
+  "[role='menuitem']",
+  "[role='option']",
+  "[role='toolbar']",
+  "label",
+  "summary",
+  ".paperclip-markdown a[href]",
   "[contenteditable]:not([contenteditable='false'])",
   "[role='slider']",
   "[role='dialog']",
@@ -330,14 +346,27 @@ const SWIPE_BLOCKING_SELECTOR = [
 ].join(",");
 
 /**
+ * STUDIO-0129: the element a touch starts on. A touch target can be a Text node (WebKit has reported the text
+ * under the finger, such as the "Copy" label of a code block button, rather than its element). Such a target is
+ * not an Element, and until now the selector above was then never consulted and the swipe went on. The text's
+ * parent element is used instead.
+ */
+function swipeStartElement(target: EventTarget | null): Element | null {
+  if (typeof Element !== "undefined" && target instanceof Element) return target;
+  if (typeof Node !== "undefined" && target instanceof Node) return target.parentElement;
+  return null;
+}
+
+/**
  * Whether a touch starting on `target` must be left alone: editable text, code, tables, dialogs, the rail,
  * and any element that can scroll sideways (carousels, wide tables, code blocks).
  */
 export function swipeStartIsBlocked(target: EventTarget | null, x: number, viewportWidth: number): boolean {
   if (x < SECTION_SWIPE_EDGE_GUARD || x > viewportWidth - SECTION_SWIPE_EDGE_GUARD) return true;
-  if (!(target instanceof Element)) return false;
-  if (target.closest(SWIPE_BLOCKING_SELECTOR)) return true;
-  for (let node: Element | null = target; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
+  const element = swipeStartElement(target);
+  if (!element) return false;
+  if (element.closest(SWIPE_BLOCKING_SELECTOR)) return true;
+  for (let node: Element | null = element; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
     if (node.scrollWidth > node.clientWidth + 1) {
       const overflowX = getComputedStyle(node).overflowX;
       if (overflowX === "auto" || overflowX === "scroll") return true;
