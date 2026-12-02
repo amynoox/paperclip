@@ -181,8 +181,11 @@ vi.mock("../context/DesignSandboxContext", () => ({
   useDesignSandbox: () => false,
 }));
 
+// STUDIO-0129: the phone "…" case also runs with the Streamlined UI off.
+const streamlinedState = vi.hoisted(() => ({ enabled: true }));
+
 vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
-  useStreamlinedUiEnabled: () => ({ enabled: true, loaded: true }),
+  useStreamlinedUiEnabled: () => ({ enabled: streamlinedState.enabled, loaded: true }),
 }));
 
 vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
@@ -314,6 +317,7 @@ describe("IssueDetail & AgentChat mobile parity", () => {
   let restoreFetch: () => void;
 
   beforeEach(() => {
+    streamlinedState.enabled = true;
     window.localStorage.clear();
     resetRecentTasksForTests();
     testState.issue = BASE_ISSUE;
@@ -425,6 +429,52 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     await flush();
     expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).not.toBeNull();
   });
+
+  // STUDIO-0129: the task's "…" menu on the phone has a 40 px touch target, and the streamlined title leaves room
+  // for it. Carried from IssueDetail.test.tsx, which upstream removed; the menu itself on the phone is official.
+  it.each([true, false])(
+    "gives the task's \"…\" button a 40 px touch target on the phone (Streamlined UI: %s, STUDIO-0129)",
+    async (streamlined) => {
+      streamlinedState.enabled = streamlined;
+      await act(async () => {
+        root.render(
+          <Harness initialEntry="/PAP/issues/PAP-6794">
+            <Routes>
+              <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+            </Routes>
+          </Harness>,
+        );
+      });
+      await flush();
+
+      const more = container.querySelector<HTMLButtonElement>('button[aria-label="More task actions"]');
+      expect(more).not.toBeNull();
+      const header = container.querySelector('[data-testid="issue-detail-header"]')!;
+      expect(header.contains(more)).toBe(true);
+      // Nothing between the button and the header hides it on the phone.
+      for (let node: Element | null = more; node && node !== header; node = node.parentElement) {
+        expect(String(node.getAttribute("class") ?? "").split(/\s+/)).not.toContain("hidden");
+      }
+      // A 40 px touch target.
+      expect(more!.className).toContain("size-10");
+      if (streamlined) {
+        const titleActions = container.querySelector('[data-slot="task-title-actions"]');
+        expect(titleActions?.contains(more)).toBe(true);
+        expect(titleActions?.className).toContain("h-10");
+        // The title leaves room for the Properties button and the 40 px "…" button above its end.
+        expect(container.querySelector('[data-slot="task-detail-title"]')?.parentElement?.className).toContain("pr-[4.25rem]");
+      } else {
+        // The desktop-only header buttons stay hidden on the phone.
+        expect(header.querySelector('[title="Copy task as markdown"]')?.closest(".hidden")).not.toBeNull();
+      }
+
+      await act(async () => {
+        more!.click();
+      });
+      await flush();
+      expect(document.body.textContent).toContain("Hide this task");
+    },
+  );
 
   it("changes task status from the breadcrumb status glyph like the task header", async () => {
     await act(async () => {
