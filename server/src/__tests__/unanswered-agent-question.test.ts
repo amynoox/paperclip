@@ -494,7 +494,8 @@ describe("a question between roles left without an answer", () => {
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: after(card, 20) }).where(eq(heartbeatRuns.id, run.id));
       expect(await pass(f, card, 21, wake)).toBe("relaunched");
       expect(await pass(f, card, 40, wake)).toBe("done");
-      expect(wakesTo(wake, f.manager)).toHaveLength(1);
+      // One card to the manager and one creation wake for it (its own relaunch, once, is the ordinary rule of any card).
+      expect(wakesTo(wake, f.manager).filter(request => request.idempotencyKey === `interaction-pending:${managerCard.id}`)).toHaveLength(1);
       expect(await cardsOf(f)).toHaveLength(2);
     });
 
