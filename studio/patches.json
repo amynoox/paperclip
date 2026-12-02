@@ -3505,6 +3505,133 @@
       "validation": "Embedded PostgreSQL: a live run (running or queued) or a waiting wake of the addressee holds the manager back until the manager's due time only, then the manager is asked once and its card names the run or the wake; the relaunch held back is sent once the run ends; a wake of a card's addressee skipped by a tree hold is sent again once no hold covers the task, once per skipped wake, including the manager's own card; a saved last delivery behind a live execution run on the task writes `issue_execution_run_active:<run>` on its receipt (real queue); three refused blocker-attention wakes leave one notice, reused by each attempt. The four earlier \"not read yet\" cases are kept before the manager's due time.",
       "migration": "None. Existing columns only (the receipt's `error`, wake payloads, activity rows). The replayed wake has its own idempotency key naming the skipped wake.",
       "rollback": "Replace the server with the previous install. Rows written by this patch (replayed wakes, receipt reasons, one activity action) are read as ordinary rows by the previous code."
+    },
+    {
+      "id": "STUDIO-0125",
+      "title": "The stop proof of a pause asks only the runs this pause cut and what still lives",
+      "status": "implemented-not-deployed",
+      "problem": "Production, 30 Nov 2026, 18:56-19:00 UTC: after a pause of all roles and a resume, 13 of 14 roles resumed; the Quality Manager stayed in lifecycle pausing, each POST /agents/:id/resume answering 202 resumeDeferred. The stop proof of a pause read every run the agent ever had: an old run, cancelled by an earlier pause on an ssh lease without a stop receipt and without a recorded ssh client pid, could only be proven stopped by the ssh client rule (STUDIO-0043), which needs that pid, so it held every later pause. It was freed by hand (receipts attested on its ssh leases). STUDIO-0116 covered only leases in pending_cleanup.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The agent stop proof (agent-execution-stop.ts) read by the lifecycle driver for agents in pausing.",
+      "paths": [
+        "server/src/services/agent-execution-stop.ts",
+        "server/src/__tests__/pause-pre-dispatch-cancellation.test.ts",
+        "server/src/__tests__/engine-stop-proof.test.ts",
+        "server/src/services/pause-resume-continuation.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-02",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched for this piece. The rule rests on downstream STUDIO-0043 (ssh client rule), STUDIO-0097 (paused_at bound for runs this pause cut) and STUDIO-0116 (orphaned ssh lease)."
+      },
+      "validation": "Embedded PostgreSQL: a run an earlier pause cut over ssh, without receipt or ssh client, no longer holds a later pause (stop proof true, lifecycle host step complete), while termination still requires the receipt and an unknown paused_at reads every run as before; a run this pause cut over ssh without receipt, inside or outside the ssh client delay, still holds it; an earlier run whose ssh client lives or whose lease is not released still holds it. Neighbours: engine-stop-proof, pause-resume-continuation, pause-cut-hold-settlement, agent-lifecycle, run-control, native-failed-run-owner-release, pause-stop-proof-memory, heartbeat-native-restart-suspension: 446 passed, 1 failed (driver-scope, failing identically on studio.38).",
+      "migration": "None. Reads the existing agents.paused_at, written when the agent enters pausing.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. No database rollback is necessary.",
+      "retireWhen": "A pinned upstream release scopes the pause stop proof to the runs the pause itself stopped, or gives every ssh run a stop receipt.",
+      "upgradeDecisions": [],
+      "commits": [
+        "679d0ecd9a",
+        "4d7af7ecf2",
+        "00c42c274b"
+      ],
+      "origin": "Correction for the Quality Manager held in pausing on 30 Nov 2026; built on studio.38 (03c3daaa), branch studio/pause-proof-own-runs."
+    },
+    {
+      "id": "STUDIO-0126",
+      "title": "A responder on another role's task runs in its own workspace; a refused workspace does not put the role in error",
+      "status": "implemented-not-deployed",
+      "problem": "A role woken on a task it is not assigned to, to answer a card or to unblock it, resolved that task's execution workspace. On 30 Nov 2026 at 19:21:38 UTC the server's manager card of an unanswered question woke the CEO on TR-3487, an isolated_workspace task of the Quality Manager whose base workspace is not a git checkout. The CEO's run e3f1aa87 failed workspace_validation_failed before any engine started, and the CEO itself went to status error. The blocker-attention wakes (rules 2 and 3) and every card wake of a non-assignee carried the same risk.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The heartbeat run preparation (workspace resolution) and run completion (agent status after a failed run).",
+      "paths": [
+        "server/src/services/heartbeat/responder-task-workspace.ts",
+        "server/src/services/heartbeat.ts",
+        "server/src/services/heartbeat/workspace-preparation.ts",
+        "server/src/services/heartbeat/run-completion.ts",
+        "server/src/__tests__/responder-task-workspace.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-02",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched for this piece. The fork's own gates already admit a non-assignee responder (verifyNonAssigneeAddresseeInteractionWake, blocker-attention comment wakes) but did not keep it out of the task's workspace."
+      },
+      "validation": "Embedded PostgreSQL with real heartbeat runs and a stand-in git-sensitive adapter: a card on another role's isolated_workspace task with a non-git base wakes the CEO, whose run succeeds in its own agent_default workspace; the task's binding and settings are unchanged and no workspace row is created. The assignee on the same task still fails workspace_validation_failed and stays idle. Server-state recognition of card and blocker-attention responders is covered. Against studio.38 the same test reproduces the production failure and the error status. Neighbour suites: 276 passed.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload. No data is written by this patch; tasks keep their own workspace bindings.",
+      "retireWhen": "A pinned upstream release resolves a non-assignee responder's run without the task's execution workspace and leaves the agent status untouched after a pre-dispatch workspace validation failure.",
+      "upgradeDecisions": [],
+      "commits": [
+        "be759165e4"
+      ],
+      "origin": "Correction for the TR-3487 failure of 30 Nov 2026 (CEO run e3f1aa87). Built on studio.38 (03c3daaa), branch studio/responder-no-task-workspace."
+    },
+    {
+      "id": "STUDIO-0127",
+      "title": "Blocker-attention wakes: one wake per role per pass, and only the root of a chain wakes a role",
+      "status": "implemented-not-deployed",
+      "problem": "STUDIO-0121 woke one role per blocking state, with one notice each, so one role could be woken several times in one pass (the CEO once per blocked task it was the fallback for), and every blocked task of a chain whose root is itself blocked had its own state and wake. The recovery worker also ran the pass per blocked task, so tasks of one role never met in one pass. Production, 30 Nov 2026: the first pass alone would have woken up to 20 roles at once.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The blocker-attention wakes of the issue recovery service.",
+      "paths": [
+        "server/src/services/recovery/blocker-attention-wakes.ts",
+        "server/src/__tests__/issue-blocker-attention-wakes.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-02",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "blocker attention wake",
+          "needs_attention wake role",
+          "blocked chain root"
+        ],
+        "details": "The blocker-attention wakes are a downstream piece (STUDIO-0121, STUDIO-0124). Upstream only raises the Board attention entry."
+      },
+      "validation": "Embedded PostgreSQL: a role responsible for three stuck tasks in one pass is woken once, with one notice on the first task naming the three, and not again on the next pass; a changed state of one task wakes again for that task alone; a role assigned to two stuck blockers is woken once on its first blocker for both; a chain A<-B<-C with A in backlog wakes only A's assignee and its notice names B and C; a chain whose root is itself blocked wakes only the root's role (studio.38: two wakes) and the tasks behind it leave the Board with it; a visit of one blocked task evaluates the whole company and the next visit is paced; the STUDIO-0124 reuse of a refused wake's notice, the attempt cap, the retry delay, the owner-decision and grace rules and the Board rules are kept. Control on studio.38 with the same tests: 6 failed, 7 passed.",
+      "migration": "None. The wake payload gains stateKeys and tasks; activity details gain wakeIdempotencyKey and behindIssueIds. A wake written by studio.38 (key = state key) still counts for its state.",
+      "rollback": "Replace the server with the previous install. Wakes written with a role key (blocker_attention:role:...) are not recognised by the previous code, so a state they covered may be woken once more after a rollback; no database rollback is necessary.",
+      "retireWhen": "A pinned upstream release wakes a responsible role for stuck blocked work, once per role and only for the root of a chain.",
+      "upgradeDecisions": [],
+      "commits": [
+        "cb2df83053"
+      ],
+      "origin": "Pilot's list accepted by the owner after the 30 Nov 2026 production reading. Branch studio/blocker-attention-roots from studio.38 + STUDIO-0124."
+    },
+    {
+      "id": "STUDIO-0129",
+      "title": "Phone formats: the task's \"…\" menu on the closed format, a \"× Close\" button on New task, no section swipe from controls inside the content",
+      "status": "implemented-not-deployed",
+      "problem": "Bench of studio.37 (30 Nov 2026), confirmed on studio.38 code: at 443x900 the task header's \"More task actions\" button was rendered 0 x 0 (its group was hidden below md), so pause, cancel, privacy and hide were out of reach on the closed phone; the New task window had no close control at any format (only Escape or a tap outside); the swipe between sections, which already ignored code blocks and buttons (studio.37), still started when the touch target was a Text node (the \"Copy\" label of a code block button): such a target is not an Element and the exclusion list was never consulted. Controls drawn by role, labels, summaries and links inside rendered text were not excluded either.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "ui/src/pages/IssueDetail.tsx (task header), ui/src/components/NewIssueDialog.tsx and ui/src/index.css (close row), ui/src/lib/section-rail.ts (swipe start)",
+      "paths": [
+        "ui/src/pages/IssueDetail.tsx",
+        "ui/src/pages/IssueDetail.test.tsx",
+        "ui/src/components/NewIssueDialog.tsx",
+        "ui/src/components/NewIssueDialog.test.tsx",
+        "ui/src/components/NewIssueDialogStyles.test.ts",
+        "ui/src/index.css",
+        "ui/src/lib/section-rail.ts",
+        "ui/src/lib/section-rail.test.ts",
+        "ui/src/components/MobileBottomNav.rail.test.tsx"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-02",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched. The section rail and its swipe are the studio's (STUDIO-0115, STUDIO-0119); the New task window and the task header are upstream."
+      },
+      "validation": "Linux, Node 24.22.2: vitest on section-rail, MobileBottomNav.rail, MobileBottomNav.coordinator, NewIssueDialog, NewIssueDialogStyles, IssueDetail, BreadcrumbBar, Layout, MarkdownBody (3 files) and MarkdownCodeBlockStyles: 12 files, 552 tests passed. The 9 new tests fail on the studio.38 code and pass on this branch. UI tsc --noEmit: the same 9 errors as an untouched studio.38 tree (storybook feature map), none new. Not proven: a real device.",
+      "migration": "None.",
+      "rollback": "Switch cli/current back to the previous install folder: the header, the New task window and the swipe return to their studio.38 behaviour.",
+      "retireWhen": "Upstream shows the task actions menu and a close control on New task at phone widths, and the studio retires the section swipe.",
+      "upgradeDecisions": [],
+      "commits": [
+        "bf59f5eff5",
+        "732384622f"
+      ],
+      "origin": "Studio.39 interface points ordered by the owner (2 Dec 2026), from the studio.37 bench and his phone. Branch studio/iphone-duo-menus-and-swipe, based on studio.38 (03c3daaa)."
     }
   ]
 }
