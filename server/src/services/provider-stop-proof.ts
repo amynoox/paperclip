@@ -358,6 +358,22 @@ export async function pauseCutEngineStopUnproven(db: Db, input: { companyId: str
   return run !== null && !await hasEngineStopProof(db, input.companyId, run.id);
 }
 
+/**
+ * STUDIO-0130: true when the server's latest observation of the run's machine (the latest of its launch, announcement
+ * and observation events, as readEngineStopProof reads them) saw something of it still alive there: the announced
+ * engine, or a process of the account born since it started. An observation that could not read the machine, or none
+ * at all, sees nothing alive.
+ */
+export async function engineObservedAlive(db: Db, companyId: string, runId: string): Promise<boolean> {
+  const [latest] = await db.select({ eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload })
+    .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+      inArray(heartbeatRunEvents.eventType, [PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED, PROVIDER_IDENTITY_ANNOUNCED,
+        PROVIDER_STOP_OBSERVATION_RECORDED]),
+      isNull(heartbeatRunEvents.sourceEventId))).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  return latest?.eventType === PROVIDER_STOP_OBSERVATION_RECORDED && latest.payload?.channel === "observation"
+    && latest.payload.outcome === "alive";
+}
+
 type Attempt = { inFlight: Promise<boolean> | null; lastAt: number; lastSaid: string | null };
 const attempts = new Map<string, Attempt>();
 /** Tests only: forget what was asked, so that a case does not wait for another's delay. */
