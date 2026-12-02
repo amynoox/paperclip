@@ -35,7 +35,7 @@
  */
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, notInArray, sql } from "drizzle-orm";
-import { activityLog, agents, agentWakeupRequests, issueRelations, issues, type Db } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, issueComments, issueRelations, issues, type Db } from "@paperclipai/db";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
 import { logActivity } from "../activity-log.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
@@ -407,8 +407,19 @@ export async function wakeRolesForBlockerAttention(db: Db, deps: {
             : "unblock it (give it back to its assignee), give it the blocker it really waits on, or close it";
           body = `This task is blocked since ${day(state.blockedSince)} ${why}. ${candidate.agent.name}, you are woken once as ${as}: ${todo}.`;
         }
+        // STUDIO-0124: a wake of this state refused earlier (a pause, a hold) already wrote its notice to this role on
+        // this task: that notice is reused, never written again while the wake waits (production, TR-4654, 1 Dec 2026:
+        // « CEO, you are woken once » written three times, at 20:40, 20:50 and 21:01).
+        const [earlier] = await db.select({ id: issueComments.id }).from(agentWakeupRequests)
+          .innerJoin(issueComments, and(eq(issueComments.companyId, agentWakeupRequests.companyId),
+            sql`${issueComments.id}::text = ${agentWakeupRequests.payload}->>'commentId'`))
+          .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, candidate.agent.id),
+            eq(agentWakeupRequests.reason, BLOCKER_ATTENTION_WAKE_REASON), eq(agentWakeupRequests.idempotencyKey, state.key),
+            sql`${agentWakeupRequests.payload}->>'issueId' = ${target.id}`, eq(issueComments.issueId, target.id)))
+          .orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
         let commentId: string;
-        try {
+        if (earlier) commentId = earlier.id;
+        else try {
           const comment = await issuesSvc.addComment(target.id, body, {}, {
             authorType: "system",
             presentation: systemNoticePresentation({ tone: "warning", title: BLOCKER_ATTENTION_NOTICE_TITLE }),

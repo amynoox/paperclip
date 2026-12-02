@@ -19,7 +19,14 @@
 // - the card written to the manager is relaunched once like any other, and never gives a card to the manager above;
 // - when the question is no longer pending, the server withdraws ITS OWN card to the manager if that one still
 //   waits, so that nothing it wrote keeps the task waiting;
-// - a card that already waited a day is left alone (a card open for long is told to the owner by another piece).
+// - a card that already waited a day is left alone (a card open for long is told to the owner by another piece);
+// - STUDIO-0124: "not read yet" holds the manager back only until the manager's due time: past it, the manager is
+//   asked anyway, and the manager's card says what still holds the question (the addressee's live run or wake on the
+//   task). Bench of 1 Dec 2026: a live run of the addressee on the task held the manager back for as long as it lived;
+// - STUDIO-0124: a wake of the card's addressee skipped by a tree hold is sent again once no tree hold covers the
+//   task any more, once per skipped wake. Bench of 1 Dec 2026: the manager's card was written, its wake skipped by
+//   the hold, and nothing woke the manager after the hold was lifted (a skipped wake is a finished row, which the
+//   release of the hold does not promote).
 // Never: an answer in someone's place, another's card closed, a card addressed to a person relaunched.
 //
 // Once-ness is read from what is stored, with no counter: the relaunch from its line of activity (written under the
@@ -28,7 +35,7 @@
 // that has an assignee (todo, in_progress, in_review; blocked) every 30 s, and at the deadline given back here.
 // The delays live in the company's `interaction_resolver_governance` (`unansweredAgentQuestion`); `enabled: false`
 // switches the piece off for the company.
-import { and, asc, eq, gte, inArray, isNotNull, isNull, like, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, like, notInArray, or, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, agents, companies, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { persistActivity } from "../activity-log.js";
@@ -46,6 +53,8 @@ export const UNANSWERED_QUESTION_ACTOR_ID = "unanswered-agent-question";
 export const UNANSWERED_QUESTION_RELAUNCH_REASON = "interaction_relaunch";
 export const UNANSWERED_QUESTION_RELAUNCHED_ACTION = "issue.thread_interaction_relaunched";
 export const UNANSWERED_QUESTION_MANAGER_ACTION = "issue.thread_interaction_manager_asked";
+export const UNANSWERED_QUESTION_WAKE_REPLAYED_ACTION = "issue.thread_interaction_wake_replayed";
+export const TREE_HOLD_SKIP_REASON = "issue_tree_hold_active";
 export const UNANSWERED_QUESTION_MANAGER_KEY_PREFIX = "unanswered-question:";
 export const UNANSWERED_QUESTION_RELAUNCH_DEFAULT_MINUTES = 5;
 export const UNANSWERED_QUESTION_MANAGER_DEFAULT_MINUTES = 15;
@@ -53,6 +62,8 @@ export const UNANSWERED_QUESTION_MAX_AGE_MS = 24 * 60 * 60_000;
 
 export const unansweredQuestionRelaunchKey = (interactionId: string) => `interaction-pending:${interactionId}:relance:1`;
 export const unansweredQuestionManagerKey = (interactionId: string) => `${UNANSWERED_QUESTION_MANAGER_KEY_PREFIX}${interactionId}:manager`;
+export const unansweredQuestionReplayKey = (interactionId: string, skippedWakeId: string) =>
+  `interaction-pending:${interactionId}:after-hold:${skippedWakeId}`;
 
 export type UnansweredQuestionWake = (agentId: string, request: {
   source: "automation";
@@ -67,7 +78,8 @@ export type UnansweredQuestionWake = (agentId: string, request: {
 
 export type UnansweredQuestionOutcome =
   | "not_due" | "too_old" | "not_answerable" | "addressee_held" | "not_read_yet" | "relaunched" | "relaunch_not_sent"
-  | "redelivery_pending" | "manager_not_due" | "manager_asked" | "manager_not_asked" | "done" | "withdrawn";
+  | "redelivery_pending" | "manager_not_due" | "manager_asked" | "manager_not_asked" | "done" | "withdrawn"
+  | "wake_replayed";
 
 /** The company's delays, in milliseconds; null when the company switched the piece off. */
 export function readUnansweredQuestionSettings(governance: unknown): { relaunchAfterMs: number; managerAfterMs: number } | null {
@@ -128,6 +140,8 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
   issueId: string;
   wake: UnansweredQuestionWake;
   invocationBlocked?: (agentId: string, issueId: string, projectId: string | null) => Promise<boolean>;
+  /** Whether a pause tree hold covers the task now (issue-tree-control getActivePauseHoldGate). */
+  treeHoldActive?: (issueId: string) => Promise<boolean>;
   now?: Date;
   /** The next time this task is worth another look (a card's relaunch or manager delay). */
   onDeferredDeadline?: (at: number) => void;
@@ -190,6 +204,35 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
         }
       }
       if (!settings) return null;
+      // STUDIO-0124: the card's last wake to its addressee was skipped by a tree hold, and no hold covers the task any
+      // more: that wake is sent again, once per skipped wake (its key names the skipped row). Nothing is sent while
+      // the addressee still has a live wake or run for the card, or while a hold still covers the task.
+      if (input.treeHoldActive && now.getTime() - card.createdAt.getTime() <= UNANSWERED_QUESTION_MAX_AGE_MS) {
+        const [lastWake] = await db.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status,
+          reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, addresseeAgentId),
+          sql`${agentWakeupRequests.payload}->>'interactionId' = ${card.id}`))
+          .orderBy(desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.createdAt)).limit(1);
+        if (lastWake?.status === "skipped" && lastWake.reason === TREE_HOLD_SKIP_REASON) {
+          const [liveRun] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, addresseeAgentId),
+            inArray(heartbeatRuns.status, LIVE_RUN_STATUSES), runForCard(card))).limit(1);
+          if (!liveRun && !(await input.treeHoldActive(input.issueId))) {
+            const skippedPayload = (lastWake.payload ?? {}) as Record<string, unknown>;
+            const wakeIssueId = typeof skippedPayload.issueId === "string" && skippedPayload.issueId !== card.issueId
+              ? skippedPayload.issueId : undefined;
+            const relaunch = skippedPayload.interactionRelaunch === 1 ? 1 : undefined;
+            await say(card, UNANSWERED_QUESTION_WAKE_REPLAYED_ACTION, { addresseeAgentId, skippedWakeId: lastWake.id,
+              reason: TREE_HOLD_SKIP_REASON });
+            await input.wake(addresseeAgentId, cardWake(card, { reason: "interaction_pending",
+              idempotencyKey: unansweredQuestionReplayKey(card.id, lastWake.id), source: "issue.interaction.replayed_after_hold",
+              ...(relaunch ? { relaunch } : {}), ...(wakeIssueId ? { wakeIssueId } : {}) }))
+              .catch(err => logger.warn({ err, issueId: input.issueId, interactionId: card.id, agentId: addresseeAgentId },
+                "the wake of a question skipped by a tree hold could not be sent again"));
+            return "wake_replayed";
+          }
+        }
+      }
       const relaunchAt = card.createdAt.getTime() + settings.relaunchAfterMs;
       if (now.getTime() < relaunchAt) { input.onDeferredDeadline?.(relaunchAt); return "not_due"; }
       // A card that already waited a day is not taken up: when this piece is put in service, the cards left for days
@@ -209,15 +252,34 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
         .where(and(eq(agents.companyId, input.companyId), eq(agents.id, addresseeAgentId)));
       if (!addressee || !(await evaluateAgentInvokabilityFromDb(db, addressee)).invokable) return "addressee_held";
       if (input.invocationBlocked && await input.invocationBlocked(addresseeAgentId, input.issueId, issue.projectId)) return "addressee_held";
-      const [liveWake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      const [liveWake] = await db.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status,
+        requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, addresseeAgentId),
         inArray(agentWakeupRequests.status, LIVE_WAKE_STATUSES), wakeForCard(card))).limit(1);
-      const [liveRun] = liveWake ? [] : await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      const [liveRun] = liveWake ? [] : await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
+        startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, addresseeAgentId),
         inArray(heartbeatRuns.status, LIVE_RUN_STATUSES), runForCard(card))).limit(1);
-      if (liveWake || liveRun) return "not_read_yet";
+      // The manager is asked after its delay, and never sooner after the relaunch than a card relaunched on time
+      // would have had: a card that was already old when it was relaunched still leaves its addressee that time.
+      const managerAt = relaunchDone
+        ? Math.max(card.createdAt.getTime() + settings.managerAfterMs,
+          relaunchDone.getTime() + settings.managerAfterMs - settings.relaunchAfterMs)
+        : card.createdAt.getTime() + settings.managerAfterMs;
+      // STUDIO-0124: "not read yet" holds the manager back only until the manager's due time. Past it, the manager is
+      // asked anyway (the relaunch, not sent, is left for after), and its card says what still holds the question.
+      let addresseeBusy: { wakeupRequestId?: string; runId?: string; status: string; since: string } | null = null;
+      if (liveWake || liveRun) {
+        if (managerDone || now.getTime() < managerAt) {
+          if (!managerDone) input.onDeferredDeadline?.(managerAt);
+          return "not_read_yet";
+        }
+        addresseeBusy = liveWake
+          ? { wakeupRequestId: liveWake.id, status: liveWake.status, since: liveWake.requestedAt.toISOString() }
+          : { runId: liveRun!.id, status: liveRun!.status, since: (liveRun!.startedAt ?? liveRun!.createdAt).toISOString() };
+      }
 
-      if (!relaunchDone) {
+      if (!relaunchDone && !addresseeBusy) {
         const [firstWake] = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
           .from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, addresseeAgentId),
@@ -255,10 +317,6 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
         return "relaunched";
       }
 
-      // The manager is asked after its delay, and never sooner after the relaunch than a card relaunched on time
-      // would have had: a card that was already old when it was relaunched still leaves its addressee that time.
-      const managerAt = Math.max(card.createdAt.getTime() + settings.managerAfterMs,
-        relaunchDone.getTime() + settings.managerAfterMs - settings.relaunchAfterMs);
       if (now.getTime() < managerAt) { input.onDeferredDeadline?.(managerAt); return "manager_not_due"; }
       // The manager is asked at this due time exactly as before the last delivery existed, whatever that delivery's
       // state: a manager told once too often while a delivery waits costs nothing, a manager never told is a silent
@@ -280,7 +338,7 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
         : !(await evaluateAgentAddressabilityFromDb(db, manager)).invokable ? "manager_not_addressable" : null;
       if (refusal) {
         await say(card, UNANSWERED_QUESTION_MANAGER_ACTION, { addresseeAgentId, asked: false, reason: refusal,
-          ...(redeliveryHeld ? { redeliveryHeld } : {}) });
+          ...(redeliveryHeld ? { redeliveryHeld } : {}), ...(addresseeBusy ? { addresseeBusy } : {}) });
         return "manager_not_asked";
       }
       const title = titleOf(card);
@@ -290,7 +348,11 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
           kind: "ask_user_questions", addresseeAgentId: manager!.id, idempotencyKey: unansweredQuestionManagerKey(card.id),
           title: `No answer: ${title}`, continuationPolicy: "none",
           payload: { version: 1, questions: [{ id: "decision", selectionMode: "single", required: true,
-            prompt: `${addressee.name} has not answered the question "${title}" asked on this task.${redeliveryHeld
+            prompt: `${addressee.name} has not answered the question "${title}" asked on this task.${addresseeBusy
+              ? addresseeBusy.runId
+                ? ` ${addressee.name} has a run on this task (${addresseeBusy.status} since ${addresseeBusy.since}) that has not answered it yet.`
+                : ` A wake of ${addressee.name} for this task has been waiting since ${addresseeBusy.since} (${addresseeBusy.status}).`
+              : ""}${redeliveryHeld
               ? ` A last delivery of the question to ${addressee.name} has been waiting since ${redeliveryHeld.since}${
                 redeliveryHeld.gate ? ` (${redeliveryHeld.gate})` : ""}.` : ""} What do you decide?`,
             options: [{ id: "take_over", label: "I take it from here" }, { id: "leave_waiting", label: "Leave it waiting" }] }] },
@@ -299,11 +361,11 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
         logger.warn({ err, issueId: input.issueId, interactionId: card.id, managerAgentId: manager!.id },
           "the card to the manager of an unanswered question could not be written");
         await say(card, UNANSWERED_QUESTION_MANAGER_ACTION, { addresseeAgentId, managerAgentId: manager!.id, asked: false, reason: "card_refused",
-          ...(redeliveryHeld ? { redeliveryHeld } : {}) });
+          ...(redeliveryHeld ? { redeliveryHeld } : {}), ...(addresseeBusy ? { addresseeBusy } : {}) });
         return "manager_not_asked";
       }
       await say(card, UNANSWERED_QUESTION_MANAGER_ACTION, { addresseeAgentId, managerAgentId: manager!.id, asked: true,
-        managerInteractionId: managerCard.id, ...(redeliveryHeld ? { redeliveryHeld } : {}) });
+        managerInteractionId: managerCard.id, ...(redeliveryHeld ? { redeliveryHeld } : {}), ...(addresseeBusy ? { addresseeBusy } : {}) });
       if (managerCard.status === "pending") {
         await input.wake(manager!.id, cardWake({ id: managerCard.id, issueId: input.issueId, kind: managerCard.kind,
           sourceCommentId: null, sourceRunId: null },
