@@ -49,6 +49,18 @@
  *   state's key when it covers one state, `blocker_attention:role:<agent>:<digest of the keys>` otherwise. Each state
  *   keeps its once-ness, attempt cap and retry delay; a role refusing its wake hands its tasks to their next rule, but
  *   a role is never woken twice in one pass.
+ *
+ * STUDIO-0131: bench of studio.39, 2 Dec 2026.
+ * - A blocker held by a person, or by nobody in todo/backlog, woke the CEO through recovery/owner-attention.ts (rule B)
+ *   and again through this piece ten minutes later. That piece already stands down when this one woke a role for the
+ *   same blocker; this one now stands down for a blocking state whose blocker that piece woke the CEO for in that same
+ *   state (its once-ness records: activity `issue.owner_attention_ceo_woken`, outcome `woken`, key
+ *   `owner_attention:blocker:<task>:<state>`). Whichever piece reaches the state first wakes; the other leaves it. The
+ *   Board entry of such a state is hidden as for a state this piece woke a role for.
+ * - A wake deferred behind the live run of the task's assignee is admitted (the queue keeps it as
+ *   `deferred_issue_execution`, its row reason `issue_execution_deferred`, then `issue_execution_promoted`) even though
+ *   the queue returns no run: it counts as woken, and the wake rows of this piece are read by their payload's
+ *   `mutation` as well as by their reason. Before, such a wake read as refused and was sent again after ten minutes.
  */
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
@@ -60,6 +72,7 @@ import { authorizationService } from "../authorization.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { issueService } from "../issues.js";
 import { isProspectiveBlockedTransition } from "../routable-blocked.js";
+import { OWNER_ATTENTION_ACTION, ownerAttentionBlockerKey } from "./owner-attention.js";
 import { agentLinkRow, issueLinkRow, keyValueRow, systemNoticePresentation, type NoticeMetadataSection } from "./notice-format.js";
 
 export const BLOCKER_ATTENTION_WAKE_REASON = "blocker_attention";
@@ -222,6 +235,34 @@ export function blockerAttentionChainRoots(states: Map<string, BlockerAttentionS
 }
 
 type WakeRecord = { delivered: boolean; attempts: number; lastRequestedAt: Date | null };
+
+/**
+ * STUDIO-0131: a wake row of this piece. A wake deferred behind a live run keeps `issue_execution_deferred` as its
+ * reason, then `issue_execution_promoted`; its payload keeps the piece's `mutation`.
+ */
+const blockerAttentionWakeRow = () => or(eq(agentWakeupRequests.reason, BLOCKER_ATTENTION_WAKE_REASON),
+  sql`${agentWakeupRequests.payload}->>'mutation' = ${BLOCKER_ATTENTION_WAKE_REASON}`);
+
+/**
+ * STUDIO-0131: the blocking states, among `states`, whose open blocker recovery/owner-attention.ts already woke the CEO
+ * for in that same state (the blocker's status and assignees). That piece keys a blocker held by a person, or by
+ * nobody in todo/backlog; no other blocker has such a record.
+ */
+async function readOwnerAttentionWokenStateKeys(db: Db, companyId: string, states: BlockerAttentionState[]) {
+  const byOwnerKey = new Map<string, string[]>();
+  for (const state of states) {
+    if (state.scope !== "blocker" || !state.openBlocker || !state.blocker) continue;
+    const ownerKey = ownerAttentionBlockerKey(state.blocker);
+    byOwnerKey.set(ownerKey, [...byOwnerKey.get(ownerKey) ?? [], state.key]);
+  }
+  if (byOwnerKey.size === 0) return new Set<string>();
+  const rows = await db.select({ key: sql<string | null>`${activityLog.details}->>'key'` }).from(activityLog).where(and(
+    eq(activityLog.companyId, companyId), eq(activityLog.action, OWNER_ATTENTION_ACTION),
+    sql`${activityLog.details}->>'outcome' = 'woken'`,
+    sql`${activityLog.details}->>'key' in (${sql.join([...byOwnerKey.keys()].map(key => sql`${key}`), sql`, `)})`,
+  ));
+  return new Set(rows.flatMap(row => (row.key ? byOwnerKey.get(row.key) : undefined) ?? []));
+}
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Wake requests already holding each key: delivered or pending ends the state, the latest request paces a retry. */
@@ -242,7 +283,7 @@ async function readWakesByKey(db: Db, companyId: string, states: BlockerAttentio
   const rows = await db.select(fields).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId),
     sql`${agentWakeupRequests.payload}->>'issueId' in (${sql.join(targetIds.map(id => sql`${id}`), sql`, `)})`,
-    eq(agentWakeupRequests.reason, BLOCKER_ATTENTION_WAKE_REASON), coversKeys,
+    blockerAttentionWakeRow(), coversKeys,
   ));
   // STUDIO-0127: a role's wake lands on one task of its list; a state named by it whose landing task is no longer
   // among the blocked work is found through the activity row its blocked task keeps (woken, with the wake's id).
@@ -256,7 +297,7 @@ async function readWakesByKey(db: Db, companyId: string, states: BlockerAttentio
   const missing = [...new Set(logged.map(row => row.wakeId).filter((id): id is string => Boolean(id && UUID.test(id)) && !seen.has(id!)))];
   if (missing.length) {
     rows.push(...await db.select(fields).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
-      inArray(agentWakeupRequests.id, missing), eq(agentWakeupRequests.reason, BLOCKER_ATTENTION_WAKE_REASON), coversKeys)));
+      inArray(agentWakeupRequests.id, missing), blockerAttentionWakeRow(), coversKeys)));
   }
   const wanted = new Set(keys);
   for (const row of rows) {
@@ -288,8 +329,11 @@ export async function listBlockerAttentionRoleWokenIssueIds(db: Db, companyId: s
   const states = await readBlockerAttentionStates(db, companyId, items);
   const roots = blockerAttentionChainRoots(states);
   const wakes = await readWakesByKey(db, companyId, [...states.values()]);
-  return new Set([...states.values()].filter(state => wakes.get(state.key)?.delivered
-    || wakes.get(states.get(roots.get(state.issueId) ?? state.issueId)?.key ?? "")?.delivered).map(state => state.issueId));
+  // STUDIO-0131: a state whose blocker owner-attention woke the CEO for counts as a state a role was woken for.
+  const ownerWoken = await readOwnerAttentionWokenStateKeys(db, companyId, [...states.values()]);
+  const handled = (key: string | undefined) => Boolean(key && (wakes.get(key)?.delivered || ownerWoken.has(key)));
+  return new Set([...states.values()].filter(state => handled(state.key)
+    || handled(states.get(roots.get(state.issueId) ?? state.issueId)?.key)).map(state => state.issueId));
 }
 
 type CompanyAgent = typeof agents.$inferSelect;
@@ -354,7 +398,8 @@ type WakeUnit = {
   key: string; state: BlockerAttentionState; roots: BlockedIssueRow[]; behind: BlockedIssueRow[];
   candidates: Candidate[]; skipped: Skip[]; next: number;
   outcome: null | "woken" | "failed" | "deferred";
-  woken?: { candidate: Candidate; run: { id: string; wakeupRequestId?: string | null }; commentId: string; targetIssueId: string; wakeKey: string };
+  /** `run.id` is null for a wake the queue kept behind the live run of the task's assignee (STUDIO-0131). */
+  woken?: { candidate: Candidate; run: { id: string | null; wakeupRequestId?: string | null }; commentId: string; targetIssueId: string; wakeKey: string };
 };
 
 export async function wakeRolesForBlockerAttention(db: Db, deps: {
@@ -372,8 +417,9 @@ export async function wakeRolesForBlockerAttention(db: Db, deps: {
 } = {}) {
   // STUDIO-0127: `woken` counts the roles woken (one wake each); `tasksNamed` the blocked tasks their notices name;
   // `behindRoot` the tasks waiting behind the root of their chain, which wake nobody on their own.
+  // STUDIO-0131: `leftToOwnerAttention` counts the roots whose state owner-attention already woke the CEO for.
   const result = { checked: 0, fresh: 0, needsAttention: 0, behindRoot: 0, woken: 0, tasksNamed: 0, alreadyWoken: 0,
-    ownerDecision: 0, deferred: 0, failed: 0, retryAt: null as number | null };
+    leftToOwnerAttention: 0, ownerDecision: 0, deferred: 0, failed: 0, retryAt: null as number | null };
   const retryAt = (at: number) => { result.retryAt = result.retryAt === null ? at : Math.min(result.retryAt, at); };
   const now = opts.now ?? new Date();
   const graceMs = opts.graceMs ?? BLOCKER_ATTENTION_WAKE_GRACE_MS;
@@ -447,6 +493,7 @@ export async function wakeRolesForBlockerAttention(db: Db, deps: {
       if (!isFresh(issue)) result.behindRoot += 1;
     }
     const wakes = await readWakesByKey(db, companyId, roots.map(root => states.get(root.id)!));
+    const ownerWoken = await readOwnerAttentionWokenStateKeys(db, companyId, roots.map(root => states.get(root.id)!));
     const companyAgents = await db.select().from(agents).where(eq(agents.companyId, companyId));
     const agentsById = new Map(companyAgents.map(agent => [agent.id, agent]));
 
@@ -459,6 +506,8 @@ export async function wakeRolesForBlockerAttention(db: Db, deps: {
       if (blockedIssueNeedsOwnerDecision(root)) { result.ownerDecision += 1; continue; }
       const prior = wakes.get(state.key);
       if (prior?.delivered) { result.alreadyWoken += 1; continue; }
+      // STUDIO-0131: owner-attention woke the CEO for this blocker in this state: the CEO has it.
+      if (ownerWoken.has(state.key)) { result.leftToOwnerAttention += 1; continue; }
       // Wakes of this state that never held: given up after a few, the Board entry stays.
       if ((prior?.attempts ?? 0) >= MAX_WAKE_ATTEMPTS_PER_STATE) { result.deferred += 1; continue; }
       const lastAttemptAt = Math.max(prior?.lastRequestedAt?.getTime() ?? 0, refusedAt.get(state.key) ?? 0);
@@ -568,7 +617,7 @@ export async function wakeRolesForBlockerAttention(db: Db, deps: {
         .innerJoin(issueComments, and(eq(issueComments.companyId, agentWakeupRequests.companyId),
           sql`${issueComments.id}::text = ${agentWakeupRequests.payload}->>'commentId'`))
         .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agent.id),
-          eq(agentWakeupRequests.reason, BLOCKER_ATTENTION_WAKE_REASON), eq(agentWakeupRequests.idempotencyKey, wakeKey),
+          blockerAttentionWakeRow(), eq(agentWakeupRequests.idempotencyKey, wakeKey),
           sql`${agentWakeupRequests.payload}->>'issueId' = ${target.id}`, eq(issueComments.issueId, target.id)))
         .orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
       let commentId: string;
@@ -610,10 +659,17 @@ export async function wakeRolesForBlockerAttention(db: Db, deps: {
           // One role's blocked work per run: merged into another wake, the notice would be the only trace of it.
           allowRunCoalescing: false,
         });
-        if (!run) return "refused";
+        // STUDIO-0131: no run, but the queue kept the wake behind the live run of the task's assignee: it is admitted
+        // and is promoted after that run, never cancelled as a former owner's message.
+        const [kept] = run ? [] : await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agent.id),
+          eq(agentWakeupRequests.idempotencyKey, wakeKey), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          sql`${agentWakeupRequests.payload}->>'mutation' = ${BLOCKER_ATTENTION_WAKE_REASON}`)).limit(1);
+        if (!run && !kept) return "refused";
+        const admitted = run ?? { id: null, wakeupRequestId: kept!.id };
         for (const { unit, candidate } of items) {
           unit.outcome = "woken";
-          unit.woken = { candidate, run, commentId, targetIssueId: target.id, wakeKey };
+          unit.woken = { candidate, run: admitted, commentId, targetIssueId: target.id, wakeKey };
         }
         return "woken";
       } catch {

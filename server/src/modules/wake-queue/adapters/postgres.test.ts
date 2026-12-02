@@ -454,6 +454,52 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       .toMatchObject({ status: "deferred_issue_execution", runId: null });
   });
 
+  // STUDIO-0131: bench of studio.39, 2 Dec 2026. The CEO's owner-attention wake (a comment wake on the server's notice,
+  // on a task the CEO is not assigned to) was deferred behind the assignee's live run, and that run's release cancelled
+  // it as a former owner's message; the CEO was woken only by the piece's retry, ten minutes later.
+  it.each([
+    { piece: "owner_attention", actorType: "system", actorId: "owner-attention", kept: true },
+    { piece: "blocker_attention", actorType: "system", actorId: "issue-blocker-attention", kept: true },
+    // Controls: an ordinary comment wake of a non-assignee, and the same mutation claimed by a user, are still retired.
+    { piece: null, actorType: "user", actorId: "responsible-user", kept: false },
+    { piece: "owner_attention", actorType: "user", actorId: "responsible-user", kept: false },
+  ])("a system attention wake kept behind the assignee's run is promoted at its release ($piece, $actorType)",
+    async ({ piece, actorType, actorId, kept }) => {
+      const companyId = await seedCompany();
+      const assigneeId = await seedAgent({ companyId, name: "Assignee" });
+      const ceoId = await seedAgent({ companyId, name: "CEO" });
+      const issueId = await seedIssue({ companyId, assigneeAgentId: assigneeId });
+      const runId = await seedRun({ companyId, agentId: assigneeId, status: "succeeded", contextSnapshot: { issueId } });
+      await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+      const [notice] = await db.insert(issueComments).values({ companyId, issueId, authorType: "system",
+        body: "Task held by a person blocks a role: the CEO reviews it" }).returning();
+      // The row as the queue keeps it behind a live run (createAdmitWakeBehindIssueExecution, insertNewDeferredWake).
+      const [parked] = await db.insert(agentWakeupRequests).values({ companyId, agentId: ceoId, source: "automation",
+        triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution",
+        requestedByActorType: actorType, requestedByActorId: actorId,
+        idempotencyKey: piece ? `${piece}:blocker:${randomUUID()}:0123456789abcdef` : null,
+        payload: { issueId, commentId: notice.id, ...(piece ? { mutation: piece } : {}),
+          _paperclipWakeContext: { issueId, taskId: issueId, wakeReason: "issue_commented", commentId: notice.id,
+            wakeCommentId: notice.id, wakeCommentIds: [notice.id], source: "issue.comment" } },
+      }).returning();
+      const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+        recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
+      });
+      const result = await release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked.id));
+      if (!kept) {
+        expect(wake).toMatchObject({ status: "cancelled", runId: null, error: "Deferred task messages now belong to the current assignee" });
+        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, ceoId))).toHaveLength(0);
+        return;
+      }
+      expect(result.outcome.kind).toBe("promoted");
+      expect(wake).toMatchObject({ status: "queued", runId: expect.any(String), idempotencyKey: parked.idempotencyKey });
+      const [promoted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
+      expect(promoted).toMatchObject({ agentId: ceoId, status: "queued",
+        contextSnapshot: expect.objectContaining({ issueId, wakeReason: "issue_commented", wakeCommentIds: [notice.id] }) });
+    });
+
   it("recovers a historical mention without consuming a former owner's task messages", async () => {
     const companyId = await seedCompany();
     const ownerId = await seedAgent({ companyId });

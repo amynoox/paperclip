@@ -252,14 +252,17 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
         .where(and(eq(agents.companyId, input.companyId), eq(agents.id, addresseeAgentId)));
       if (!addressee || !(await evaluateAgentInvokabilityFromDb(db, addressee)).invokable) return "addressee_held";
       if (input.invocationBlocked && await input.invocationBlocked(addresseeAgentId, input.issueId, issue.projectId)) return "addressee_held";
-      const [liveWake] = await db.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status,
-        requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(and(
-        eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, addresseeAgentId),
-        inArray(agentWakeupRequests.status, LIVE_WAKE_STATUSES), wakeForCard(card))).limit(1);
-      const [liveRun] = liveWake ? [] : await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
+      // STUDIO-0131: the live run first, the wake only when no run lives. Bench of studio.39, 2 Dec 2026 (A1): while a
+      // run is running, the wake that started it is still `claimed`; read first, it made the manager's card cite the
+      // wake ("A wake of X ... has been waiting since") instead of the run that holds the question.
+      const [liveRun] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
         startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, addresseeAgentId),
         inArray(heartbeatRuns.status, LIVE_RUN_STATUSES), runForCard(card))).limit(1);
+      const [liveWake] = liveRun ? [] : await db.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status,
+        requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, addresseeAgentId),
+        inArray(agentWakeupRequests.status, LIVE_WAKE_STATUSES), wakeForCard(card))).limit(1);
       // The manager is asked after its delay, and never sooner after the relaunch than a card relaunched on time
       // would have had: a card that was already old when it was relaunched still leaves its addressee that time.
       const managerAt = relaunchDone
@@ -274,9 +277,9 @@ export async function relaunchUnansweredAgentQuestions(db: Db, input: {
           if (!managerDone) input.onDeferredDeadline?.(managerAt);
           return "not_read_yet";
         }
-        addresseeBusy = liveWake
-          ? { wakeupRequestId: liveWake.id, status: liveWake.status, since: liveWake.requestedAt.toISOString() }
-          : { runId: liveRun!.id, status: liveRun!.status, since: (liveRun!.startedAt ?? liveRun!.createdAt).toISOString() };
+        addresseeBusy = liveRun
+          ? { runId: liveRun.id, status: liveRun.status, since: (liveRun.startedAt ?? liveRun.createdAt).toISOString() }
+          : { wakeupRequestId: liveWake!.id, status: liveWake!.status, since: liveWake!.requestedAt.toISOString() };
       }
 
       if (!relaunchDone && !addresseeBusy) {
