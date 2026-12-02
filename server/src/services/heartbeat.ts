@@ -53,6 +53,7 @@ import { applyRelaunchLoopGuard, handOverAfterFreshSessionFailure, RELAUNCH_LOOP
 import { selectHeartbeatEnvironment } from "./heartbeat/environment-selection.js";
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace } from "./heartbeat/workspace-preparation.js";
+import { readResponderWakeWithoutTaskWorkspace } from "./heartbeat/responder-task-workspace.js";
 import { nativeRecoveryClaimRelinquished } from "./native-runtime/native-execution-lease.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
@@ -2469,6 +2470,17 @@ export function heartbeatService(
               issueContext.assigneeAdapterOverrides,
             )
           : null;
+      // STUDIO-0126: a role woken on a task it is not assigned to, to answer a card or to unblock it, runs in its own
+      // default workspace and never takes the task's (services/heartbeat/responder-task-workspace.ts). Production,
+      // 30 Nov 2026: the CEO, woken by the manager card on TR-3487 (the Quality Manager's isolated_workspace task),
+      // failed workspace_validation_failed on that task's git_worktree base. A Retry run (freshWorkspace) is unchanged.
+      const responderWake = issueId && issueContext && !freshWorkspace
+        ? await timePreparation("workspace_context", () => readResponderWakeWithoutTaskWorkspace(db, {
+            companyId: agent.companyId, issueId, agentId: agent.id, assigneeAgentId: issueContext!.assigneeAgentId ?? null,
+            wakeupRequestId: run.wakeupRequestId ?? null, contextSnapshot: context,
+          }))
+        : null;
+      const withoutTaskWorkspace = responderWake !== null;
       const experimentalInstanceSettings =
         await timePreparation("instance_settings", () => instanceSettings.getExperimental());
       const isolatedWorkspacesEnabled =
@@ -2481,13 +2493,13 @@ export function heartbeatService(
         experimentalInstanceSettings.enableIsolatedWorkspacesByDefault;
       const providerApiPlacement = resolveProviderApiPlacement({ run, agent });
       const externalProvider = heartbeatExternalProvider({ run, agent }) ?? providerApiPlacement?.provider;
-      const [taskWorkspaceIntentRow] = issueId && !externalProvider ? await timePreparation("workspace_context", () => db.select({ intent: issues.workspaceSelection }).from(issues)
+      const [taskWorkspaceIntentRow] = issueId && !externalProvider && !withoutTaskWorkspace ? await timePreparation("workspace_context", () => db.select({ intent: issues.workspaceSelection }).from(issues)
         .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId)))) : [];
       const contextProjectId = readNonEmptyString(context.projectId);
-      const executionWorkspaceId = issueContext?.executionWorkspaceId;
+      const executionWorkspaceId = withoutTaskWorkspace ? null : issueContext?.executionWorkspaceId;
       const boundSourceWorkspace = !externalProvider && executionWorkspaceId
         ? await timePreparation("workspace_context", () => executionWorkspacesSvc.getStoredById(agent.companyId, executionWorkspaceId)) : null;
-      const projectWorkspaceId = issueContext?.projectWorkspaceId;
+      const projectWorkspaceId = withoutTaskWorkspace ? null : issueContext?.projectWorkspaceId;
       const [selectedWorkspaceSource] = !externalProvider && !boundSourceWorkspace && projectWorkspaceId
         ? await timePreparation("workspace_context", () => db.select({ projectId: projectWorkspaces.projectId }).from(projectWorkspaces)
           .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId)))) : [];
@@ -2523,7 +2535,7 @@ export function heartbeatService(
         : null;
       const taskProjectId = issueContext ? issueContext.projectId : contextProjectId;
       const taskProjectContext = await loadProjectContext(taskProjectId);
-      const executionProjectId = externalProvider ? null : boundSourceWorkspace ? boundSourceWorkspace.projectId
+      const executionProjectId = externalProvider || withoutTaskWorkspace ? null : boundSourceWorkspace ? boundSourceWorkspace.projectId
         : taskWorkspaceIntentRow?.intent?.selection.kind === "task_directory" ? null
           : selectedWorkspaceSource?.projectId ?? (taskProjectContext?.hasWorkspace ? taskProjectId : null);
       if (issueContext) {
@@ -2640,7 +2652,7 @@ export function heartbeatService(
           );
         issueContext = { ...issueContext, responsibleUserId };
       }
-      const workspacePolicyContext = workspaceProjectContext ?? (
+      const workspacePolicyContext = withoutTaskWorkspace ? null : workspaceProjectContext ?? (
         !boundSourceWorkspace && !taskWorkspaceIntentRow?.intent && !issueContext?.projectWorkspaceId
           ? taskProjectContext : null
       );
@@ -2663,11 +2675,11 @@ export function heartbeatService(
         parseIssueExecutionWorkspaceSettings(
           issueContext?.executionWorkspaceSettings,
         );
-      const issueExecutionWorkspaceSettings = runtimeWorkspaceSelectionEnabled
+      const issueExecutionWorkspaceSettings = runtimeWorkspaceSelectionEnabled && !withoutTaskWorkspace
         ? parsedIssueExecutionWorkspaceSettings
         : null;
       const environmentExecutionWorkspaceSettings =
-        selectEnvironmentExecutionWorkspaceSettings(
+        withoutTaskWorkspace ? null : selectEnvironmentExecutionWorkspaceSettings(
           parsedIssueExecutionWorkspaceSettings,
           runtimeWorkspaceSelectionEnabled,
         );
@@ -2809,7 +2821,8 @@ export function heartbeatService(
         legacyUseProjectWorkspace:
           issueAssigneeOverrides?.useProjectWorkspace ?? null,
       });
-      const requestedExecutionWorkspaceMode = freshWorkspace?.mode === "fresh_isolated_workspace"
+      const requestedExecutionWorkspaceMode = withoutTaskWorkspace ? "agent_default" as const
+        : freshWorkspace?.mode === "fresh_isolated_workspace"
         ? "isolated_workspace" : trustPreset.kind === "low_trust_review" &&
         resolvedExecutionWorkspaceMode === "shared_workspace"
           ? "isolated_workspace"
@@ -2883,7 +2896,9 @@ export function heartbeatService(
         useIsolatedTaskDirectory,
       } = await timePreparation("environment_selection", () => selectHeartbeatEnvironment(db, {
         run, agent,
-        task: { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace,
+        // STUDIO-0126: a responder's run selects no workspace of the task (no binding to reuse, no task directory).
+        task: { issueRef: withoutTaskWorkspace ? null : issueRef, issueContext, issueId: withoutTaskWorkspace ? null : issueId,
+          context, executionProjectId, workspaceProjectContext, boundSourceWorkspace,
           freshWorkspace, hasSelectedWorkspaceSource: Boolean(selectedWorkspaceSource), taskWorkspaceIntent: taskWorkspaceIntentRow?.intent ?? null, responsibleUserId },
         policy: {
           trustPreset, requestedExecutionWorkspaceMode, isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
@@ -2956,8 +2971,10 @@ export function heartbeatService(
       } = await timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
         run, agent, controllerLease, nativeRunnerPreparationSpans,
         task: {
-          issueRef,
-          issueId,
+          // STUDIO-0126: a responder's run is prepared as a run without a task: it never binds the task to a workspace.
+          issueRef: withoutTaskWorkspace ? null : issueRef,
+          issueId: withoutTaskWorkspace ? null : issueId,
+          withoutTaskWorkspace,
           wasIssueAssignee: issueContext?.assigneeAgentId === agent.id,
           context,
           responsibleUserId,
@@ -3471,7 +3488,8 @@ export function heartbeatService(
         await timePreparation("workspace_validation", () => assertGitSensitiveAdapterWorkspaceValid({
           adapterType: agent.adapterType,
           agentId: agent.id,
-          issue: issueRef
+          // STUDIO-0126: a responder's run is not in the task's workspace, so the task's checkout is not asked of it.
+          issue: issueRef && !withoutTaskWorkspace
             ? {
                 id: issueRef.id,
                 identifier: issueRef.identifier,

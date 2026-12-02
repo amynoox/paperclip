@@ -114,6 +114,11 @@ export interface HeartbeatWorkspacePreparationInput {
       executionWorkspacePreference: string | null;
     }) | null;
     issueId: string | null;
+    /**
+     * STUDIO-0126: a responder woken on a task it is not assigned to (responder-task-workspace.ts). `issueRef` and
+     * `issueId` are then null, and its workspace is resolved without the run context's task, project and session cwd.
+     */
+    withoutTaskWorkspace?: boolean;
     wasIssueAssignee: boolean;
     context: Record<string, unknown>;
     responsibleUserId: string | null;
@@ -171,6 +176,13 @@ export interface HeartbeatWorkspacePreparationInput {
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+/** STUDIO-0126: the run context a responder's workspace is resolved from: without the task, its project and its workspace. */
+function responderWorkspaceContext(context: Record<string, unknown>): Record<string, unknown> {
+  const { issueId: _issueId, taskId: _taskId, projectId: _projectId, projectWorkspaceId: _projectWorkspaceId,
+    executionWorkspaceId: _executionWorkspaceId, ...rest } = context;
+  return rest;
 }
 
 export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspacePreparationInput) {
@@ -466,8 +478,8 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       }
       const workspace = await resolveWorkspaceForRun(
         agent,
-        context,
-        previousSessionParams,
+        input.task.withoutTaskWorkspace ? responderWorkspaceContext(context) : context,
+        input.task.withoutTaskWorkspace ? null : previousSessionParams,
         {
           useProjectWorkspace:
             requestedExecutionWorkspaceMode !== "agent_default",
