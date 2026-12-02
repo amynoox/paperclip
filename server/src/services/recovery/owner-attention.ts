@@ -457,7 +457,12 @@ export async function reviewOwnerAttention(db: Db, deps: {
       // The blocker-attention piece already woke a role for this blocker in this state: that role has it.
       const [handled] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, opts.companyId), eq(agentWakeupRequests.reason, "blocker_attention"),
-        like(agentWakeupRequests.idempotencyKey, `blocker_attention:blocker:${item.subjectIssueId}:%`),
+        // A wake for one state carries that state's key; a wake of a role for several states (STUDIO-0127) carries
+        // `blocker_attention:role:…` and lists the state keys it covers in its payload.
+        or(like(agentWakeupRequests.idempotencyKey, `blocker_attention:blocker:${item.subjectIssueId}:%`),
+          sql`exists (select 1 from jsonb_array_elements_text(case when jsonb_typeof(${agentWakeupRequests.payload}->'stateKeys') = 'array'
+            then ${agentWakeupRequests.payload}->'stateKeys' else '[]'::jsonb end) as state_key
+            where state_key like ${`blocker_attention:blocker:${item.subjectIssueId}:%`})`),
         inArray(agentWakeupRequests.status, DELIVERED_WAKE_STATUSES),
         gte(agentWakeupRequests.requestedAt, new Date(String(item.details.since))))).limit(1);
       if (handled) { result.alreadyWoken += 1; continue; }
