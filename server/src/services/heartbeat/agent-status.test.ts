@@ -124,6 +124,25 @@ describePostgres("heartbeat agent status", () => {
     expect(await reconcile()).toEqual([]);
   });
 
+  // STUDIO-0132: on 2 Dec 2026 a Codex observability version probe key
+  // (`<runId>-observability-version`) in the process registry failed every
+  // reconciliation query with "invalid input syntax for type uuid".
+  it("settles while the live set holds probe keys that are not run ids", async () => {
+    const { agentId } = await seed();
+    const busy = await seed();
+    live.add(`${randomUUID()}-observability-version`);
+    live.add(`codex-envtest-${Date.now()}-1f2e`);
+    live.add(`${busy.runId}-observability-version`);
+    live.add(busy.runId);
+    expect(await reconcile()).toEqual([agentId]);
+    expect(await agent(agentId)).toMatchObject({ status: "idle", errorReason: null });
+    expect(await agent(busy.agentId)).toMatchObject({ status: "running" });
+    expect(await createHeartbeatAgentStatus(db).reconcileStrandedAgentStatuses(() => live,
+      { companyId: busy.companyId, agentId: busy.agentId })).toEqual([]);
+    live.delete(busy.runId);
+    expect(await reconcile()).toEqual([busy.agentId]);
+  });
+
   it("retains an admitted wake even without a run", async () => {
     const { companyId, agentId } = await seed();
     await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", status: "queued" });
