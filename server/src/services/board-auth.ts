@@ -148,6 +148,23 @@ export function boardAuthService(db: Db) {
       .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > now.getTime()) ?? null);
   }
 
+  /**
+   * STUDIO-0131: the Board key this exact token was issued as, when it no longer authenticates (revoked or expired).
+   * Null for a live key and for a token no key was issued as: nothing is said about an unknown token.
+   */
+  async function findInactiveBoardApiKeyByToken(token: string): Promise<{ state: "revoked" | "expired"; at: Date } | null> {
+    const tokenHash = hashBearerToken(token);
+    const now = Date.now();
+    const [row] = await db
+      .select({ revokedAt: boardApiKeys.revokedAt, expiresAt: boardApiKeys.expiresAt })
+      .from(boardApiKeys)
+      .where(eq(boardApiKeys.keyHash, tokenHash));
+    if (!row) return null;
+    if (row.revokedAt) return { state: "revoked", at: row.revokedAt };
+    if (row.expiresAt && row.expiresAt.getTime() <= now) return { state: "expired", at: row.expiresAt };
+    return null;
+  }
+
   async function touchBoardApiKey(id: string) {
     const nowMs = Date.now();
     pruneTouchedBoardApiKeys(nowMs);
@@ -488,6 +505,7 @@ export function boardAuthService(db: Db) {
   return {
     resolveBoardAccess,
     findBoardApiKeyByToken,
+    findInactiveBoardApiKeyByToken,
     touchBoardApiKey,
     revokeBoardApiKey,
     createNamedBoardApiKey,
