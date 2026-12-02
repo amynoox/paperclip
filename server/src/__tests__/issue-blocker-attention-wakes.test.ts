@@ -91,7 +91,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
 
     const first = await wakeRolesForBlockerAttention(db, { enqueueWakeup }, { companyId: f.companyId });
-    expect(first).toMatchObject({ needsAttention: 2, woken: 1, alreadyWoken: 1 });
+    // STUDIO-0127: one role woken (one wake) for the two tasks of the same stuck blocker.
+    expect(first).toMatchObject({ needsAttention: 2, woken: 1, tasksNamed: 2, alreadyWoken: 0 });
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ agentId: f.feedback, input: {
       reason: BLOCKER_ATTENTION_WAKE_REASON,
@@ -102,12 +103,19 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     // The notice the woken role reads is on its own task, the blocker, and names the blocked work.
     const [notice] = await db.select().from(issueComments).where(eq(issueComments.id, calls[0]!.input.contextSnapshot.commentId));
     expect(notice).toMatchObject({ issueId: blocker.id, authorType: "system" });
-    expect(notice!.body).toContain("Feedback Manager, you are its assignee");
+    expect(notice!.body).toContain("Feedback Manager, you are woken once");
+    expect(notice!.body).toContain("You are its assignee");
+    expect(notice!.body).toContain(blockedA.identifier!);
+    expect(notice!.body).toContain(blockedB.identifier!);
 
+    // STUDIO-0127: each blocked task the wake was sent for keeps its own trace of the same wake.
     const logged = [...await roleWokenRows(blockedA.id), ...await roleWokenRows(blockedB.id)];
-    expect(logged).toHaveLength(1);
-    expect(logged[0]!.details).toMatchObject({ outcome: "woken", rule: "blocker_assignee", wokenAgentId: f.feedback,
-      wakeupRequestId: expect.any(String), runId: expect.any(String) });
+    expect(logged).toHaveLength(2);
+    for (const row of logged) {
+      expect(row.details).toMatchObject({ outcome: "woken", rule: "blocker_assignee", wokenAgentId: f.feedback,
+        wakeupRequestId: expect.any(String), runId: expect.any(String) });
+    }
+    expect(new Set(logged.map(row => (row.details as Record<string, unknown>).wakeupRequestId)).size).toBe(1);
 
     // While the wake is queued the blocker has live work: nothing to do.
     const second = await wakeRolesForBlockerAttention(db, { enqueueWakeup }, { companyId: f.companyId });
@@ -141,6 +149,136 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(notices).toHaveLength(1);
     expect(notices[0]!.body).toContain("CEO, you are woken once");
     expect(new Set(refused.mock.calls.map(call => call[1].payload.commentId))).toEqual(new Set([notices[0]!.id]));
+  });
+
+  // STUDIO-0127: production, 30 Nov 2026: the first pass alone would have woken up to 20 roles at once, one wake and
+  // one notice per blocked task, and every task of a chain was handled, not only its root.
+  it("a role responsible for three stuck tasks in one pass gets one wake and one notice that names the three", async () => {
+    const f = await fixture("BAT");
+    // The Loner has no manager: the CEO is the role for each of the three tasks.
+    const stuck = [
+      await f.issue({ title: "First stuck", status: "blocked", assigneeAgentId: f.loner, blockedTransitionAt: anHourAgo() }),
+      await f.issue({ title: "Second stuck", status: "blocked", assigneeAgentId: f.loner, blockedTransitionAt: anHourAgo() }),
+      await f.issue({ title: "Third stuck", status: "blocked", assigneeAgentId: f.loner, blockedTransitionAt: anHourAgo() }),
+    ];
+    const doneBlocker = await f.issue({ status: "done" });
+    await f.blocks(doneBlocker.id, stuck[2]!.id);
+    const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+
+    const first = await wakeRolesForBlockerAttention(db, { enqueueWakeup }, { companyId: f.companyId });
+    expect(first).toMatchObject({ needsAttention: 3, woken: 1, tasksNamed: 3 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ agentId: f.ceo, input: {
+      payload: { issueId: stuck[0]!.id, rule: "ceo", blockedIssueId: stuck[0]!.id },
+      contextSnapshot: { issueId: stuck[0]!.id, wakeReason: "issue_commented" },
+    } });
+    expect(calls[0]!.input.idempotencyKey).toMatch(new RegExp(`^blocker_attention:role:${f.ceo}:[0-9a-f]{16}$`));
+    expect(calls[0]!.input.payload.stateKeys).toHaveLength(3);
+    // One notice, on the first blocked task of the list, naming the three.
+    const notices = await db.select().from(issueComments).where(eq(issueComments.companyId, f.companyId));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ id: calls[0]!.input.contextSnapshot.commentId, issueId: stuck[0]!.id });
+    expect(notices[0]!.body).toContain("CEO, you are woken once for 3 pieces of blocked work");
+    for (const task of stuck) expect(notices[0]!.body).toContain(task.identifier!);
+    for (const task of stuck) {
+      const [row] = await roleWokenRows(task.id);
+      expect(row!.details).toMatchObject({ outcome: "woken", wokenAgentId: f.ceo, targetIssueId: stuck[0]!.id,
+        wakeIdempotencyKey: calls[0]!.input.idempotencyKey });
+    }
+
+    // Each state stays woken once: the run ends, nothing moved, nobody is woken again, and the Board is clear.
+    await settleWakes(f.companyId);
+    const again = await wakeRolesForBlockerAttention(db, { enqueueWakeup }, { companyId: f.companyId });
+    expect(again).toMatchObject({ needsAttention: 3, woken: 0, alreadyWoken: 3 });
+    expect(calls).toHaveLength(1);
+    expect(await boardBlockerEntries(f.companyId)).toEqual([]);
+    // A changed state wakes again, for that task alone.
+    await db.update(issues).set({ blockedTransitionAt: new Date(Date.now() - 30 * 60_000) }).where(eq(issues.id, stuck[1]!.id));
+    await wakeRolesForBlockerAttention(db, { enqueueWakeup }, { companyId: f.companyId });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.input.payload).toMatchObject({ issueId: stuck[1]!.id, stateKeys: [calls[1]!.input.idempotencyKey] });
+  });
+
+  it("a role assignee of two stuck blockers is woken once, on its first stuck task, for both", async () => {
+    const f = await fixture("BAF");
+    const blockerOne = await f.issue({ title: "Triage one", status: "backlog", assigneeAgentId: f.feedback });
+    const blockerTwo = await f.issue({ title: "Triage two", status: "backlog", assigneeAgentId: f.feedback });
+    const blockedOne = await f.issue({ status: "blocked", assigneeAgentId: f.dev, blockedTransitionAt: anHourAgo() });
+    const blockedTwo = await f.issue({ status: "blocked", assigneeAgentId: f.cto, blockedTransitionAt: anHourAgo() });
+    await f.blocks(blockerOne.id, blockedOne.id);
+    await f.blocks(blockerTwo.id, blockedTwo.id);
+    const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+    await wakeRolesForBlockerAttention(db, { enqueueWakeup }, { companyId: f.companyId });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ agentId: f.feedback, input: {
+      payload: { issueId: blockerOne.id, rule: "blocker_assignee", blockerIssueId: blockerOne.id },
+    } });
+    expect(calls[0]!.input.payload.stateKeys).toHaveLength(2);
+    const notices = await db.select().from(issueComments).where(eq(issueComments.companyId, f.companyId));
+    expect(notices.map(notice => notice.issueId)).toEqual([blockerOne.id]);
+    for (const task of [blockerOne, blockerTwo, blockedOne, blockedTwo]) expect(notices[0]!.body).toContain(task.identifier!);
+    await settleWakes(f.companyId);
+    expect(await boardBlockerEntries(f.companyId)).toEqual([]);
+  });
+
+  it("a chain A <- B <- C with A stuck in backlog wakes only A's role, and the notice names B and C", async () => {
+    const f = await fixture("BAK");
+    const a = await f.issue({ title: "Stuck root", status: "backlog", assigneeAgentId: f.feedback });
+    const b = await f.issue({ title: "Behind the root", status: "blocked", assigneeAgentId: f.dev, blockedTransitionAt: anHourAgo() });
+    const c = await f.issue({ title: "Behind B", status: "blocked", assigneeAgentId: f.cto, blockedTransitionAt: anHourAgo() });
+    await f.blocks(a.id, b.id);
+    await f.blocks(b.id, c.id);
+    const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+    const result = await wakeRolesForBlockerAttention(db, { enqueueWakeup }, { companyId: f.companyId });
+    expect(result).toMatchObject({ needsAttention: 2, behindRoot: 1, woken: 1, tasksNamed: 2 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ agentId: f.feedback, input: { payload: { issueId: a.id, rule: "blocker_assignee", blockedIssueId: b.id } } });
+    const [notice] = await db.select().from(issueComments).where(eq(issueComments.id, calls[0]!.input.contextSnapshot.commentId));
+    expect(notice!.issueId).toBe(a.id);
+    expect(notice!.body).toContain(b.identifier!);
+    expect(notice!.body).toContain(`Also waiting behind it: ${c.identifier}`);
+    // B, the root of the chain, carries the trace; C, behind it, wakes nobody on its own.
+    const [rootRow] = await roleWokenRows(b.id);
+    expect(rootRow!.details).toMatchObject({ outcome: "woken", behindIssueIds: [c.id] });
+    expect(await roleWokenRows(c.id)).toEqual([]);
+    await settleWakes(f.companyId);
+    expect(await boardBlockerEntries(f.companyId)).toEqual([]);
+  });
+
+  it("a chain whose root is itself blocked wakes one role for the root only, and the tasks behind it leave the Board with it", async () => {
+    const f = await fixture("BAL");
+    const a = await f.issue({ title: "Blocked root", status: "blocked", assigneeAgentId: f.loner, blockedTransitionAt: anHourAgo() });
+    const b = await f.issue({ title: "Behind the root", status: "blocked", assigneeAgentId: f.dev, blockedTransitionAt: anHourAgo() });
+    const c = await f.issue({ title: "Behind B", status: "blocked", assigneeAgentId: f.cto, blockedTransitionAt: anHourAgo() });
+    await f.blocks(a.id, b.id);
+    await f.blocks(b.id, c.id);
+    const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+    const result = await wakeRolesForBlockerAttention(db, { enqueueWakeup }, { companyId: f.companyId });
+    expect(result).toMatchObject({ needsAttention: 3, behindRoot: 2, woken: 1, tasksNamed: 3 });
+    // Before: the CEO for A's own state, and A's assignee for the state of B and C (A is their stuck blocker).
+    expect(calls.map(call => [call.agentId, call.input.payload.issueId, call.input.payload.rule])).toEqual([[f.ceo, a.id, "ceo"]]);
+    const [notice] = await db.select().from(issueComments).where(eq(issueComments.id, calls[0]!.input.contextSnapshot.commentId));
+    expect(notice!.body).toContain(`Also waiting behind it: ${b.identifier}`);
+    expect(notice!.body).toContain(c.identifier!);
+    await settleWakes(f.companyId);
+    expect(await boardBlockerEntries(f.companyId)).toEqual([]);
+    const again = await wakeRolesForBlockerAttention(db, { enqueueWakeup }, { companyId: f.companyId });
+    expect(again).toMatchObject({ woken: 0, alreadyWoken: 1, behindRoot: 2 });
+  });
+
+  it("a visit of one blocked task evaluates its whole company: one wake for the role's tasks, the others paced", async () => {
+    const f = await fixture("BAP");
+    const stuck = [
+      await f.issue({ status: "blocked", assigneeAgentId: f.loner, blockedTransitionAt: anHourAgo() }),
+      await f.issue({ status: "blocked", assigneeAgentId: f.loner, blockedTransitionAt: anHourAgo() }),
+    ];
+    const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+    const pacing = { lastEvaluatedAt: new Map<string, number>(), recheckMs: 5 * 60_000 };
+    await wakeRolesForBlockerAttention(db, { enqueueWakeup }, { companyId: f.companyId, issueId: stuck[1]!.id, pacing });
+    const second = await wakeRolesForBlockerAttention(db, { enqueueWakeup }, { companyId: f.companyId, issueId: stuck[0]!.id, pacing });
+    expect(second).toMatchObject({ checked: 0, woken: 0 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.input.payload.stateKeys).toHaveLength(2);
   });
 
   it("wakes again when the blocking state changes (the stuck blocker is given to another role)", async () => {
