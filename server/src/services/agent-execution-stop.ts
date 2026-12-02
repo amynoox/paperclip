@@ -6,7 +6,8 @@ import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
 import { isPreDispatchCancellation, markSettledStopsBeforeProcessLaunch, PRE_DISPATCH_CANCELLATION_KEY } from "./pre-dispatch-cancellation.js";
-import { engineStopProvenNowOrSoon } from "./provider-stop-proof.js";
+import { engineObservedAlive, engineStopProvenNowOrSoon, pauseCutEngineStopUnproven } from "./provider-stop-proof.js";
+import { adapterExecutionControls } from "./adapter-execution-control.js";
 
 // STUDIO-0068: the stop proof reads every run the agents ever had. Production, 18 Nov 2026: with whole rows
 // (result_json, usage_json, context_snapshot...) the runs of one long-lived role were 864 MB compressed in the
@@ -92,6 +93,34 @@ export async function sshClientStopProvesPause(
   return true;
 }
 
+/**
+ * STUDIO-0130: a steered run THIS pause cut, whose engine stop is not proven, concludes the pause at once when nothing
+ * of it is still live: every lease released without a failed cleanup, no adapter execution of it still running here,
+ * no recorded ssh client (or group) still alive, and no observation of its machine that saw something of it alive.
+ *
+ * Production, 2 Dec 2026 (two windows): the CTO and the Quality Manager stayed `pausing` about ten minutes, holds
+ * manual and no live run, until the ssh client rule (STUDIO-0043) accepted the steering link's absence; only then was
+ * the run marked (STUDIO-0097: the next run of its task opens a new conversation in a new folder). The mark is what
+ * protects the work when the engine's stop is not proven, not the ten minutes: the pause now marks the run at once
+ * (agent-lifecycle-driver.ts, markEngineStopsUnprovenAtPause) and completes. What is still live keeps holding, as before.
+ * A person's continuation of such a run accepts the same (explicit-native-continuation.ts), once the run is marked.
+ * The caller checks that the pause cut the run (its own bound).
+ */
+export async function steeredPauseCutConcludesUnproven(db: Db,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "processPid" | "processGroupId" | "processStartedAt">,
+  runLeases: Pick<typeof environmentLeases.$inferSelect, "releasedAt" | "status" | "cleanupStatus">[]) {
+  if (!runLeases.every(lease => lease.releasedAt && ["released", "expired"].includes(lease.status) && lease.cleanupStatus !== "failed")) return false;
+  if (adapterExecutionControls.has(run.id)) return false;
+  if (run.processPid && !absent(run.processPid)) {
+    // Alive under the recorded number, unless that number now belongs to a program born later.
+    const observed = run.processStartedAt ? await readProcessStartedAt(run.processPid).catch(() => null) : null;
+    if (!observed || new Date(observed).getTime() === run.processStartedAt!.getTime()) return false;
+  }
+  if (run.processGroupId && run.processGroupId !== run.processPid && !absent(-run.processGroupId)) return false;
+  if (!await pauseCutEngineStopUnproven(db, { companyId: run.companyId, runId: run.id })) return false;
+  return !await engineObservedAlive(db, run.companyId, run.id);
+}
+
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
 export async function agentExecutionsHaveStopped(db: Db, agentIds: string[], options: AgentExecutionStopOptions = {}) {
   if (!agentIds.length) return true;
@@ -165,9 +194,12 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[], opt
       // pause cut: a run an earlier pause cut is never observed again here (each observation is an ssh connection to
       // the role's account; the account's service manager it starts would be seen, born since the engine, by the
       // observation of this pause's run that follows it).
+      // STUDIO-0130: without the proof, a steered run this pause cut no longer waits for the ssh client rule's ten
+      // minutes when nothing of it is still live: it is marked when the pause concludes, at once.
       if (run.status === "cancelled" && !cancelledBeforeDispatch && !runLeases.every(hasRemoteTerminationReceipt) &&
           !(options.pauseStop && (await sshClientStopProvesPause(run, runLeases, now)
-            || (cutByThisPause(run) && await engineStopProvenNowOrSoon(db, { companyId: run.companyId, runId: run.id }))))) return false;
+            || (cutByThisPause(run) && (await engineStopProvenNowOrSoon(db, { companyId: run.companyId, runId: run.id })
+              || await steeredPauseCutConcludesUnproven(db, run, runLeases)))))) return false;
       continue;
     }
     let processAlive = Boolean(run.processPid && !absent(run.processPid));
