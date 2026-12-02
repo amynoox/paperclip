@@ -39,10 +39,23 @@ function publishStatus(agent: typeof agents.$inferSelect, outcome: string) {
   });
 }
 
-export function settledAgentWorkCondition(liveRunIds: ReadonlySet<string>, now: Date) {
-  const localRuns = liveRunIds.size > 0
+// STUDIO-0132: the live set merges in-process registries whose keys are not
+// all run ids. The adapter process registry also holds probe keys such as the
+// Codex observability version probe (`<runId>-observability-version`) and the
+// environment-test and model-discovery keys. On 2 Dec 2026 (03:34:03 and 04:50
+// UTC) one such key reached the `::uuid` list below and every reconciliation
+// query failed with "invalid input syntax for type uuid", so the
+// stranded-agent-status queue settled no agent at all. Only canonical uuids can
+// name a heartbeat run; a probe runs inside its own run, whose id stays in the
+// live set as long as that run executes, so dropping the probe key keeps the
+// exclusion of agents with a run still executing here.
+const RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function settledAgentWorkCondition(liveRunIdKeys: ReadonlySet<string>, now: Date) {
+  const liveRunIds = [...liveRunIdKeys].filter(id => RUN_ID_RE.test(id));
+  const localRuns = liveRunIds.length > 0
     ? sql`AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r
-        WHERE r.id IN (${sql.join([...liveRunIds].map(id => sql`${id}::uuid`), sql`, `)})
+        WHERE r.id IN (${sql.join(liveRunIds.map(id => sql`${id}::uuid`), sql`, `)})
           AND r.company_id = ${agents.companyId} AND r.agent_id = ${agents.id})`
     : sql``;
   return sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs r
