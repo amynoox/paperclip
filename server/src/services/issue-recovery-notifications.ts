@@ -25,7 +25,9 @@ export const ISSUE_RECOVERY_MAX_AGENT_ISSUE_IDS = 2_000;
 export const ISSUE_RECOVERY_RELOAD_HINT = JSON.stringify({ companyId: "", reload: true });
 const UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 
-const COMPANY_QUEUES: DeliveryQueue[] = [DELIVERY_QUEUES.orphanBlockers, DELIVERY_QUEUES.activeRecoveryActions, DELIVERY_QUEUES.taskWatchdogs];
+// STUDIO-0128: the owner-attention queue (recovery/owner-attention.ts) is a company queue.
+const COMPANY_QUEUES: DeliveryQueue[] = [DELIVERY_QUEUES.orphanBlockers, DELIVERY_QUEUES.ownerAttention, DELIVERY_QUEUES.activeRecoveryActions,
+  DELIVERY_QUEUES.taskWatchdogs];
 export const ISSUE_RECOVERY_TASK_QUEUES: readonly DeliveryQueue[] = [DELIVERY_QUEUES.strandedAssignments,
   DELIVERY_QUEUES.assignedWorkInvariant, DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks];
 const TASK_QUEUES = ISSUE_RECOVERY_TASK_QUEUES;

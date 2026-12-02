@@ -29,6 +29,16 @@ export const interactionResolverGovernanceSchema = z.object({
     relaunchAfterMinutes: z.number().int().min(1).max(1440).optional(),
     managerAfterMinutes: z.number().int().min(1).max(1440).optional(),
   }).strict().optional(),
+  // STUDIO-0128: the owner receives only decisions. `technicalGestureAgentId` names the role to which a card asking a
+  // person for a technical gesture is re-addressed (none: not re-addressed). The two delays: a card to a person left
+  // unanswered, and a task held by a person that blocks a role's task, wake the CEO once after them.
+  // `enabled: false` switches the whole piece off for the company.
+  ownerAttention: z.object({
+    enabled: z.boolean().optional(),
+    technicalGestureAgentId: z.string().guid().nullable().optional(),
+    unansweredCardAfterMinutes: z.number().int().min(1).max(10080).optional(),
+    personBlockerAfterMinutes: z.number().int().min(1).max(10080).optional(),
+  }).strict().optional(),
 }).strict().default({});
 
 export const createCompanySchema = z.object({
