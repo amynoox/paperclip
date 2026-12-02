@@ -18678,7 +18678,8 @@ export function issueRoutes(
       // transaction (see assertRequestConfirmationTargetIsCurrent). We deliberately
       // do not pre-check the revision here: a separate route-level read would be
       // non-atomic with the insert and only duplicate the service gate.
-      const interaction = await issueThreadInteractionService(db).create(
+      // STUDIO-0128: a card a role addresses to a person as a technical gesture goes to the technical-gesture role.
+      const interaction = await issueThreadInteractionService(db).createFromRole(
         issue,
         {
           ...req.body,

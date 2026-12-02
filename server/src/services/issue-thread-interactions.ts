@@ -116,8 +116,9 @@ import {
   withdrawIssueThreadInteractionSchema,
 } from "@paperclipai/shared";
 import { z } from "zod";
-import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { assertAddresseeWakeIssue } from "./addressee-wake-issue.js";
+import { planOwnerCardRoute, recordOwnerCardRoute } from "./recovery/owner-attention.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { authorizationService } from "./authorization.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
@@ -3728,6 +3729,35 @@ export function issueThreadInteractionService(
         await emitResolvedInteractionsTelemetry(db, expired);
       }
       return { expired: expired.length };
+    },
+
+    // STUDIO-0128: a card a role writes (the issue route, a plugin acting for a role). A card a role addresses to a
+    // person as a technical gesture is addressed to the company's technical-gesture role before it is written, so the
+    // owner never has it (recovery/owner-attention.ts); every other card is created as asked. When the re-addressed
+    // card is refused (the asker may not address that role), the card is created as asked: nothing is lost, and the
+    // task says why.
+    createFromRole: async (
+      issue: { id: string; companyId: string },
+      input: CreateIssueThreadInteractionInput,
+      actor: InteractionActor,
+      options: CreateInteractionOptions = {},
+    ): Promise<IssueThreadInteraction> => {
+      const service = issueThreadInteractionService(db, opts);
+      let plan = await planOwnerCardRoute(db, { issue, input, actorAgentId: actor.agentId ?? null });
+      if (plan.applies && plan.route) {
+        const route = plan.route;
+        try {
+          const routed = await service.create(issue, route.input as CreateIssueThreadInteractionInput, actor, options);
+          await recordOwnerCardRoute(db, plan, routed);
+          return routed;
+        } catch (error) {
+          if (!(error instanceof HttpError) || error.status >= 500) throw error;
+          plan = { ...plan, route: null, notRouted: { reason: "refused", agentId: route.agentId, detail: error.message } };
+        }
+      }
+      const card = await service.create(issue, input, actor, options);
+      await recordOwnerCardRoute(db, plan, card);
+      return card;
     },
 
     create: async (

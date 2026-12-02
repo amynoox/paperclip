@@ -517,6 +517,7 @@ import { reconcileHeldCommentHandover as reconcileHeldCommentHandoverForIssue } 
 import {
   redeliverAfterQuestionRelaunch, relaunchUnansweredAgentQuestions as relaunchUnansweredAgentQuestionsForIssue,
 } from "./recovery/unanswered-agent-question.js";
+import { reviewOwnerAttention as reviewOwnerAttentionForCompany, type OwnerAttentionWake } from "./recovery/owner-attention.js";
 import { recoveryService } from "./recovery/service.js";
 import {
   createRunDispatch,
@@ -1854,6 +1855,21 @@ export function heartbeatService(
       });
     } catch (err) {
       logger.warn({ err, issueId: scope.issueId }, "unanswered question pass failed; the next pass retries");
+      return null;
+    }
+  }
+
+  // STUDIO-0128: what waits on a person (recovery/owner-attention.ts): the CEO woken once for a card to a person left
+  // unanswered, or a task held by a person in front of a role. Run per company by its recovery queue; never fails it.
+  async function reviewOwnerAttention(scope: { companyId: string }) {
+    try {
+      const result = await reviewOwnerAttentionForCompany(db, {
+        wake: ((agentId, request) => enqueueWakeup(agentId, request as Parameters<typeof enqueueWakeup>[1])) as OwnerAttentionWake,
+        treeHoldActive: async issueId => Boolean(await treeControlSvc.getActivePauseHoldGate(scope.companyId, issueId)),
+      }, { companyId: scope.companyId });
+      return result.retryAt;
+    } catch (err) {
+      logger.warn({ err, companyId: scope.companyId }, "owner attention pass failed; the next pass retries");
       return null;
     }
   }
@@ -4624,6 +4640,7 @@ export function heartbeatService(
           return reconcileStrandedAssignedIssues({ ...scope, skipExternalConversationSettlement: true, skipRelatedRecovery: true });
         },
         orphanBlockers: recovery.reconcileUnassignedBlockingIssues,
+        ownerAttention: reviewOwnerAttention,
         recoveryActions: recovery.reconcileActiveRecoveryActions,
         dependencies: async scope => {
           await reconcileHeldCommentHandover(scope);
