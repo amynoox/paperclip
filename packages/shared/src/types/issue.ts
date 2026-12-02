@@ -1423,7 +1423,11 @@ export interface AskUserQuestionsPayload {
   questionSet?: PaperclipQuestionSetPayload;
   /** Correlates a recovered interaction with the live runtime request it replaces. */
   runtimeRequestId?: string | null;
+  /** STUDIO-0128: a card a role addresses to a person: a decision, or a technical gesture a role can do. */
+  nature?: IssueThreadInteractionNature;
 }
+
+export type IssueThreadInteractionNature = "decision" | "technical_gesture";
 
 export interface AskUserQuestionsAnswer {
   questionId: string;
@@ -1623,6 +1627,8 @@ export interface RequestConfirmationPayload {
   toolAction?: RequestConfirmationToolActionPayload;
   secretProposal?: RequestConfirmationSecretProposalPayload;
   connectionAuthorization?: RequestConfirmationConnectionAuthorizationPayload;
+  /** STUDIO-0128: see AskUserQuestionsPayload.nature. */
+  nature?: IssueThreadInteractionNature;
 }
 
 export interface RequestCheckboxConfirmationOption {

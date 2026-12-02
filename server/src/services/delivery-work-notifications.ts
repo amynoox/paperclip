@@ -22,6 +22,8 @@ export const DELIVERY_QUEUES = {
   taskRetryReceiptSettlement: "task-retry-receipt-settlement",
   nativeStatusWakeIntents: "native-status-wake-intents",
   orphanBlockers: "orphan-blockers",
+  // STUDIO-0128: what waits on a person (recovery/owner-attention.ts).
+  ownerAttention: "owner-attention",
   activeRecoveryActions: "active-recovery-actions",
   strandedAssignments: "stranded-assignments",
   resolvedDependencies: "resolved-dependencies",

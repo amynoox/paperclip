@@ -1564,6 +1564,12 @@ export const paperclipQuestionSetPayloadSchema = z
     }
   });
 
+// STUDIO-0128: what a card a role addresses to a person asks of that person: a decision only the person can take, or
+// a technical gesture (a pose, a command, a pull request to open) that a role can do. Production, 29 Nov-1 Dec 2026:
+// roles asked the owner for gestures and nothing re-addressed them. A value outside the two is refused, never dropped.
+export const ISSUE_THREAD_INTERACTION_NATURES = ["decision", "technical_gesture"] as const;
+export const issueThreadInteractionNatureSchema = z.enum(ISSUE_THREAD_INTERACTION_NATURES);
+
 const askUserQuestionsPayloadFields = {
   version: z.literal(1),
   title: z.string().trim().max(240).nullable().optional(),
@@ -1574,6 +1580,7 @@ const askUserQuestionsPayloadFields = {
   questionSet: paperclipQuestionSetPayloadSchema.optional(),
   /** Stable correlation for draft handoff from a live runtime request. */
   runtimeRequestId: z.string().trim().min(1).max(255).nullable().optional(),
+  nature: issueThreadInteractionNatureSchema.optional(),
 };
 
 export const askUserQuestionsPayloadSchema = z
@@ -1753,6 +1760,7 @@ export const requestConfirmationPayloadSchema = z.object({
   target: requestConfirmationTargetSchema.nullable().optional(),
   toolAction: requestConfirmationToolActionPayloadSchema.optional(),
   secretProposal: requestConfirmationSecretProposalPayloadSchema.optional(),
+  nature: issueThreadInteractionNatureSchema.optional(),
 });
 
 export const requestCheckboxConfirmationOptionSchema = z.object({
