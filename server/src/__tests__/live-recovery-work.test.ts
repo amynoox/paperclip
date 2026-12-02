@@ -13,6 +13,7 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { runningProcesses } from "../adapters/index.js";
 import { notifyLiveRunRecovery, notifyLiveResourceRecovery, notifyStrandedAgentStatus } from "../services/live-run-recovery-notifications.js";
 import { notifyExecutionRunWork } from "../services/execution-control-notifications.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
@@ -773,6 +774,36 @@ describe("residual recovery production matrix", () => {
       await tx.update(agents).set({ status: "running", updatedAt: old }).where(eq(agents.id, f.agent.id));
     });
     await start(); await vi.waitFor(async () => expect((await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0].status).toBe("idle"));
+    await quiet();
+  });
+  // STUDIO-0132: on 2 Dec 2026 a Codex observability version probe key (`<runId>-observability-version`) in the
+  // process registry reached the `::uuid` list of the reconciliation, and every pass failed with "invalid input
+  // syntax for type uuid": no stranded agent status was settled. Only run ids enter the live-run exclusion list; a
+  // run id still executing here keeps its agent out, as before.
+  it("settles stranded agent status while the process registry holds probe keys that are not run ids", async () => {
+    const f = await fixture(), old = new Date(Date.now() - 6 * 60_000);
+    const [busy] = await db.insert(agents).values({ companyId: f.companyId, name: "Busy process", status: "running",
+      adapterType: "process", adapterConfig: f.agent.adapterConfig, runtimeConfig: f.agent.runtimeConfig, updatedAt: old }).returning();
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id, status: "succeeded", finishedAt: old });
+    const [busyRun] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: busy.id, status: "succeeded",
+      finishedAt: old }).returning();
+    const keys = [`${randomUUID()}-observability-version`, `codex-envtest-${Date.now()}-1f2e`,
+      `${busyRun.id}-observability-version`, busyRun.id];
+    for (const key of keys) runningProcesses.set(key, { child: undefined as never, graceSec: 0, processGroupId: null });
+    const status = async (agentId: string) => (await db.select().from(agents).where(eq(agents.id, agentId)))[0].status;
+    try {
+      await db.transaction(async tx => {
+        for (const agentId of [f.agent.id, busy.id]) await notifyStrandedAgentStatus(tx, { companyId: f.companyId, agentId });
+        await tx.update(agents).set({ status: "running", updatedAt: old }).where(eq(agents.id, f.agent.id));
+      });
+      await start(); await vi.waitFor(async () => expect(await status(f.agent.id)).toBe("idle"));
+      expect(await status(busy.id)).toBe("running");
+      runningProcesses.delete(busyRun.id);
+      await notifyStrandedAgentStatus(db, { companyId: f.companyId, agentId: busy.id });
+      await vi.waitFor(async () => expect(await status(busy.id)).toBe("idle"));
+    } finally {
+      for (const key of keys) runningProcesses.delete(key);
+    }
     await quiet();
   });
   it("retains only skipped agent lock work until a lock-only transaction releases it", async () => {
