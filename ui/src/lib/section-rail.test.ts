@@ -153,6 +153,32 @@ describe("swipe between sections", () => {
     expect(swipeStartIsBlocked(document.getElementById("action"), 200, 466)).toBe(true);
   });
 
+  it("leaves a code block button alone when the touch reports its text rather than its element (STUDIO-0129)", () => {
+    document.body.innerHTML = `<main><p id="text">Hello</p>
+      <div class="paperclip-markdown-codeblock"><div class="paperclip-markdown-codeblock-actions">
+      <button id="copy" type="button"><span id="copy-label">Copy</span></button></div><pre><code>x</code></pre></div></main>`;
+    const copyText = document.getElementById("copy-label")!.firstChild!;
+    expect(copyText.nodeType).toBe(Node.TEXT_NODE);
+    expect(swipeStartIsBlocked(copyText, 200, 466)).toBe(true);
+    // The same kind of target on plain text still lets the swipe start.
+    expect(swipeStartIsBlocked(document.getElementById("text")!.firstChild, 200, 466)).toBe(false);
+    expect(swipeStartIsBlocked(null, 200, 466)).toBe(false);
+  });
+
+  it("leaves the controls inside the content alone, but not a whole-row link of a list (STUDIO-0129)", () => {
+    document.body.innerHTML = `<main>
+      <div class="paperclip-markdown"><p id="prose">Some text <a id="inline-link" href="/x">a link</a></p></div>
+      <div id="role-button" role="button">Open run</div><div role="tablist"><span id="tab" role="tab">Tab</span></div>
+      <span id="switch" role="switch">On</span><label id="label">Name <span id="label-text">x</span></label>
+      <details><summary id="summary">More</summary></details><div role="toolbar"><span id="tool">B</span></div>
+      <a id="row-link" href="/PAP/issues/PAP-1"><span id="row-title">A task</span></a></main>`;
+    for (const id of ["inline-link", "role-button", "tab", "switch", "label", "label-text", "summary", "tool"]) {
+      expect(swipeStartIsBlocked(document.getElementById(id), 200, 466), id).toBe(true);
+    }
+    expect(swipeStartIsBlocked(document.getElementById("prose"), 200, 466)).toBe(false);
+    expect(swipeStartIsBlocked(document.getElementById("row-title"), 200, 466)).toBe(false);
+  });
+
   it("lets a swipe start on the page while the rail marks the root, and blocks it on the rail", () => {
     document.documentElement.dataset.sectionRail = "true";
     try {

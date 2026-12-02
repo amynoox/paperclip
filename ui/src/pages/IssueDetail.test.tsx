@@ -2800,6 +2800,53 @@ describe("IssueDetail", () => {
     ).toBe(false);
   });
 
+  it.each([true, false])(
+    "keeps the task's \"…\" menu on the phone layout, the closed format (Streamlined UI: %s, STUDIO-0129)",
+    async (streamlined) => {
+      mockSidebarState.isMobile = true;
+      if (!streamlined) {
+        mockInstanceSettingsApi.getExperimental.mockResolvedValue({
+          enableIssuePlanDecompositions: false,
+          enableExperimentalFileViewer: false,
+          enableExternalObjects: false,
+          enableStreamlinedUi: false,
+        });
+      }
+      mockIssuesApi.get.mockResolvedValue(createIssue());
+
+      await act(async () => {
+        renderIssueView();
+      });
+      await waitForAssertion(() =>
+        expect(container.querySelector('button[aria-label="More task actions"]')).not.toBeNull(),
+      );
+      const more = container.querySelector<HTMLButtonElement>('button[aria-label="More task actions"]')!;
+      const header = container.querySelector('[data-testid="issue-detail-header"]')!;
+      expect(header.contains(more)).toBe(true);
+      // Nothing between the button and the header hides it below md (the bench measured it 0 × 0 at 443 px).
+      for (let node: Element | null = more; node && node !== header; node = node.parentElement) {
+        expect(String(node.getAttribute("class") ?? "").split(/\s+/)).not.toContain("hidden");
+      }
+      // A 40 px touch target.
+      expect(more.className).toContain("size-10");
+      if (streamlined) {
+        const titleActions = container.querySelector('[data-slot="task-title-actions"]');
+        expect(titleActions?.contains(more)).toBe(true);
+        expect(titleActions?.className).toContain("h-10");
+        // The title leaves room for the button above its end.
+        expect(container.querySelector('[data-slot="task-detail-title"]')?.parentElement?.className).toContain("pr-11");
+      }
+      // The desktop-only header buttons stay hidden on the phone.
+      const copy = header.querySelector<HTMLElement>('.hidden[title="Copy task as markdown"]');
+      if (!streamlined) expect(copy?.className).toContain("md:inline-flex");
+
+      await act(async () => more.click());
+      const hide = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button"))
+        .find((button) => button.textContent?.trim() === "Hide this task");
+      expect(hide).toBeDefined();
+    },
+  );
+
   it.each([false, true])(
     "preserves explicit upload receipt IDs through the page mutation (reassign=%s)",
     async (reassign) => {

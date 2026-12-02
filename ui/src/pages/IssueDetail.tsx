@@ -7588,7 +7588,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       )}
     >
       {streamlinedTaskDetailEnabled ? (
-        <div className="flex min-w-0 items-start gap-2 md:items-center md:pr-8">
+        <div
+          className={cn(
+            "flex min-w-0 items-start gap-2 md:items-center md:pr-8",
+            // STUDIO-0129: on the phone layout the title leaves room for the 40 px "…" button above its end.
+            isMobile && "pr-11",
+          )}
+        >
           {!proposedTaskHeader ? (
             <div className="hidden md:block">{issueStatusControl}</div>
           ) : null}
@@ -7813,11 +7819,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           </div>
         )}
 
-        <div className="hidden md:flex items-center md:ml-auto shrink-0">
+        {/* STUDIO-0129: this group used to be hidden below md, which took the "…" menu (pause, cancel,
+            privacy, hide) away from the phone layout: the bench of studio.37 (30 Nov 2026) measured
+            "More task actions" at 0 × 0 at 443 × 900. The group now shows on the phone with only the "…"
+            button; the other buttons stay desktop-only, as before. */}
+        <div
+          className={cn(
+            "flex items-center md:ml-auto shrink-0",
+            (streamlinedTaskDetailEnabled || (isMobile && isFromInbox)) && "ml-auto",
+          )}
+        >
           {!streamlinedTaskDetailEnabled && canArchiveFromInbox && (
             <Button
               variant="ghost"
               size="icon-xs"
+              className="hidden md:inline-flex"
               onClick={() => {
                 if (!archivePending && issue?.id)
                   archiveFromInbox.mutate(issue.id);
@@ -7833,6 +7849,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             <Button
               variant="ghost"
               size="icon-xs"
+              className="hidden md:inline-flex"
               onClick={() => setFileViewerPromptOpen(true)}
               title="Open file... (g f)"
               aria-label="Open file in this issue"
@@ -7844,6 +7861,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             <Button
               variant="ghost"
               size="icon-xs"
+              className="hidden md:inline-flex"
               onClick={copyIssueToClipboard}
               title="Copy task as markdown"
             >
@@ -7862,7 +7880,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                 open={false}
                 onToggle={openTaskSidePanel}
                 shortcut="]"
-                className="shrink-0"
+                className="hidden shrink-0 md:inline-flex"
               />
             </TooltipProvider>
           ) : null}
@@ -7870,7 +7888,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             data-slot="task-title-actions"
             className={cn(
               streamlinedTaskDetailEnabled &&
-                "absolute right-0 top-0 flex h-7 items-center",
+                "absolute right-0 top-0 flex items-center",
+              streamlinedTaskDetailEnabled && (isMobile ? "h-10" : "h-7"),
             )}
           >
             <IssuePrivacyActions
@@ -7886,7 +7905,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                 <Button
                   variant="ghost"
                   size="icon-xs"
-                  className="shrink-0"
+                  // STUDIO-0129: a 40 px touch target on the phone layout.
+                  className={cn("shrink-0", isMobile && "size-10")}
                   aria-label="More task actions"
                   title="More task actions"
                   onKeyDown={(event) => {

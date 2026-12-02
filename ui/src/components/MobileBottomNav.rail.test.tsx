@@ -144,6 +144,44 @@ describe("MobileBottomNav as a section rail (STUDIO-0115)", () => {
       expect(navigate).not.toHaveBeenCalled();
     } finally { await view.unmount(); }
   });
+
+  it("does not change section on a swipe that starts on a code block's copy or wrap button, but does from plain text (STUDIO-0129)", async () => {
+    setWindow(466, 678);
+    const view = await render(<MobileBottomNav visible rail />);
+    // The markup MarkdownBody draws for a fenced code block in a comment or a document.
+    const page = document.createElement("main");
+    page.innerHTML = `<div class="paperclip-markdown"><p id="prose">Plain text of a comment</p>
+      <div class="paperclip-markdown-codeblock"><pre><code>npm test</code></pre>
+      <div class="paperclip-markdown-codeblock-actions">
+        <button id="wrap" type="button" class="paperclip-markdown-codeblock-action"><svg id="wrap-icon"></svg></button>
+        <button id="copy" type="button" class="paperclip-markdown-codeblock-action"><svg></svg><span id="copy-label">Copy</span></button>
+      </div></div></div>`;
+    document.body.append(page);
+    const swipeFrom = (target: EventTarget, fromX: number, toX: number) => {
+      const touch = (x: number) => ({ clientX: x, clientY: 300, target }) as unknown as Touch;
+      const start = new Event("touchstart", { bubbles: true }) as TouchEvent;
+      Object.defineProperty(start, "touches", { value: [touch(fromX)] });
+      target.dispatchEvent(start);
+      const end = new Event("touchend", { bubbles: true }) as TouchEvent;
+      Object.defineProperty(end, "touches", { value: [] });
+      Object.defineProperty(end, "changedTouches", { value: [touch(toX)] });
+      target.dispatchEvent(end);
+    };
+    try {
+      const byId = (id: string) => document.getElementById(id)!;
+      for (const target of [byId("copy"), byId("copy-label"), byId("copy-label").firstChild!, byId("wrap"), byId("wrap-icon")]) {
+        swipeFrom(target, 300, 150);
+        swipeFrom(target, 150, 300);
+      }
+      expect(navigate).not.toHaveBeenCalled();
+      // The same swipes from the comment's plain text change section.
+      swipeFrom(byId("prose"), 300, 150);
+      expect(navigate).toHaveBeenLastCalledWith("/decisions", expect.anything());
+      swipeFrom(byId("prose").firstChild!, 150, 300);
+      expect(navigate).toHaveBeenLastCalledWith("/chats", expect.anything());
+      expect(navigate).toHaveBeenCalledTimes(2);
+    } finally { await view.unmount(); }
+  });
 });
 
 describe("plugin page icon in More (STUDIO-0115)", () => {
