@@ -177,6 +177,7 @@ For an open answer, use a text field. Use a confirmation for a concrete yes/no d
 
 Omit `addresseeUserId` for ordinary questions.
 In Agent Chat, Paperclip addresses the question to the conversation owner automatically. On a task, leave the recipient open unless a particular person must answer. For that case, explicitly address their exact Paperclip user ID, including any prefix. The server rejects unknown or unauthorized recipients. Do not guess IDs or infer authority from a title. Agent-directed questions use `addresseeAgentId` and omit `resolverPolicy`.
+A question or confirmation for a person states what it asks in `payload.nature`: `"decision"` when only that person can decide, `"technical_gesture"` when it asks for an action a role could do (a deployment, a command, a pull request to open). The server sends a `technical_gesture` card to the company's technical-gesture role instead of the person; a card without `nature` stays with the person, is marked on the task, and is reviewed by the CEO. To ask a person for a decision or a gesture, use a card, not a task assigned to that person.
 
 ```json
 {

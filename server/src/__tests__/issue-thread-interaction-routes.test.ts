@@ -35,6 +35,9 @@ const mockInteractionService = vi.hoisted(() => ({
   listForIssue: vi.fn(),
   getForIssue: vi.fn(),
   create: vi.fn(),
+  // STUDIO-0128: the route creates a card through createFromRole, which routes a role's technical-gesture card and
+  // otherwise creates it as asked; here it is the creation the cases below observe.
+  createFromRole(...args: unknown[]) { return (this.create as (...a: unknown[]) => unknown)(...args); },
   acceptInteraction: vi.fn(),
   acceptSuggestedTasks: vi.fn(),
   rejectInteraction: vi.fn(),

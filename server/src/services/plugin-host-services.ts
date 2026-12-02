@@ -2759,7 +2759,8 @@ export function buildHostServices(
           const named = await issues.getById(namedWakeIssueId);
           if (!inCompany(named, companyId) || !(await pluginCanReadIssue(named))) refuseAddresseeWakeIssue();
         }
-        const interaction = await issueThreadInteractionService(db).create(issue, params.interaction as CreateIssueThreadInteraction, {
+        // STUDIO-0128: a card a role addresses to a person as a technical gesture goes to the technical-gesture role.
+        const interaction = await issueThreadInteractionService(db).createFromRole(issue, params.interaction as CreateIssueThreadInteraction, {
           agentId: params.authorAgentId ?? null,
         });
         await logPluginActivity({
