@@ -1331,7 +1331,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         Boolean(nonRetryablePreflightFailureCode(err)) ||
-        isWorkspaceSyncConflictFailure(thrownMessage),
+        isWorkspaceSyncConflictFailure(thrownMessage) ||
+        // STUDIO-0126: see failRunSetup; the same rule when the task's checkout is refused before the engine starts.
+        (workspaceValidationFailure !== null && !legacyAdapterEntered && run.runtimeMode !== "native"),
     });
     await setWakeupStatus(run.wakeupRequestId, "failed", {
       finishedAt: new Date(),
@@ -1788,7 +1790,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost,
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost ||
+          // STUDIO-0126: a task's workspace refused before any engine started (`workspace_validation_failed`) is a
+          // fact of that task, not of the role: the run fails with its code, the role is not put in `error`.
+          // Production, 30 Nov 2026: the CEO's run e3f1aa87 on TR-3487 (another role's isolated_workspace task whose
+          // base workspace is not a git checkout) failed so, and the CEO went to `error`.
+          (workspaceValidationSetupFailure !== null && !providerDispatchStarted),
       }).catch(() => undefined);
     }
   }
