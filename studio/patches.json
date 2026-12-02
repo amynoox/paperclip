@@ -3599,6 +3599,48 @@
       "origin": "Pilot's list accepted by the owner after the 30 Nov 2026 production reading. Branch studio/blocker-attention-roots from studio.38 + STUDIO-0124."
     },
     {
+      "id": "STUDIO-0128",
+      "title": "The owner receives only decisions: route a role's technical-gesture card to the technical-gesture role, and wake the CEO for what waits on a person",
+      "status": "implemented-not-deployed",
+      "problem": "Production, 29 Nov - 1 Dec 2026: roles waited for a technical gesture of the owner (a pose, a command, a pull request to open) through a card or a task addressed to him, and nothing re-addressed it. TR-4174 and TR-4240 were todo tasks created by roles and assigned to the owner, each blocking another role's task (TR-3295, TR-4005; TR-4032 in progress); they stayed one to two days. The blocker-attention piece reads only blocked tasks, so a todo blocker held by a person in front of an in_progress task was never seen, and a card to a person was never reviewed.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The issue thread interaction service (creation by a role) and the issue recovery queues (owner attention worker).",
+      "paths": [
+        "server/src/services/recovery/owner-attention.ts",
+        "server/src/services/recovery/work.ts",
+        "server/src/services/issue-thread-interactions.ts",
+        "server/src/services/heartbeat.ts",
+        "server/src/services/delivery-work-notifications.ts",
+        "server/src/services/issue-recovery-notifications.ts",
+        "server/src/services/plugin-host-services.ts",
+        "server/src/routes/issues.ts",
+        "packages/shared/src/validators/issue.ts",
+        "packages/shared/src/validators/company.ts",
+        "packages/shared/src/types/issue.ts",
+        "packages/shared/src/types/company.ts",
+        "skills/paperclip/SKILL.md",
+        "skills/paperclip/references/api-reference.md",
+        "server/src/__tests__/owner-attention.test.ts",
+        "server/src/__tests__/issue-thread-interaction-routes.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-02",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched. Downstream pieces it sits beside: STUDIO-0089 (unanswered agent question), STUDIO-0114 (withdrawal by tasks:unblock), STUDIO-0121 and STUDIO-0127 (blocker-attention wakes)."
+      },
+      "validation": "Embedded PostgreSQL (owner-attention.test.ts): a technical-gesture card to the owner is written for the configured role with a notice and no pending card for the owner, and a retry with the same key gives the same card and no second notice; a decision card stays with no notice and no CEO before the delay; a card without nature stays, is marked, and wakes the CEO at once, once; with no gesture role the card stays and the task says so once; an invalid nature is refused; enabled:false routes and marks nothing; TR-4240's shape and an unassigned todo blocker wake the CEO once; a task the owner holds himself wakes the CEO only after the delay; an unanswered card wakes the CEO once after its delay, and a refused wake is retried after ten minutes with the same notice. A blocker-attention wake of a role covering several states (STUDIO-0127 payload stateKeys) counts for the blocker, so the CEO is not woken twice. Shared issue-thread-interactions test: 33 passed.",
+      "migration": "None. The nature is an optional field of the stored card payload; the setting lives in companies.interaction_resolver_governance (ownerAttention); once-ness is read from activity_log and wake requests. Routing is off until ownerAttention.technicalGestureAgentId is set; the CEO reviews are on by default and switched off by ownerAttention.enabled = false.",
+      "rollback": "Set ownerAttention.enabled = false for the company, or replace the server with the previous payload. Cards already re-addressed stay addressed to the role; notices and activity rows stay for the audit. No database rollback is necessary.",
+      "retireWhen": "A pinned upstream release classifies cards a role addresses to a person and re-addresses technical gestures, and wakes a responsible role for cards and person-held tasks that block a role's work.",
+      "upgradeDecisions": [],
+      "commits": [
+        "88af3bc414",
+        "4294929b57"
+      ],
+      "origin": "Ordered after TR-4174 and TR-4240 (29 Nov - 1 Dec 2026): such blocks must resolve themselves and the owner must only receive decisions. Branch studio/board-card-routing, built on studio.38 + STUDIO-0124."
+    },
+    {
       "id": "STUDIO-0129",
       "title": "Phone formats: the task's \"…\" menu on the closed format, a \"× Close\" button on New task, no section swipe from controls inside the content",
       "status": "implemented-not-deployed",
