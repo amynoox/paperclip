@@ -1141,6 +1141,22 @@ html[data-section-rail="true"] [data-toast-viewport] {
   max-width: min(24rem, calc(100% - var(--section-rail-safe-left) - var(--section-rail-inset) - var(--spacing) * 6));
 }
 
+/* STUDIO-0129: the "× Close" row of the New task window, shown on a phone, closed or open: a narrow screen,
+   a touch screen, or whenever the section rail is shown. A desktop with a mouse keeps the window as it was. */
+.new-task-close-row {
+  display: none;
+}
+
+@media (max-width: 767.98px), (pointer: coarse) {
+  .new-task-close-row {
+    display: flex;
+  }
+}
+
+html[data-section-rail="true"] .new-task-close-row {
+  display: flex;
+}
+
 /* Installed on the Home Screen: the page fills the screen to its edges (viewport-fit=cover and the
    black-translucent status bar), with the dynamic viewport height, never 100vh. */
 @media (display-mode: standalone) {

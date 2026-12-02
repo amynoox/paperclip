@@ -663,6 +663,35 @@ describe("NewIssueDialog", () => {
     act(() => rerendered.root.unmount());
   });
 
+  it("closes from a 40 px \"× Close\" button at the top of the window, shown on a phone (STUDIO-0129)", async () => {
+    const { root } = renderDialog(container);
+    await flush();
+    const row = container.querySelector<HTMLElement>('[data-slot="new-task-close-row"]');
+    expect(row).not.toBeNull();
+    // First in the window after its hidden title, above the composer; at the right; shown by index.css on a phone.
+    expect(row?.previousElementSibling?.tagName).toBe("H2");
+    expect(row?.className).toContain("new-task-close-row");
+    expect(row?.className).toContain("justify-end");
+    const close = row?.querySelector("button");
+    expect(close?.textContent?.trim()).toBe("Close");
+    expect(close?.querySelector("svg")).not.toBeNull();
+    expect(close?.className).toContain("h-10");
+    expect(close?.className).toContain("min-w-10");
+    expect(dialogState.closeNewIssue).not.toHaveBeenCalled();
+    act(() => close!.click());
+    expect(dialogState.closeNewIssue).toHaveBeenCalledOnce();
+    act(() => root.unmount());
+  });
+
+  it("shows the close row on a narrow screen, a touch screen and beside the section rail only (STUDIO-0129)", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { fileURLToPath } = await import("node:url");
+    const css = readFileSync(fileURLToPath(new URL("../index.css", import.meta.url)), "utf8");
+    expect(css).toMatch(/\n\.new-task-close-row \{\n {2}display: none;\n\}/);
+    expect(css).toMatch(/@media \(max-width: 767\.98px\), \(pointer: coarse\) \{\n {2}\.new-task-close-row \{\n {4}display: flex;/);
+    expect(css).toMatch(/html\[data-section-rail="true"\] \.new-task-close-row \{\n {2}display: flex;/);
+  });
+
   it("uses the task chat composer for the editor and send control", async () => {
     mockAgentsApi.list.mockResolvedValue([{ id: "agent-1", name: "Coder", status: "active", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} }]);
     const { root } = renderDialog(container);
