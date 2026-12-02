@@ -449,6 +449,40 @@ databaseSuite("CLI challenge authority and transitions (real PostgreSQL)", () =>
     }
   });
 
+  // STUDIO-0131: production, 2 Dec 2026 03:51: the server CLI profile's Board key had expired at 02:23, and the 401 said
+  // "Agent token did not verify".
+  it("answers an expired or revoked Board key with what happened to it, and an unknown token with the generic answer", async () => {
+    const f = await fixture();
+    const [{ default: express }, { default: request }, { actorMiddleware }, { errorHandler }] = await Promise.all([
+      import("express"), import("supertest"), import("../middleware/auth.js"), import("../middleware/error-handler.js"),
+    ]);
+    const app = express();
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: async () => null }));
+    app.get("/actor", (req, res) => { res.json(req.actor); });
+    app.use(errorHandler);
+    const call = (token: string) => request(app).get("/actor").set("Authorization", `Bearer ${token}`);
+
+    const expiredAt = new Date("2026-12-02T02:23:00.000Z");
+    const expired = await f.service.createNamedBoardApiKey({ userId: f.userId, name: "Server CLI profile", expiresAt: expiredAt });
+    const answer = await call(expired.token);
+    expect(answer.status).toBe(401);
+    expect(answer.body.error).toBe("Board API key expired on 2026-12-02T02:23:00.000Z; create a new key");
+
+    const revoked = await f.service.createNamedBoardApiKey({ userId: f.userId, name: "Revoked profile", expiresAt: null });
+    expect((await call(revoked.token)).body).toMatchObject({ type: "board", userId: f.userId, source: "board_key" });
+    const revokedAt = new Date("2026-12-02T03:00:00.000Z");
+    await db.update(boardApiKeys).set({ revokedAt }).where(eq(boardApiKeys.id, revoked.id));
+    const refused = await call(revoked.token);
+    expect(refused.status).toBe(401);
+    expect(refused.body.error).toBe("Board API key revoked on 2026-12-02T03:00:00.000Z; create a new key");
+
+    // A token no key was issued as (here: one character off a real key) says nothing about any key.
+    const unknown = await call(`${expired.token.slice(0, -1)}${expired.token.endsWith("a") ? "b" : "a"}`);
+    expect(unknown.status).toBe(401);
+    expect(unknown.body.error).toBe("Agent token did not verify; obtain fresh credentials and retry");
+    expect(JSON.stringify(unknown.body)).not.toContain("Board");
+  });
+
   it("omits private organization and approver identity from anonymous capability polling", async () => {
     const f = await fixture();
     const pending = await f.service.describeCliAuthChallenge(f.challenge.id, f.challengeSecret);

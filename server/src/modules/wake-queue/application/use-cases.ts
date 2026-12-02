@@ -38,6 +38,21 @@ import { WakeQueueApplicationError } from "./types.js";
 
 const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 
+/**
+ * STUDIO-0131: the server's attention wakes (recovery/owner-attention.ts, recovery/blocker-attention-wakes.ts) start a
+ * role on a task it is not assigned to as a comment wake on the server's notice. They are not a former owner's task
+ * messages: the drain below must not retire them when the assignee's run releases the task. Bench of studio.39, 2 Dec
+ * 2026: the CEO's owner-attention wake, deferred behind the assignee's live run, was cancelled at that run's release
+ * ("Deferred task messages now belong to the current assignee"), and the CEO was woken only ten minutes later by the
+ * piece's retry. A deferred row carries `issue_execution_deferred` as its reason; the piece is read from the payload's
+ * `mutation`, which both pieces write, and the system as requester.
+ */
+const SYSTEM_ATTENTION_WAKE_REASONS = new Set(["owner_attention", "blocker_attention"]);
+function isSystemAttentionWake(candidate: DeferredWakeCandidate) {
+  return candidate.requestedByActorType === "system"
+    && [candidate.reason, candidate.payload.mutation].some(value => typeof value === "string" && SYSTEM_ATTENTION_WAKE_REASONS.has(value));
+}
+
 const ISSUE_DISPOSITION_REPAIR_RETRY_REASON = "issue_disposition_repair";
 const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASONS = new Set([
   "execution_review_requested",
@@ -240,7 +255,9 @@ async function runReleaseDrain(
       continue;
     }
 
+    // STUDIO-0131: a system attention wake is kept and goes through the ordinary promotion below.
     const ordinaryTaskComment = !candidate.authorizedFailedChatRetry && candidate.payload.mutation !== "interaction" &&
+      !isSystemAttentionWake(candidate) &&
       !candidate.preservesIndependentContinuation && candidate.queuedCommentIds.length > 0 &&
       ["issue_commented", "issue_reopened_via_comment"].includes(candidate.wakeReason ?? candidate.reason ?? "");
     if (ordinaryTaskComment && candidate.agentId !== issue.assigneeAgentId) {

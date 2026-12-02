@@ -512,6 +512,25 @@ describe("a question between roles left without an answer", () => {
     expect(JSON.stringify(managerCard.payload)).toContain("A wake of CTO for this task has been waiting since");
   });
 
+  // STUDIO-0131, bench of studio.39, 2 Dec 2026 (A1): while the run is running, the wake that started it is still
+  // `claimed`; the manager's card cited that wake instead of the run.
+  it("a run of the addressee running on the task, its wake still claimed: the manager's card cites the run, not the wake", async () => {
+    const f = await seed();
+    const card = await ask(f);
+    const claimed = await firstWake(f, card, "claimed");
+    const run = await ran(f, card, "running", { startedAt: after(card, 0.5) });
+    const wake = spy();
+    expect(await pass(f, card, 14, wake)).toBe("not_read_yet");
+    expect(await pass(f, card, 15, wake)).toBe("manager_asked");
+    const [said] = await saidOf(f, UNANSWERED_QUESTION_MANAGER_ACTION);
+    expect(said).toMatchObject({ asked: true, addresseeBusy: { runId: run.id, status: "running" } });
+    expect((said as Record<string, any>).addresseeBusy.wakeupRequestId).toBeUndefined();
+    const managerCard = (await cardsOf(f)).find(row => row.id !== card.id)!;
+    expect(JSON.stringify(managerCard.payload)).toContain("CTO has a run on this task (running since ");
+    expect(JSON.stringify(managerCard.payload)).not.toContain("A wake of CTO");
+    expect(claimed.status).toBe("claimed");
+  });
+
   // STUDIO-0124, bench of 1 Dec 2026: a wake skipped by a tree hold is a finished row; nothing woke its addressee after the
   // hold was lifted.
   it("a wake of the card's addressee skipped by a tree hold is sent again once no hold covers the task, and only once", async () => {

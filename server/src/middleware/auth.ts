@@ -355,6 +355,14 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     if (!key) {
       const claims = verifyLocalAgentJwt(token);
       if (!claims) {
+        // STUDIO-0131: production, 2 Dec 2026 03:51: the server CLI profile's Board key had expired at 02:23, and the
+        // answer was the agent token's ("Agent token did not verify"). A token issued as a Board key that is revoked
+        // or past its expiry says so; an unknown token still gets the generic answer.
+        const inactiveBoardKey = commenterToken ? null : await boardAuth.findInactiveBoardApiKeyByToken(token);
+        if (inactiveBoardKey) {
+          next(unauthorized(`Board API key ${inactiveBoardKey.state} on ${inactiveBoardKey.at.toISOString()}; create a new key`));
+          return;
+        }
         next(unauthorized(invalidAgentTokenMessage(token)));
         return;
       }
