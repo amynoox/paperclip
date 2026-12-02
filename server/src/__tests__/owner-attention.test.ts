@@ -80,7 +80,7 @@ describe("what waits on the owner is routed or wakes the CEO", () => {
   const ask = (f: Fixture, body: unknown) => issueThreadInteractionService(db)
     .createFromRole({ id: f.issueId, companyId: f.companyId }, body as never, { agentId: f.asker });
   const spy = () => vi.fn().mockResolvedValue({ id: randomUUID(), wakeupRequestId: randomUUID() });
-  const after = (at: Date, minutes: number) => new Date(at.getTime() + minutes * 60_000);
+  const after = (at: Date | string, minutes: number) => new Date(new Date(at).getTime() + minutes * 60_000);
   const pass = (f: Fixture, wake: ReturnType<typeof spy>, now: Date) =>
     reviewOwnerAttention(db, { wake: wake as never }, { companyId: f.companyId, now });
   const ceoWakes = (f: Fixture, wake: ReturnType<typeof spy>) => wake.mock.calls.filter(call => call[0] === f.ceo).map(call => call[1]);

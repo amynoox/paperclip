@@ -126,6 +126,7 @@ export type OwnerCardPlan =
   };
 
 const NOT_CONCERNED: OwnerCardPlan = { applies: false };
+const natureOf = (value: unknown): OwnerCardNature | null => value === "decision" || value === "technical_gesture" ? value : null;
 
 /**
  * Rule A, before the card is written: whether a card a role writes is addressed to a person, its stated nature, and
@@ -153,7 +154,7 @@ export async function planOwnerCardRoute(db: Db, input: {
   if (!row || (row.conversationAgentId && row.conversationUserId)) return NOT_CONCERNED;
   const settings = readOwnerAttentionSettings(row.governance);
   if (!settings) return NOT_CONCERNED;
-  const nature = payload.nature === "decision" || payload.nature === "technical_gesture" ? payload.nature : null;
+  const nature = natureOf(payload.nature);
   const plan = { applies: true as const, companyId: input.issue.companyId, issueId: input.issue.id,
     creatorAgentId: input.actorAgentId, nature, route: null, notRouted: null };
   if (nature !== "technical_gesture") return plan;
@@ -349,7 +350,7 @@ export async function reviewOwnerAttention(db: Db, deps: {
     const rows = await db.select({ details: activityLog.details }).from(activityLog).where(and(
       eq(activityLog.companyId, opts.companyId), eq(activityLog.action, OWNER_CARD_ROUTING_ACTION),
       sql`${activityLog.details}->>'outcome' = 'nature_missing'`,
-      sql`${activityLog.details}->>'interactionId' in (${sql.join(cards.map(row => sql`${row.card.id}`), sql`, `)})`)));
+      sql`${activityLog.details}->>'interactionId' in (${sql.join(cards.map(row => sql`${row.card.id}`), sql`, `)})`));
     for (const row of rows) {
       const details = (row.details ?? {}) as Record<string, unknown>;
       marks.set(String(details.interactionId), typeof details.commentId === "string" ? details.commentId : null);
@@ -357,8 +358,8 @@ export async function reviewOwnerAttention(db: Db, deps: {
   }
   for (const { card, issue } of cards) {
     const marked = marks.has(card.id);
-    const payload = (card.payload ?? {}) as Record<string, unknown>;
-    const nature = payload.nature === "decision" || payload.nature === "technical_gesture" ? payload.nature : null;
+    const payload = (card.payload ?? {}) as unknown as Record<string, unknown>;
+    const nature = natureOf(payload.nature);
     const asker = card.createdByAgentId ? agentsById.get(card.createdByAgentId) : undefined;
     const title = cardTitle(card);
     const addressed = () => personName(db, card.addresseeUserId ?? null);
