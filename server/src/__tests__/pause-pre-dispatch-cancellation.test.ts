@@ -164,6 +164,78 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await driver.runHost(agent as never)).toBe("complete");
   });
 
+  // STUDIO-0125: production, 30 Nov 2026, 18:56-19:00 UTC. After a pause of all roles and a resume, the Quality
+  // Manager stayed `pausing`: an old run, cancelled by an earlier pause on an ssh lease without a termination receipt
+  // and without a recorded ssh client, could never meet the ssh client rule, and held every later pause.
+  async function sshRunWithoutClient(input: { endedMinutesAgo: number; processPid?: number;
+    of?: { companyId: string; agentId: string } }) {
+    const finishedAt = new Date(Date.now() - input.endedMinutesAgo * 60_000);
+    const values = { errorCode: "cancelled", processPid: input.processPid ?? null,
+      startedAt: new Date(finishedAt.getTime() - 5 * 60_000), finishedAt,
+      resultJson: { conversationContinuation: "continue_conversation_v1", pauseStop: { holds: ["manual"], companyPauseReason: null },
+        executionCancellation: { state: "requested", requestedAt: finishedAt.toISOString() } } };
+    // A second run of the same agent, or the first run of a new one.
+    const f = input.of ? { ...input.of, run: (await db.insert(heartbeatRuns).values({ ...input.of, invocationSource: "automation",
+      triggerDetail: "system", status: "cancelled", runtimeMode: "legacy", executionStage: "settled", ...values }).returning())[0]! }
+      : await seed(values);
+    await sshLease(f);
+    // It executed: its execution-start event keeps it from the marker of a run that launched nothing (STUDIO-0088).
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.run.id, agentId: f.agentId, seq: 1,
+      eventType: "adapter.invoke", stream: "system", level: "info", message: "adapter.invoke" });
+    return f;
+  }
+  const pausing = async (agentId: string, pausedMinutesAgo: number | null) => {
+    const [agent] = await db.update(agents).set({ status: "paused", lifecycleState: "pausing",
+      pausedAt: pausedMinutesAgo === null ? null : new Date(Date.now() - pausedMinutesAgo * 60_000) })
+      .where(eq(agents.id, agentId)).returning();
+    return agent!;
+  };
+
+  it("a run an earlier pause cut over ssh, without receipt or ssh client, no longer holds a later pause", async () => {
+    const f = await sshRunWithoutClient({ endedMinutesAgo: 120 });
+    // This pause began a minute ago, long after the run ended.
+    const agent = await pausing(f.agentId, 1);
+    expect(await agentExecutionsHaveStopped(db, [f.agentId], { pauseStop: true })).toBe(true);
+    const driver = createLifecycleDriver(db, {} as never);
+    expect(await driver.runHost(agent as never)).toBe("complete");
+    // Termination and cleanup still ask the receipt of every run.
+    expect(await agentExecutionsHaveStopped(db, [f.agentId])).toBe(false);
+    expect(await driver.runHost({ ...agent, lifecycleState: "terminating" } as never)).toBe("pending");
+    // Without a known start of the pause, every run is read as before: the run holds.
+    await pausing(f.agentId, null);
+    expect(await agentExecutionsHaveStopped(db, [f.agentId], { pauseStop: true })).toBe(false);
+  });
+
+  it("a run this pause cut over ssh without receipt still holds it, and so does what still lives of an earlier run", async () => {
+    // The same run, cut by THIS pause (the pause began before the run ended): it holds, as before.
+    const cut = await sshRunWithoutClient({ endedMinutesAgo: 15 });
+    const agent = await pausing(cut.agentId, 16);
+    expect(await agentExecutionsHaveStopped(db, [cut.agentId], { pauseStop: true })).toBe(false);
+    expect(await createLifecycleDriver(db, {} as never).runHost(agent as never)).toBe("pending");
+    // Cut by this pause, its ssh client recorded and gone, within the ten minutes of the ssh client rule: it holds.
+    const early = await sshRunWithoutClient({ endedMinutesAgo: 5, processPid: 2_000_000_000 });
+    await pausing(early.agentId, 6);
+    expect(await agentExecutionsHaveStopped(db, [early.agentId], { pauseStop: true })).toBe(false);
+    // An earlier run whose ssh client still lives (this process): it holds.
+    const alive = await sshRunWithoutClient({ endedMinutesAgo: 120, processPid: process.pid });
+    await pausing(alive.agentId, 1);
+    expect(await agentExecutionsHaveStopped(db, [alive.agentId], { pauseStop: true })).toBe(false);
+    // An earlier run whose ssh lease is not released: it holds.
+    const leased = await sshRunWithoutClient({ endedMinutesAgo: 120 });
+    await db.update(environmentLeases).set({ status: "active", releasedAt: null }).where(eq(environmentLeases.heartbeatRunId, leased.run.id));
+    await pausing(leased.agentId, 1);
+    expect(await agentExecutionsHaveStopped(db, [leased.agentId], { pauseStop: true })).toBe(false);
+    // An earlier run next to a run this pause cut: the cut run alone holds the pause.
+    const both = await sshRunWithoutClient({ endedMinutesAgo: 120 });
+    const current = await sshRunWithoutClient({ endedMinutesAgo: 15, of: { companyId: both.companyId, agentId: both.agentId } });
+    await pausing(both.agentId, 16);
+    expect(await agentExecutionsHaveStopped(db, [both.agentId], { pauseStop: true })).toBe(false);
+    // The same two runs, the pause begun after both ended: neither holds it.
+    await pausing(both.agentId, 1);
+    expect(await agentExecutionsHaveStopped(db, [both.agentId], { pauseStop: true })).toBe(true);
+    expect(current.run.agentId).toBe(both.agentId);
+  });
+
   // STUDIO-0053: production, 15 Nov 2026. d1389345 (no lease) and f410e11a (ssh lease, expired) were stopped by the
   // Board during their preparation: started, no process identity, no execution event, cancellation "requested".
   async function boardStopBeforeAdapter(input: { ssh: boolean; minutesAgo?: number }) {
