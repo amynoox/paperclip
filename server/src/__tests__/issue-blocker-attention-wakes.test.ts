@@ -7,6 +7,7 @@ import { recoveryService } from "../services/recovery/service.js";
 import {
   BLOCKER_ATTENTION_ROLE_WOKEN_ACTION, BLOCKER_ATTENTION_WAKE_REASON, wakeRolesForBlockerAttention,
 } from "../services/recovery/blocker-attention-wakes.js";
+import { ownerAttentionBlockerKey, reviewOwnerAttention } from "../services/recovery/owner-attention.js";
 import { ROUTABLE_BLOCKED_ROLLOUT_AT } from "../services/routable-blocked.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -368,6 +369,59 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(result).toMatchObject({ ownerDecision: 1, fresh: 1, woken: 0 });
     expect(calls).toHaveLength(0);
     expect((await boardBlockerEntries(f.companyId)).length).toBeGreaterThan(0);
+  });
+
+  // STUDIO-0131: bench of studio.39, 2 Dec 2026: a blocker held by nobody in todo woke the CEO through owner-attention
+  // (rule B) and again through this piece ten minutes later.
+  it("stands down for a blocker state owner-attention already woke the CEO for, and the Board entry leaves with it", async () => {
+    const f = await fixture("BAD");
+    const blocker = await f.issue({ title: "Nobody holds it", status: "todo" });
+    // The Loner has no manager: this piece's role for the task would be the CEO too.
+    const blocked = await f.issue({ status: "blocked", assigneeAgentId: f.loner, blockedTransitionAt: anHourAgo() });
+    await f.blocks(blocker.id, blocked.id);
+    const ownerWake = vi.fn().mockResolvedValue({ id: randomUUID(), wakeupRequestId: randomUUID() });
+    const owner = await reviewOwnerAttention(db, { wake: ownerWake as never },
+      { companyId: f.companyId, now: new Date(Date.now() + 61 * 60_000) });
+    expect(owner.woken).toBe(1);
+    expect(ownerWake.mock.calls.map(call => [call[0], call[1].idempotencyKey])).toEqual([[f.ceo, ownerAttentionBlockerKey(blocker)]]);
+    const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+    const result = await wakeRolesForBlockerAttention(db, { enqueueWakeup }, { companyId: f.companyId });
+    expect(result).toMatchObject({ needsAttention: 1, woken: 0, leftToOwnerAttention: 1 });
+    expect(calls).toHaveLength(0);
+    expect(await boardBlockerEntries(f.companyId)).toEqual([]);
+    // Another state of the blocker (given to a role) is not covered by that wake: this piece takes it.
+    await db.update(issues).set({ assigneeAgentId: f.feedback, status: "backlog" }).where(eq(issues.id, blocker.id));
+    await wakeRolesForBlockerAttention(db, { enqueueWakeup }, { companyId: f.companyId });
+    expect(calls.map(call => call.agentId)).toEqual([f.feedback]);
+  });
+
+  // STUDIO-0131: the queue keeps a wake behind the live run of the task's assignee and returns no run; before, this
+  // piece read it as refused and sent it again ten minutes later.
+  it("a wake the queue keeps behind the assignee's live run counts as woken, and is not sent again", async () => {
+    const f = await fixture("BAK");
+    const blocked = await f.issue({ status: "blocked", assigneeAgentId: f.loner, blockedTransitionAt: anHourAgo() });
+    const kept: string[] = [];
+    const queue = vi.fn(async (agentId: string, input: Record<string, any>) => {
+      const [row] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId, source: input.source,
+        triggerDetail: input.triggerDetail, reason: "issue_execution_deferred", status: "deferred_issue_execution",
+        requestedByActorType: input.requestedByActorType, requestedByActorId: input.requestedByActorId,
+        idempotencyKey: input.idempotencyKey, payload: { ...input.payload, _paperclipWakeContext: input.contextSnapshot } }).returning();
+      kept.push(row!.id);
+      return null;
+    });
+    const t0 = Date.now();
+    const first = await wakeRolesForBlockerAttention(db, { enqueueWakeup: queue as never }, { companyId: f.companyId, now: new Date(t0) });
+    expect(first).toMatchObject({ woken: 1, deferred: 0 });
+    const [row] = await roleWokenRows(blocked.id);
+    expect(row!.details).toMatchObject({ outcome: "woken", wokenAgentId: f.ceo, wakeupRequestId: kept[0], runId: null });
+    expect((await wakeRolesForBlockerAttention(db, { enqueueWakeup: queue as never },
+      { companyId: f.companyId, now: new Date(t0 + 11 * 60_000) })).woken).toBe(0);
+    // Promoted after the assignee's run and served, the row reads `issue_execution_promoted`: still this piece's wake.
+    await db.update(agentWakeupRequests).set({ status: "completed", reason: "issue_execution_promoted" }).where(eq(agentWakeupRequests.id, kept[0]!));
+    const later = await wakeRolesForBlockerAttention(db, { enqueueWakeup: queue as never }, { companyId: f.companyId, now: new Date(t0 + 22 * 60_000) });
+    expect(later).toMatchObject({ woken: 0, alreadyWoken: 1 });
+    expect(queue).toHaveBeenCalledTimes(1);
+    expect(await boardBlockerEntries(f.companyId)).toEqual([]);
   });
 
   it("runs from the periodic dependency pass of the recovery service, per blocked task", async () => {

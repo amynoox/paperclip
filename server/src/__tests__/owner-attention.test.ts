@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, authUsers, companies, companyMemberships, createDb, issueComments, issueRelations, issueThreadInteractions, issues,
+  activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, issueComments, issueRelations, issueThreadInteractions, issues,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
 } from "@paperclipai/db";
 import { createIssueThreadInteractionSchema, interactionResolverGovernanceSchema } from "@paperclipai/shared";
@@ -224,6 +224,46 @@ describe("what waits on the owner is routed or wakes the CEO", () => {
     await pass(f, wake, after(blocker.createdAt, 120));
     expect(ceoWakes(f, wake)).toHaveLength(1);
     expect((await noticesOn(f.issueId))[0]!.body).toContain("held by nobody");
+  });
+
+  // STUDIO-0131: bench of studio.39, 2 Dec 2026 (O1, O3). The CEO's wake was kept by the queue behind the live run of
+  // the task's assignee; the queue returns no run for it, and the piece read it as refused and sent it again later.
+  it("a CEO wake the queue keeps behind the assignee's live run counts as woken, and is not sent again", async () => {
+    const f = await seed(withGestureRole);
+    const blocker = await heldBlocker(f, { createdByAgentId: f.asker, assigneeUserId: f.owner });
+    const kept: string[] = [];
+    // The queue's answer when the task's assignee has a live run: the row is kept as deferred, no run is returned.
+    const queue = vi.fn(async (agentId: string, request: Record<string, any>) => {
+      const [row] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId, source: request.source,
+        triggerDetail: request.triggerDetail, reason: "issue_execution_deferred", status: "deferred_issue_execution",
+        requestedByActorType: request.requestedByActorType, requestedByActorId: request.requestedByActorId,
+        idempotencyKey: request.idempotencyKey, payload: { ...request.payload, _paperclipWakeContext: request.contextSnapshot } }).returning();
+      kept.push(row!.id);
+      return null;
+    });
+    await pass(f, queue as never, after(blocker.createdAt, 1));
+    expect(ceoWakes(f, queue as never)).toHaveLength(1);
+    expect((await ceoRows(f)).filter(row => row.outcome === "woken")).toEqual([
+      expect.objectContaining({ key: ownerAttentionBlockerKey(blocker), wakeupRequestId: kept[0], runId: null, keptBehindLiveRun: true }),
+    ]);
+    await pass(f, queue as never, after(blocker.createdAt, 12));
+    await pass(f, queue as never, after(blocker.createdAt, 30));
+    expect(ceoWakes(f, queue as never)).toHaveLength(1);
+    expect(await noticesOn(f.issueId)).toHaveLength(1);
+    expect((await ceoRows(f)).map(row => row.outcome)).toEqual(["noticed", "woken"]);
+  });
+
+  it("a blocker-attention wake for the same blocker kept behind a live run: the CEO is not woken a second time", async () => {
+    const f = await seed(withGestureRole);
+    const blocker = await heldBlocker(f, { createdByAgentId: f.asker, assigneeUserId: f.owner });
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.ceo, source: "automation", triggerDetail: "system",
+      reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+      requestedByActorId: "issue-blocker-attention", idempotencyKey: `blocker_attention:blocker:${blocker.id}:0123456789abcdef`,
+      payload: { issueId: f.issueId, mutation: "blocker_attention" } });
+    const wake = spy();
+    await pass(f, wake, after(blocker.createdAt, 1));
+    expect(ceoWakes(f, wake)).toEqual([]);
+    expect(await noticesOn(f.issueId)).toHaveLength(0);
   });
 
   // C. A card to the owner left unanswered.

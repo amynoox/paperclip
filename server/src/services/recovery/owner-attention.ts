@@ -38,6 +38,8 @@
 // is re-addressed with what exists: the CEO creates the same card on the task for that role, then withdraws the
 // person's card with its reason (the `tasks:unblock` holder may withdraw a card on its line, STUDIO-0114); a task is
 // assigned to that role. Never: an answer in the owner's place, his card closed by the server.
+// STUDIO-0131: a CEO wake the queue keeps behind the live run of the task's assignee counts as woken (it is promoted
+// after that run), and blocker-attention-wakes.ts stands down for a blocker state this piece woke the CEO for.
 import { createHash } from "node:crypto";
 import { and, asc, eq, gte, inArray, isNotNull, isNull, like, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -456,7 +458,10 @@ export async function reviewOwnerAttention(db: Db, deps: {
     if (item.details.scope === "blocker") {
       // The blocker-attention piece already woke a role for this blocker in this state: that role has it.
       const [handled] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-        eq(agentWakeupRequests.companyId, opts.companyId), eq(agentWakeupRequests.reason, "blocker_attention"),
+        eq(agentWakeupRequests.companyId, opts.companyId),
+        // STUDIO-0131: a wake kept behind a live run reads `issue_execution_deferred` (then `issue_execution_promoted`)
+        // as its reason; its payload keeps the piece's `mutation`.
+        or(eq(agentWakeupRequests.reason, "blocker_attention"), sql`${agentWakeupRequests.payload}->>'mutation' = 'blocker_attention'`),
         // A wake for one state carries that state's key; a wake of a role for several states (STUDIO-0127) carries
         // `blocker_attention:role:…` and lists the state keys it covers in its payload.
         or(like(agentWakeupRequests.idempotencyKey, `blocker_attention:blocker:${item.subjectIssueId}:%`),
@@ -513,6 +518,21 @@ export async function reviewOwnerAttention(db: Db, deps: {
     } catch (err) {
       logger.warn({ err, key: item.key, ceoAgentId: ceo.id }, "the CEO could not be woken; the next pass tries again");
       result.failed += 1;
+      continue;
+    }
+    // STUDIO-0131: bench of studio.39, 2 Dec 2026. The queue returns no run for a wake it keeps behind the live run of
+    // the task's assignee; that wake is admitted and is promoted after that run (the drain no longer retires it as a
+    // former owner's message). It counts as the CEO's wake: read as refused, it was sent again ten minutes later.
+    const [kept] = run ? [] : await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, opts.companyId), eq(agentWakeupRequests.agentId, ceo.id),
+      eq(agentWakeupRequests.idempotencyKey, item.key), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}->>'mutation' = ${OWNER_ATTENTION_WAKE_REASON}`)).limit(1);
+    if (!run && kept) {
+      refusedAt.delete(item.key);
+      await say(item, { outcome: "woken", commentId, ceoAgentId: ceo.id, runId: null, wakeupRequestId: kept.id,
+        keptBehindLiveRun: true });
+      wokenThisPass += 1;
+      result.woken += 1;
       continue;
     }
     if (!run) {
