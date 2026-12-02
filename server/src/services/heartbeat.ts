@@ -1849,6 +1849,8 @@ export function heartbeatService(
         wake: (agentId, request) => enqueueWakeup(agentId, request as Parameters<typeof enqueueWakeup>[1]),
         invocationBlocked: async (agentId, issueId, projectId) =>
           Boolean(await budgets.getInvocationBlock(scope.companyId, agentId, { issueId, projectId })),
+        // STUDIO-0124: a wake skipped by a tree hold is sent again once no hold covers the task.
+        treeHoldActive: async issueId => Boolean(await treeControlSvc.getActivePauseHoldGate(scope.companyId, issueId)),
       });
     } catch (err) {
       logger.warn({ err, issueId: scope.issueId }, "unanswered question pass failed; the next pass retries");

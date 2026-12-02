@@ -120,6 +120,29 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await boardBlockerEntries(f.companyId)).toEqual([]);
   });
 
+  // STUDIO-0124: production, TR-4654, 1 Dec 2026: « CEO, you are woken once » written at 20:40, 20:50 and 21:01 while
+  // the CEO's wake was refused.
+  it("a wake refused while the role cannot run yet: its notice is written once, and the next attempts reuse it", async () => {
+    const f = await fixture("BAR");
+    const blocked = await f.issue({ status: "blocked", assigneeAgentId: f.loner, blockedTransitionAt: anHourAgo() });
+    const refused = vi.fn(async (agentId: string, input: Record<string, any>) => {
+      await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId, source: input.source,
+        triggerDetail: input.triggerDetail, reason: input.reason, payload: input.payload,
+        idempotencyKey: input.idempotencyKey, status: "skipped" });
+      return null;
+    });
+    const t0 = Date.now();
+    for (const minutes of [0, 11, 22]) {
+      await wakeRolesForBlockerAttention(db, { enqueueWakeup: refused as never }, { companyId: f.companyId, now: new Date(t0 + minutes * 60_000) });
+    }
+    expect(refused).toHaveBeenCalledTimes(3);
+    expect(refused.mock.calls.every(call => call[0] === f.ceo)).toBe(true);
+    const notices = await db.select().from(issueComments).where(eq(issueComments.issueId, blocked.id));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.body).toContain("CEO, you are woken once");
+    expect(new Set(refused.mock.calls.map(call => call[1].payload.commentId))).toEqual(new Set([notices[0]!.id]));
+  });
+
   it("wakes again when the blocking state changes (the stuck blocker is given to another role)", async () => {
     const f = await fixture("BAN");
     const blocker = await f.issue({ status: "backlog", assigneeAgentId: f.feedback });
