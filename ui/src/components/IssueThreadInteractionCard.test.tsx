@@ -1990,5 +1990,26 @@ describe("question text details and safety", () => {
     const node = renderCard({ interaction: { ...base, payload: { ...base.payload, questions, questionSet } } as never, onSubmitInteractionAnswers: vi.fn() });
     expect([...node.querySelectorAll("a")].some((element) => (element.getAttribute("href") ?? "").includes("TR-723"))).toBe(true);
   });
+  it.each(["default", "coordinator-decision"] as const)("keeps the line breaks of a choice description on the Inbox card (%s, STUDIO-0134)", (presentationVariant) => {
+    const base = pendingAskUserQuestionsInteraction;
+    const [first, ...rest] = base.payload.questions;
+    const interaction = {
+      ...base,
+      payload: {
+        ...base.payload,
+        questionSet: undefined,
+        questions: [{
+          ...first!,
+          options: first!.options.map((option, index) => index === 0
+            ? { ...option, description: "Put the surveys you have in your comment.\nI check the other machines." }
+            : option),
+        }, ...rest],
+      },
+    };
+    const node = renderCard({ interaction: interaction as never, presentationVariant, onSubmitInteractionAnswers: vi.fn() });
+    const description = [...node.querySelectorAll("div")]
+      .find((element) => !element.querySelector("div") && element.textContent === "Put the surveys you have in your comment.\nI check the other machines.");
+    expect(description).toBeTruthy();
+    expect(description!.className).toContain("whitespace-pre-line");
+  });
 });
-

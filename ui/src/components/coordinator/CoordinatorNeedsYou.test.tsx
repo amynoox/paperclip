@@ -246,4 +246,44 @@ describe("Coordinator Needs You", () => {
     await click("Decision history");
     expect(fixture.setPanelVisible).toHaveBeenCalledWith(true);
   });
+  it.each([false, true])("folds an Inbox card to one bar and reopens it as it was, remembered per card (mobile=%s)", async (mobile) => {
+    localStorage.clear();
+    fixture.mobile = mobile;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const page = <QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></QueryClientProvider>;
+    await act(async () => root.render(page));
+    await flush();
+    const card = (id: string) => container.querySelector<HTMLElement>(`[data-issue-id="task-${id}"]`)!.closest<HTMLElement>('[data-testid="inbox-decision-card"]')!;
+    const resolver = container.querySelector('[data-issue-id="task-1"]');
+    const collapse = container.querySelector<HTMLButtonElement>('button[aria-label="Collapse Review 1"]')!;
+    expect(collapse.getAttribute("aria-expanded")).toBe("true");
+    expect(collapse.className).toContain("pointer-coarse:h-11");
+    await act(async () => collapse.click());
+
+    expect(card("1").dataset.collapsed).toBe("true");
+    expect(card("1").querySelector<HTMLElement>("[data-decision-card-body]")!.hidden).toBe(true);
+    const reopen = container.querySelector<HTMLButtonElement>('button[aria-label="Reopen Review 1"]')!;
+    expect(reopen.getAttribute("aria-expanded")).toBe("false");
+    expect(reopen.className).toContain("min-h-11");
+    expect(reopen.textContent).toContain("Pending");
+    // The other cards stay open.
+    expect(card("2").dataset.collapsed).toBe("false");
+    // Folding keeps the card's form mounted, so an answer in progress survives.
+    expect(container.querySelector('[data-issue-id="task-1"]')).toBe(resolver);
+
+    // A reload keeps the fold of this card only.
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await act(async () => root.render(page));
+    await flush();
+    expect(card("1").dataset.collapsed).toBe("true");
+    expect(card("2").dataset.collapsed).toBe("false");
+    expect(card("3").dataset.collapsed).toBe("false");
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Reopen Review 1"]')!.click());
+    expect(card("1").dataset.collapsed).toBe("false");
+    expect(card("1").querySelector<HTMLElement>("[data-decision-card-body]")!.hidden).toBe(false);
+    expect(container.querySelector('button[aria-label="Collapse Review 1"]')).not.toBeNull();
+    client.clear();
+    localStorage.clear();
+  });
 });
