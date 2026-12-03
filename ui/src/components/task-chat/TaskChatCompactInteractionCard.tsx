@@ -268,8 +268,14 @@ function ActionRow({
   children: ReactNode;
   hint?: string | null;
 }) {
+  // STUDIO-0133: docked above the input, the answer buttons stay at the bottom
+  // of the card while its content scrolls.
+  const docked = useTaskChatComposerTakeoverActions() != null;
   return (
-    <div className={cn("mt-3", RESPONSIVE_ACTION_ROW_CLASS)}>
+    <div
+      className={cn("mt-3", RESPONSIVE_ACTION_ROW_CLASS, docked && "sticky bottom-0 z-10 bg-card py-1")}
+      data-testid="interaction-action-row"
+    >
       {hint ? (
         <span className="mr-auto text-xs text-muted-foreground">{hint}</span>
       ) : (
@@ -1399,6 +1405,7 @@ function SuggestedTasksCard({
   draftKey?: string;
   coordinator?: boolean;
 }) {
+  const takeoverActions = useTaskChatComposerTakeoverActions();
   const roots = useMemo(
     () => buildSuggestedTaskTree(interaction.payload.tasks),
     [interaction.payload.tasks],
@@ -1499,7 +1506,9 @@ function SuggestedTasksCard({
         </label>
       ) : null}
       <ul
-        className="mt-2 max-h-(--sz-28dvh) overflow-y-auto scrollbar-auto-hide"
+        // STUDIO-0133: docked above the input, the card is already the scroll;
+        // the list keeps its own bound only in the thread.
+        className={cn("mt-2", !takeoverActions && "max-h-(--sz-28dvh) overflow-y-auto scrollbar-auto-hide")}
         aria-label="Suggested tasks"
       >
         {visibleRoots.map((node) => (

@@ -5393,7 +5393,17 @@ html:not(.dark) .coordinator-sidebar {
 .coordinator-workspace [cmdk-root] { height: auto; flex: none; }
 .coordinator-workspace [cmdk-list] { flex: none; }
 .coordinator-decision-card { border: 1px solid var(--border); border-radius: var(--coordinator-card-radius, var(--radius-xl)); padding: var(--coordinator-card-inset, calc(var(--spacing) * 6)); background: var(--card); box-shadow: var(--coordinator-card-shadow); }
-.coordinator-decision-card > .rounded-lg { border: 0; padding: 0; background: transparent; box-shadow: none; }
+/* STUDIO-0133: on a phone an open docked card takes the height left once the
+   breadcrumb, the input, the bottom bar and the safe areas are counted, and
+   scrolls alone inside it. Read on the element itself so the visual viewport
+   height set on the chat shell (it shrinks with the keyboard) applies; never
+   below 12rem. */
+.tc-takeover-mobile-bounded {
+  max-height: max(12rem, calc(var(--mobile-chat-viewport-height, 100dvh) - var(--sz-safe-top) - var(--sz-safe-bottom) - 15rem));
+}
+/* STUDIO-0133: a folded Inbox card is one thin bar. */
+.coordinator-decision-card[data-collapsed="true"] { padding: calc(var(--spacing) * 1.5); }
+.coordinator-decision-card > .rounded-lg, .coordinator-decision-card > [data-decision-card-body] > .rounded-lg { border: 0; padding: 0; background: transparent; box-shadow: none; }
 .coordinator-decision-card [data-testid="interaction-status-badge"], .coordinator-decision-card [data-testid="interaction-addressee-badge"] { display: none; }
 .coordinator-decision-card :is(h2,h3) { font-size: var(--text-lg); line-height: var(--text-lg--line-height); font-weight: var(--font-weight-medium); }
 .coordinator-decision-card :is(p, label) { font-size: var(--text-sm); line-height: var(--text-sm--line-height); }

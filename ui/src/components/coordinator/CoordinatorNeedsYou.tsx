@@ -1,5 +1,5 @@
 import { useQueryView } from "@/components/QueryView";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, History, Loader2 } from "lucide-react";
@@ -30,6 +30,9 @@ import { readIssueReviewPolicyMetadata } from "@/lib/review-policy";
 import { CoordinatorDecisionReceipt as Receipt } from "./CoordinatorDecisionReceipt";
 import { CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { cn } from "@/lib/utils";
+import { useCollapsedDecisionCard } from "@/hooks/useCollapsedDecisionCard";
+import { CollapseDecisionButton, CollapsedDecisionBar } from "@/components/DecisionCollapseControls";
 
 type Group = "none" | "task" | "agent" | "project";
 
@@ -76,6 +79,23 @@ function HistoryPanel({ companyId, agents, onClose, mobile = false }: { companyI
     <div className="space-y-4">{[...groups].map(([label, entries]) => <section key={label} className="space-y-3">{label ? <h3 className="text-sm font-medium text-muted-foreground">{label}</h3> : null}{entries.map((item) => <div key={item.id} className="space-y-1"><Receipt item={item} onOpen={navigate} /><p className="px-1 text-xs text-muted-foreground"><time dateTime={item.resolvedAt}>{new Date(item.resolvedAt).toLocaleString()}</time></p></div>)}</section>)}</div>
     {history.hasNextPage ? <Button variant="outline" disabled={history.isFetchingNextPage} onClick={() => void history.fetchNextPage()}>{history.isFetchingNextPage ? "Loading…" : "Load more decisions"}</Button> : null}
   </div>;
+}
+
+/**
+ * STUDIO-0133: an open Inbox card folds to one bar and reopens as it was. The
+ * card's content stays mounted while folded, so an answer in progress is kept;
+ * the fold is remembered on this device per card. Observed on 3 Dec 2026: a big
+ * decision card filled the page and could not be put aside.
+ */
+function CollapsibleInboxCard({ cardId, title, children }: { cardId: string; title: string; children: ReactNode }) {
+  const [collapsed, setCollapsed] = useCollapsedDecisionCard(cardId);
+  return <article className={cn("coordinator-decision-card rounded-xl border border-border bg-card p-6", !collapsed && "space-y-4")}
+    data-collapsed={collapsed ? "true" : "false"} data-testid="inbox-decision-card">
+    {collapsed
+      ? <CollapsedDecisionBar title={title} onExpand={() => setCollapsed(false)} />
+      : <div className="flex justify-end"><CollapseDecisionButton title={title} onCollapse={() => setCollapsed(true)} /></div>}
+    <div className="space-y-4" hidden={collapsed} data-decision-card-body="">{children}</div>
+  </article>;
 }
 
 export function CoordinatorNeedsYou() {
@@ -229,7 +249,7 @@ export function CoordinatorNeedsYou() {
       return <motion.div id={item.sourceKind === "decision" ? `coordinator-decision-${item.subject.id}` : undefined} tabIndex={item.sourceKind === "decision" ? -1 : undefined} layout={reducedMotion ? false : "position"} layoutId={reducedMotion ? undefined : id} transition={{ duration }} key={id}>
       <CoordinatorTaskMotion eventId={`decision:${selectedCompanyId}:${userId}:${id}`} phase={phase} createdAt={item.activityAt} className="coordinator-decision-motion"
         onSettled={() => setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id))}>
-      {receipt ? <Receipt item={receipt} onOpen={navigate} /> : <article className="coordinator-decision-card space-y-4 rounded-xl border border-border bg-card p-6">
+      {receipt ? <Receipt item={receipt} onOpen={navigate} /> : <CollapsibleInboxCard cardId={`inbox:${id}`} title={item.subject.title ?? item.whyNow}>
         {interaction ? <AttentionInteractionResolver footerSlot={taskLink} presentation="coordinator-decision" companyId={selectedCompanyId} issueId={issueId} interactionId={item.subject.id} agentMap={agentMap} currentUserId={userId} onResolved={resolved => {
           if (!resolved || resolved.status === "pending") { void feed.refetch(); void recent.refetch(); return; }
           onResolved(item);
@@ -238,7 +258,7 @@ export function CoordinatorNeedsYou() {
           : stalledReview ? <><h2 className="text-lg font-medium">Choose how this task continues</h2><p className="text-sm">This task is still in review with no active reviewer or continuation. Return it to work, request changes, or mark the task done.</p><StalledReviewActions footerSlot={taskLink} issueId={item.subject.id} companyId={selectedCompanyId} reviewPolicy={readIssueReviewPolicyMetadata(item.subject.metadata)} approveLabel="Mark task done" onResolved={() => { void feed.refetch(); void recent.refetch(); }} /></>
           : <><h2 className="text-lg font-medium">{item.subject.title ?? item.whyNow}</h2><p className="text-sm">{attentionDetailLine(item) ?? item.whyNow}</p><Button disabled={!item.subject.href} onClick={() => { if (item.subject.href) navigate(item.subject.href); }}>Open to review<ArrowUpRight className="size-4" /></Button></>}
         {!interaction && !stalledReview ? taskLink : null}
-      </article>}
+      </CollapsibleInboxCard>}
       </CoordinatorTaskMotion>
       </motion.div>;
     })}</div>)}
