@@ -11,7 +11,6 @@ vi.mock("./NewIssueDialog", () => ({ NewIssueDialog: () => <input aria-label="Ta
 vi.mock("./NewProjectDialog", () => ({ NewProjectDialog: () => <div>Project dialog</div> }));
 vi.mock("./NewGoalDialog", () => ({ NewGoalDialog: () => <div>Goal dialog</div> }));
 vi.mock("./NewAgentDialog", () => ({ NewAgentDialog: () => <div>Agent dialog</div> }));
-vi.mock("./GitHubStarPrompt", () => ({ GitHubStarPrompt: () => null }));
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 beforeEach(() => {
@@ -52,4 +51,10 @@ it("loads a requested dialog and retains its draft across close and reopen", asy
   await render();
   expect(container.querySelector("input")).toBe(draft);
   expect(container.querySelector("input")?.value).toBe("Keep my draft");
+});
+it("never asks to star the origin repository (STUDIO-0137)", async () => {
+  try { localStorage.clear(); } catch { /* storage may be blocked */ }
+  await render();
+  expect(document.querySelector('[data-testid="github-star-prompt"]')).toBeNull();
+  expect(document.body.textContent ?? "").not.toMatch(/star/i);
 });
