@@ -3787,7 +3787,8 @@
         "ui/src/components/task-chat/decision-card-fixture.ts",
         "ui/src/components/task-chat/TaskChatComposer.test.tsx",
         "ui/src/components/task-chat/QuestionForm.test.tsx",
-        "ui/src/components/coordinator/CoordinatorNeedsYou.test.tsx"
+        "ui/src/components/coordinator/CoordinatorNeedsYou.test.tsx",
+        "ui/src/components/task-chat/TaskChatProtocolCard.tsx"
       ],
       "upstreamSearch": {
         "date": "2026-12-03",
@@ -3795,13 +3796,14 @@
         "queries": [],
         "details": "Not searched upstream. Local history: the takeover bound comes from --tc-interaction-card-max-h (50dvh) with overflow-visible on mobile, and the question context box (max-h-96 overflow-auto) from QuestionForm; no fold control exists on either surface."
       },
-      "validation": "jsdom (vitest): a big card shaped like the real one reads in one scroll (no inner overflow or max-height, sticky header and answer row, 50dvh bound on desktop, viewport-based bound on phone); fold to one 44 px bar named 'Reopen <title>' with aria-expanded and a Pending mark; the input stays usable and the X unchanged; a checked choice and free text survive fold, reopen and a remount; the fold is kept per card id and a new card arrives open; blocked storage is harmless; the Inbox card folds, stays folded per card after a remount and keeps its resolver mounted. ui tsc: no error in src (9 known storybook errors).",
+      "validation": "jsdom (vitest): a big card shaped like the real one reads in one scroll (no inner overflow or max-height, sticky header and answer row, 50dvh bound on desktop, viewport-based bound on phone); fold to one 44 px bar named 'Reopen <title>' with aria-expanded and a Pending mark; the input stays usable and the X unchanged; a checked choice and free text survive fold, reopen and a remount; the fold is kept per card id and a new card arrives open; blocked storage is harmless; the Inbox card folds, stays folded per card after a remount and keeps its resolver mounted. ui tsc: no error in src (9 known storybook errors). Bench of 3 Dec 2026: the answer row of a big docked card scrolled away because an overflow-hidden article between it and the card scroll became its scroll container; the takeover articles now use overflow-clip, and a test walks from the sticky row and the header to the scrolling section and finds no clipping or scrolling box in between (question form, durable question card, checkbox confirmation, runtime question).",
       "migration": "None. The fold state is device-local (localStorage key paperclip:decision-card-collapsed:v1, capped at 200 entries).",
       "rollback": "Restore the previous tested UI payload using the deployment procedure. The stored fold entries are ignored by the previous version.",
       "retireWhen": "A pinned upstream release lets a docked or Inbox decision card fold and reopen without losing an answer in progress, and reads a long card in a single scroll on phone and desktop.",
       "upgradeDecisions": [],
       "commits": [
-        "69ff38bd9a"
+        "69ff38bd9a",
+        "a6655ec404"
       ],
       "origin": "Owner's complaint of 3 Dec 2026 on a pending decision card (task page and Inbox, PC browser and a folding phone in Safari and the home-screen app). Branch studio/decision-card-collapse-41, on studio.40 (01f9e80a)."
     },
@@ -3814,7 +3816,11 @@
       "owner": "The shared QuestionForm choice option.",
       "paths": [
         "ui/src/components/task-chat/QuestionForm.tsx",
-        "ui/src/components/task-chat/QuestionForm.test.tsx"
+        "ui/src/components/task-chat/QuestionForm.test.tsx",
+        "ui/src/components/IssueThreadInteractionCard.tsx",
+        "ui/src/components/IssueThreadInteractionCard.test.tsx",
+        "ui/src/components/DecisionCard.tsx",
+        "ui/src/components/DecisionCard.test.tsx"
       ],
       "upstreamSearch": {
         "date": "2026-12-03",
@@ -3822,13 +3828,14 @@
         "queries": [],
         "details": "Not searched upstream."
       },
-      "validation": "jsdom (vitest): a description with a line break keeps it and carries whitespace-pre-line.",
+      "validation": "jsdom (vitest): a description with a line break keeps it and carries whitespace-pre-line. The Inbox renders choice descriptions through IssueThreadInteractionCard and DecisionCard; both keep the line break too.",
       "migration": "None.",
       "rollback": "Restore the previous tested UI payload using the deployment procedure.",
       "retireWhen": "A pinned upstream release renders line breaks in choice descriptions.",
       "upgradeDecisions": [],
       "commits": [
-        "69ff38bd9a"
+        "69ff38bd9a",
+        "a6655ec404"
       ],
       "origin": "Optional part of the same 3 Dec 2026 request. Branch studio/decision-card-collapse-41, on studio.40 (01f9e80a)."
     },
@@ -3865,7 +3872,7 @@
       "id": "STUDIO-0136",
       "title": "The Inbox badge counts the decisions waiting for the reader, the same rows the Inbox page lists as decisions",
       "status": "implemented-not-deployed",
-      "problem": "On 3 Dec 2026 the owner's Inbox badge (left bar and the section rail of the folding phone) showed 6 while 2 decisions waited for him. In the Coordinator workspace the badge was the attention feed's totalCount: every row of the feed, including reviews that repeat a card already listed, blocked-task rows, failed runs, agent-error, budget and recovery rows, and cards addressed to an agent that cannot run.",
+      "problem": "On 3 Dec 2026 the owner's Inbox badge (left bar and the section rail of the folding phone) showed 6 while 2 decisions waited for him. In the Coordinator workspace the badge was the attention feed's totalCount: every row of the feed, including reviews that repeat a card already listed, blocked-task rows, failed runs, agent-error, budget and recovery rows, and cards addressed to an agent that cannot run. Pending cards the task card list cannot serve were counted too: a card on a done or cancelled task (shown as expired when the issue closed; production held 7 such cards for the owner on 3 Dec 2026) and cards of a task where one stored card no longer reads (shown as no longer available).",
       "observedOnUpstream": "2026.1110.0",
       "owner": "The attention feed service (summary counts) and the Coordinator Inbox page and navigation badge.",
       "paths": [
@@ -3883,7 +3890,8 @@
         "ui/src/lib/attention.test.ts",
         "ui/storybook/stories/inbox-search/decisions-desk.stories.tsx",
         "ui/storybook/stories/design-proposals/coordinator-tasks.stories.tsx",
-        "ui/storybook/support/agent-chat/proactive-messages.tsx"
+        "ui/storybook/support/agent-chat/proactive-messages.tsx",
+        "server/src/services/issue-thread-interactions.ts"
       ],
       "upstreamSearch": {
         "date": "2026-12-03",
@@ -3896,14 +3904,15 @@
         ],
         "details": "Not searched online. In the fork's history, #19363 renamed Needs you to Inbox and made totalCount the Coordinator badge; #19520 removed replaced confirmations from the feed. Neither separates the reader's decisions from the other rows."
       },
-      "validation": "Embedded PostgreSQL: decisionCount equals the reader's decision rows in the feed, summary, task index, a one-row page and the summary route; answered, withdrawn and other-person cards are absent; a card addressed to a paused role and an agent-error row stay in the feed, not counted. jsdom: on the Inbox page the badge equals the decision cards listed first, the other rows sit under 'Alerts and follow-ups', and answering a decision lowers both; the desktop sidebar and the phone bar show decisionCount, not totalCount.",
+      "validation": "Embedded PostgreSQL: decisionCount equals the reader's decision rows in the feed, summary, task index, a one-row page and the summary route; answered, withdrawn and other-person cards are absent; a card addressed to a paused role and an agent-error row stay in the feed, not counted. jsdom: on the Inbox page the badge equals the decision cards listed first, the other rows sit under 'Alerts and follow-ups', and answering a decision lowers both; the desktop sidebar and the phone bar show decisionCount, not totalCount. Such cards carry notAnswerableReason (issue_closed or unreadable) in the feed, are left out of decisionCount and listed under Alerts and follow-ups.",
       "migration": "None.",
       "rollback": "Redeploy the previous application payload; decisionCount is an added response field and nothing is stored.",
       "retireWhen": "A pinned upstream release gives the Coordinator Inbox badge a count of the reader's decisions that matches the page's list.",
       "upgradeDecisions": [],
       "commits": [
         "a364b900b50438aa3be82e61ef60965faa877fb5",
-        "19201cb9d0352c2d36f0aef716f52d738b877260"
+        "19201cb9d0352c2d36f0aef716f52d738b877260",
+        "e992c5b03fd417fca5b37d004e8a836f6e174ccd"
       ],
       "origin": "The owner's report of 3 Dec 2026 (badge 6, two decisions waiting). Branch studio/inbox-count-matches-list-41, on studio.40 (01f9e80a)."
     },
