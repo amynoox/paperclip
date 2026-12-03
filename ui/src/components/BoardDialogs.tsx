@@ -1,7 +1,6 @@
 import { lazy } from "react";
 import { useDialogActions, useDialogState } from "../context/DialogContext";
 import { DeferredOverlay } from "./DeferredOverlay";
-import { GitHubStarPrompt } from "./GitHubStarPrompt";
 import { NewIssueDialog } from "./NewIssueDialog";
 
 const NewProjectDialog = lazy(() => import("./NewProjectDialog").then((module) => ({ default: module.NewProjectDialog })));
@@ -16,6 +15,6 @@ export function BoardDialogs() {
     <DeferredOverlay requested={newProjectOpen} title="New project" onClose={closeNewProject}><NewProjectDialog /></DeferredOverlay>
     <DeferredOverlay requested={newGoalOpen} title="New goal" onClose={closeNewGoal}><NewGoalDialog /></DeferredOverlay>
     <DeferredOverlay requested={newAgentOpen} title="New agent" onClose={closeNewAgent}><NewAgentDialog /></DeferredOverlay>
-    <GitHubStarPrompt />
+    {/* STUDIO-0137: no request to star the origin repository (removed for everyone on the owner's word, 3 Dec 2026). */}
   </>;
 }
