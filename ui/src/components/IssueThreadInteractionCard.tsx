@@ -1178,6 +1178,8 @@ function QuestionOptionButton({
       {description ? (
         <div
           className={cn(
+            // STUDIO-0134: the line breaks written in a choice's description are kept.
+            "whitespace-pre-line",
             compact ? "text-xs leading-4.5" : "mt-1 text-sm leading-6",
             selected && !compact
               ? "text-sky-900/80 dark:text-sky-100/80"
