@@ -477,6 +477,9 @@ describe("Coordinator Inbox badge", () => {
       pending("question"), { ...pending("approval"), sourceKind: "approval" } as AttentionItem,
       row("to-agent", "issue_thread_interaction", { inlineResolvable: true, resolverAudience: { addresseeAgentId: "paused-agent" } }),
       row("covered-review", "review"), row("failed-run", "failed_run"), row("broken-agent", "agent_error_alert"),
+      // Bench of 3 Dec 2026: pending cards the task's card list cannot serve as pending.
+      row("stale-card", "issue_thread_interaction", { inlineResolvable: true, notAnswerableReason: "unreadable" }),
+      row("closed-task", "issue_thread_interaction", { inlineResolvable: true, notAnswerableReason: "issue_closed" }),
     ]));
     await renderSidebar();
     expect(decisionLink().querySelector('[data-slot="badge"]')?.textContent).toBe("2");

@@ -258,7 +258,19 @@ export interface AttentionItem {
    * kind, whose decisions are not governed by a resolver policy.
    */
   resolverAudience?: AttentionResolverAudience | null;
+  /**
+   * STUDIO-0136: set on an `issue_thread_interaction` row that is pending in the
+   * table but that the task's card list does not serve as pending, so the person
+   * cannot answer it: `issue_closed` when its task is done or cancelled (the card
+   * reads "Question expired when the issue closed"), `unreadable` when a stored
+   * card of its task no longer reads with the current card schemas (the task's
+   * card list fails and the card reads "This decision is no longer available").
+   * Such a row is not a decision for the reader.
+   */
+  notAnswerableReason?: AttentionNotAnswerableReason | null;
 }
+
+export type AttentionNotAnswerableReason = "issue_closed" | "unreadable";
 
 export interface AttentionFeed {
   companyId: string;

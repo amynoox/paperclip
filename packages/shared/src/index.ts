@@ -178,6 +178,7 @@ export type {
   AttentionItem,
   AttentionItemDetail,
   AttentionItemDismissal,
+  AttentionNotAnswerableReason,
   AttentionFeedQuery,
   AttentionProjectRef,
   AttentionQueueRef,

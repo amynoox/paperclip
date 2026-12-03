@@ -58,6 +58,12 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
+// A card payload the current schema reads (STUDIO-0136 tests).
+const readableQuestionPayload = {
+  version: 1 as const,
+  questions: [{ id: "q1", prompt: "Go ahead?", selectionMode: "single" as const, options: [{ id: "yes", label: "Yes" }] }],
+};
+
 describeEmbeddedPostgres("attention service", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
@@ -786,7 +792,7 @@ describeEmbeddedPostgres("attention service", () => {
     await createAgentLifecycle(db).pauseAgent(pausedAgentId);
     const issueId = await insertIssue({ companyId, identifier: "ADC-1", title: "Needs the owner", status: "in_progress", assigneeAgentId: workerId });
     const base = { companyId, issueId, kind: "ask_user_questions" as const, continuationPolicy: "wake_assignee" as const,
-      createdByAgentId: workerId, payload: { version: 1 as const, questions: [] } };
+      createdByAgentId: workerId, payload: readableQuestionPayload };
     const resolvedAt = new Date("2026-12-03T10:00:00.000Z");
     await db.insert(issueThreadInteractions).values([
       { ...base, id: randomUUID(), status: "pending", title: "Addressed to the reader", addresseeUserId: "board-user" },
@@ -833,6 +839,44 @@ describeEmbeddedPostgres("attention service", () => {
     const route = await request(testApp).get(`/api/companies/${companyId}/attention/summary`).expect(200);
     expect(route.body.decisionCount).toBe(3);
     expect(route.body.totalCount).toBe(feed.totalCount);
+  });
+
+  // STUDIO-0136, bench of 3 Dec 2026: twelve pending cards of 14-15 Nov on open tasks read "This decision
+  // is no longer available" and one read "Question expired when the issue closed". The task's card list
+  // does not serve them as pending: they are not decisions for the reader and are not counted.
+  it("does not count a pending card its task's card list cannot serve, nor one on a closed task", async () => {
+    const { companyId, workerId } = await seedCompany("ADU");
+    const openId = await insertIssue({ companyId, identifier: "ADU-1", title: "Open, readable", status: "in_progress", assigneeAgentId: workerId });
+    const staleId = await insertIssue({ companyId, identifier: "ADU-2", title: "Open, a stored card no longer reads", status: "in_progress", assigneeAgentId: workerId });
+    const closedId = await insertIssue({ companyId, identifier: "ADU-3", title: "Closed", status: "done", assigneeAgentId: workerId });
+    const card = (issueId: string, title: string, extra: Record<string, unknown> = {}) => ({
+      id: randomUUID(), companyId, issueId, kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
+      createdByAgentId: workerId, title, payload: readableQuestionPayload, ...extra });
+    await db.insert(issueThreadInteractions).values([
+      card(openId, "Answerable"),
+      card(staleId, "Pending beside a stale card"),
+      // An older stored card whose payload the current schema refuses (no question): the task's list fails.
+      card(staleId, "Stale card", { status: "answered", payload: { version: 1, questions: [] }, resolvedAt: new Date("2026-11-14T10:00:00.000Z") }),
+      card(closedId, "Pending on a closed task"),
+    ] as typeof issueThreadInteractions.$inferInsert[]);
+
+    // What the Inbox card reads, through the same service as GET /issues/:id/interactions.
+    const interactions = issueThreadInteractionService(db);
+    await expect(interactions.listForIssue(staleId)).rejects.toThrow();
+    expect((await interactions.listForIssue(closedId)).map((row) => [row.status, row.result?.outcome])).toEqual([["expired", "issue_closed"]]);
+    expect((await interactions.listForIssue(openId)).map((row) => row.status)).toEqual(["pending"]);
+
+    const service = attentionService(db);
+    const feed = await service.list(companyId, { userId: "board-user", all: true, allowUnscopedAll: true });
+    const byTitle = new Map(feed.items.filter((item) => item.sourceKind === "issue_thread_interaction").map((item) => [item.subject.title, item]));
+    expect(byTitle.get("Answerable")?.notAnswerableReason ?? null).toBeNull();
+    expect(byTitle.get("Pending beside a stale card")?.notAnswerableReason).toBe("unreadable");
+    expect(byTitle.get("Pending on a closed task")?.notAnswerableReason).toBe("issue_closed");
+    expect(feed.items.filter(isAttentionDecisionForViewer).map((item) => item.subject.title)).toEqual(["Answerable"]);
+    expect(feed.decisionCount).toBe(1);
+    const summary = await service.summary(companyId, { userId: "board-user" });
+    expect(summary.decisionCount).toBe(1);
+    expect(summary.totalCount).toBe(feed.totalCount);
   });
 
   it("returns addressed interactions to board attention after addressee pause or termination", async () => {
