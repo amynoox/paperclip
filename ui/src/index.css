@@ -5631,7 +5631,9 @@ html:not(.dark) .coordinator-sidebar {
 /* PAP-775 (Paper "A · Compact cards"): a 20px card with a type label, the ask,
    an inset context panel and a footer of 32px actions. */
 .coordinator-decision-card { min-inline-size: 0; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: var(--radius-lg); padding: calc(var(--spacing) * 5); background: var(--card); box-shadow: var(--coordinator-card-shadow); }
-.coordinator-decision-card > .rounded-lg { border: 0; padding: 0; background: transparent; box-shadow: none; }
+/* STUDIO-0133: a folded Inbox card is one thin bar. */
+.coordinator-decision-card[data-collapsed="true"] { padding: calc(var(--spacing) * 1.5); }
+.coordinator-decision-card > .rounded-lg, .coordinator-decision-card > [data-decision-card-body] > .rounded-lg { border: 0; padding: 0; background: transparent; box-shadow: none; }
 .coordinator-decision-card [data-testid="interaction-status-badge"], .coordinator-decision-card [data-testid="interaction-addressee-badge"] { display: none; }
 .coordinator-decision-card :is(h2,h3) { font-size: var(--text-base); line-height: var(--text-base--line-height); font-weight: var(--font-weight-medium); }
 .coordinator-decision-card :is(p, label) { font-size: var(--text-sm); line-height: var(--text-sm--line-height); }

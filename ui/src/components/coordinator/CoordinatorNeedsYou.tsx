@@ -1,7 +1,7 @@
 import { InboxLimitCards, InboxProviderLimit } from "./InboxProviderLimit";
 import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type ComponentPropsWithoutRef, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
@@ -49,6 +49,8 @@ import { NeedsYouAudience, NeedsYouReceiptCard, NeedsYouRequester, NeedsYouTaskL
 import { CoordinatorNeedsYouSidePanel, needsYouReviewTab, needsYouReviewTabId, needsYouTabArtifact, type NeedsYouReviewPayload } from "./CoordinatorNeedsYouSidePanel";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { useCollapsedDecisionCard } from "@/hooks/useCollapsedDecisionCard";
+import { CollapseDecisionButton, CollapsedDecisionBar } from "@/components/DecisionCollapseControls";
 
 const inboxFolders: ReadonlyArray<{ value: "needs" | "waiting" | "history"; label: string; description?: string }> = [
   { value: "needs", label: "Needs you" },
@@ -82,6 +84,29 @@ const EMPTY_VIEW_TEXT: Record<AttentionPersonalView, string> = {
   archived: "Nothing archived. Cards you archive or snooze for yourself show here.",
   all: "No open cards for anyone.",
 };
+
+/**
+ * STUDIO-0133: an open Inbox card folds to one bar and reopens as it was. The
+ * card's content stays mounted while folded, so an answer in progress is kept;
+ * the fold is remembered on this device per card. Observed on 3 Dec 2026: a big
+ * decision card filled the page and could not be put aside. `header` receives
+ * the fold control to place in the card's own header row.
+ */
+function CollapsibleInboxCard({ cardId, title, header, children, className, ...article }: Omit<ComponentPropsWithoutRef<"article">, "children" | "title"> & {
+  cardId: string;
+  title: string;
+  header: (collapseControl: ReactNode) => ReactNode;
+  children: ReactNode;
+}) {
+  const [collapsed, setCollapsed] = useCollapsedDecisionCard(cardId);
+  return <article {...article} className={cn(className, !collapsed && "space-y-3")}
+    data-collapsed={collapsed ? "true" : "false"} data-testid="inbox-decision-card">
+    {collapsed
+      ? <CollapsedDecisionBar title={title} onExpand={() => setCollapsed(false)} />
+      : header(<CollapseDecisionButton title={title} onCollapse={() => setCollapsed(true)} />)}
+    <div className="space-y-3" hidden={collapsed} data-decision-card-body="">{children}</div>
+  </article>;
+}
 
 export function CoordinatorNeedsYou() {
   const { selectedCompanyId } = useCompany();
@@ -381,9 +406,10 @@ export function CoordinatorNeedsYou() {
     return <motion.div id={item.sourceKind === "decision" ? `coordinator-decision-${item.subject.id}` : undefined} tabIndex={item.sourceKind === "decision" ? -1 : undefined} layout={reducedMotion ? false : "position"} layoutId={reducedMotion ? undefined : id} transition={{ duration }} key={id}>
     <CoordinatorTaskMotion eventId={`decision:${selectedCompanyId}:${userId}:${id}`} phase={phase} createdAt={item.activityAt} className="coordinator-decision-motion"
       onSettled={() => setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id))}>
-    {receipt ? <Receipt item={receipt} onOpen={navigate} userLabelMap={userLabelMap} /> : <article onClickCapture={openMentionedDocument}
-      className="coordinator-decision-card space-y-3"
-      data-attention-card={item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}>
+    {receipt ? <Receipt item={receipt} onOpen={navigate} userLabelMap={userLabelMap} /> : <CollapsibleInboxCard cardId={`inbox:${id}`} title={title} onClickCapture={openMentionedDocument}
+      className="coordinator-decision-card"
+      data-attention-card={item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}
+      header={collapseControl => <>
       {/* What to do (with whose card it is) on the left; who asked, when, and ⋯ on the right (Paper "A · Compact cards"). */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
@@ -402,8 +428,10 @@ export function CoordinatorNeedsYou() {
           onSnooze={(entry, until) => closeActions.close({ item: entry, mode: "snooze", until })}
           onTransfer={(entry, target) => closeActions.transfer({ item: entry, userId: target })}
           onRestore={archivedView || item.dismissal?.isActive ? entry => void closeActions.restore(entry) : undefined} />
+          {collapseControl}
         </div>
       </div>
+      </>}>
       <AttentionForOtherGate item={item} currentUserId={userId} userLabelMap={userLabelMap}>
       {item.providerLimit ? <InboxProviderLimit item={item} evidence={attentionObligationEvidence(obligations, item)} />
         : interaction ? <AttentionInteractionResolver footerSlot={taskLink} artifactRow={artifactRow} presentation="coordinator-decision" audienceStated={attentionAudienceLineNamesResponders(item, userId)} companyId={selectedCompanyId!} issueId={issueId} interactionId={item.subject.id} shareReviseDraft agentMap={agentMap} currentUserId={userId} onResolved={resolved => {
@@ -421,7 +449,7 @@ export function CoordinatorNeedsYou() {
         : type === "recovery" ? <>{heading}<RecoveryCardBody item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} onOpen={navigate} onResolved={refetchAll} /></>
         : <>{heading}{footerContext}<DecisionCardFooter leading={taskLink}><Button disabled={!item.subject.href} onClick={() => { if (item.subject.href) navigate(item.subject.href); }}>{openLabel(item)}<ArrowUpRight className="size-4" /></Button></DecisionCardFooter></>}
       </AttentionForOtherGate>
-    </article>}
+    </CollapsibleInboxCard>}
     </CoordinatorTaskMotion>
     </motion.div>;
   };

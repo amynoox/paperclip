@@ -191,7 +191,8 @@ function SelectOption({
           ) : null}
         </span>
         {description ? (
-          <span className="block text-xs leading-4 text-muted-foreground [overflow-wrap:anywhere]">
+          // STUDIO-0134: the line breaks written in a choice's description are kept.
+          <span className="block whitespace-pre-line text-xs leading-4 text-muted-foreground [overflow-wrap:anywhere]">
             {description}
           </span>
         ) : null}
@@ -536,11 +537,15 @@ function QuestionFormForRequest({
   const decision = presentation === "decision";
   const body = <>
       {questionSet.description ? (
+        // STUDIO-0133: the context reads in the card's own scroll (the page, or
+        // the docked card), never in a second scroll box inside it. Observed on
+        // 3 Dec 2026: a long decision context had its own scroll bar on the
+        // task page and on the Inbox, worst on a phone.
         <div
           role="region"
           aria-label="Question context"
-          tabIndex={0}
-          className={cn("max-h-96 overflow-auto text-muted-foreground", decision ? "text-xs" : "mb-3 text-sm")}
+          className={cn("text-muted-foreground", decision ? "text-xs" : "mb-3 text-sm")}
+          data-testid="question-context"
         >
           <MarkdownBody className="paperclip-markdown-inherit" mediaMode="reference">{questionSet.description}</MarkdownBody>
         </div>
@@ -713,6 +718,13 @@ function QuestionFormForRequest({
           </div>
         ) : null}
       </div>
+      {/* STUDIO-0133: docked above the input, the answer buttons stay at the
+          bottom of the card while its content scrolls. */}
+      <div
+        className={cn(takeoverActions && "sticky bottom-0 z-10 bg-card pt-px pb-1")}
+        data-testid="question-form-actions"
+        data-sticky={takeoverActions ? "true" : undefined}
+      >
       {/* STUDIO-0113: upstream always wraps the actions in a content-sized row (DecisionCardFooter). Without a footer
           slot, below sm that row and ours take the card's full width, so the stacked buttons stay full width as before. */}
       <DecisionCardFooter leading={footerSlot} className={cn("mt-3", !footerSlot && FULL_WIDTH_ACTIONS_BELOW_SM_CLASS)}>
@@ -759,6 +771,7 @@ function QuestionFormForRequest({
           </Button>
         </div>
       </DecisionCardFooter>
+      </div>
     </div>
   );
 }

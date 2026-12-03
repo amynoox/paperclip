@@ -47,7 +47,6 @@ import {
   RotateCw,
   Square,
   ChevronDown,
-  ChevronUp,
   CircleHelp,
   Loader2,
   X,
@@ -83,6 +82,8 @@ import { useAntigravitySwarmSetting } from "@/hooks/useAntigravitySwarmSetting";
 import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
 import { TaskChatComposerTakeoverActionsContext } from "./TaskChatComposerTakeoverContext";
+import { useCollapsedDecisionCard } from "@/hooks/useCollapsedDecisionCard";
+import { CollapseDecisionButton, CollapsedDecisionBar } from "@/components/DecisionCollapseControls";
 
 import { TaskChatPausedTakeover, type TaskComposerPause } from "./TaskChatPausedTakeover";
 import { ComposerImageAttachments, type ComposerImageAttachment } from "./ComposerImageAttachments";
@@ -401,7 +402,13 @@ export function TaskChatComposer({
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [takeoverError, setTakeoverError] = useState<string | null>(null);
   const [takeoverHeaderClaimed, setTakeoverHeaderClaimed] = useState(false);
-  const [takeoverCollapsed, setTakeoverCollapsed] = useState(false);
+  // STUDIO-0133: a docked card folds to one bar and reopens as it was. The fold
+  // is kept on this device per card, so a reload keeps a folded card folded and
+  // a card never folded arrives open. Its form stays mounted while folded, so a
+  // choice or text in progress is kept.
+  const [takeoverCollapsed, setTakeoverCollapsed] = useCollapsedDecisionCard(
+    takeover && !pause ? `composer:${takeover.id}` : null,
+  );
   const [takeoverHeaderSlot, setTakeoverHeaderSlot] =
     useState<HTMLElement | null>(null);
   const [takeoverControlsSlot, setTakeoverControlsSlot] =
@@ -501,7 +508,6 @@ export function TaskChatComposer({
   useEffect(() => {
     setTakeoverBusy(false);
     setTakeoverError(null);
-    setTakeoverCollapsed(false);
   }, [takeover?.id]);
 
   useEffect(() => {
@@ -1325,10 +1331,17 @@ export function TaskChatComposer({
         <section
           data-testid="task-chat-composer-takeover"
           className={cn(
-            "relative rounded-xl border border-border bg-card p-(--sz-18px) shadow-sm",
+            "relative rounded-xl border border-border bg-card shadow-sm",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
-            "overflow-y-auto scrollbar-auto-hide",
-            mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h)",
+            // STUDIO-0133: folded, the card is one thin bar around its reopen
+            // target. Open, the card is the only scroll: nothing inside it
+            // scrolls on its own (no second box for the question context).
+            takeoverCollapsed
+              ? "px-1.5 py-1"
+              : cn(
+                  "overflow-y-auto p-(--sz-18px) scrollbar-auto-hide",
+                  mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h)",
+                ),
           )}
           ref={takeoverElement}
           inert={Boolean(onWelcomeChoicesRevealed) && !revealChoices}
@@ -1339,6 +1352,7 @@ export function TaskChatComposer({
             }
           }}
           aria-label={takeover.label}
+          data-collapsed={takeoverCollapsed ? "true" : "false"}
         >
           <div
             className={cn(
@@ -1347,12 +1361,22 @@ export function TaskChatComposer({
                 ? null
                 : takeover.hideLabel && takeover.pendingCount === 1
                   ? "absolute right-0 top-0 z-10"
-                  : "mb-3",
+                  // STUDIO-0133: the header with its fold and X stays in view
+                  // while the card scrolls.
+                  : "sticky top-0 z-10 mb-3 bg-card",
             )}
             data-testid="task-chat-composer-takeover-header"
           >
-            <div className="min-w-0 flex-1">
-              {!takeoverHeaderClaimed && (takeoverCollapsed || !takeover.hideLabel) ? (
+            {/* STUDIO-0133: folded, the card is one bar naming it, at least 44 px tall. */}
+            {takeoverCollapsed ? (
+              <CollapsedDecisionBar
+                className="flex-1"
+                title={takeover.label}
+                onExpand={() => setTakeoverCollapsed(false)}
+              />
+            ) : null}
+            <div className={cn("min-w-0 flex-1", takeoverCollapsed && "hidden")}>
+              {!takeoverHeaderClaimed && !takeover.hideLabel ? (
                 <strong className="block truncate text-sm font-medium text-foreground">
                   {takeover.label}
                 </strong>
@@ -1370,19 +1394,20 @@ export function TaskChatComposer({
                 </Button>
               ) : null}
               <div ref={setTakeoverControlsSlot} className={cn("flex shrink-0 items-center", takeoverCollapsed && "hidden")} data-testid="task-chat-composer-takeover-controls-slot" />
-              <Button type="button" size="icon-xs" variant="ghost" className="text-muted-foreground hover:text-foreground"
-                aria-label={takeoverCollapsed ? `Expand ${takeover.label}` : `Collapse ${takeover.label}`}
-                aria-expanded={!takeoverCollapsed}
-                onClick={() => setTakeoverCollapsed(collapsed => !collapsed)}>
-                {takeoverCollapsed ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
-              </Button>
+              {!takeoverCollapsed ? (
+                <CollapseDecisionButton
+                  title={takeover.label}
+                  iconOnly={takeover.hideLabel && takeover.pendingCount === 1}
+                  onCollapse={() => setTakeoverCollapsed(true)}
+                />
+              ) : null}
               <Button type="button" size="icon-xs" variant="ghost" className="text-muted-foreground hover:text-foreground"
                 aria-label={`Dismiss ${takeover.label}`} disabled={takeoverBusy} onClick={takeover.onDismiss}>
                 <X aria-hidden />
               </Button>
             </div>
           </div>
-          <div className={cn(takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1", takeoverCollapsed && "hidden")}
+          <div className={cn(takeover.hideLabel && takeover.pendingCount === 1 ? "pr-16" : "pr-1", takeoverCollapsed && "hidden")}
             data-testid="task-chat-composer-takeover-body">
             <TaskChatComposerTakeoverActionsContext.Provider
               value={{
@@ -1396,7 +1421,7 @@ export function TaskChatComposer({
               {takeover.content}
             </TaskChatComposerTakeoverActionsContext.Provider>
           </div>
-          {takeoverError && !takeoverCollapsed ? <p className="mt-2 text-sm text-destructive" role="alert">{takeoverError}</p> : null}
+          {takeoverError ? <p className="mt-2 text-sm text-destructive" role="alert">{takeoverError}</p> : null}
           {!takeover.inlineSkip && !takeover.hideSkip && !takeoverCollapsed ? (
             <div className="mt-3 flex items-center justify-end gap-2">{takeoverSkipButton}</div>
           ) : null}
