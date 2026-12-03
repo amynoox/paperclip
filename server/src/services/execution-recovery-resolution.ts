@@ -874,7 +874,8 @@ export async function settleUnrecoverableExecutions(
         // resume. After the pause, nothing is settled either while a person's request to continue waits for the
         // task (the request the resume files, kept until the stop is proven). Otherwise today's path applies again.
         if (isGovernancePauseStop(run)) {
-          const [owner] = await tx.select({ status: agents.status }).from(agents)
+          const [owner] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState,
+            lifecycleOperation: agents.lifecycleOperation }).from(agents)
             .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId)));
           if (owner?.status === "paused") return;
           const [asked] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
@@ -882,6 +883,11 @@ export async function settleUnrecoverableExecutions(
             eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.requestedByActorType, "user"),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`)).limit(1);
           if (asked) return;
+          // STUDIO-0135: nor between the role's readiness and the moment the resume looks at this run (production,
+          // 3 Dec 2026, TR-4854: blocked here before the resume reached it, then refused as blocked for good).
+          const { pauseCutRunLeftToResume } = await import("./pause-resume-continuation.js");
+          if (await pauseCutRunLeftToResume(tx as unknown as Db, { companyId: run.companyId, issueId: task.id, now,
+            run, agent: owner, task })) return;
         }
         // A legacy executor still holding its controller lease may be unwinding
         // a Stop and can prove that no adapter started. Let it settle first.

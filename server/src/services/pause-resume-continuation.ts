@@ -116,6 +116,59 @@ export function pauseLiftedOf(operation: unknown): { readyOperationId: string; p
     requestedBy: by && typeof by.userId === "string" && by.userId && typeof by.source === "string" ? by : null };
 }
 
+/** STUDIO-0135: how long after a pause is lifted the settlement leaves the holds of the runs it cut to the resume. */
+export const PAUSE_CUT_LEFT_TO_RESUME_MS = 15 * 60_000;
+
+/**
+ * STUDIO-0135. Production, 3 Dec 2026 01:27 UTC (TR-4854) and 2 Dec 2026 (TR-4376): a pause cut a run, its task stayed
+ * `in_progress` under the cut run's hold during the pause (STUDIO-0076), and the role was resumed. Between the role's
+ * readiness and the moment the resume looked at that task (the ready hook looks at the cut tasks one after the other,
+ * after the other steps of the ready hook), the settlement of unrecoverable executions passed: the role was no longer
+ * paused and no request of a person waited yet, so it blocked the task (receipt legacyCancellationBlock). The resume
+ * then took the path of a task its hold had blocked (STUDIO-0107), whose stop proof is the Board's reconciliation:
+ * a recorded process number now used by a later program counts there as the run still running, and the refusal is
+ * final (`task_blocked_stop_not_proven`). The task stayed `blocked` until a person moved it to `todo`; on the same
+ * resume the other cut tasks of the role, looked at before the settlement passed, took the Retry path and restarted.
+ *
+ * True while the hold of `run` is left to the resume: the role is ready after a pause lifted less than
+ * PAUSE_CUT_LEFT_TO_RESUME_MS ago, that pause cut the run (it ended after the pause started), the run is still its
+ * agent's latest run on a task it still owns and that is open, it is not a budget's, and the resume of that lifted
+ * pause has not yet written what it did with it (`agent.pause_cut_work_not_continued` or
+ * `agent.pause_cut_work_request_filed`). After that, or once the window has passed (a resume that failed or never
+ * ran), the settlement takes its usual path.
+ */
+export async function pauseCutRunLeftToResume(db: Db, input: {
+  companyId: string; issueId: string; now: Date;
+  run: { id: string; agentId: string; status: string; finishedAt: Date | null; updatedAt: Date; resultJson: Record<string, unknown> | null };
+  agent: { lifecycleState: string; lifecycleOperation: unknown } | undefined;
+  task: { assigneeAgentId: string | null; status: string };
+}) {
+  if (input.agent?.lifecycleState !== "ready") return false;
+  const lifted = pauseLiftedOf(input.agent.lifecycleOperation);
+  const liftedAt = new Date(String((input.agent.lifecycleOperation as PauseResumeOperation | null)?.pauseLifted?.liftedAt ?? ""));
+  if (!lifted || !Number.isFinite(liftedAt.getTime())) return false;
+  if (input.now.getTime() - liftedAt.getTime() >= PAUSE_CUT_LEFT_TO_RESUME_MS) return false;
+  const { run } = input;
+  if (!isGovernancePauseStop(run) || cutForBudget(run)) return false;
+  if ((run.finishedAt ?? run.updatedAt).getTime() < lifted.pausedAt.getTime()) return false;
+  if (input.task.assigneeAgentId !== run.agentId || !OPEN_TASK_STATUSES.includes(input.task.status)) return false;
+  const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, run.agentId),
+    or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`)))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  if (latest?.id !== run.id) return false;
+  const [budgetClaim] = await db.select({ id: budgetResumeClaims.runId }).from(budgetResumeClaims)
+    .where(eq(budgetResumeClaims.runId, run.id)).limit(1);
+  if (budgetClaim) return false;
+  const [looked] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
+    eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, input.issueId),
+    inArray(activityLog.action, [PAUSE_CUT_WORK_NOT_CONTINUED, PAUSE_CUT_WORK_REQUEST_FILED]),
+    sql`${activityLog.details}->>'interruptedRunId' = ${run.id}`,
+    sql`${activityLog.details}->>'readyOperationId' = ${lifted.readyOperationId}`)).limit(1);
+  return !looked;
+}
+
 /** A stop a budget caused has its own continuation (budget-resume-continuation.ts). */
 function cutForBudget(run: { resultJson: Record<string, unknown> | null }) {
   const pauseStop = record(run.resultJson?.pauseStop);
