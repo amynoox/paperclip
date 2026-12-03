@@ -823,6 +823,23 @@ function hydrateInteraction(
   }
 }
 
+/**
+ * STUDIO-0136: whether `listForIssue` can serve this stored row. A row whose
+ * payload no longer reads with the current schema (or whose kind is unknown)
+ * makes `hydrateInteraction` throw, and with it the whole card list of its
+ * task: every card of that task then reads "This decision is no longer
+ * available" (bench of 3 Dec 2026, pending cards of 14-15 Nov). The attention
+ * feed uses this to keep such cards out of the reader's decisions.
+ */
+export function storedInteractionIsReadable(row: IssueThreadInteractionRow): boolean {
+  try {
+    hydrateInteraction(row);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function touchIssue(db: IssueTouchDb, issueId: string, companyId: string) {
   await db.transaction(async tx => {
     await notifyStatusCardIssueChange(tx, companyId);

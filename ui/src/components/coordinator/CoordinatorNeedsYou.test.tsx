@@ -264,6 +264,9 @@ describe("Coordinator Needs You", () => {
       card("mine", { addresseeUserId: "reviewer" }),
       card("open", {}),
       card("to-paused-agent", { addresseeAgentId: "paused-agent", addresseeName: "Paused role" }),
+      // Bench of 3 Dec 2026: pending in the table, but the task's card list cannot serve them as pending.
+      { ...card("stale-card", {}), notAnswerableReason: "unreadable" } as AttentionItem,
+      { ...card("closed-task", {}), notAnswerableReason: "issue_closed" } as AttentionItem,
       row("covered-review", "review"),
       row("failed-run", "failed_run"),
       row("blocked-task", "blocker_attention"),
@@ -273,14 +276,15 @@ describe("Coordinator Needs You", () => {
     await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><InboxBadge /><CoordinatorNeedsYou /></MemoryRouter></QueryClientProvider>));
     await flush(); await flush();
     const articles = [...container.querySelectorAll("article")];
-    expect(articles).toHaveLength(7);
+    expect(articles).toHaveLength(9);
     const others = [...container.querySelectorAll("h2")].find(heading => heading.textContent === "Alerts and follow-ups");
     expect(others).toBeTruthy();
     const otherArticles = [...others!.parentElement!.querySelectorAll("article")];
-    expect(otherArticles).toHaveLength(5);
+    expect(otherArticles).toHaveLength(7);
+    expect(otherArticles.map(article => article.textContent?.match(/Resolve (\S+)/)?.[1]).filter(Boolean)).toEqual(["to-paused-agent", "stale-card", "closed-task"]);
     const decisions = articles.filter(article => !otherArticles.includes(article));
     expect(decisions.map(article => article.textContent?.match(/Resolve (\S+)/)?.[1])).toEqual(["mine", "open"]);
-    // The decisions come first; the badge is their number, not the 7 rows of the feed.
+    // The decisions come first; the badge is their number, not the 9 rows of the feed.
     expect(articles.slice(0, 2)).toEqual(decisions);
     expect(container.querySelector("[data-inbox-badge]")?.textContent).toBe(String(decisions.length));
     // Answering one decision lowers both by one.

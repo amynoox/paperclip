@@ -19,13 +19,16 @@ import type { AttentionItem } from "./types/attention.js";
  *    already left out cards addressed to another person);
  *  - a review with no one left to carry it (stalled), answered in the row.
  * Not a decision for the reader: a card addressed to an agent (it shows only
- * while that agent cannot run, and waits for the agent), a review the feed
+ * while that agent cannot run, and waits for the agent), a card the task's card
+ * list does not serve as pending (its task is closed, or a stored card of the
+ * task no longer reads), a review the feed
  * echoes for a card or an approval it already lists, blocker, failed-run,
  * budget, agent-error and recovery rows.
  */
 export function isAttentionDecisionForViewer(
   item: Pick<AttentionItem, "sourceKind" | "inlineResolvable"> & {
     resolverAudience?: { addresseeAgentId?: string | null } | null;
+    notAnswerableReason?: AttentionItem["notAnswerableReason"];
   },
 ): boolean {
   switch (item.sourceKind) {
@@ -34,7 +37,10 @@ export function isAttentionDecisionForViewer(
     case "join_request":
       return true;
     case "issue_thread_interaction":
-      return !item.resolverAudience?.addresseeAgentId;
+      // Bench of 3 Dec 2026: twelve pending cards of 14-15 Nov on open tasks read "This decision
+      // is no longer available" and one read "Question expired when the issue closed"; they ask
+      // no gesture of the reader, so they are not counted (notAnswerableReason, set by the server).
+      return !item.resolverAudience?.addresseeAgentId && !item.notAnswerableReason;
     case "review":
       return item.inlineResolvable === true;
     default:
