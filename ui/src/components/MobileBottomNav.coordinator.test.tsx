@@ -26,3 +26,13 @@ it("uses the canonical outstanding count on the phone as well as the desktop", a
     expect(host.querySelector('a[href="/decisions"]')?.textContent).toBe("Inbox");
   } finally { await act(() => root.unmount()); host.remove(); client.clear(); }
 });
+
+it("shows on the phone the reader's decisions, not every row of the feed (STUDIO-0136)", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+  client.setQueryData(coordinatorAttentionSummaryQueryKey("company"), { totalCount: 6, decisionCount: 2, deskBadgeCount: 0 });
+  const host = document.createElement("div"); document.body.append(host); const root = createRoot(host);
+  try {
+    await act(() => root.render(<QueryClientProvider client={client}><MobileBottomNav visible rail={false} /></QueryClientProvider>));
+    expect(host.querySelector('a[href="/decisions"]')?.textContent).toBe("2Inbox");
+  } finally { await act(() => root.unmount()); host.remove(); client.clear(); }
+});

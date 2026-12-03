@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import type { AttentionSummary } from "@paperclipai/shared";
 import { attentionApi } from "@/api/attention";
 import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey, coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { useLocation } from "@/lib/router";
@@ -19,7 +20,17 @@ export function useCoordinatorAttentionCount(companyId: string | null | undefine
   // newest known count during route changes, including an explicit fresh zero.
   // Server generation time wins over a delayed older response arriving later.
   const snapshots = feedPage ? [attention, tasks, summary] : taskPage ? [tasks, attention, summary] : [summary, attention, tasks];
-  return snapshots.filter(snapshot => snapshot.data !== undefined)
+  const newest = snapshots.filter(snapshot => snapshot.data !== undefined)
     .sort((a, b) => ((Date.parse(b.data?.generatedAt ?? "") || 0) - (Date.parse(a.data?.generatedAt ?? "") || 0))
-      || b.dataUpdatedAt - a.dataUpdatedAt)[0]?.data?.totalCount ?? 0;
+      || b.dataUpdatedAt - a.dataUpdatedAt)[0]?.data;
+  return coordinatorDecisionCount(newest);
+}
+
+/** STUDIO-0136: the Inbox badge is the number of decisions waiting for the
+ * reader, the rows the Inbox page lists as decisions (`decisionCount`), not
+ * every row of the feed (`totalCount`): on 3 Dec 2026 the badge showed 6 beside
+ * 2 decision cards. A snapshot from a server without the field keeps its total. */
+export function coordinatorDecisionCount(snapshot: Pick<AttentionSummary, "totalCount"> & { decisionCount?: number } | null | undefined) {
+  if (!snapshot) return 0;
+  return typeof snapshot.decisionCount === "number" ? snapshot.decisionCount : snapshot.totalCount ?? 0;
 }

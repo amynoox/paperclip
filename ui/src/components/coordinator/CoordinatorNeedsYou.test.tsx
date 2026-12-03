@@ -4,8 +4,9 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AttentionItem, DecisionHistoryItem } from "@paperclipai/shared";
+import { isAttentionDecisionForViewer, type AttentionItem, type DecisionHistoryItem } from "@paperclipai/shared";
 import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
+import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const fixture = vi.hoisted(() => ({ pending: [] as AttentionItem[], history: [] as DecisionHistoryItem[], url: "/decisions", mobile: false, partial: false, historyFail: false, feedFail: false, openPanel: vi.fn(), closePanel: vi.fn(), setPanelVisible: vi.fn(), navigate: vi.fn(), breadcrumbs: vi.fn() }));
@@ -18,7 +19,9 @@ vi.mock("@/lib/router", async importOriginal => ({ ...await importOriginal<typeo
 vi.mock("@/api/agents", () => ({ agentsApi: { list: async () => [] } }));
 vi.mock("@/api/projects", () => ({ projectsApi: { list: async () => [] } }));
 vi.mock("@/api/attention", () => ({ attentionApi: {
-  list: async () => { if (fixture.feedFail) throw new Error("Feed unavailable"); return { items: [...fixture.pending] }; },
+  // Shaped like the server's answer: decisionCount is counted with the same shared rule (STUDIO-0136).
+  list: async () => { if (fixture.feedFail) throw new Error("Feed unavailable"); return { items: [...fixture.pending], generatedAt: new Date().toISOString(),
+    totalCount: fixture.pending.length, decisionCount: fixture.pending.filter(isAttentionDecisionForViewer).length }; },
   history: async () => { if (fixture.historyFail) throw new Error("History unavailable"); return { items: [...fixture.history], nextCursor: null }; },
 } }));
 vi.mock("motion/react", () => ({
@@ -41,6 +44,7 @@ vi.mock("@/components/AttentionInteractionResolver", () => ({ AttentionInteracti
 }}>Resolve {interactionId}</button></> }));
 
 function Location() { return <output data-location>{useLocation().search}</output>; }
+function InboxBadge() { return <output data-inbox-badge>{useCoordinatorAttentionCount("company")}</output>; }
 
 let root: Root;
 let container: HTMLDivElement;
@@ -245,5 +249,47 @@ describe("Coordinator Needs You", () => {
     fixture.setPanelVisible.mockClear();
     await click("Decision history");
     expect(fixture.setPanelVisible).toHaveBeenCalledWith(true);
+  });
+  it("counts in the Inbox badge exactly the decisions the page lists, and lists the other rows apart (STUDIO-0136)", async () => {
+    // 3 Dec 2026: the Inbox badge said 6 while 2 decisions waited for the reader. The feed also
+    // carries rows that are not his decisions; they stay on the page, under their own heading.
+    const now = Date.now();
+    const row = (id: string, sourceKind: string, extra: Record<string, unknown> = {}) => ({ id, sourceKind, inlineResolvable: false,
+      subject: { id, kind: "issue", title: `Row ${id}`, href: `/PAP/issues/${id}`, metadata: {} }, relatedIssue: null, activityAt: new Date(now).toISOString(), ...extra }) as unknown as AttentionItem;
+    const card = (id: string, audience: Record<string, unknown>) => row(id, "issue_thread_interaction", { inlineResolvable: true,
+      subject: { id, kind: "interaction", title: `Card ${id}`, metadata: { issueId: `task-${id}` } },
+      relatedIssue: { id: `task-${id}`, identifier: `PAP-${id}`, title: `Task ${id}`, href: `/PAP/issues/PAP-${id}` },
+      resolverAudience: { addresseeAgentId: null, addresseeUserId: null, ...audience } });
+    fixture.pending = [
+      card("mine", { addresseeUserId: "reviewer" }),
+      card("open", {}),
+      card("to-paused-agent", { addresseeAgentId: "paused-agent", addresseeName: "Paused role" }),
+      // Bench of 3 Dec 2026: pending in the table, but the task's card list cannot serve them as pending.
+      { ...card("stale-card", {}), notAnswerableReason: "unreadable" } as AttentionItem,
+      { ...card("closed-task", {}), notAnswerableReason: "issue_closed" } as AttentionItem,
+      row("covered-review", "review"),
+      row("failed-run", "failed_run"),
+      row("blocked-task", "blocker_attention"),
+      row("broken-agent", "agent_error_alert"),
+    ];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><InboxBadge /><CoordinatorNeedsYou /></MemoryRouter></QueryClientProvider>));
+    await flush(); await flush();
+    const articles = [...container.querySelectorAll("article")];
+    expect(articles).toHaveLength(9);
+    const others = [...container.querySelectorAll("h2")].find(heading => heading.textContent === "Alerts and follow-ups");
+    expect(others).toBeTruthy();
+    const otherArticles = [...others!.parentElement!.querySelectorAll("article")];
+    expect(otherArticles).toHaveLength(7);
+    expect(otherArticles.map(article => article.textContent?.match(/Resolve (\S+)/)?.[1]).filter(Boolean)).toEqual(["to-paused-agent", "stale-card", "closed-task"]);
+    const decisions = articles.filter(article => !otherArticles.includes(article));
+    expect(decisions.map(article => article.textContent?.match(/Resolve (\S+)/)?.[1])).toEqual(["mine", "open"]);
+    // The decisions come first; the badge is their number, not the 9 rows of the feed.
+    expect(articles.slice(0, 2)).toEqual(decisions);
+    expect(container.querySelector("[data-inbox-badge]")?.textContent).toBe(String(decisions.length));
+    // Answering one decision lowers both by one.
+    await click("Resolve mine"); await flush();
+    expect(container.querySelector("[data-inbox-badge]")?.textContent).toBe("1");
+    client.clear();
   });
 });

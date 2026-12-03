@@ -28,7 +28,7 @@ import {
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
-import { deriveProjectUrlKey } from "@paperclipai/shared";
+import { deriveProjectUrlKey, isAttentionDecisionForViewer } from "@paperclipai/shared";
 import type {
   AttentionDecisionVerb,
   AttentionFeed,
@@ -38,6 +38,7 @@ import type {
   AttentionDetailImage,
   AttentionItem,
   AttentionItemDetail,
+  AttentionNotAnswerableReason,
   AttentionProjectRef,
   AttentionQueueRef,
   AttentionResolverAudience,
@@ -66,6 +67,7 @@ import { listBlockerAttentionRoleWokenIssueIds } from "./recovery/blocker-attent
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
+import { storedInteractionIsReadable } from "./issue-thread-interactions.js";
 import { decisionQueueService } from "./decision-queues.js";
 import {
   decisionRetentionService,
@@ -115,6 +117,36 @@ const OPEN_DECISION_MAX_LIMIT = 1_000;
 const ATTENTION_PAGE_DEFAULT_LIMIT = 50;
 const ATTENTION_PAGE_MAX_LIMIT = 100;
 const ATTENTION_GRAPH_QUERY_CHUNK_SIZE = 500;
+
+/**
+ * STUDIO-0136: the pending cards the task's card list (`GET /issues/:id/interactions`,
+ * `listForIssue`) does not serve as pending, so the person cannot answer them in
+ * the Inbox: the task is done or cancelled (served as expired, "Question expired
+ * when the issue closed"), or a stored card of the task no longer reads (the list
+ * fails, "This decision is no longer available"). Read on the bench of 3 Dec 2026.
+ */
+async function notAnswerableInteractionReasons(
+  db: Db,
+  companyId: string,
+  rows: Array<{ id: string; issueId: string; issueStatus: string }>,
+) {
+  const reasons = new Map<string, AttentionNotAnswerableReason>();
+  const openIssueIds = new Set<string>();
+  for (const row of rows) {
+    if (row.issueStatus === "done" || row.issueStatus === "cancelled") reasons.set(row.id, "issue_closed");
+    else openIssueIds.add(row.issueId);
+  }
+  const unreadableIssueIds = new Set<string>();
+  for (const issueIds of chunkValues([...openIssueIds], ATTENTION_GRAPH_QUERY_CHUNK_SIZE)) {
+    const stored = await db.select().from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.companyId, companyId),
+      inArray(issueThreadInteractions.issueId, issueIds),
+    ));
+    for (const row of stored) if (!storedInteractionIsReadable(row)) unreadableIssueIds.add(row.issueId);
+  }
+  for (const row of rows) if (unreadableIssueIds.has(row.issueId)) reasons.set(row.id, "unreadable");
+  return reasons;
+}
 
 function chunkValues<T>(values: T[], size: number): T[][] {
   const chunks: T[][] = [];
@@ -1236,6 +1268,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           : planDocumentMap(db, companyId, visibleInteractionRows.map((row) => row.issueId), readCondition),
       ]);
 
+      const notAnswerable = await notAnswerableInteractionReasons(db, companyId, visibleInteractionRows.flatMap((row) => {
+        const issue = interactionIssueMap.get(row.issueId);
+        return issue ? [{ id: row.id, issueId: row.issueId, issueStatus: issue.status }] : [];
+      }));
       for (const interaction of visibleInteractionRows) {
         const issue = interactionIssueMap.get(interaction.issueId) ?? null;
         if (!issue) continue;
@@ -1285,6 +1321,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             interaction,
             (agentId) => companyAgentMap.get(agentId)?.name ?? null,
           ),
+          notAnswerableReason: notAnswerable.get(interaction.id) ?? null,
         }));
       }
 
@@ -1905,6 +1942,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const summary: AttentionSummary = {
         companyId, generatedAt: new Date().toISOString(), totalCount: visibleItems.length,
         deskBadgeCount: visibleItems.filter(item => isNewToday(item, now) || isDecideNow(item, now)).length,
+        // STUDIO-0136: the Inbox badge counts the reader's decisions, the rows the
+        // Inbox page lists as decisions, not every row of the feed (3 Dec 2026).
+        decisionCount: visibleItems.filter(isAttentionDecisionForViewer).length,
         countsBySourceKind,
       };
       if (summaryOnly) return { ...summary, nextCursor: null, items: visibleItems };
