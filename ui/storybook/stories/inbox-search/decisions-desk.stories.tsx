@@ -8,6 +8,7 @@ import type {
   AttentionSeverity,
   AttentionSourceKind,
 } from "@paperclipai/shared";
+import { isAttentionDecisionForViewer } from "@paperclipai/shared";
 import { Routes, Route } from "@/lib/router";
 import { WhatNeedsMe } from "@/pages/WhatNeedsMe";
 import { DecisionQueuePage } from "@/pages/DecisionQueuePage";
@@ -154,6 +155,7 @@ function feed(items: AttentionItem[]): AttentionFeed {
     generatedAt: iso(NOW),
     totalCount: items.length,
     deskBadgeCount,
+    decisionCount: items.filter(isAttentionDecisionForViewer).length,
     nextCursor: null,
     countsBySourceKind: {} as AttentionFeed["countsBySourceKind"],
     items,

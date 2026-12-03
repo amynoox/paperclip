@@ -3,7 +3,7 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Agent, AttentionFeed, AttentionItem } from "@paperclipai/shared";
+import { isAttentionDecisionForViewer, type Agent, type AttentionFeed, type AttentionItem } from "@paperclipai/shared";
 import { buildPinnedNavigationItems, buildPluginMoreDestinations, CoordinatorSidebar } from "./CoordinatorSidebar";
 import type { PluginUiContribution } from "@/api/plugins";
 import { TooltipProvider } from "./ui/tooltip";
@@ -45,7 +45,7 @@ const pending = (id: string) => ({ id, sourceKind: "issue_thread_interaction", s
   createdAt: "2026-10-20T12:00:00Z", activityAt: "2026-10-20T12:00:00Z" }) as AttentionItem;
 function feed(items: AttentionItem[]): AttentionFeed {
   return { companyId: "company", generatedAt: "2026-10-27T12:00:00Z", totalCount: items.length, deskBadgeCount: 0,
-    nextCursor: null, countsBySourceKind: {} as AttentionFeed["countsBySourceKind"], items };
+    decisionCount: items.filter(isAttentionDecisionForViewer).length, nextCursor: null, countsBySourceKind: {} as AttentionFeed["countsBySourceKind"], items };
 }
 
 function summary(items: AttentionItem[]) {
@@ -466,6 +466,20 @@ describe("Coordinator Inbox badge", () => {
     await flush();
     expect(decisionLink().querySelector('[data-slot="badge"]')).toBeNull();
     expect(decisionLink().textContent).toBe("Inbox");
+  });
+
+  it("counts the reader's decisions, not every row of the feed (STUDIO-0136)", async () => {
+    // 3 Dec 2026: 6 on the badge beside 2 decisions. A card addressed to an agent, a covered review,
+    // a failed run and an agent alert are rows of the feed, not decisions waiting for the reader.
+    const row = (id: string, sourceKind: string, extra: Record<string, unknown> = {}) =>
+      ({ ...pending(id), sourceKind, inlineResolvable: false, ...extra }) as AttentionItem;
+    fixture.summary.mockResolvedValue(summary([
+      pending("question"), { ...pending("approval"), sourceKind: "approval" } as AttentionItem,
+      row("to-agent", "issue_thread_interaction", { inlineResolvable: true, resolverAudience: { addresseeAgentId: "paused-agent" } }),
+      row("covered-review", "review"), row("failed-run", "failed_run"), row("broken-agent", "agent_error_alert"),
+    ]));
+    await renderSidebar();
+    expect(decisionLink().querySelector('[data-slot="badge"]')?.textContent).toBe("2");
   });
 
   it("announces the full outstanding count when the sidebar is collapsed", async () => {

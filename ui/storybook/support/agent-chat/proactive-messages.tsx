@@ -62,7 +62,7 @@ export function prepareProactiveMessageFixtures(readFailure = false, transientRe
     { path: `/api/companies/${proactiveCompanyId}/chats`, read: chats },
     { path: `/api/companies/${proactiveCompanyId}/projects`, read: () => [] },
     { path: `/api/companies/${proactiveCompanyId}/live-runs`, read: () => [] },
-    { path: `/api/companies/${proactiveCompanyId}/attention`, read: () => ({ companyId: proactiveCompanyId, totalCount: 0, deskBadgeCount: 0, items: [], nextCursor: null }) },
+    { path: `/api/companies/${proactiveCompanyId}/attention`, read: () => ({ companyId: proactiveCompanyId, totalCount: 0, deskBadgeCount: 0, decisionCount: 0, items: [], nextCursor: null }) },
     { path: `/api/companies/${proactiveCompanyId}/resource-memberships/me`, read: () => ({ projectMemberships: {}, agentMemberships: {}, starredProjectIds: [], starredAgentIds: [], starredDocumentIds: [], updatedAt: null }) },
     { path: "/api/cli-auth/me", read: () => ({ userId: "user-board", isInstanceAdmin: false, companyIds: [proactiveCompanyId], source: "authenticated", keyId: null, memberships: [{ companyId: proactiveCompanyId, membershipRole: "owner", status: "active" }] }) },
     { path: `/api/issues/${proactiveChatId}/read`, method: "POST", read: ({ body }) => {

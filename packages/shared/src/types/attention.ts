@@ -271,6 +271,12 @@ export interface AttentionFeed {
    * company-wide load. The desk no longer editorializes about what "can wait".
    */
   deskBadgeCount: number;
+  /**
+   * STUDIO-0136: the Inbox badge. The rows of the feed that are decisions for
+   * the reader (`isAttentionDecisionForViewer`), before pagination; the Inbox
+   * page lists the same rows as its decisions.
+   */
+  decisionCount: number;
   nextCursor: string | null;
   countsBySourceKind: Record<AttentionSourceKind, number>;
   items: AttentionItem[];
