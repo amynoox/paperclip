@@ -606,7 +606,8 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
     const summary = await attentionService(db).summary(companyId, { userId: "board-user" });
     expect(summary).toEqual({
       companyId, generatedAt: expect.any(String), totalCount: internalSnapshot.totalCount,
-      deskBadgeCount: internalSnapshot.deskBadgeCount, countsBySourceKind: internalSnapshot.countsBySourceKind,
+      deskBadgeCount: internalSnapshot.deskBadgeCount, decisionCount: internalSnapshot.decisionCount,
+      countsBySourceKind: internalSnapshot.countsBySourceKind,
       viewCounts: internalSnapshot.viewCounts,
     });
     expect(JSON.stringify(summary).length).toBeLessThan(JSON.stringify(internalSnapshot).length / 10);

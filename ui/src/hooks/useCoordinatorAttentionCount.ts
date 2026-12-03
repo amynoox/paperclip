@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { queryKeys } from "@/lib/queryKeys";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import type { AttentionSummary } from "@paperclipai/shared";
 import { attentionApi } from "@/api/attention";
 import { isAttentionFeedLocation, isAttentionTasksLocation } from "@/lib/live-invalidation-policy";
 import { OFF_SURFACE_ATTENTION_SPACING_MS } from "@/lib/query-invalidation-batcher";
@@ -50,5 +51,15 @@ export function useCoordinatorAttentionCount(companyId: string | null | undefine
     schedule();
     return () => window.clearTimeout(timer);
   }, [canRead, companyId, nextSnoozeAt, queryClient]);
-  return canRead ? latest?.deskBadgeCount ?? 0 : 0;
+  return canRead ? coordinatorDecisionCount(latest) : 0;
+}
+
+/** STUDIO-0136: the Inbox badge is the number of decisions waiting for the
+ * reader (`decisionCount`), the cards the Inbox page lists under Decisions, not
+ * every "For you" card (`deskBadgeCount`, which also counts problems): on
+ * 3 Dec 2026 the badge showed 6 beside 2 decision cards. A snapshot from a
+ * server without the field keeps the For you count. */
+export function coordinatorDecisionCount(snapshot: Pick<AttentionSummary, "deskBadgeCount" | "decisionCount"> | null | undefined) {
+  if (!snapshot) return 0;
+  return typeof snapshot.decisionCount === "number" ? snapshot.decisionCount : snapshot.deskBadgeCount ?? 0;
 }

@@ -696,6 +696,13 @@ export interface AttentionFeed {
    */
   deskBadgeCount: number;
   /**
+   * STUDIO-0136: the Inbox badge. The reader's current "For you" cards that
+   * are decisions (`attentionCardKind`, the cards the Inbox page lists under
+   * Decisions), each obligation once, before pagination. The server always
+   * sets it; a snapshot without it reads `deskBadgeCount`.
+   */
+  decisionCount?: number;
+  /**
    * Per-view counts for the three-view switch and the Unassigned banner. Each
    * obligation counts once, so a lead and its evidence are one (Rule 11).
    */

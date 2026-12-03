@@ -327,6 +327,35 @@ describeEmbeddedPostgres("attention obligations in the feed (PAP-749 task 2d)", 
     expect(company.viewCounts.company).toBe(1);
   }, 120_000);
 
+  // STUDIO-0136 (3 Dec 2026): the Inbox badge showed 6 beside 2 decisions. The badge is
+  // decisionCount: the reader's For you cards that are decisions, not its problems.
+  it("counts in decisionCount only the reader's For you decisions, the same number in the feed, the summary and the task index", async () => {
+    const f = await seed();
+    const mine = await list(f.companyId, "mine");
+    // For you holds the joined approval, the gated approval and the blocked work (a problem).
+    expect(mine.deskBadgeCount).toBe(3);
+    expect(mine.decisionCount).toBe(2);
+    // Counted before the view and pagination, like the other counts.
+    expect((await list(f.companyId, "company")).decisionCount).toBe(2);
+    const firstPage = await attentionService(db).list(f.companyId, { userId: SCOTT, view: "mine", limit: 1 });
+    expect(firstPage.items).toHaveLength(1);
+    expect(firstPage.decisionCount).toBe(2);
+    const [summary, index] = await Promise.all([
+      attentionService(db).summary(f.companyId, { userId: SCOTT }),
+      attentionService(db).taskIndex(f.companyId, { userId: SCOTT }),
+    ]);
+    expect(summary.decisionCount).toBe(2);
+    expect(summary.deskBadgeCount).toBe(3);
+    expect(index.decisionCount).toBe(2);
+    // Another person's For you has its own decisions: Dotta's gated review.
+    expect((await attentionService(db).list(f.companyId, { userId: DOTTA, view: "mine" })).decisionCount).toBe(1);
+
+    // A decision the reader hid leaves the count with its card.
+    const approval = mine.items.find((item) => item.sourceKind === "approval" && item.subject.id === f.approvalId)!;
+    await inboxDismissalService(db).dismiss(f.companyId, SCOTT, approval.dismissalKey, new Date(), approval.changeFingerprint);
+    expect((await list(f.companyId, "mine")).decisionCount).toBe(1);
+  }, 120_000);
+
   it("normalizes a personal hide of evidence to its obligation lead", async () => {
     const f = await seed();
     const before = await list(f.companyId, "mine");

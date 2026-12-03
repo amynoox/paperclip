@@ -21,7 +21,7 @@ import {
   issues,
   projects,
 } from "@paperclipai/db";
-import { ATTENTION_CLAIMABLE_SOURCE_KINDS, ATTENTION_PERSONAL_VIEWS } from "@paperclipai/shared";
+import { ATTENTION_CLAIMABLE_SOURCE_KINDS, ATTENTION_PERSONAL_VIEWS, attentionCardKind } from "@paperclipai/shared";
 import { normalizedContentHash } from "@paperclipai/shared/portability-hash";
 import type {
   AttentionAudience,
@@ -2479,6 +2479,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       let waitingCount = 0;
       let nextSnoozeAt: string | null = null;
       const viewCounts: AttentionViewCounts = { mine: 0, unassigned: 0, company: 0, archived: 0, all: 0 };
+      // STUDIO-0136: the Inbox badge counts the reader's decisions only: the For
+      // you leads whose card is a decision, the cards the Inbox page lists under
+      // Decisions, not its problems (3 Dec 2026: the badge showed 6 beside 2
+      // decision cards).
+      let decisionCount = 0;
       for (const item of enrichedItems) {
         if (obligationLeadOf(item) !== item) continue;
         if (item.archivedAt) continue;
@@ -2495,10 +2500,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           if (countedView === "archived") continue;
           if (audienceMatchesView(item.audience, countedView, options.userId)) viewCounts[countedView] += 1;
         }
+        if (audienceMatchesView(item.audience, "mine", options.userId) && attentionCardKind(item) === "decision") decisionCount += 1;
       }
 
       const waiting = { ...(waitingCount ? { waitingCount } : {}), ...(nextSnoozeAt ? { nextSnoozeAt } : {}) };
-      const summary: AttentionSummary = { companyId, ...waiting, generatedAt: new Date().toISOString(), totalCount: visibleItems.length, deskBadgeCount: viewCounts.mine, viewCounts, countsBySourceKind };
+      const summary: AttentionSummary = { companyId, ...waiting, generatedAt: new Date().toISOString(), totalCount: visibleItems.length, deskBadgeCount: viewCounts.mine, decisionCount, viewCounts, countsBySourceKind };
       if (summaryOnly) {
         setRootAttrs({
           "attention.read.total_count": summary.totalCount,
@@ -2721,6 +2727,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         // The badge is the "For you" count. It has no day boundary: an open
         // card stays in it until a person answers it.
         deskBadgeCount: viewCounts.mine,
+        decisionCount,
         viewCounts,
         nextCursor,
         countsBySourceKind,

@@ -6832,6 +6832,7 @@ const attentionSummaryResponseSchema = z.object({
   generatedAt: z.string().datetime(),
   totalCount: z.number().int().nonnegative(),
   deskBadgeCount: z.number().int().nonnegative(),
+  decisionCount: z.number().int().nonnegative(),
   viewCounts: z.object({
     mine: z.number().int().nonnegative(),
     unassigned: z.number().int().nonnegative(),
