@@ -320,4 +320,12 @@ describe("DecisionCard", () => {
     expect(expired.textContent).toContain("target issues were completed");
     expect(expired.textContent).not.toContain("expiry deadline");
   });
+
+  it("keeps the line breaks of an option description (STUDIO-0134)", () => {
+    const text = "Leave a comment on the epic.\nSnooze it for a week.";
+    const el = render({ decision: mkDecision({ options: [{ ...mkDecision().options[0]!, description: text }] }) });
+    const description = [...el.querySelectorAll("div")].find((element) => !element.querySelector("div") && element.textContent === text);
+    expect(description).toBeTruthy();
+    expect(description!.className).toContain("whitespace-pre-line");
+  });
 });

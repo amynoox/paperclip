@@ -180,7 +180,9 @@ function CardShell({
 
   if (presentation === "takeover") {
     return (
-      <article className="overflow-hidden" data-testid={testId}>
+      // STUDIO-0133: clip without a scroll box, so a sticky answer row inside
+      // sticks to the docked card's scroll (see TaskChatCompactInteractionCard).
+      <article className="overflow-clip" data-testid={testId}>
         <TaskChatComposerTakeoverHeader>
           {titleRow}
         </TaskChatComposerTakeoverHeader>
