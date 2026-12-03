@@ -28,7 +28,7 @@ import {
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
-import { deriveProjectUrlKey } from "@paperclipai/shared";
+import { deriveProjectUrlKey, isAttentionDecisionForViewer } from "@paperclipai/shared";
 import type {
   AttentionDecisionVerb,
   AttentionFeed,
@@ -1905,6 +1905,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const summary: AttentionSummary = {
         companyId, generatedAt: new Date().toISOString(), totalCount: visibleItems.length,
         deskBadgeCount: visibleItems.filter(item => isNewToday(item, now) || isDecideNow(item, now)).length,
+        // STUDIO-0136: the Inbox badge counts the reader's decisions, the rows the
+        // Inbox page lists as decisions, not every row of the feed (3 Dec 2026).
+        decisionCount: visibleItems.filter(isAttentionDecisionForViewer).length,
         countsBySourceKind,
       };
       if (summaryOnly) return { ...summary, nextCursor: null, items: visibleItems };
