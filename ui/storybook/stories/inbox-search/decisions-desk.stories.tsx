@@ -8,6 +8,7 @@ import type {
   AttentionSeverity,
   AttentionSourceKind,
 } from "@paperclipai/shared";
+import { attentionCardKind } from "@paperclipai/shared";
 import { Routes, Route } from "@/lib/router";
 import { Layout } from "@/components/Layout";
 import { CoordinatorNeedsYou } from "@/components/coordinator/CoordinatorNeedsYou";
@@ -158,6 +159,8 @@ function feed(items: AttentionItem[]): AttentionFeed {
     generatedAt: iso(NOW),
     totalCount: items.length,
     deskBadgeCount,
+    // The Inbox badge (STUDIO-0136): the For you cards that are decisions.
+    decisionCount: items.filter((it) => !it.dismissal?.isActive && attentionCardKind(it) === "decision").length,
     viewCounts: { mine: deskBadgeCount, unassigned: 3, company: 2, archived: items.length - deskBadgeCount, all: deskBadgeCount + 5 },
     nextCursor: null,
     countsBySourceKind: {} as AttentionFeed["countsBySourceKind"],
