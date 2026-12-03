@@ -203,7 +203,10 @@ function InteractionShell({
   return (
     <article
       className={cn(
-        "overflow-hidden",
+        // STUDIO-0133: docked above the input the card clips without becoming
+        // a scroll box (overflow: clip), so its answer row sticks to the
+        // bottom of the docked card's scroll, not to the end of this article.
+        presentation === "takeover" ? "overflow-clip" : "overflow-hidden",
         presentation === "timeline" &&
           "rounded-md border border-border bg-card/60",
       )}

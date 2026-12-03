@@ -14,6 +14,14 @@ import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
 import { BIG_DECISION_QUESTION_SET, BIG_DECISION_TITLE } from "./decision-card-fixture";
 import { MemoryRouter } from "@/lib/router";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import {
+  pendingAskUserQuestionsInteraction,
+  pendingRequestCheckboxConfirmationInteraction,
+} from "@/fixtures/issueThreadInteractionFixtures";
+import type { IssueThreadInteraction } from "@/lib/issue-thread-interactions";
+import { TaskChatInteractionCard } from "./TaskChatInteractionCard";
+import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { ThemeProvider } from "../../context/ThemeContext";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent, HeartbeatRun, IssueWorkMode } from "@paperclipai/shared";
@@ -2679,7 +2687,9 @@ describe("TaskChatComposer", () => {
         render(
           <QueryClientProvider client={queryClient}>
             <MemoryRouter>
-              <TaskChatComposer {...props} />
+              <TooltipProvider>
+                <TaskChatComposer {...props} />
+              </TooltipProvider>
             </MemoryRouter>
           </QueryClientProvider>,
         );
@@ -2790,6 +2800,67 @@ describe("TaskChatComposer", () => {
 
         renderComposer({ onAdd: vi.fn(), workMode: "standard", takeover: bigTakeover("interaction:first") });
         expect(card().dataset.collapsed).toBe("true");
+      });
+
+      /** Elements between a sticky row and the card's scroll that would become its scroll container. */
+      function scrollBoxesBetween(row: Element, scroller: Element): string[] {
+        expect(scroller.contains(row)).toBe(true);
+        const boxes: string[] = [];
+        for (let node = row.parentElement; node && node !== scroller; node = node.parentElement) {
+          const tokens = (node.getAttribute("class") ?? "").split(/\s+/);
+          if (tokens.some((token) => /^overflow(-[xy])?-(hidden|auto|scroll)$/.test(token))) {
+            boxes.push(`${node.tagName.toLowerCase()}.${tokens.join(".")}`);
+          }
+        }
+        return boxes;
+      }
+      function interactionTakeover(interaction: IssueThreadInteraction) {
+        return {
+          ...bigTakeover(`interaction:${interaction.id}`),
+          content: (
+            <TaskChatInteractionCard
+              item={{ id: `interaction:${interaction.id}`, kind: "interaction", interaction }}
+              presentation="takeover"
+              draftKey={`paperclip:task-input:test:${interaction.id}`}
+              onSubmitInteractionAnswers={vi.fn()}
+              onAcceptInteraction={vi.fn()}
+              onRejectInteraction={vi.fn()}
+            />
+          ),
+        };
+      }
+
+      it.each([
+        ["a question set", () => bigTakeover(), '[data-testid="question-form-actions"]'],
+        ["a durable question card", () => interactionTakeover(pendingAskUserQuestionsInteraction), '[data-testid="question-form-actions"]'],
+        ["a checkbox confirmation", () => interactionTakeover(pendingRequestCheckboxConfirmationInteraction), '[data-testid="interaction-action-row"]'],
+        ["a runtime question", () => ({
+          ...bigTakeover("runtime:run-1:question-1"),
+          content: (
+            <TaskChatProtocolCard
+              presentation="takeover"
+              onRuntimeRequestDecision={vi.fn()}
+              item={{
+                id: "runtime-question", kind: "protocol", surface: "runtime_request", runId: "run-1",
+                requestId: "question-1", requestKind: "runtime", turnId: "turn-1",
+                requestType: "input", status: "pending", prompt: "Pick one.", choices: [], fields: [],
+                questionSet: BIG_DECISION_QUESTION_SET,
+              }}
+            />
+          ),
+        }), '[data-testid="question-form-actions"]'],
+      ] as const)("keeps the answer row of %s stuck to the docked card's own scroll", (_name, takeover, rowSelector) => {
+        renderComposer({ onAdd: vi.fn(), workMode: "standard", takeover: takeover() });
+        const scroller = card();
+        expect(scroller.className.split(" ")).toContain("overflow-y-auto");
+        const row = scroller.querySelector(rowSelector)!;
+        expect(row).not.toBeNull();
+        expect(row.className.split(" ")).toEqual(expect.arrayContaining(["sticky", "bottom-0"]));
+        // Any clipping or scrolling box in between would hold the row at its own
+        // end instead of the visible bottom of the card (seen on the bench).
+        expect(scrollBoxesBetween(row, scroller)).toEqual([]);
+        const header = scroller.querySelector('[data-testid="task-chat-composer-takeover-header"]')!;
+        expect(scrollBoxesBetween(header, scroller)).toEqual([]);
       });
 
       it("stays usable when device storage is unavailable", () => {

@@ -472,7 +472,8 @@ export function DecisionCard({
                     )}
                   </div>
                   {option.description && (
-                    <div className="mt-1 text-sm leading-6 text-muted-foreground">{option.description}</div>
+                    // STUDIO-0134: the line breaks written in a choice's description are kept.
+                    <div className="mt-1 whitespace-pre-line text-sm leading-6 text-muted-foreground">{option.description}</div>
                   )}
                   {option.effects.length > 0 && (
                     <ul className="mt-2 space-y-0.5">
