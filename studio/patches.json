@@ -3768,6 +3768,177 @@
         "b5382da24a"
       ],
       "origin": "Correction for the stranded-agent-status reconciliation failure seen in production on 2 Dec 2026 (studio.38). Branch studio/stranded-status-run-ids, on studio.39 (e66379d3)."
+    },
+    {
+      "id": "STUDIO-0133",
+      "title": "Fold a pending decision card to one bar and read it in one scroll",
+      "status": "implemented-not-deployed",
+      "problem": "On 3 Dec 2026 a pending decision card (ask_user_questions, a four-section Markdown context, then the question) docked above the task input was always open, took more than half of the screen and hid the thread; it had an X but no way to fold and reopen it. Its context scrolled in a second box inside the card's own scroll (and on a phone the card was unbounded in the fixed chat shell); the same inner scroll bar showed on the Inbox page.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The task composer takeover (TaskChatComposer), the shared QuestionForm, the compact interaction card action row and the coordinator Inbox (CoordinatorNeedsYou).",
+      "paths": [
+        "ui/src/hooks/useCollapsedDecisionCard.ts",
+        "ui/src/components/DecisionCollapseControls.tsx",
+        "ui/src/components/task-chat/TaskChatComposer.tsx",
+        "ui/src/components/task-chat/QuestionForm.tsx",
+        "ui/src/components/task-chat/TaskChatCompactInteractionCard.tsx",
+        "ui/src/components/coordinator/CoordinatorNeedsYou.tsx",
+        "ui/src/index.css",
+        "ui/src/components/task-chat/decision-card-fixture.ts",
+        "ui/src/components/task-chat/TaskChatComposer.test.tsx",
+        "ui/src/components/task-chat/QuestionForm.test.tsx",
+        "ui/src/components/coordinator/CoordinatorNeedsYou.test.tsx"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-03",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched upstream. Local history: the takeover bound comes from --tc-interaction-card-max-h (50dvh) with overflow-visible on mobile, and the question context box (max-h-96 overflow-auto) from QuestionForm; no fold control exists on either surface."
+      },
+      "validation": "jsdom (vitest): a big card shaped like the real one reads in one scroll (no inner overflow or max-height, sticky header and answer row, 50dvh bound on desktop, viewport-based bound on phone); fold to one 44 px bar named 'Reopen <title>' with aria-expanded and a Pending mark; the input stays usable and the X unchanged; a checked choice and free text survive fold, reopen and a remount; the fold is kept per card id and a new card arrives open; blocked storage is harmless; the Inbox card folds, stays folded per card after a remount and keeps its resolver mounted. ui tsc: no error in src (9 known storybook errors).",
+      "migration": "None. The fold state is device-local (localStorage key paperclip:decision-card-collapsed:v1, capped at 200 entries).",
+      "rollback": "Restore the previous tested UI payload using the deployment procedure. The stored fold entries are ignored by the previous version.",
+      "retireWhen": "A pinned upstream release lets a docked or Inbox decision card fold and reopen without losing an answer in progress, and reads a long card in a single scroll on phone and desktop.",
+      "upgradeDecisions": [],
+      "commits": [
+        "69ff38bd9a"
+      ],
+      "origin": "Owner's complaint of 3 Dec 2026 on a pending decision card (task page and Inbox, PC browser and a folding phone in Safari and the home-screen app). Branch studio/decision-card-collapse-41, on studio.40 (01f9e80a)."
+    },
+    {
+      "id": "STUDIO-0134",
+      "title": "Keep the line breaks of a question choice's description",
+      "status": "implemented-not-deployed",
+      "problem": "A choice description written on several lines by an agent showed as one run-on line in the question form. The prompt and help text already render Markdown (STUDIO-0054); the description sits inside the choice button, where links cannot be nested safely.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The shared QuestionForm choice option.",
+      "paths": [
+        "ui/src/components/task-chat/QuestionForm.tsx",
+        "ui/src/components/task-chat/QuestionForm.test.tsx"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-03",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched upstream."
+      },
+      "validation": "jsdom (vitest): a description with a line break keeps it and carries whitespace-pre-line.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested UI payload using the deployment procedure.",
+      "retireWhen": "A pinned upstream release renders line breaks in choice descriptions.",
+      "upgradeDecisions": [],
+      "commits": [
+        "69ff38bd9a"
+      ],
+      "origin": "Optional part of the same 3 Dec 2026 request. Branch studio/decision-card-collapse-41, on studio.40 (01f9e80a)."
+    },
+    {
+      "id": "STUDIO-0135",
+      "title": "Leave the hold of a run a pause cut to the resume until it has looked at it",
+      "status": "implemented-not-deployed",
+      "problem": "Production, 3 Dec 2026 (TR-4854): a pause cut a run; its task stayed in_progress under the cut run's hold during the pause (STUDIO-0076). Between the role's readiness and the moment the resume reached that task (the ready hook runs other steps first, then looks at the cut tasks one after the other), the settlement of unrecoverable executions passed: the role was no longer paused and no person's request waited yet, so it blocked the task (issue.execution_recovery_settled outcome blocked at 01:27:32, legacy_execution_requires_reconciliation). Two seconds later the resume filed its Retry and kept it (agent.pause_cut_work_kept task_blocked); the task stayed blocked until a person moved it to todo at 01:31:00, after which the kept request continued at once. The role's other cut tasks, reached earlier, restarted.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The settlement of unrecoverable executions, the continuation of runs cut by a pause, and the agent lifecycle's pause-lifted record.",
+      "paths": [
+        "server/src/modules/agent-lifecycle/adapters/postgres.ts",
+        "server/src/services/execution-recovery-resolution.ts",
+        "server/src/services/pause-resume-continuation.ts",
+        "server/src/services/pause-cut-resume-race.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-03",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched. The code extends downstream STUDIO-0074, STUDIO-0076, STUDIO-0107 and STUDIO-0118."
+      },
+      "validation": "Embedded PostgreSQL, the real lifecycle pause and resume, with the settlement passing at the start of the ready hook and the cut run's recorded process number held by a later-born program: the task is left to the resume, which files the Retry and continues the cut run; nothing blocks it, and a later settlement pass blocks nothing. Past the 15-minute window the settlement blocks the task as in studio.40. A resume with no person, an in-progress task with an unfinished blocker, a task a person blocked, and a blocked task with an unfinished blocker: nothing is filed or started, and the task ends blocked as before. Two of the new cases fail on studio.40 (the task ends blocked) as production did. Neighbours unchanged (the same 13 heartbeat-process-recovery failures on the untouched studio.40 tree; tsc unchanged).",
+      "migration": "None. The lifecycle operation gains an optional pauseLifted.liftedAt; operations written before the pose have none and the settlement treats them as today.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. No database change; the extra liftedAt field is ignored by the previous version.",
+      "retireWhen": "A pinned upstream release continues the work a pause cut at the resume without the settlement blocking its tasks in between.",
+      "upgradeDecisions": [],
+      "commits": [
+        "fcf8f02934"
+      ],
+      "origin": "Correction for TR-4854 (3 Dec 2026), a task left blocked after a resume. Branch studio/pause-cut-blocked-reconcile-41, on studio.40 (01f9e80a)."
+    },
+    {
+      "id": "STUDIO-0136",
+      "title": "The Inbox badge counts the decisions waiting for the reader, the same rows the Inbox page lists as decisions",
+      "status": "implemented-not-deployed",
+      "problem": "On 3 Dec 2026 the owner's Inbox badge (left bar and the section rail of the folding phone) showed 6 while 2 decisions waited for him. In the Coordinator workspace the badge was the attention feed's totalCount: every row of the feed, including reviews that repeat a card already listed, blocked-task rows, failed runs, agent-error, budget and recovery rows, and cards addressed to an agent that cannot run.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The attention feed service (summary counts) and the Coordinator Inbox page and navigation badge.",
+      "paths": [
+        "packages/shared/src/attention-decisions.ts",
+        "packages/shared/src/index.ts",
+        "packages/shared/src/types/attention.ts",
+        "server/src/services/attention.ts",
+        "server/src/routes/openapi.ts",
+        "server/src/__tests__/attention-service.test.ts",
+        "ui/src/hooks/useCoordinatorAttentionCount.ts",
+        "ui/src/components/coordinator/CoordinatorNeedsYou.tsx",
+        "ui/src/components/coordinator/CoordinatorNeedsYou.test.tsx",
+        "ui/src/components/CoordinatorSidebar.test.tsx",
+        "ui/src/components/MobileBottomNav.coordinator.test.tsx",
+        "ui/src/lib/attention.test.ts",
+        "ui/storybook/stories/inbox-search/decisions-desk.stories.tsx",
+        "ui/storybook/stories/design-proposals/coordinator-tasks.stories.tsx",
+        "ui/storybook/support/agent-chat/proactive-messages.tsx"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-03",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "inbox badge count",
+          "attention totalCount",
+          "decisions badge",
+          "Needs you count"
+        ],
+        "details": "Not searched online. In the fork's history, #19363 renamed Needs you to Inbox and made totalCount the Coordinator badge; #19520 removed replaced confirmations from the feed. Neither separates the reader's decisions from the other rows."
+      },
+      "validation": "Embedded PostgreSQL: decisionCount equals the reader's decision rows in the feed, summary, task index, a one-row page and the summary route; answered, withdrawn and other-person cards are absent; a card addressed to a paused role and an agent-error row stay in the feed, not counted. jsdom: on the Inbox page the badge equals the decision cards listed first, the other rows sit under 'Alerts and follow-ups', and answering a decision lowers both; the desktop sidebar and the phone bar show decisionCount, not totalCount.",
+      "migration": "None.",
+      "rollback": "Redeploy the previous application payload; decisionCount is an added response field and nothing is stored.",
+      "retireWhen": "A pinned upstream release gives the Coordinator Inbox badge a count of the reader's decisions that matches the page's list.",
+      "upgradeDecisions": [],
+      "commits": [
+        "a364b900b50438aa3be82e61ef60965faa877fb5",
+        "19201cb9d0352c2d36f0aef716f52d738b877260"
+      ],
+      "origin": "The owner's report of 3 Dec 2026 (badge 6, two decisions waiting). Branch studio/inbox-count-matches-list-41, on studio.40 (01f9e80a)."
+    },
+    {
+      "id": "STUDIO-0137",
+      "title": "No request to star the origin repository",
+      "status": "implemented-not-deployed",
+      "problem": "On 3 Dec 2026 the owner asked that the dialog asking to star the origin repository, shown now and then at a new sign-in, be removed for everyone, with no setting to bring it back.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The board dialogs.",
+      "paths": [
+        "ui/src/components/BoardDialogs.tsx",
+        "ui/src/components/BoardDialogs.test.tsx",
+        "ui/src/components/GitHubStarPrompt.tsx",
+        "ui/src/components/GitHubStarPrompt.test.tsx",
+        "ui/src/components/Layout.test.tsx",
+        "ui/src/lib/queryKeys.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-03",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched: a downstream product choice."
+      },
+      "validation": "jsdom (vitest): the board dialogs render no star prompt and no star text; the component, its test and its query key are removed and nothing else referenced them.",
+      "migration": "None. The device key paperclip.github-star-prompt.seen is left unread.",
+      "rollback": "Restore the previous tested UI payload using the deployment procedure.",
+      "retireWhen": "Never while the owner keeps this choice.",
+      "upgradeDecisions": [
+        "On an upstream update, keep GitHubStarPrompt out of BoardDialogs."
+      ],
+      "commits": [
+        "d3bca68afb"
+      ],
+      "origin": "The owner's word of 3 Dec 2026. Branch studio/no-github-star-prompt-41, on studio.40 (01f9e80a)."
     }
   ]
 }
