@@ -18,11 +18,12 @@ export type ResumeRequester = { userId: string; source: string };
  * - `resumeRequestedBy`: the person who asked to resume during this pause, saved by the resume command in its own
  *   transaction. A new pause forgets it.
  * - `pauseLifted`: set on the operation that made the agent ready after a pause: when that pause started, and who
- *   asked to resume. The continuation of the runs the pause cut reads it (pause-resume-continuation.ts).
+ *   asked to resume. The continuation of the runs the pause cut reads it (pause-resume-continuation.ts). STUDIO-0135:
+ *   and when the pause was lifted (`liftedAt`), read by the settlement of their holds.
  */
 export type PauseResumeOperation = AgentLifecycleOperation & {
   resumeRequestedBy?: ResumeRequester;
-  pauseLifted?: { pausedAt: string | null; requestedBy?: ResumeRequester };
+  pauseLifted?: { pausedAt: string | null; liftedAt?: string; requestedBy?: ResumeRequester };
 };
 type ChangeOptions = { version?: number; owner?: string; reason?: string; requestedBy?: ResumeRequester };
 
@@ -182,8 +183,9 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
   // STUDIO-0074: the requester follows the pause until the agent is ready; a new pause starts without one.
   if (resumeRequestedBy && next !== "pausing" && next !== "ready") (operation as PauseResumeOperation).resumeRequestedBy = resumeRequestedBy;
   if (next === "ready" && agent.lifecycleState === "resuming") {
+    // STUDIO-0135: and when it was lifted, so that the settlement leaves the runs it cut to the resume for a while.
     (operation as PauseResumeOperation).pauseLifted = { pausedAt: agent.pausedAt ? agent.pausedAt.toISOString() : null,
-      ...(resumeRequestedBy ? { requestedBy: resumeRequestedBy } : {}) };
+      liftedAt: new Date().toISOString(), ...(resumeRequestedBy ? { requestedBy: resumeRequestedBy } : {}) };
   }
   if (next === "pausing") {
     const [company] = await tx.select({ pauseReason: companies.pauseReason }).from(companies)
