@@ -329,6 +329,33 @@ describe("the runs a pause cut, when the role resumes", () => {
       await expectNotLookedAt(f);
     });
 
+    // STUDIO-0141 (b): production, 4 Dec 2026, 06:31:16 (TR-5278). The replay of the wakes lost to the pause woke the
+    // role on a task held by its cut run; the wake was only recorded as skipped behind the hold, and the resume filed
+    // the Retry a minute later. The replay leaves such a task to the resume.
+    const lostWake = (f: Task, minutesAgo: number) => db.insert(agentWakeupRequests).values({ companyId: f.companyId,
+      agentId: f.agentId, source: "automation", triggerDetail: "system", reason: "agent.not_invokable", status: "skipped", payload: { issueId: f.issueId }, finishedAt: new Date(Date.now() - minutesAgo * 60_000) } as never);
+    const replayed = async (f: Task) => (await wakes(f)).filter(wake => wake.requestedByActorId === "pause-missed-wakes");
+    it("a wake lost during the pause on a task its cut run holds is left to the resume: no skipped wake, one Retry", async () => {
+      const f = await fixture();
+      await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - 13.5 * HOUR) }).where(eq(heartbeatRuns.id, f.cut.id));
+      await lostWake(f, 1);
+      await roleResumes(f);
+      await expectContinued(f);
+      expect(await replayed(f)).toHaveLength(0);
+    });
+
+    it("a wake lost during the pause on a task nothing holds is still replayed", async () => {
+      const f = await fixture({ neverStarted: true });
+      await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - 13.5 * HOUR) }).where(eq(heartbeatRuns.id, f.cut.id));
+      await lostWake(f, 1);
+      const calls: Array<Record<string, unknown>> = [];
+      const { replayWakesMissedDuringPause } = await import("./pause-missed-wakes.js");
+      const out = await replayWakesMissedDuringPause(db, { companyId: f.companyId, agentId: f.agentId,
+        wakeup: async (_agentId, opts) => { calls.push(opts.payload); } });
+      expect(out.woken).toBe(1);
+      expect(calls).toMatchObject([{ issueId: f.issueId, mutation: "pause_lifted" }]);
+    });
+
     it("every task the pause cut, in one resume", async () => {
       const f = await fixture();
       const second = { ...f, ...await cutTask(f) }, third = { ...f, ...await cutTask(f, { lease: "ssh" }) };
