@@ -6,8 +6,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AiManagedConnectionSummary } from "@paperclipai/shared";
 import { AiFallbackChainField, type AiFallbackChainValue } from "./AiFallbackChainField";
 
-const mocks = vi.hoisted(() => ({ list: vi.fn() }));
-vi.mock("@/api/ai-connections", () => ({ aiConnectionsApi: mocks }));
+const mocks = vi.hoisted(() => ({ list: vi.fn(), aiFallbackUsage: vi.fn() }));
+vi.mock("@/api/ai-connections", () => ({ aiConnectionsApi: { list: mocks.list } }));
+vi.mock("@/api/agents", () => ({ agentsApi: { aiFallbackUsage: mocks.aiFallbackUsage } }));
 
 let root: Root;
 let container: HTMLDivElement;
@@ -42,6 +43,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   current = undefined;
   mocks.list.mockResolvedValue({ currentUserId: "owner", connections: accounts, canManageConnections: true });
+  mocks.aiFallbackUsage.mockResolvedValue({ steps: [] });
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -95,4 +97,33 @@ it("keeps the copies the server saved and sets a lighter model on a step", async
   flushSync(() => { setter.call(model, "claude-sonnet-5-5"); model.dispatchEvent(new Event("input", { bubbles: true })); });
   expect(current?.steps[0]).toMatchObject({ model: "claude-sonnet-5-5" });
   expect(current?.saved).toEqual({ claude: { adapterConfig: { model: "claude-fable-5-2" } } });
+});
+
+it("shows under each Claude step the last usage read of its account, from the server's cache", async () => {
+  const checkedAt = "2026-12-04T09:41:00.000Z";
+  const window = (id: string, label: string, usedPercent: number) => ({ id, label, usedPercent, resetsAt: null });
+  mocks.aiFallbackUsage.mockResolvedValue({ steps: [
+    { index: 0, connectionId: "ultra-1", grantId: "ultra-1-grant", last: false,
+      read: { status: "ok", errorCode: null, checkedAt, state: "full", windows: [window("five_hour", "5 hour limit", 35), window("seven_day", "Weekly limit", 100)] } },
+    { index: 1, connectionId: "ultra-2", grantId: "ultra-2-grant", last: false,
+      read: { status: "error", errorCode: "rate_limited", checkedAt, state: null, windows: [] } },
+    { index: 2, connectionId: "studio", grantId: "studio-grant", last: true,
+      read: { status: "ok", errorCode: null, checkedAt, state: "full", windows: [window("five_hour", "5 hour limit", 100)] } },
+    // A read for an account no longer on this step is not shown there.
+    { index: 3, connectionId: "ultra-1", grantId: "ultra-1-grant", last: false, read: null },
+  ] });
+  current = { enabled: true, steps: [
+    { engine: "claude", connectionId: "ultra-1", grantId: "ultra-1-grant" },
+    { engine: "claude", connectionId: "ultra-2", grantId: "ultra-2-grant" },
+    { engine: "claude", connectionId: "studio", grantId: "studio-grant" },
+    { engine: "claude", connectionId: "ultra-2", grantId: "ultra-2-grant", model: "claude-opus-5-5" },
+  ] };
+  render();
+  await settle();
+  expect(mocks.aiFallbackUsage).toHaveBeenCalledWith("agent", "company");
+  const steps = Array.from(container.querySelectorAll("li")).map(item => item.textContent ?? "");
+  expect(steps[0]).toMatch(/Usage read at .* · 5 hour limit 35 % · Weekly limit 100 % · full, passed over/);
+  expect(steps[1]).toMatch(/Usage could not be read at .* \(rate_limited\): this step follows the failed runs\./);
+  expect(steps[2]).toContain("full, kept as the last resort");
+  expect(steps[3]).not.toContain("Usage");
 });
