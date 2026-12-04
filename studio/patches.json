@@ -3989,15 +3989,16 @@
     },
     {
       "id": "STUDIO-0141",
-      "title": "A run retired before it started no longer hides the run a pause cut",
+      "title": "A run retired before it started no longer hides the run a pause cut; the replay of lost wakes leaves a held cut task to the resume",
       "status": "implemented-not-deployed",
-      "problem": "Production, 3 Dec 2026 (TR-3402): run dcffb5c6 worked for twenty minutes and a pause cut it; run 2193d8b2, created two seconds after it, was cancelled issue_disposition_repair_superseded a minute later without ever starting. At the resume, continueOne read 2193d8b2 as the agent's latest run on the task, wrote nothing for the task, and pauseCutRunLeftToResume did not leave the hold to the resume, so the settlement blocked the task (replay not_authorized). A person had to move it by hand.",
+      "problem": "Production, 3 Dec 2026 (TR-3402): run dcffb5c6 worked for twenty minutes and a pause cut it; run 2193d8b2, created two seconds after it, was cancelled issue_disposition_repair_superseded a minute later without ever starting. At the resume, continueOne read 2193d8b2 as the agent's latest run on the task, wrote nothing for the task, and pauseCutRunLeftToResume did not leave the hold to the resume, so the settlement blocked the task (replay not_authorized). A person had to move it by hand. (b) Production, 4 Dec 2026, 06:31:16 (TR-5278): the replay of the wakes lost to the pause woke the role on a task held by its cut run; the wake was only recorded as skipped behind the hold (execution_reconciliation_required), and the resume filed the Retry a minute later.",
       "observedOnUpstream": "2026.1110.0",
       "owner": "Pause and resume continuation, the Retry's latest-run checks.",
       "paths": [
         "server/src/services/latest-agent-run.ts",
         "server/src/services/pause-resume-continuation.ts",
         "server/src/services/task-retry.ts",
+        "server/src/services/pause-missed-wakes.ts",
         "server/src/services/pause-resume-continuation.test.ts"
       ],
       "upstreamSearch": {
@@ -4006,17 +4007,19 @@
         "queries": [],
         "details": "Not searched: the pause resume continuation is a studio patch (STUDIO-0074, STUDIO-0135)."
       },
-      "validation": "Postgres integration (vitest, WSL): the case of production (a cut run, then a run created after it and retired before it started) continues at the resume; a run retired after the cut run ended stays the latest and nothing is continued. Negative control: the first case fails on the base. 15 files on the Retry, the pause cuts and the resume: 705 passed, STUDIO-0110 cases included. tsc unchanged (309, none in a touched file).",
+      "validation": "Postgres integration (vitest, WSL): the case of production (a cut run, then a run created after it and retired before it started) continues at the resume; a run retired after the cut run ended stays the latest and nothing is continued. Negative control: the first case fails on the base. 15 files on the Retry, the pause cuts and the resume: 705 passed, STUDIO-0110 cases included. tsc unchanged (309, none in a touched file). (b): a wake lost during the pause on a task its cut run holds is left to the resume (no skipped wake, one Retry), and that case fails on the base; a lost wake on a task nothing holds is still replayed. 7 files on the pause, the resume and the lost wakes: 117 passed.",
       "migration": "None.",
       "rollback": "Restore the previous tested server payload using the deployment procedure.",
       "retireWhen": "When upstream drops studio continuations of pause cut runs, or reads the latest work of an agent itself.",
       "upgradeDecisions": [
         "Keep continueOne and pauseCutRunLeftToResume on latestAgentWorkRunOnTask.",
-        "A Retry may name the assignee's latest run (STUDIO-0110) or its latest work (STUDIO-0141); it is retired as superseded only when it names neither."
+        "A Retry may name the assignee's latest run (STUDIO-0110) or its latest work (STUDIO-0141); it is retired as superseded only when it names neither.",
+        "Keep the replay of lost wakes (pause-missed-wakes.ts) skipping a task whose hold is left to the resume (holdLeftToResume)."
       ],
       "commits": [
         "9eb30ef327",
-        "9084a652e5"
+        "9084a652e5",
+        "bb58daa7e2"
       ],
       "origin": "The owner's order of 4 Dec 2026 for the studio.43 lot (pause and resume defects). Branch studio/pause-resume-fixes-43, on studio.42 (96a613c3a5)."
     }
