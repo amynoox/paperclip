@@ -190,6 +190,11 @@ export interface AiManagedConnectionSummary {
   status: "connected" | "needs_attention" | "expired" | "revoked";
   unavailableReason?: string;
   usageProbeSupported?: boolean;
+  /**
+   * Listed for one agent only: the connection is installed for the whole
+   * company or for that agent, so the agent may bind to it.
+   */
+  agentPermitted?: boolean;
 }
 /** Safe provider account details for one authorized saved credential. */
 export interface AiConnectionAccountIdentity {

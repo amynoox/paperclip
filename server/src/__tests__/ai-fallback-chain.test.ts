@@ -6,8 +6,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, toolApplications, toolConnections } from "@paperclipai/db";
 import {
-  aiFallbackChainSchema, aiFallbackHasUsableStep, applyAiFallbackStep, classifyUsageLimit, describeAiFallbackUsage, earliestChainReset, planAiFallback,
-  recordPaidCreditsRun,
+  aiFallbackChainSchema, aiFallbackCurrentStep, aiFallbackHasUsableStep, applyAiFallbackOnSave, applyAiFallbackStep, classifyUsageLimit, describeAiFallbackUsage,
+  earliestChainReset, planAiFallback, recordPaidCreditsRun, settleAiChainOnSave,
 } from "../services/ai-fallback-chain.js";
 import { accountUsageState, judgeAccountUsage, setAiFallbackUsageProbeForTests, type AccountUsageRead } from "../services/ai-fallback-usage.js";
 import { probeAiConnectionUsage } from "../services/ai-connection-usage.js";
@@ -36,12 +36,57 @@ describe("usage limit classification", () => {
     expect(classifyUsageLimit("adapter failed")).toBeNull();
   });
 
-  it("refuses a chain with one step, a repeated step or two Codex steps", () => {
+  it("refuses a chain with one step or a repeated step, and takes several Codex steps (STUDIO-0145)", () => {
     const c1 = { engine: "claude", connectionId: randomUUID(), grantId: randomUUID() } as const;
-    expect(aiFallbackChainSchema.safeParse({ enabled: true, steps: [c1] }).success).toBe(false);
-    expect(aiFallbackChainSchema.safeParse({ enabled: true, steps: [c1, c1] }).success).toBe(false);
-    expect(aiFallbackChainSchema.safeParse({ enabled: true, steps: [c1, { engine: "codex" }, { engine: "codex", model: "x" }] }).success).toBe(false);
-    expect(aiFallbackChainSchema.safeParse({ enabled: true, steps: [c1, { ...c1, model: "claude-opus-5-5" }, { engine: "codex" }] }).success).toBe(true);
+    const openai = { engine: "codex", connectionId: randomUUID(), grantId: randomUUID() } as const;
+    const parse = (steps: unknown[]) => aiFallbackChainSchema.safeParse({ enabled: true, steps });
+    expect(parse([c1]).success).toBe(false);
+    expect(parse([c1, c1]).success).toBe(false);
+    // Same engine, account, model and effort: refused, with the step named.
+    expect(parse([c1, { engine: "codex" }, { engine: "codex", label: "again" }]).error?.issues[0]?.message)
+      .toBe("Step 3 repeats an earlier step (same engine, account, model and effort)");
+    expect(parse([c1, { ...c1, effort: "high" }, { ...c1, effort: "high" }]).success).toBe(false);
+    // Several Codex steps: own sign-in, a shared OpenAI subscription, another model, another effort.
+    expect(parse([c1, { engine: "codex" }, { engine: "codex", model: "x" }, openai, { ...openai, effort: "xhigh" }]).success).toBe(true);
+    expect(parse([c1, { ...c1, model: "claude-opus-5-5" }, { ...c1, effort: "max" }, { engine: "codex" }]).success).toBe(true);
+    // A Codex account needs both its connection and its grant; at most eight steps.
+    expect(parse([c1, { engine: "codex", connectionId: openai.connectionId }]).success).toBe(false);
+    expect(parse(Array.from({ length: 9 }, (_, index) => ({ ...c1, model: `m${index}` }))).success).toBe(false);
+    expect(parse(Array.from({ length: 8 }, (_, index) => ({ ...c1, model: `m${index}` }))).success).toBe(true);
+  });
+});
+
+/**
+ * STUDIO-0145: a Codex step on a shared OpenAI subscription is judged on the
+ * subscription's primary and secondary windows; its credits tell whether a full
+ * account goes on paid credits or stops.
+ */
+describe("usage read of a shared OpenAI subscription", () => {
+  const now = new Date();
+  const inHours = (hours: number) => new Date(now.getTime() + hours * 60 * 60_000).toISOString();
+  const read = async (body: unknown): Promise<AccountUsageRead> => {
+    const result = await probeAiConnectionUsage({ provider: "openai", method: "subscription" }, JSON.stringify({ tokens: { access_token: "token" } }), {
+      request: vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify(body), { status: 200 })) });
+    // As the chain's read does (ai-fallback-usage.ts): credits left on a Codex subscription is the switch.
+    const overage = result.overage ? { enabled: result.overage.enabled ?? result.overage.available, available: result.overage.available } : null;
+    return { connectionId: "c", grantId: "g", status: result.status, errorCode: result.errorCode ?? null, checkedAt: result.checkedAt, limits: result.limits, overage };
+  };
+  const windows = (primary: number, secondary: number) => ({ rate_limit: {
+    primary_window: { used_percent: primary, limit_window_seconds: 18_000, reset_at: Math.floor(Date.parse(inHours(2)) / 1000) },
+    secondary_window: { used_percent: secondary, limit_window_seconds: 604_800, reset_at: Math.floor(Date.parse(inHours(60)) / 1000) },
+  } });
+
+  it("tells included usage, paid credits and an account that stops at its limit", async () => {
+    const under = await read({ ...windows(40, 20), credits: { has_credits: false } });
+    expect(under.limits.map(limit => limit.id)).toEqual(["codex.primary_window", "codex.secondary_window"]);
+    expect(judgeAccountUsage(under, "gpt-5.5", now)).toMatchObject({ state: "free" });
+    expect(accountUsageState(under, "gpt-5.5", now)).toEqual({ state: "included", until: null });
+    expect(accountUsageState(await read({ ...windows(100, 20), credits: { has_credits: true, balance: "12" } }), "gpt-5.5", now))
+      .toMatchObject({ state: "paid_credits" });
+    expect(accountUsageState(await read({ ...windows(30, 100), credits: { unlimited: true } }), "gpt-5.5", now)).toMatchObject({ state: "paid_credits" });
+    expect(accountUsageState(await read({ ...windows(100, 20), credits: { has_credits: false } }), "gpt-5.5", now)).toMatchObject({ state: "no_credits" });
+    // Full, and the answer says nothing of credits: unknown.
+    expect(accountUsageState(await read(windows(100, 20)), "gpt-5.5", now)).toMatchObject({ state: "unknown" });
   });
 });
 
@@ -377,6 +422,197 @@ describePostgres("AI fallback chain", () => {
       .where(eq(agents.id, manual.agentId));
     expect(await planAiFallback(db, await agentOf(manual.agentId), new Date())).toBeNull();
   }, 60_000);
+
+  const dispatchDeps = () => ({
+    setRunStatusIfRunning: vi.fn(async (runId: string) => ({ updated: true, run: { id: runId, status: "cancelled" } })),
+    setWakeupStatus: vi.fn(async () => undefined),
+    appendRunEvent: vi.fn(async () => undefined),
+    scheduleBoundedRetryForRun: vi.fn(async () => ({ outcome: "scheduled" })),
+    releaseIssueExecutionAndPromote: vi.fn(async () => undefined),
+    finalizeAgentStatus: vi.fn(async () => undefined),
+  });
+  const runningRun = async (f: { companyId: string; agentId: string }) => (await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+    status: "running", invocationSource: "automation", triggerDetail: "system", contextSnapshot: {} }).returning())[0]!;
+
+  it("STUDIO-0145: applies a Claude step's effort, a Codex step's shared OpenAI subscription, then the role's own sign-in", async () => {
+    const OA = randomUUID(), OG = randomUUID();
+    const steps = [
+      { engine: "claude", connectionId: C1, grantId: G1, label: "ULTRA 1" },
+      { engine: "claude", connectionId: C2, grantId: G2, effort: "max", label: "ULTRA 2" },
+      { engine: "codex", connectionId: OA, grantId: OG, model: "gpt-5.5-mini", effort: "xhigh", label: "OpenAI studio" },
+      { engine: "codex", label: "Codex" },
+    ];
+    const f = await seed(steps);
+    const now = () => new Date();
+    await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit · resets Dec 8 at 6am", 48);
+    let plan = await planAiFallback(db, await agentOf(f.agentId), now());
+    expect(plan).toMatchObject({ current: 0, target: 1 });
+    expect(await applyAiFallbackStep(db, await agentOf(f.agentId), plan!, { runId: await runOf(f), now: now() })).toBe(true);
+    let agent = await agentOf(f.agentId);
+    // The step's effort replaces the role's own; its model stays the role's.
+    expect(agent.adapterConfig).toEqual({ ...homeClaude, effort: "max" });
+    expect(agent.runtimeConfig.aiConnection).toEqual(claudeBinding(C2, G2));
+    expect(aiFallbackCurrentStep(agent)).toBe(1);
+
+    await limitRun(f, { provider: "anthropic", connectionId: C2, grantId: G2 }, "You've hit your weekly limit · resets Dec 8 at 6am", 30);
+    plan = await planAiFallback(db, agent, now());
+    expect(plan).toMatchObject({ current: 1, target: 2 });
+    expect(await applyAiFallbackStep(db, agent, plan!, { runId: await runOf(f), now: now() })).toBe(true);
+    agent = await agentOf(f.agentId);
+    expect(agent.adapterType).toBe("codex_local");
+    expect(agent.adapterConfig).toEqual({ ...lastCodex, model: "gpt-5.5-mini", modelReasoningEffort: "xhigh" });
+    expect(agent.runtimeConfig.aiConnection).toEqual({ provider: "openai", method: "subscription", mode: "shared", connectionId: OA, grantId: OG });
+    // The role's own Claude settings are kept, not the step's effort.
+    expect((agent.runtimeConfig.aiFallback as any).saved.claude.adapterConfig).toEqual(homeClaude);
+    expect(aiFallbackCurrentStep(agent)).toBe(2);
+
+    // The shared subscription stops a run on its limit: the role's own sign-in, with its own Codex settings.
+    await limitRun(f, { provider: "openai", connectionId: OA, grantId: OG }, "You’ve hit your usage limit. Try again later.", 20);
+    plan = await planAiFallback(db, agent, now());
+    expect(plan).toMatchObject({ current: 2, target: 3 });
+    expect(await applyAiFallbackStep(db, agent, plan!, { runId: await runOf(f), now: now() })).toBe(true);
+    agent = await agentOf(f.agentId);
+    expect(agent.adapterConfig).toEqual(lastCodex);
+    expect(agent.runtimeConfig.aiConnection).toEqual(codexBinding);
+    expect(aiFallbackCurrentStep(agent)).toBe(3);
+    // A limit of the shared subscription never blocks the role's own sign-in.
+    expect((await planAiFallback(db, agent, now()))?.blockedUntil[3]).toBeNull();
+  }, 60_000);
+
+  it("STUDIO-0145: the CEO and Super Dev Unity all-Claude chains behave exactly as before", async () => {
+    const steps = [
+      { engine: "claude", connectionId: C1, grantId: G1, label: "ULTRA 1" },
+      { engine: "claude", connectionId: C2, grantId: G2, label: "ULTRA 2" },
+    ];
+    const play = async (name: string) => {
+      const f = await seed(steps);
+      await db.update(agents).set({ name }).where(eq(agents.id, f.agentId));
+      const start = await planAiFallback(db, await agentOf(f.agentId), new Date());
+      await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit · resets Dec 8 at 6am", 48);
+      const plan = await planAiFallback(db, await agentOf(f.agentId), new Date());
+      const moved = await applyAiFallbackStep(db, await agentOf(f.agentId), plan!, { runId: await runOf(f), now: new Date() });
+      const agent = await agentOf(f.agentId);
+      return {
+        start: [start?.current, start?.target, start?.ownSettingsCurrent], plan: [plan?.current, plan?.target, plan?.ownSettingsCurrent], moved,
+        adapterType: agent.adapterType, adapterConfig: agent.adapterConfig, aiConnection: agent.runtimeConfig.aiConnection,
+        saved: (agent.runtimeConfig.aiFallback as any).saved, current: aiFallbackCurrentStep(agent),
+        activity: (await fallbackActivity(f.agentId)).map(({ recordedAt: _at, fromResetAt: _reset, agentName: _name, usageState, ...entry }) =>
+          ({ ...entry, usageState: { ...usageState, checkedAt: null } })),
+      };
+    };
+    const ceo = await play("CEO");
+    const superDev = await play("Studio Super Dev Unity");
+    expect(superDev).toEqual(ceo);
+    // The same as STUDIO-0138: the second account, with the role's own model and effort.
+    expect(ceo).toMatchObject({ start: [0, 0, true], plan: [0, 1, true], moved: true, adapterType: "claude_local", adapterConfig: homeClaude,
+      aiConnection: claudeBinding(C2, G2), current: 1 });
+    expect(ceo.saved.claude.adapterConfig).toEqual(homeClaude);
+    expect(ceo.activity).toEqual([expect.objectContaining({ kind: "switch", fromStep: 1, toStep: 2 })]);
+  }, 60_000);
+
+  it("STUDIO-0145: step 1 of a chain just saved is what the role runs on, at once between runs, before the next run during one", async () => {
+    const steps = [
+      { engine: "claude", connectionId: C2, grantId: G2, effort: "low", label: "Ultra rôles 2" },
+      { engine: "claude", connectionId: C1, grantId: G1, label: "Ultra rôles 1" },
+    ];
+    const save = async (agentId: string) => {
+      const existing = await agentOf(agentId);
+      const next = settleAiChainOnSave(existing, existing.adapterType, existing.adapterConfig, { ...existing.runtimeConfig, aiFallback: { enabled: true, steps } });
+      expect(next!.aiFallback).toMatchObject({ pendingApply: "current" });
+      await db.update(agents).set({ runtimeConfig: next! }).where(eq(agents.id, agentId));
+    };
+    const onStepOne = (agent: Awaited<ReturnType<typeof agentOf>>) => {
+      expect(agent.adapterConfig).toEqual({ ...homeClaude, effort: "low" });
+      expect(agent.runtimeConfig.aiConnection).toEqual(claudeBinding(C2, G2));
+      expect((agent.runtimeConfig.aiFallback as any).pendingApply).toBeUndefined();
+      expect((agent.runtimeConfig.aiFallback as any).saved.claude.adapterConfig).toEqual(homeClaude);
+      expect(aiFallbackCurrentStep(agent)).toBe(0);
+    };
+
+    // No live run: the save applies step 1 at once.
+    const idle = await seed(defaultSteps);
+    await save(idle.agentId);
+    expect(await applyAiFallbackOnSave(db, idle.agentId, new Date())).toBe(true);
+    onStepOne(await agentOf(idle.agentId));
+    expect((await fallbackActivity(idle.agentId)).at(-1)).toMatchObject({ kind: "apply", fromStep: 2, toStep: 1 });
+    // Saved again unchanged: nothing more to apply.
+    const applied = await agentOf(idle.agentId);
+    expect(settleAiChainOnSave(applied, applied.adapterType, applied.adapterConfig, applied.runtimeConfig)).toBe(applied.runtimeConfig);
+    expect(await applyAiFallbackOnSave(db, idle.agentId, new Date())).toBe(false);
+
+    // A live run: nothing changes under it; the chain stays marked.
+    const busy = await seed(defaultSteps);
+    await save(busy.agentId);
+    const live = await runningRun(busy);
+    expect(await applyAiFallbackOnSave(db, busy.agentId, new Date())).toBe(false);
+    let agent = await agentOf(busy.agentId);
+    expect(agent.adapterConfig).toEqual(homeClaude);
+    expect(agent.runtimeConfig.aiConnection).toEqual(claudeBinding(C1, G1));
+    expect((agent.runtimeConfig.aiFallback as any).pendingApply).toBe("current");
+    // The run ends. The next one applies step 1 before it starts, then starts again at once on it.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, live.id));
+    const deps = dispatchDeps();
+    const gate = createProviderLimitWait(db, deps as never);
+    expect(await gate.deferRunForProviderLimit(await runningRun(busy), agent, { resumingAdmittedRun: false, conversation: false })).toBe(true);
+    expect((deps.scheduleBoundedRetryForRun.mock.calls[0] as any[])[2].delayMs).toBeLessThan(5_000);
+    agent = await agentOf(busy.agentId);
+    onStepOne(agent);
+    expect(await gate.deferRunForProviderLimit(await runningRun(busy), agent, { resumingAdmittedRun: false, conversation: false })).toBe(false);
+
+    // A role already on step 1: the mark is settled without a move.
+    const already = await seed([{ engine: "claude", connectionId: C1, grantId: G1 }, { engine: "claude", connectionId: C2, grantId: G2 }]);
+    const marked = await agentOf(already.agentId);
+    await db.update(agents).set({ runtimeConfig: { ...marked.runtimeConfig, aiFallback: { ...(marked.runtimeConfig.aiFallback as object), pendingApply: "current" } } })
+      .where(eq(agents.id, already.agentId));
+    expect(await gate.deferRunForProviderLimit(await runningRun(already), await agentOf(already.agentId), { resumingAdmittedRun: false, conversation: false })).toBe(false);
+    expect(((await agentOf(already.agentId)).runtimeConfig.aiFallback as any).pendingApply).toBeUndefined();
+    expect((await agentOf(already.agentId)).runtimeConfig.aiConnection).toEqual(claudeBinding(C1, G1));
+  }, 60_000);
+
+  it("STUDIO-0145: settings changed by hand keep the chain out of the way", () => {
+    const steps = [{ engine: "claude", connectionId: C1, grantId: G1 }, { engine: "claude", connectionId: C2, grantId: G2 }];
+    const runtimeConfig = { aiConnection: claudeBinding(C1, G1), aiFallback: { enabled: true, steps } };
+    const existing = { adapterType: "claude_local", adapterConfig: homeClaude, runtimeConfig };
+    const pending = { ...existing, runtimeConfig: { ...runtimeConfig, aiFallback: { ...runtimeConfig.aiFallback, pendingApply: "current" } } };
+    // A chain marked and left as it is, the settings changed by hand: the mark goes, the hand change stays.
+    expect(settleAiChainOnSave(pending, "claude_local", { ...homeClaude, effort: "max" }, pending.runtimeConfig)!.aiFallback).toEqual(runtimeConfig.aiFallback);
+    expect(settleAiChainOnSave(pending, "claude_local", homeClaude, { ...pending.runtimeConfig, aiConnection: claudeBinding(randomUUID(), randomUUID()) })!.aiFallback)
+      .toEqual(runtimeConfig.aiFallback);
+    // Nothing changed by hand: the mark stays.
+    expect(settleAiChainOnSave(pending, "claude_local", homeClaude, pending.runtimeConfig)).toBe(pending.runtimeConfig);
+    // A new chain saved together with a hand change: the hand settings are the role's own, kept when it moves.
+    expect(settleAiChainOnSave(existing, "claude_local", { ...homeClaude, effort: "max" }, { ...runtimeConfig, aiFallback: { enabled: true, steps: [...steps].reverse() } })!.aiFallback)
+      .toMatchObject({ pendingApply: "current" });
+    // A chain turned off is never marked.
+    expect(settleAiChainOnSave(pending, "claude_local", homeClaude, { ...runtimeConfig, aiFallback: { enabled: false, steps } })!.aiFallback)
+      .toEqual({ enabled: false, steps });
+  });
+
+  it("STUDIO-0145: a save that changes nothing a step sets keeps the pending switch", () => {
+    const steps = [{ engine: "claude", connectionId: C2, grantId: G2, model: "claude-sonnet-5-5" }, { engine: "claude", connectionId: C1, grantId: G1 }];
+    const runtimeConfig = { aiConnection: claudeBinding(C1, G1), aiFallback: { enabled: true, steps, pendingApply: "current" } };
+    const pending = { adapterType: "claude_local", adapterConfig: homeClaude, runtimeConfig };
+    // The same settings sent again with an empty key, or with another setting the chain does not set: the mark stays.
+    expect(settleAiChainOnSave(pending, "claude_local", { ...homeClaude, env: {} }, runtimeConfig)).toBe(runtimeConfig);
+    expect(settleAiChainOnSave(pending, "claude_local", { ...homeClaude, cwd: "/work/other" }, runtimeConfig)).toBe(runtimeConfig);
+    // A model changed by hand still cancels it.
+    expect((settleAiChainOnSave(pending, "claude_local", { ...homeClaude, env: {}, model: "claude-haiku-5-5" }, runtimeConfig)!.aiFallback as any).pendingApply)
+      .toBeUndefined();
+    // Codex: the legacy effort key sent under its new name is the same effort.
+    const codexChain = { enabled: true, steps: [{ engine: "codex", model: "gpt-5.5" }], pendingApply: "current" };
+    const codex = { adapterType: "codex_local", adapterConfig: { model: "gpt-5.4", reasoningEffort: "high" }, runtimeConfig: { aiFallback: codexChain } };
+    expect(settleAiChainOnSave(codex, "codex_local", { model: "gpt-5.4", modelReasoningEffort: "high" }, codex.runtimeConfig)).toBe(codex.runtimeConfig);
+
+    // On a step that set the model, the role's own settings are kept aside: other settings of the save go there, with its own model.
+    const ownAside = { adapterConfig: homeClaude, aiConnection: claudeBinding(C1, G1) };
+    const onStep = {
+      adapterType: "claude_local", adapterConfig: { ...homeClaude, model: "claude-sonnet-5-5" },
+      runtimeConfig: { aiConnection: claudeBinding(C2, G2), aiFallback: { enabled: true, steps, saved: { claude: ownAside }, pendingApply: "saved" } },
+    };
+    const next = settleAiChainOnSave(onStep, "claude_local", { ...onStep.adapterConfig, env: { LANG: "fr" } }, onStep.runtimeConfig)!;
+    expect(next.aiFallback).toMatchObject({ pendingApply: "saved", saved: { claude: { adapterConfig: { ...homeClaude, env: { LANG: "fr" } }, aiConnection: claudeBinding(C1, G1) } } });
+    expect(settleAiChainOnSave(onStep, "claude_local", onStep.adapterConfig, onStep.runtimeConfig)).toBe(onStep.runtimeConfig);
+  });
 
   /**
    * STUDIO-0142. The provider read is replaced by a fake that answers per

@@ -107,9 +107,9 @@ export function aiConnectionService(db: Db) {
   async function list(
     companyId: string,
     userId: string,
-    _agentId?: string,
+    agentId?: string,
   ): Promise<AiManagedConnectionSummary[]> {
-    const [accounts, defaults, members, owners] =
+    const [accounts, defaults, members, owners, installs] =
       await Promise.all([
         rows(companyId),
         db
@@ -136,7 +136,23 @@ export function aiConnectionService(db: Db) {
               eq(companyMemberships.principalType, "user"),
             ),
           ),
+        // For one agent: the installs that permit it, as select() requires them.
+        agentId
+          ? db
+            .select({ connectionId: toolConnectionInstalls.connectionId })
+            .from(toolConnectionInstalls)
+            .where(
+              and(
+                eq(toolConnectionInstalls.companyId, companyId),
+                or(
+                  and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, companyId)),
+                  and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, agentId)),
+                ),
+              ),
+            )
+          : Promise.resolve(null),
       ]);
+    const permitted = installs ? new Set(installs.map((install) => install.connectionId)) : null;
     return accounts.flatMap(({ connection, grant }) => {
       const metadata = aiConnectionMetadataSchema.safeParse(
         connection.config.ai,
@@ -162,6 +178,7 @@ export function aiConnectionService(db: Db) {
             owners.find((owner) => owner.id === grant.subjectUserId)?.name ??
             (grant.subjectUserId === userId ? "You" : "Account owner"),
           isDefault: defaults.some((d) => d.grantId === grant.id),
+          ...(permitted ? { agentPermitted: permitted.has(connection.id) } : {}),
           status:
             grant.status === "revoked"
               ? ("revoked" as const)

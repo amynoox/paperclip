@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { and, desc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
 import { activityLog, agentConfigRevisions, agents, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
@@ -26,6 +27,14 @@ import { connectionRunUsage, readClaudeRunRateLimit, type ConnectionRunUsage } f
  * read: it is the last resort, paid credits included. On the last step, usage
  * included in the subscription and usage that consumes paid credits are told
  * apart, and only the latter is reported (the owner's rule of 4 Dec 2026).
+ *
+ * STUDIO-0145: the chain is the role's AI settings. Step 1 is what the role
+ * runs on while it has included usage: a chain saved with no live run is
+ * applied at once, and with a live run it is marked (`pendingApply`) and
+ * applied before the next run starts. Steps may set a Claude effort, a Codex
+ * model and effort, and a company-shared OpenAI subscription for Codex, read
+ * like a Claude account. The code never changes the chain itself. A role whose
+ * settings were changed by hand to match no step is left alone, as before.
  */
 
 type Agent = typeof agents.$inferSelect;
@@ -41,20 +50,30 @@ const LIMIT_ERROR_CODES = ["provider_quota", "native_provider_usage_limit"];
 const LIMIT_CATEGORIES = ["quota_exhausted", "rate_limit"];
 
 const label = z.string().trim().min(1).max(80).optional();
+const model = z.string().trim().min(1).max(128).optional();
+const effort = z.string().trim().min(1).max(32).optional();
 export const aiFallbackStepSchema = z.discriminatedUnion("engine", [
   z.object({
     engine: z.literal("claude"),
     connectionId: z.string().uuid(),
     grantId: z.string().uuid(),
-    /** Optional model for this step, e.g. a lighter model on the same account. */
-    model: z.string().trim().min(1).max(128).optional(),
+    /** Optional model for this step, e.g. a lighter model on the same account. Absent: the role's own. */
+    model,
+    /** STUDIO-0145: optional effort for this step (the Claude `effort` setting). Absent: the role's own. */
+    effort,
     label,
   }).strict(),
   z.object({
     engine: z.literal("codex"),
+    /**
+     * STUDIO-0145: a company-shared OpenAI subscription. Absent: the role's own
+     * sign-in (its responsible user's binding), as before.
+     */
+    connectionId: z.string().uuid().optional(),
+    grantId: z.string().uuid().optional(),
     /** Defaults to the model and effort the agent last had on Codex. */
-    model: z.string().trim().min(1).max(128).optional(),
-    effort: z.string().trim().min(1).max(32).optional(),
+    model,
+    effort,
     label,
   }).strict(),
 ]);
@@ -68,23 +87,34 @@ export const aiFallbackChainSchema = z.object({
     claude: z.record(z.string(), z.unknown()).optional(),
     codex: z.record(z.string(), z.unknown()).optional(),
   }).strict().optional(),
+  /**
+   * STUDIO-0145, written by the server when the chain is saved: the role goes to
+   * the chain's highest usable step before its next run, even when its present
+   * settings match no step. It says where the role's own settings of the engine
+   * it runs on are: in its present settings ("current"), or in `saved` when it
+   * was on a step that set a model, an effort or an account ("saved").
+   */
+  pendingApply: z.enum(["current", "saved"]).optional(),
 }).strict().superRefine((value, ctx) => {
   const seen = new Set<string>();
-  let codex = 0;
   value.steps.forEach((step, index) => {
     const key = stepKey(step);
-    if (seen.has(key)) ctx.addIssue({ code: "custom", path: ["steps", index], message: "Duplicate step" });
+    if (seen.has(key)) ctx.addIssue({ code: "custom", path: ["steps", index], message: `Step ${index + 1} repeats an earlier step (same engine, account, model and effort)` });
     seen.add(key);
-    if (step.engine === "codex") codex += 1;
+    if (step.engine === "codex" && (step.connectionId === undefined) !== (step.grantId === undefined)) {
+      ctx.addIssue({ code: "custom", path: ["steps", index], message: `Step ${index + 1}: a Codex account needs both its connection and its grant` });
+    }
   });
-  if (codex > 1) ctx.addIssue({ code: "custom", path: ["steps"], message: "At most one Codex step" });
   if (value.enabled && value.steps.length < 2) ctx.addIssue({ code: "custom", path: ["steps"], message: "A chain in use needs at least two steps" });
 });
 export type AiFallbackChain = z.infer<typeof aiFallbackChainSchema>;
 
-function stepKey(step: AiFallbackStep) {
-  return step.engine === "codex" ? "codex" : `claude:${step.connectionId}:${step.model ?? ""}`;
+/** Two steps are the same when engine, account, model and effort are; an absent value is the role's own. */
+export function aiFallbackStepKey(step: AiFallbackStep) {
+  const account = step.connectionId ?? "own";
+  return `${step.engine}:${account}:${step.model ?? ""}:${step.effort ?? ""}`;
 }
+const stepKey = aiFallbackStepKey;
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -199,10 +229,10 @@ type EngineSource = { adapterConfig: Record<string, unknown>; aiConnection: Reco
  * kept when it left the engine, or the last configuration revision a person
  * made on it. A revision whose values were redacted cannot be restored.
  */
-async function engineSource(db: Db, agent: Agent, chain: AiFallbackChain, engine: "claude" | "codex", onModelStep: boolean): Promise<EngineSource | null> {
+async function engineSource(db: Db, agent: Agent, chain: AiFallbackChain, engine: "claude" | "codex", onStepSettings: boolean): Promise<EngineSource | null> {
   const adapterType = engine === "claude" ? "claude_local" : "codex_local";
-  // On a model step the current Claude settings carry that step's model, not the agent's own.
-  if (agent.adapterType === adapterType && !onModelStep) {
+  // On a step that sets a model, an effort or an account, the current settings carry that step's values, not the agent's own.
+  if (agent.adapterType === adapterType && !onStepSettings) {
     return { adapterConfig: record(agent.adapterConfig), aiConnection: record(record(agent.runtimeConfig).aiConnection), origin: "current" };
   }
   const saved = chain.saved?.[engine];
@@ -227,7 +257,8 @@ async function engineSource(db: Db, agent: Agent, chain: AiFallbackChain, engine
 
 function describeStep(step: AiFallbackStep | undefined, index: number) {
   if (!step) return "outside the chain";
-  return step.label ?? (step.engine === "codex" ? `Codex${step.model ? ` ${step.model}` : ""}` : `Claude${step.model ? ` ${step.model}` : ""}`) + ` (step ${index + 1})`;
+  const details = [step.model, step.effort].filter((value): value is string => Boolean(value)).join(" ");
+  return step.label ?? `${step.engine === "codex" ? "Codex" : "Claude"}${details ? ` ${details}` : ""}` + ` (step ${index + 1})`;
 }
 
 export type AiFallbackPlan = {
@@ -240,10 +271,12 @@ export type AiFallbackPlan = {
   blockedUntil: Array<Date | null | "unavailable">;
   sources: { claude: EngineSource | null; codex: EngineSource | null };
   limits: ConnectionLimit[];
-  /** STUDIO-0142: what each Claude step's account read said, by step; null when not read or not a Claude step. */
+  /** STUDIO-0142: what each readable step's account read said, by step; null when not read or not readable. */
   usage: Array<AccountUsageRead | null>;
-  /** STUDIO-0142: included usage, paid credits, no credits or unknown, by Claude step for the role's model; null for Codex. */
+  /** STUDIO-0142: included usage, paid credits, no credits or unknown, by readable step for the role's model; null otherwise. */
   usageState: Array<AiFallbackStepUsage | null>;
+  /** STUDIO-0145: the agent's present settings are its own for its engine (not a step's model, effort or account). */
+  ownSettingsCurrent: boolean;
 };
 
 export type AiFallbackStepUsage = {
@@ -272,17 +305,68 @@ function stepUsage(read: AccountUsageRead | null, model: string, now: Date, run:
   return { state: judged.state, until: judged.until?.toISOString() ?? null, checkedAt: read?.checkedAt ?? null, errorCode, source: read ? "usage_read" : null };
 }
 
-function isModelStep(step: AiFallbackStep | undefined) {
-  return step?.engine === "claude" && step.model !== undefined;
+/**
+ * A step that sets something of its own (a model, an effort, or for Codex a
+ * shared account): while the agent is on it, its settings are not its own.
+ */
+function stepOverrides(step: AiFallbackStep | undefined) {
+  if (!step) return false;
+  return step.model !== undefined || step.effort !== undefined || (step.engine === "codex" && step.connectionId !== undefined);
 }
 
+/** The effort the agent runs with: Claude's `effort`, Codex's `modelReasoningEffort` (or the legacy `reasoningEffort`). */
+function agentEffort(adapterType: string, adapterConfig: unknown): string | undefined {
+  const config = record(adapterConfig);
+  const value = adapterType === "codex_local" ? config.modelReasoningEffort ?? config.reasoningEffort : config.effort;
+  return typeof value === "string" && value ? value : undefined;
+}
+
+function codexAccounts(chain: AiFallbackChain) {
+  return new Set(chain.steps.flatMap(step => step.engine === "codex" && step.connectionId ? [step.connectionId] : []));
+}
+
+/** The account a step's usage can be read on: a Claude step's, or a Codex step's shared OpenAI subscription. */
+function readableAccount(step: AiFallbackStep): { connectionId: string; grantId: string } | null {
+  if (step.engine === "claude") return { connectionId: step.connectionId, grantId: step.grantId };
+  return step.connectionId && step.grantId ? { connectionId: step.connectionId, grantId: step.grantId } : null;
+}
+
+/**
+ * The step the agent's present settings are on: same engine and account, and
+ * the step's model and effort when it sets them (an absent one is the role's
+ * own, so it matches any). The most specific match wins, then the first.
+ */
 function currentStep(agent: Pick<Agent, "adapterType" | "adapterConfig" | "runtimeConfig">, chain: AiFallbackChain): number {
-  if (agent.adapterType === "codex_local") return chain.steps.findIndex(step => step.engine === "codex");
   const binding = record(record(agent.runtimeConfig).aiConnection);
-  const model = record(agent.adapterConfig).model;
-  const exact = chain.steps.findIndex(step => step.engine === "claude" && step.connectionId === binding.connectionId && step.model !== undefined && step.model === model);
-  if (exact >= 0) return exact;
-  return chain.steps.findIndex(step => step.engine === "claude" && step.connectionId === binding.connectionId && step.model === undefined);
+  const config = record(agent.adapterConfig);
+  const model = typeof config.model === "string" ? config.model : undefined;
+  const effort = agentEffort(agent.adapterType, config);
+  let candidates: number[];
+  if (agent.adapterType === "codex_local") {
+    const accounts = codexAccounts(chain);
+    // On one of the chain's shared OpenAI accounts, or else on the role's own sign-in.
+    const account = binding.mode === "shared" && typeof binding.connectionId === "string" && accounts.has(binding.connectionId)
+      ? binding.connectionId : undefined;
+    candidates = chain.steps.flatMap((step, index) => step.engine === "codex" && step.connectionId === account ? [index] : []);
+  } else if (agent.adapterType === "claude_local") {
+    candidates = chain.steps.flatMap((step, index) => step.engine === "claude" && step.connectionId === binding.connectionId ? [index] : []);
+  } else return -1;
+  let best = -1;
+  let bestScore = -1;
+  for (const index of candidates) {
+    const step = chain.steps[index]!;
+    if (step.model !== undefined && step.model !== model) continue;
+    if (step.effort !== undefined && step.effort !== effort) continue;
+    const score = (step.model !== undefined ? 1 : 0) + (step.effort !== undefined ? 1 : 0);
+    if (score > bestScore) { best = index; bestScore = score; }
+  }
+  // As before STUDIO-0145: a Codex agent on the account of a Codex step is on that step, whatever its model.
+  if (best < 0 && agent.adapterType === "codex_local" && candidates.length) return candidates[0]!;
+  return best;
+}
+
+function latestReset(hits: ConnectionLimit[]): Date | null {
+  return hits.length ? new Date(Math.max(...hits.map(hit => hit.resetAt.getTime()))) : null;
 }
 
 /**
@@ -293,13 +377,15 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date, options: {
   const chain = readAiFallbackChain(agent);
   if (!chain) return null;
   const current = currentStep(agent, chain);
-  if (current < 0) return null; // Settings changed by hand outside the chain: the chain stays out of the way.
-  const onModelStep = isModelStep(chain.steps[current]);
+  // Settings changed by hand outside the chain: the chain stays out of the way.
+  // STUDIO-0145: not a chain just saved; its highest usable step applies before the next run.
+  if (current < 0 && !chain.pendingApply) return null;
+  const ownSettingsCurrent = chain.pendingApply ? chain.pendingApply === "current" : !stepOverrides(chain.steps[current]);
   const claudeConnections = chain.steps.flatMap(step => step.engine === "claude" ? [step.connectionId] : []);
   const [limits, claude, codex, runUsage] = await Promise.all([
     activeConnectionLimits(db, { companyId: agent.companyId, agentId: agent.id, now }),
-    engineSource(db, agent, chain, "claude", onModelStep),
-    chain.steps.some(step => step.engine === "codex") ? engineSource(db, agent, chain, "codex", false) : Promise.resolve(null),
+    engineSource(db, agent, chain, "claude", !ownSettingsCurrent),
+    chain.steps.some(step => step.engine === "codex") ? engineSource(db, agent, chain, "codex", !ownSettingsCurrent) : Promise.resolve(null),
     // STUDIO-0144: missing run evidence must not stop the chain; it then behaves as before.
     connectionRunUsage(db, { companyId: agent.companyId, connectionIds: claudeConnections, now })
       .catch((err: unknown) => {
@@ -308,27 +394,49 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date, options: {
       }),
   ]);
   const last = chain.steps.length - 1;
+  const sourceOf = (step: AiFallbackStep) => step.engine === "claude" ? claude : codex;
+  const accountOf = (step: AiFallbackStep) => sourceOf(step) ? readableAccount(step) : null;
   // STUDIO-0142: one read per account, shared by every agent, before the steps are judged.
+  // STUDIO-0145: a Codex step on a shared OpenAI subscription is read the same way; the role's own sign-in cannot be.
   const reads = new Map<string, AccountUsageRead | null>();
   await Promise.all(chain.steps.map(async (step) => {
-    if (step.engine !== "claude" || !claude) return;
-    const key = `${step.connectionId}:${step.grantId}`;
+    const readable = accountOf(step);
+    if (!readable) return;
+    const key = `${readable.connectionId}:${readable.grantId}`;
     if (reads.has(key)) return;
     reads.set(key, null);
-    const account = { companyId: agent.companyId, connectionId: step.connectionId, grantId: step.grantId };
+    const account = { companyId: agent.companyId, ...readable };
     reads.set(key, options.readUsage === false ? cachedAccountUsage(account, { fresh: true }) : await readAccountUsageForPlan(db, account));
   }));
-  const usage = chain.steps.map(step => step.engine === "claude" ? reads.get(`${step.connectionId}:${step.grantId}`) ?? null : null);
-  const modelOf = (step: AiFallbackStep) => String(step.model ?? claude?.adapterConfig.model ?? "").toLowerCase();
-  const usageState = chain.steps.map((step, index) => step.engine === "claude" && claude ? stepUsage(usage[index] ?? null, modelOf(step), now, runUsage.get(step.connectionId) ?? null) : null);
+  const usage = chain.steps.map((step) => {
+    const readable = accountOf(step);
+    return readable ? reads.get(`${readable.connectionId}:${readable.grantId}`) ?? null : null;
+  });
+  const modelOf = (step: AiFallbackStep) => String(step.model ?? sourceOf(step)?.adapterConfig.model ?? "").toLowerCase();
+  const usageState = chain.steps.map((step, index) => {
+    if (!accountOf(step)) return null;
+    const run = step.engine === "claude" ? runUsage.get(step.connectionId) ?? null : null;
+    return stepUsage(usage[index] ?? null, modelOf(step), now, run);
+  });
+  const sharedCodex = codexAccounts(chain);
   const blockedUntil = chain.steps.map((step, index): Date | null | "unavailable" => {
+    const model = modelOf(step);
     if (step.engine === "codex") {
       if (!codex) return "unavailable";
-      const hits = limits.filter(limit => limit.provider === "openai");
-      return hits.length ? new Date(Math.max(...hits.map(hit => hit.resetAt.getTime()))) : null;
+      // A shared account's own stopped runs; for the role's own sign-in, its runs on any other OpenAI binding.
+      let hits = limits.filter(limit => limit.provider === "openai"
+        && (step.connectionId ? limit.connectionId === step.connectionId : !(limit.connectionId && sharedCodex.has(limit.connectionId)))
+        && (limit.scope.scope === "account" || model === "" || model.includes(limit.scope.model)));
+      if (!step.connectionId) return latestReset(hits);
+      const judged = judgeAccountUsage(usage[index] ?? null, model, now);
+      if (judged?.state === "full" && index !== last) return judged.until;
+      if (judged?.state === "free") {
+        const checkedAt = Date.parse(usage[index]!.checkedAt);
+        hits = hits.filter(hit => !(hit.observedAt.getTime() <= checkedAt));
+      }
+      return latestReset(hits);
     }
     if (!claude) return "unavailable";
-    const model = modelOf(step);
     let hits = limits.filter(limit => limit.provider === "anthropic" && limit.connectionId === step.connectionId
       && (limit.scope.scope === "account" || (model !== "" && model.includes(limit.scope.model))));
     const judged = judgeAccountUsage(usage[index] ?? null, model, now);
@@ -352,45 +460,194 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date, options: {
     return resets.length ? new Date(Math.max(...resets)) : null;
   });
   const target = blockedUntil.findIndex(value => value === null);
-  return { chain, current, target: target >= 0 ? target : null, blockedUntil, sources: { claude, codex }, limits, usage, usageState };
+  return { chain, current, target: target >= 0 ? target : null, blockedUntil, sources: { claude, codex }, limits, usage, usageState, ownSettingsCurrent };
 }
 
 export type AiFallbackUsageStep = {
   index: number;
-  connectionId: string;
-  grantId: string;
+  engine: "claude" | "codex";
+  /** Null for a Codex step on the role's own sign-in. */
+  connectionId: string | null;
+  grantId: string | null;
   last: boolean;
+  /** False for a Codex step on the role's own sign-in: its usage cannot be read. */
+  readable: boolean;
   read: null | {
     status: AccountUsageRead["status"];
     errorCode: string | null;
     checkedAt: string;
     state: "full" | "free" | null;
+    /** Included usage, paid credits, no credits or unknown for the role's model on that account. */
+    usageState: AiFallbackUsageState;
     windows: Array<{ id: string; label: string; usedPercent: number | null; resetsAt: string | null }>;
   };
 };
 
 /**
- * STUDIO-0142: what the last read of each Claude step's account said, for the
- * chain's settings. Only the cache is consulted: showing the chain reads nothing.
+ * STUDIO-0142: what the last read of each step's account said, for the chain's
+ * settings. Only the cache is consulted: showing the chain reads nothing.
  */
 export function describeAiFallbackUsage(agent: Pick<Agent, "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig">, now: Date): AiFallbackUsageStep[] {
   const chain = readAiFallbackChain(agent);
   if (!chain) return [];
   const current = currentStep(agent, chain);
-  const ownModel = agent.adapterType === "claude_local" && !isModelStep(chain.steps[current])
-    ? record(agent.adapterConfig).model : record(record(chain.saved?.claude).adapterConfig).model;
+  const ownSettingsCurrent = chain.pendingApply ? chain.pendingApply === "current" : !stepOverrides(chain.steps[current]);
+  const ownModel = (engine: "claude" | "codex") => {
+    const adapterType = engine === "claude" ? "claude_local" : "codex_local";
+    return agent.adapterType === adapterType && ownSettingsCurrent
+      ? record(agent.adapterConfig).model : record(record(chain.saved?.[engine]).adapterConfig).model;
+  };
   const last = chain.steps.length - 1;
-  return chain.steps.flatMap((step, index): AiFallbackUsageStep[] => {
-    if (step.engine !== "claude") return [];
-    const read = cachedAccountUsage({ companyId: agent.companyId, connectionId: step.connectionId, grantId: step.grantId });
-    const base = { index, connectionId: step.connectionId, grantId: step.grantId, last: index === last };
-    if (!read) return [{ ...base, read: null }];
-    const judged = judgeAccountUsage(read, String(step.model ?? ownModel ?? ""), now);
-    return [{ ...base, read: {
+  return chain.steps.map((step, index): AiFallbackUsageStep => {
+    const account = readableAccount(step);
+    const base = { index, engine: step.engine, connectionId: account?.connectionId ?? null, grantId: account?.grantId ?? null, last: index === last };
+    if (!account) return { ...base, readable: false, read: null };
+    const read = cachedAccountUsage({ companyId: agent.companyId, ...account });
+    if (!read) return { ...base, readable: true, read: null };
+    const model = String(step.model ?? ownModel(step.engine) ?? "");
+    const judged = judgeAccountUsage(read, model, now);
+    return { ...base, readable: true, read: {
       status: read.status, errorCode: read.errorCode, checkedAt: read.checkedAt, state: judged?.state ?? null,
+      usageState: accountUsageState(read, model, now).state,
       windows: (judged?.windows ?? []).map(limit => ({ id: limit.id, label: limit.label, usedPercent: limit.usedPercent, resetsAt: limit.resetsAt })),
-    } }];
+    } };
   });
+}
+
+/** STUDIO-0145: the step the agent's settings are on now, or -1; for the agent's chain view. */
+export function aiFallbackCurrentStep(agent: Pick<Agent, "adapterType" | "adapterConfig" | "runtimeConfig">): number {
+  const chain = readAiFallbackChain(agent);
+  return chain ? currentStep(agent, chain) : -1;
+}
+
+/**
+ * STUDIO-0145: where the role's own settings of its present engine are when a
+ * chain is saved: in its settings, unless it is on a step of the chain it had
+ * (`previous`) that sets a model, an effort or an account and the chain kept
+ * its own settings aside.
+ */
+export function aiFallbackOwnSettingsAt(agent: Pick<Agent, "adapterType" | "adapterConfig" | "runtimeConfig">, previous: AiFallbackChain | null): "current" | "saved" {
+  if (!previous?.enabled) return "current";
+  if (previous.pendingApply) return previous.pendingApply;
+  const engine = agent.adapterType === "codex_local" ? "codex" : "claude";
+  const saved = previous.saved?.[engine];
+  if (!saved || Object.keys(saved).length === 0) return "current";
+  return stepOverrides(previous.steps[currentStep(agent, previous)]) ? "saved" : "current";
+}
+
+export type AiChainNow = {
+  engine: "claude" | "codex"; accountName: string | null; model: string | null; effort: string | null;
+  paidCredits: boolean; step: number | null;
+};
+
+/**
+ * STUDIO-0145: for the agents list, what each Claude or Codex role runs on now:
+ * engine, account, model and effort, and whether the account is past its
+ * included usage on paid credits. Reads the usage cache only: listing reads
+ * nothing from a provider. One query for the account names of the whole list.
+ */
+export async function describeAiChainNow(
+  db: Db, companyId: string, list: Array<Pick<Agent, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig">>, now: Date,
+): Promise<Map<string, AiChainNow>> {
+  const managed = list.filter(agent => agent.adapterType === "claude_local" || agent.adapterType === "codex_local");
+  const ids = [...new Set(managed.flatMap((agent) => {
+    const id = record(record(agent.runtimeConfig).aiConnection).connectionId;
+    return typeof id === "string" ? [id] : [];
+  }))];
+  const names = new Map<string, string>();
+  if (ids.length) {
+    const rows = await db.select({ id: toolConnections.id, name: toolConnections.name }).from(toolConnections)
+      .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, ids)));
+    for (const row of rows) names.set(row.id, row.name);
+  }
+  const result = new Map<string, AiChainNow>();
+  for (const agent of managed) {
+    const binding = record(record(agent.runtimeConfig).aiConnection);
+    const config = record(agent.adapterConfig);
+    const connectionId = typeof binding.connectionId === "string" ? binding.connectionId : null;
+    const grantId = typeof binding.grantId === "string" ? binding.grantId : null;
+    const model = typeof config.model === "string" && config.model ? config.model : null;
+    const accountName = connectionId ? names.get(connectionId) ?? null : binding.mode === "responsible_user" ? "Own sign-in" : null;
+    let paidCredits = false;
+    if (connectionId && grantId && binding.mode === "shared") {
+      const read = cachedAccountUsage({ companyId: agent.companyId, connectionId, grantId });
+      paidCredits = accountUsageState(read, model ?? "", now).state === "paid_credits";
+    }
+    const chain = readAiFallbackChain(agent);
+    const step = chain ? currentStep(agent, chain) : -1;
+    result.set(agent.id, {
+      engine: agent.adapterType === "codex_local" ? "codex" : "claude",
+      accountName, model, effort: agentEffort(agent.adapterType, config) ?? null, paidCredits, step: step >= 0 ? step + 1 : null,
+    });
+  }
+  return result;
+}
+
+/**
+ * STUDIO-0145, on a save of the agent: settles the mark of a chain still to
+ * apply. A chain whose steps or switch changed is marked, so its highest usable
+ * step becomes what the role runs on, at once with no live run or before the
+ * next run. A chain left as it was keeps its mark, unless the role's engine,
+ * model, effort or account were changed by hand in this save: the chain then
+ * stays out of the way, as it always did for settings that match none of its
+ * steps. Other settings (such as `env`) are not the chain's: changing them keeps
+ * the mark, and when the role's own settings are kept aside they go there too,
+ * so the switch does not undo them. Returns the runtime config to save, or
+ * `next` unchanged.
+ */
+export function settleAiChainOnSave(
+  existing: Pick<Agent, "adapterType" | "adapterConfig" | "runtimeConfig">,
+  nextAdapterType: string,
+  nextAdapterConfig: Record<string, unknown>,
+  next: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  const runtime = next ?? record(existing.runtimeConfig);
+  const raw = runtime.aiFallback;
+  if (raw === undefined || raw === null) return next;
+  const parsed = aiFallbackChainSchema.safeParse(raw);
+  if (!parsed.success) return next;
+  const storedParsed = aiFallbackChainSchema.safeParse(record(existing.runtimeConfig).aiFallback);
+  const stored = storedParsed.success ? storedParsed.data : null;
+  const chain = parsed.data;
+  // Only what a step sets counts as a hand change: a save that also sends other settings, or an empty key, is not one.
+  const byHand = !isDeepStrictEqual(
+    chainSettings(nextAdapterType, nextAdapterConfig, runtime.aiConnection),
+    chainSettings(existing.adapterType, record(existing.adapterConfig), record(existing.runtimeConfig).aiConnection),
+  );
+  const changed = !stored || stored.enabled !== chain.enabled || !isDeepStrictEqual(stored.steps, chain.steps);
+  let pendingApply: "current" | "saved" | undefined;
+  if (!chain.enabled || (nextAdapterType !== "claude_local" && nextAdapterType !== "codex_local")) pendingApply = undefined;
+  // Settings set by hand in the same save are the role's own; otherwise they may be a step's.
+  else if (changed) pendingApply = byHand ? "current" : aiFallbackOwnSettingsAt(existing, stored);
+  else pendingApply = byHand ? undefined : stored?.pendingApply;
+  const saved = pendingApply === "saved" ? keepOtherSettings(chain.saved, nextAdapterType, nextAdapterConfig) : chain.saved;
+  if (pendingApply === chain.pendingApply && saved === chain.saved) return next;
+  const { pendingApply: _previous, saved: _saved, ...rest } = chain;
+  return { ...runtime, aiFallback: { ...rest, ...(saved ? { saved } : {}), ...(pendingApply ? { pendingApply } : {}) } };
+}
+
+/** STUDIO-0145: what a step sets on the role (engine, model, effort, account); other settings, such as `env`, are not the chain's. */
+function chainSettings(adapterType: string, adapterConfig: Record<string, unknown>, aiConnection: unknown) {
+  const model = typeof adapterConfig.model === "string" && adapterConfig.model ? adapterConfig.model : null;
+  const connection = Object.keys(record(aiConnection)).length > 0 ? aiConnection : null;
+  return { adapterType, model, effort: agentEffort(adapterType, adapterConfig) ?? null, aiConnection: connection };
+}
+
+const CHAIN_KEYS = ["model", "effort", "modelReasoningEffort", "reasoningEffort"];
+
+/**
+ * STUDIO-0145: the role's own settings kept aside take the other settings of
+ * this save, with their own model and effort, so the pending switch keeps them.
+ */
+function keepOtherSettings(saved: AiFallbackChain["saved"], adapterType: string, adapterConfig: Record<string, unknown>): AiFallbackChain["saved"] {
+  const engine = adapterType === "codex_local" ? "codex" : "claude";
+  const kept = record(saved?.[engine]);
+  if (Object.keys(kept).length === 0) return saved;
+  const own = record(kept.adapterConfig);
+  const merged: Record<string, unknown> = Object.fromEntries(Object.entries(adapterConfig).filter(([key]) => !CHAIN_KEYS.includes(key)));
+  for (const key of CHAIN_KEYS) if (own[key] !== undefined) merged[key] = own[key];
+  if (isDeepStrictEqual(merged, own)) return saved;
+  return { ...saved, [engine]: { ...kept, adapterConfig: merged } };
 }
 
 /** The earliest reset among the steps that are out of allowance. */
@@ -399,13 +656,37 @@ export function earliestChainReset(plan: AiFallbackPlan): Date | null {
   return resets.length ? new Date(Math.min(...resets)) : null;
 }
 
+/** The role's own OpenAI binding for a Codex step without an account: never one of the chain's shared accounts. */
+function ownCodexConnection(source: Record<string, unknown> | null, chain: AiFallbackChain): Record<string, unknown> {
+  const binding = source ?? {};
+  const shared = typeof binding.connectionId === "string" && codexAccounts(chain).has(binding.connectionId);
+  return Object.keys(binding).length > 0 && binding.provider === "openai" && !shared
+    ? binding : { provider: "openai", method: "subscription", mode: "responsible_user" };
+}
+
+/** STUDIO-0145: the chain just saved needs no move; it is marked applied. */
+async function settlePending(db: Db, agent: Agent) {
+  const runtimeConfig = record(agent.runtimeConfig);
+  const { pendingApply: _settled, ...chain } = record(runtimeConfig.aiFallback);
+  if (_settled === undefined) return;
+  await agentService(db).update(agent.id, { runtimeConfig: { ...runtimeConfig, aiFallback: chain } }, {
+    expectedConfiguration: {
+      adapterType: agent.adapterType, adapterConfig: agent.adapterConfig,
+      runtimeConfig: agent.runtimeConfig, defaultEnvironmentId: agent.defaultEnvironmentId,
+    },
+  }).catch((err: unknown) => logger.warn({ err, agentId: agent.id }, "AI chain could not be marked applied"));
+}
+
 /**
  * Moves the agent to the target step of its plan. Returns false when the agent
- * changed meanwhile; the caller then lets the next wake plan again.
+ * changed meanwhile; the caller then lets the next wake plan again. A chain
+ * just saved (STUDIO-0145) is applied even when the agent already matches its
+ * target step, so the step's model, effort and account are what the role runs on.
  */
-export async function applyAiFallbackStep(db: Db, agent: Agent, plan: AiFallbackPlan, input: { runId: string; now: Date }): Promise<boolean> {
+export async function applyAiFallbackStep(db: Db, agent: Agent, plan: AiFallbackPlan, input: { runId: string | null; now: Date }): Promise<boolean> {
   const target = plan.target;
-  if (target === null || target === plan.current) return false;
+  const pending = Boolean(plan.chain.pendingApply);
+  if (target === null || (target === plan.current && !pending)) return false;
   const step = plan.chain.steps[target]!;
   const runtimeConfig = { ...record(agent.runtimeConfig) };
   const leaving = agent.adapterType === "claude_local" ? "claude" : "codex";
@@ -413,9 +694,10 @@ export async function applyAiFallbackStep(db: Db, agent: Agent, plan: AiFallback
   let adapterType = agent.adapterType;
   let adapterConfig: Record<string, unknown> | undefined;
   if (step.engine === "claude") {
-    // The agent's own Claude settings; a model step only changes the model.
+    // The agent's own Claude settings; a step's model and effort replace the agent's own.
     adapterConfig = { ...plan.sources.claude!.adapterConfig };
     if (step.model) adapterConfig.model = step.model;
+    if (step.effort) adapterConfig.effort = step.effort;
     runtimeConfig.aiConnection = { provider: "anthropic", method: "subscription", mode: "shared", connectionId: step.connectionId, grantId: step.grantId };
     adapterType = "claude_local";
   } else {
@@ -423,21 +705,28 @@ export async function applyAiFallbackStep(db: Db, agent: Agent, plan: AiFallback
     adapterConfig = { ...source.adapterConfig };
     if (step.model) adapterConfig.model = step.model;
     if (step.effort) { adapterConfig.modelReasoningEffort = step.effort; delete adapterConfig.reasoningEffort; }
-    runtimeConfig.aiConnection = source.aiConnection && Object.keys(source.aiConnection).length > 0
-      ? source.aiConnection : { provider: "openai", method: "subscription", mode: "responsible_user" };
+    runtimeConfig.aiConnection = step.connectionId && step.grantId
+      ? { provider: "openai", method: "subscription", mode: "shared", connectionId: step.connectionId, grantId: step.grantId }
+      : ownCodexConnection(source.aiConnection, plan.chain);
     adapterType = "codex_local";
   }
-  // Keep exactly what the agent ran on the engine it leaves; a model step is not the agent's own Claude settings.
-  if (!isModelStep(plan.chain.steps[plan.current])) {
+  // Keep exactly what the agent ran on the engine it leaves, when those are its own settings (not a step's).
+  if (plan.ownSettingsCurrent) {
     saved[leaving] = { adapterConfig: record(agent.adapterConfig), aiConnection: record(record(agent.runtimeConfig).aiConnection) };
   }
-  const unchanged = adapterType === agent.adapterType && JSON.stringify(adapterConfig) === JSON.stringify(agent.adapterConfig)
-    && JSON.stringify(runtimeConfig.aiConnection) === JSON.stringify(record(agent.runtimeConfig).aiConnection);
-  if (unchanged) return false; // Two steps resolve to the same settings: nothing to move.
-  runtimeConfig.aiFallback = { ...record(runtimeConfig.aiFallback), saved };
+  // Compared by value: a stored config comes back with its keys in another order.
+  const unchanged = adapterType === agent.adapterType && isDeepStrictEqual(adapterConfig, record(agent.adapterConfig))
+    && isDeepStrictEqual(runtimeConfig.aiConnection, record(agent.runtimeConfig).aiConnection);
+  if (unchanged) {
+    // Two steps resolve to the same settings, or the chain just saved is already what the agent runs on: nothing to move.
+    if (pending) await settlePending(db, agent);
+    return false;
+  }
+  const { pendingApply: _applied, ...chainState } = record(runtimeConfig.aiFallback);
+  runtimeConfig.aiFallback = { ...chainState, saved };
   const patch: Record<string, unknown> = { runtimeConfig };
   if (adapterType !== agent.adapterType) patch.adapterType = adapterType;
-  if (adapterConfig && JSON.stringify(adapterConfig) !== JSON.stringify(agent.adapterConfig)) patch.adapterConfig = adapterConfig;
+  if (adapterConfig && !isDeepStrictEqual(adapterConfig, record(agent.adapterConfig))) patch.adapterConfig = adapterConfig;
   try {
     await agentService(db).update(agent.id, patch, {
       expectedConfiguration: {
@@ -457,7 +746,8 @@ export async function applyAiFallbackStep(db: Db, agent: Agent, plan: AiFallback
     entityType: "agent", entityId: agent.id, agentId: agent.id, runId: input.runId,
     details: {
       aiFallback: {
-        kind: target > plan.current ? "switch" : "return",
+        // "apply": the chain just saved put the role on its step; "switch" down, "return" up.
+        kind: pending ? "apply" : target > plan.current ? "switch" : "return",
         agentName: agent.name,
         fromStep: plan.current + 1, toStep: target + 1,
         from: describeStep(from, plan.current), to: describeStep(step, target),
@@ -470,6 +760,28 @@ export async function applyAiFallbackStep(db: Db, agent: Agent, plan: AiFallback
     },
   }).catch((err: unknown) => logger.warn({ err, agentId: agent.id }, "failed to record the AI fallback step"));
   return true;
+}
+
+/**
+ * STUDIO-0145: a chain just saved, applied at once when the agent has no live
+ * run (the save itself, between two runs). With a live run nothing changes
+ * here: the chain stays marked and its step applies before the next run
+ * starts, in the dispatch gate. Usage is judged on cached reads only, so a
+ * save never waits on a provider; the dispatch reads again and moves down if
+ * the step is full. Returns true when the agent's settings changed.
+ */
+export async function applyAiFallbackOnSave(db: Db, agentId: string, now: Date): Promise<boolean> {
+  const [agent] = await db.select().from(agents).where(eq(agents.id, agentId)).limit(1);
+  if (!agent) return false;
+  const chain = readAiFallbackChain(agent);
+  if (!chain?.pendingApply) return false;
+  const [live] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.status, "running")))
+    .limit(1);
+  if (live) return false;
+  const plan = await planAiFallback(db, agent, now, { readUsage: false });
+  if (!plan || plan.target === null) return false;
+  return applyAiFallbackStep(db, agent, plan, { runId: null, now });
 }
 
 /** One alert per agent and reset when every step of the chain is out of allowance. */
@@ -495,12 +807,12 @@ export async function recordAiFallbackChainFull(db: Db, agent: Agent, plan: AiFa
 }
 
 export type AiFallbackPaidCreditsKind = "paid_credits" | "paid_credits_unknown" | "paid_credits_end";
-const EPISODE_BOUNDARIES = new Set(["switch", "return", "paid_credits_end"]);
+const EPISODE_BOUNDARIES = new Set(["switch", "return", "apply", "paid_credits_end"]);
 const paidCreditsQueue = new Map<string, Promise<unknown>>();
 
 /**
  * The owner's rule of 4 Dec 2026, for an agent on the last step of its chain
- * (a Claude account that may continue on paid credits). One `paid_credits`
+ * (a Claude account, or a shared OpenAI subscription, that may continue on paid credits). One `paid_credits`
  * alert per episode when the read shows the account full and continuing on
  * paid credits; one `paid_credits_unknown` when the read cannot tell; one
  * `paid_credits_end` when the read shows included usage again after either.
@@ -524,14 +836,15 @@ async function writePaidCredits(db: Db, agent: Agent, plan: AiFallbackPlan, inpu
   const last = plan.chain.steps.length - 1;
   const step = plan.chain.steps[last];
   const usage = plan.usageState[last];
-  if (plan.current !== last || step?.engine !== "claude" || !usage) return null;
+  // A Claude account, or (STUDIO-0145) a Codex step on a shared OpenAI subscription: both are read.
+  if (plan.current !== last || !step || !usage) return null;
   if (usage.state === "no_credits") return null;
   // STUDIO-0144: a state told by a run is reported by the run itself (paid_credits_run), never twice.
   if (usage.source === "run") return null;
   const rows = await db.select({ details: activityLog.details }).from(activityLog).where(and(
     eq(activityLog.companyId, agent.companyId), eq(activityLog.entityId, agent.id), eq(activityLog.action, "agent.updated"),
     gte(activityLog.createdAt, new Date(input.now.getTime() - EPISODE_WINDOW_MS)),
-    sql`${activityLog.details} -> 'aiFallback' ->> 'kind' in ('switch', 'return', 'paid_credits', 'paid_credits_unknown', 'paid_credits_end')`,
+    sql`${activityLog.details} -> 'aiFallback' ->> 'kind' in ('switch', 'return', 'apply', 'paid_credits', 'paid_credits_unknown', 'paid_credits_end')`,
   )).orderBy(desc(activityLog.createdAt)).limit(EPISODE_ROWS);
   const episode = new Set<string>();
   for (const row of rows) {
@@ -550,7 +863,7 @@ async function writePaidCredits(db: Db, agent: Agent, plan: AiFallbackPlan, inpu
     details: {
       aiFallback: {
         kind, agentName: agent.name, step: last + 1, stepLabel: describeStep(step, last), lastStep: true,
-        usageState: usage.state, model: String(step.model ?? plan.sources.claude?.adapterConfig.model ?? "") || null,
+        usageState: usage.state, model: String(step.model ?? plan.sources[step.engine]?.adapterConfig.model ?? "") || null,
         includedAgainAt: usage.until, checkedAt: usage.checkedAt, errorCode: usage.errorCode,
         recordedAt: input.now.toISOString(),
       },

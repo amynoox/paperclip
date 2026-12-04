@@ -46,7 +46,10 @@ import {
 } from "@paperclipai/shared";
 import { toolConnections } from "@paperclipai/db";
 import { aiConnectionService } from "../services/ai-connections.js";
-import { aiFallbackChainSchema, describeAiFallbackUsage } from "../services/ai-fallback-chain.js";
+import {
+  aiFallbackChainSchema, aiFallbackCurrentStep, applyAiFallbackOnSave, describeAiChainNow, describeAiFallbackUsage, settleAiChainOnSave,
+  type AiChainNow,
+} from "../services/ai-fallback-chain.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
 import { antigravityConnectionModels } from "../services/antigravity-connection-models.js";
 import { resolveAntigravityCandidateAdmission, resolveKimiCandidateAdmission } from "../services/native-runtime/acpx-qualification.js";
@@ -4014,7 +4017,12 @@ export function agentRoutes(
     const result = await filterAgentsForActor(req, await svc.list(companyId));
     const canReadConfigs = await actorCanReadConfigurationsForCompany(req, companyId);
     if (canReadConfigs) {
-      res.json(result.map((agent) => redactAgentRowForResponse(agent)));
+      // STUDIO-0145: what each role runs on now, from the usage cache only; a failure never hides the list.
+      const now = await describeAiChainNow(db, companyId, result, new Date()).catch((err: unknown) => {
+        logger.warn({ err, companyId }, "AI chain line unavailable for the agents list");
+        return new Map<string, AiChainNow>();
+      });
+      res.json(result.map((agent) => ({ ...redactAgentRowForResponse(agent), ...(now.has(agent.id) ? { aiChainNow: now.get(agent.id) } : {}) })));
       return;
     }
     res.json(result.map((agent) => redactForRestrictedAgentView(agent)));
@@ -4280,7 +4288,9 @@ export function agentRoutes(
       return;
     }
     await assertCanReadAgent(req, agent);
-    res.json({ steps: describeAiFallbackUsage(agent, new Date()) });
+    // STUDIO-0145: the step the role runs on now (-1: none), and whether a saved chain still waits to apply.
+    const pendingApply = asRecord(asRecord(agent.runtimeConfig)?.aiFallback)?.pendingApply;
+    res.json({ steps: describeAiFallbackUsage(agent, new Date()), current: aiFallbackCurrentStep(agent), pending: Boolean(pendingApply) });
   });
 
   router.get("/agents/:id/config-revisions", async (req, res) => {
@@ -5666,21 +5676,39 @@ export function agentRoutes(
         existing.runtimeConfig,
       );
       requestedRuntimeConfig = req.actor.source === "mcp_oauth" ? { ...existing.runtimeConfig, ...runtimeConfig } : runtimeConfig;
-      // STUDIO-0138: the AI fallback chain is checked here; its accounts must be Claude accounts this actor may use.
+      // STUDIO-0138: the AI chain is checked here. STUDIO-0145: every account of a step must be one this
+      // actor may use in the company and one permitted for this agent (installed for the company or the agent).
       if (requestedRuntimeConfig.aiFallback !== undefined && requestedRuntimeConfig.aiFallback !== null) {
         const chain = aiFallbackChainSchema.safeParse(requestedRuntimeConfig.aiFallback);
-        if (!chain.success) throw unprocessable("Invalid AI fallback chain", { issues: chain.error.issues });
-        const visible = await aiConnectionService(db).list(existing.companyId, responsibleUserForAiRequest(req) ?? "");
-        for (const step of chain.data.steps) {
-          if (step.engine !== "claude") continue;
-          if (!visible.some(account => account.id === step.connectionId && account.grantId === step.grantId && account.provider === "anthropic")) {
-            throw unprocessable("Choose a Claude account you may use in this company for each step of the AI fallback chain");
-          }
+        if (!chain.success) {
+          const first = chain.error.issues[0]?.message;
+          throw unprocessable(first && first !== "Required" ? `Invalid AI chain: ${first}` : "Invalid AI chain", { issues: chain.error.issues });
         }
-        // The copies the server keeps to return to an engine survive a save that does not send them.
-        const keptSaved = asRecord(asRecord(existing.runtimeConfig.aiFallback)?.saved);
+        const accountSteps = chain.data.steps.some(step => step.engine === "claude" || step.connectionId);
+        const visible = accountSteps
+          ? await aiConnectionService(db).list(existing.companyId, responsibleUserForAiRequest(req) ?? "", existing.id) : [];
+        chain.data.steps.forEach((step, index) => {
+          if (step.engine === "codex" && !step.connectionId) return;
+          const provider = step.engine === "claude" ? "anthropic" : "openai";
+          const account = visible.find(entry => entry.id === step.connectionId && entry.grantId === step.grantId && entry.provider === provider);
+          const kind = step.engine === "claude" ? "Claude account" : "OpenAI subscription";
+          const aKind = step.engine === "claude" ? "a Claude account" : "an OpenAI subscription";
+          // A step binds the account as a company-shared one, so a personal account would fail at the run.
+          if (!account || account.ownership !== "shared" || (step.engine === "codex" && account.method !== "subscription")) {
+            throw unprocessable(`Step ${index + 1}: choose ${aKind} shared in this company that you may use`);
+          }
+          if (account.agentPermitted === false) {
+            throw unprocessable(`Step ${index + 1}: the ${kind} "${account.name}" is not permitted for this agent`);
+          }
+        });
+        // The copies the server keeps to return to an engine, and the mark of a chain still to apply, are the
+        // server's own: what a client sends for them is ignored. The mark is settled below, before the update.
+        const stored = asRecord(existing.runtimeConfig.aiFallback);
+        const { saved: _clientSaved, pendingApply: _clientPending, ...sent } = chain.data;
+        const keptSaved = asRecord(stored?.saved);
+        const keptPending = stored?.pendingApply;
         requestedRuntimeConfig = { ...requestedRuntimeConfig,
-          aiFallback: { ...chain.data, ...(!chain.data.saved && keptSaved ? { saved: keptSaved } : {}) } };
+          aiFallback: { ...sent, ...(keptSaved ? { saved: keptSaved } : {}), ...(keptPending ? { pendingApply: keptPending } : {}) } };
       }
     }
     const touchesAdapterConfiguration =
@@ -5846,6 +5874,8 @@ export function agentRoutes(
           !configuringSetup && (!runtimeSettings || changed) ? "legacy" : "none", configuringSetup, Boolean(runtimeSettings));
       }
     }
+    requestedRuntimeConfig = settleAiChainOnSave(existing, requestedAdapterType,
+      (patchData.adapterConfig ?? existing.adapterConfig) as Record<string, unknown>, requestedRuntimeConfig);
     if (requestedRuntimeConfig) patchData.runtimeConfig = requestedRuntimeConfig;
     if (touchesAdapterConfiguration || Object.prototype.hasOwnProperty.call(patchData, "defaultEnvironmentId")) {
       await assertAgentDefaultEnvironmentSelection(
@@ -5890,13 +5920,19 @@ export function agentRoutes(
       },
     };
     const command = requestedStatus === "paused" ? "pause" : requestedStatus === "idle" ? "resume" : requestedStatus === "terminated" ? "terminate" : null;
-    const agent = command
+    let agent = command
       ? await svcLifecycle.updateAndTransition(id, command, patchData, updateOptions)
       : await svc.update(id, patchData, updateOptions);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
     }
+    // STUDIO-0145: a chain just saved puts the role on its step 1 (or its highest usable step) at once when
+    // no run is live; with a live run it stays marked and applies before the next run starts.
+    if (await applyAiFallbackOnSave(db, agent.id, new Date()).catch((err: unknown) => {
+      logger.warn({ err, agentId: agent!.id }, "AI chain could not be applied on save; it applies before the next run");
+      return false;
+    })) agent = (await svc.getById(agent.id)) ?? agent;
 
     await logActivity(db, {
       companyId: agent.companyId,

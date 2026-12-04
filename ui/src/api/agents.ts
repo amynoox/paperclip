@@ -107,21 +107,31 @@ function withCompanyScope(path: string, companyId?: string) {
   return `${path}${separator}companyId=${encodeURIComponent(companyId)}`;
 }
 
-/** STUDIO-0142: the last usage read of each Claude step of an agent's AI fallback chain. */
+/**
+ * STUDIO-0142: the last usage read of each step of an agent's AI chain.
+ * STUDIO-0145: Codex steps too; a Codex step on the role's own sign-in is not
+ * readable. `current` is the step the role runs on now (-1: none) and `pending`
+ * says a saved chain still waits to apply (a run was live when it was saved).
+ */
 export interface AiFallbackUsageView {
   steps: Array<{
     index: number;
-    connectionId: string;
-    grantId: string;
+    engine?: "claude" | "codex";
+    connectionId: string | null;
+    grantId: string | null;
     last: boolean;
+    readable?: boolean;
     read: null | {
       status: "ok" | "unsupported" | "unavailable" | "error";
       errorCode: string | null;
       checkedAt: string;
       state: "full" | "free" | null;
+      usageState?: "included" | "paid_credits" | "no_credits" | "unknown";
       windows: Array<{ id: string; label: string; usedPercent: number | null; resetsAt: string | null }>;
     };
   }>;
+  current?: number;
+  pending?: boolean;
 }
 
 function agentPath(id: string, companyId?: string, suffix = "") {

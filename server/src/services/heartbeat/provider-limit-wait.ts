@@ -71,7 +71,8 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       return null;
     });
     if (plan) {
-      if (plan.target === plan.current) {
+      // STUDIO-0145: a chain just saved applies its step here, before the run starts, even on the step the agent matches.
+      if (plan.target === plan.current && !plan.chain.pendingApply) {
         await paidCredits(run, agent, plan, now);
         return false;
       }
@@ -84,6 +85,11 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
             resetAt: new Date(now.getTime() + 1000), resetReported: true, category: "ai_fallback", sourceRunId: run.id,
             message: `Paperclip moved this agent to step ${plan.target + 1} of its AI fallback chain (${plan.chain.steps[plan.target]!.engine}). This work starts again at once.`,
           });
+        }
+        // Already on the step the chain just saved: the run starts as it is.
+        if (plan.target === plan.current) {
+          await paidCredits(run, agent, plan, now);
+          return false;
         }
         // The move did not happen: the agent waits as it would without a chain.
       } else {

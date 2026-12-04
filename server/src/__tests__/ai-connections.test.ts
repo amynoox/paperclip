@@ -2998,6 +2998,48 @@ describe("AI connection recovery delivery", () => {
   );
 });
 
+describe("AI chain accounts per agent (STUDIO-0145)", () => {
+  it("accepts an OpenAI subscription kept for one agent on that agent only, and refuses a repeated step", async () => {
+    const { errorHandler } = await import("../middleware/index.js");
+    const secretary = randomUUID();
+    const other = randomUUID();
+    await db.insert(agents).values([
+      { id: secretary, companyId, name: "Studio Secretary", adapterType: "claude_local" },
+      { id: other, companyId, name: "Studio Writer", adapterType: "claude_local" },
+    ]);
+    const fahd = await service.save(companyId, "alice", { provider: "openai", method: "subscription", ownership: "shared",
+      name: "OpenAI Fahd (Studio Secretary seulement)", loginSessionId: "fixture", agentIds: [secretary], allAgents: false },
+      JSON.stringify({ tokens: { account_id: "fahd", access_token: "a", refresh_token: "r" } }));
+    const ultra = await service.save(companyId, "alice", { provider: "anthropic", method: "subscription", ownership: "shared",
+      name: "Chain Claude account", loginSessionId: "fixture", agentIds: [], allAgents: true }, "chain-claude-secret");
+    const permitted = async (agent: string) => (await service.list(companyId, "alice", agent))
+      .find(entry => entry.id === fahd.connectionId)?.agentPermitted;
+    expect(await permitted(secretary)).toBe(true);
+    expect(await permitted(other)).toBe(false);
+
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "alice", companyIds: [companyId], isInstanceAdmin: true }; next(); });
+    app.use("/api", agentRoutes(db)); app.use(errorHandler);
+    const claudeStep = { engine: "claude", connectionId: ultra.connectionId, grantId: ultra.grantId };
+    const fahdStep = { engine: "codex", connectionId: fahd.connectionId, grantId: fahd.grantId };
+    const save = (agent: string, steps: unknown[]) => request(app).patch(`/api/agents/${agent}?companyId=${companyId}`)
+      .send({ runtimeConfig: { aiFallback: { enabled: true, steps } } });
+
+    const accepted = await save(secretary, [claudeStep, fahdStep]);
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+    const refused = await save(other, [claudeStep, fahdStep]);
+    expect(refused.status).toBe(422);
+    expect(refused.body.error).toBe('Step 2: the OpenAI subscription "OpenAI Fahd (Studio Secretary seulement)" is not permitted for this agent');
+    const repeated = await save(secretary, [claudeStep, { ...claudeStep }]);
+    expect(repeated.status).toBe(422);
+    expect(repeated.body.error).toBe("Invalid AI chain: Step 2 repeats an earlier step (same engine, account, model and effort)");
+    const personal = await create("alice", "Chain personal key");
+    const notShared = await save(secretary, [{ engine: "claude", connectionId: personal.connectionId, grantId: personal.grantId }, fahdStep]);
+    expect(notShared.status).toBe(422);
+    expect(notShared.body.error).toBe("Step 1: choose a Claude account shared in this company that you may use");
+  });
+});
+
 function deferredSignal() {
   let resolve!: () => void;
   const promise = new Promise<void>(done => { resolve = done; });
