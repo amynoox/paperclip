@@ -4236,6 +4236,57 @@
         "7d891868d7"
       ],
       "origin": "The owner's word of 4 Dec 2026. Branch studio/blackbird-name-43, on 96a613c3 (studio.43 server lot)."
+    },
+    {
+      "id": "STUDIO-0140",
+      "title": "A notification for each new decision waiting for the owner, and his Inbox count on the app icon",
+      "status": "implemented-not-deployed",
+      "problem": "On 4 Dec 2026 the owner, who uses the app installed on his iPhone home screen, asked for a notification titled BlackBird for each new decision waiting for him, and for the number of decisions waiting for him on the app icon. The service worker only cached assets; the app had no Web Push and no badge.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Web Push of the installed app: the decision push sent when a card or an approval is created, the push routes, the service worker and the Inbox header control.",
+      "paths": [
+        "server/src/services/web-push.ts",
+        "server/src/services/web-push-store.ts",
+        "server/src/services/decision-push.ts",
+        "server/src/services/issue-thread-interactions.ts",
+        "server/src/services/approvals.ts",
+        "server/src/routes/push.ts",
+        "server/src/routes/openapi.ts",
+        "server/src/app.ts",
+        "server/scripts/create-web-push-keys.mjs",
+        "server/src/__tests__/web-push.test.ts",
+        "server/src/__tests__/push-routes.test.ts",
+        "server/src/__tests__/decision-push.test.ts",
+        "server/src/__tests__/helpers/web-push-fixtures.ts",
+        "server/src/__tests__/openapi-routes.test.ts",
+        "ui/public/sw.js",
+        "ui/src/api/push.ts",
+        "ui/src/lib/web-push.ts",
+        "ui/src/components/DecisionNotificationsControl.tsx",
+        "ui/src/components/coordinator/CoordinatorNeedsYou.tsx",
+        "ui/src/hooks/useCoordinatorAttentionCount.ts",
+        "ui/src/components/DecisionNotificationsControl.test.tsx",
+        "ui/src/lib/sw-push.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-04",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched upstream. Local history: ui/public/sw.js has no push handler and no route stores a push subscription; nothing sets the app badge."
+      },
+      "validation": "node:crypto (vitest, WSL): the encryption reproduces the RFC 8291 appendix A message byte for byte; a round trip decrypts with the subscriber's private key and auth secret; the VAPID JWT has the ES256 header, aud = push service origin, exp capped at 24 h, sub, and its signature verifies with the public key; the POST carries aes128gcm, TTL, Urgency and vapid t/k, and 404/410 read as gone. Files: no key file, a malformed or mismatched pair, or a subject that is not mailto/https means push off; subscriptions in a 0600 file written through a rename, replaced by endpoint, removed only for their owner; only https endpoints of the browsers' push services. Key command: creates the pair once (0600), prints only the public key, refuses to overwrite, takes the instance's https public URL as subject or refuses without one; the server creates nothing. Routes (supertest): 503 'push not configured' without keys, public key served, own subscription saved and deleted only by its owner; anonymous, agent, other company, viewer, unknown host and malformed keys refused. Embedded PostgreSQL: a card addressed to the owner sends one BlackBird notification to each of his devices and none to another member, body '<identifier> · <title>', url of the card, badgeCount equal to his summary decisionCount (2), a 410 device is dropped; a card addressed to an agent sends nothing, also by the Inbox rule itself; no key file sends nothing; a new approval notifies both members with their own counts (2 and 1); an unreachable push service leaves the card created. 3 new server files, 19 passed. Regression: attention-service, issue-thread-interactions-service, issue-thread-interaction-routes, approvals-service, approval-routes-idempotency, openapi-routes: 389 passed. Server tsc unchanged (309, none in a touched file). jsdom/node: the service worker shows the notification tagged per decision, sets or clears the badge, keeps only same-origin paths, focuses and navigates an open window or opens one; the control is hidden outside the installed app and without server keys, asks permission on the tap, subscribes with userVisibleOnly and the server key, saves, turns off with unsubscribe and DELETE; the badge follows the Inbox count after the first read. UI: 8 files, 103 passed; tsc unchanged (9, storybook). Not proven here: delivery by Apple's push service and the display on the iPhone (home-screen app, iOS 16.4 or later).",
+      "migration": "None in the database. Push stays off until the VAPID pair exists: run once on the server, as the user that runs it, `node server/scripts/create-web-push-keys.mjs` (subject: the instance's https public URL, or --subject https://<host> | mailto:<address>). It writes <instance>/secrets/web-push-vapid.json (0600), refuses to overwrite it and prints only the public key; the server never creates it. Subscriptions are kept in <instance>/push/subscriptions.json (0600, written through a temporary file and a rename); both files must be in the instance backup.",
+      "rollback": "Restore the previous tested server and UI payloads using the deployment procedure. The two files are then ignored; deleting the key file turns push off on the current version (routes answer 503, nothing is sent).",
+      "retireWhen": "A pinned upstream release sends Web Push for new decisions to the person they wait for and keeps the app badge on the Inbox count.",
+      "upgradeDecisions": [
+        "On an upstream update, keep queueDecisionPush after the commit of IssueThreadInteractionService.create, createConnectionIntent (when inserted) and approvalService.create.",
+        "Keep the decision test of the push on isAttentionDecisionForViewer and the badge on decisionCount, the Inbox rule (STUDIO-0136).",
+        "Keep the push and notificationclick handlers of ui/public/sw.js when the service worker changes upstream."
+      ],
+      "commits": [
+        "3f8bb6b53f"
+      ],
+      "origin": "The owner's word of 4 Dec 2026. Branch studio/app-badge-push-43, on 96a613c3."
     }
   ]
 }

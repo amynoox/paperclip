@@ -164,3 +164,62 @@ self.addEventListener("fetch", (event) => {
       })
   );
 });
+
+// STUDIO-0140: one notification per new decision waiting for the owner, and the
+// count of his waiting decisions on the app icon. iOS shows every push, so the
+// server sends one only with a notification; the page re-syncs the badge on open.
+function decisionPushData(event) {
+  try {
+    return (event.data && event.data.json()) || {};
+  } catch {
+    return {};
+  }
+}
+
+// Only a path of this app is opened from a notification.
+function sameOriginPath(value) {
+  if (typeof value !== "string" || !value.startsWith("/")) return "/";
+  try {
+    const url = new URL(value, self.location.origin);
+    return url.origin === self.location.origin ? `${url.pathname}${url.search}${url.hash}` : "/";
+  } catch {
+    return "/";
+  }
+}
+
+self.addEventListener("push", (event) => {
+  const data = decisionPushData(event);
+  const url = sameOriginPath(data.url);
+  const badgeCount = Number.isInteger(data.badgeCount) && data.badgeCount >= 0 ? data.badgeCount : null;
+  const badge = badgeCount === null || !self.navigator || typeof self.navigator.setAppBadge !== "function"
+    ? Promise.resolve()
+    : (badgeCount > 0 ? self.navigator.setAppBadge(badgeCount) : self.navigator.clearAppBadge()).catch(() => {});
+  event.waitUntil(Promise.all([
+    self.registration.showNotification(typeof data.title === "string" && data.title ? data.title : "BlackBird", {
+      body: typeof data.body === "string" ? data.body : "",
+      tag: typeof data.tag === "string" && data.tag ? data.tag : undefined,
+      icon: "/apple-touch-icon.png",
+      data: { url },
+    }),
+    badge,
+  ]));
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const target = new URL(sameOriginPath(event.notification.data && event.notification.data.url), self.location.origin).href;
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const client = windows.find((candidate) => new URL(candidate.url).origin === self.location.origin);
+    if (client) {
+      await client.focus().catch(() => {});
+      if (typeof client.navigate === "function") {
+        try {
+          await client.navigate(target);
+          return;
+        } catch { /* An uncontrolled window cannot be navigated; open one instead. */ }
+      }
+    }
+    await self.clients.openWindow(target);
+  })());
+});

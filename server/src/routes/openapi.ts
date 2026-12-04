@@ -1453,6 +1453,10 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/companies/{companyId}/attention/history",
   "GET /api/companies/{companyId}/attention/summary",
   "GET /api/companies/{companyId}/attention/tasks",
+  // STUDIO-0140: Web Push of the installed app is board-only (assertBoard in routes/push.ts).
+  "GET /api/push/public-key",
+  "POST /api/push/subscriptions",
+  "DELETE /api/push/subscriptions",
   "POST /api/issues/{id}/interactions/{interactionId}/dismiss",
   "POST /api/issues/{id}/retry",
   "GET /api/companies/{companyId}/prompt-injection-prevention",
@@ -6443,6 +6447,40 @@ for (const [projection, responseSchema] of [
     responses: { 200: r.ok(responseSchema), 401: r.unauthorized, 403: r.forbidden },
   });
 }
+
+// STUDIO-0140: Web Push for the installed app. Without the server's VAPID file
+// every operation answers 503 push_not_configured.
+registry.registerPath({
+  method: "get",
+  path: "/api/push/public-key",
+  tags: ["inbox"],
+  summary: "Get the Web Push public key",
+  description: "Requires a board user. Returns the VAPID application server key for pushManager.subscribe. 503 when push is not configured.",
+  responses: { 200: r.ok(z.object({ publicKey: z.string() })), 401: r.unauthorized, 403: r.forbidden, 503: { description: "Push not configured" } },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/push/subscriptions",
+  tags: ["inbox"],
+  summary: "Save this device's push subscription",
+  description: "Requires a board user with access to the company. Saves or replaces the subscription of this endpoint for the caller and company; a notification titled BlackBird is then sent for each new decision waiting for the caller, with the Inbox decision count as badge.",
+  request: { body: { content: { "application/json": { schema: z.object({
+    companyId: z.string(),
+    subscription: z.object({ endpoint: z.string().url(), keys: z.object({ p256dh: z.string(), auth: z.string() }) }),
+  }) } } } },
+  responses: { 201: r.ok(z.object({ subscribed: z.literal(true) })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 503: { description: "Push not configured" } },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/push/subscriptions",
+  tags: ["inbox"],
+  summary: "Remove this device's push subscription",
+  description: "Requires a board user. Removes the caller's own subscription for this endpoint; another person's entry is left unchanged.",
+  request: { body: { content: { "application/json": { schema: z.object({ endpoint: z.string().url() }) } } } },
+  responses: { 200: r.ok(z.object({ removed: z.boolean() })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
 
 // ─── Decisions ──────────────────────────────────────────────────────────────
 
