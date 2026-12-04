@@ -29,6 +29,15 @@ const endedAt = (run: Run) => run.finishedAt?.getTime()
  * latest run, wrote nothing for the task, and the task's hold blocked it.
  */
 export async function latestAgentWorkRunOnTask(db: Db, input: { companyId: string; agentId: string; issueId: string }) {
+  return (await latestAgentRunsOnTask(db, input)).work;
+}
+
+/**
+ * Both readings of the agent's latest run on the task: `latest`, the latest by creation, and `work`, the latest work
+ * (`latestAgentWorkRunOnTask`). A Retry may name either: a Board Retry from the hold of a run retired before it started
+ * names that run (STUDIO-0110), the resume of a pause names the run the pause cut (STUDIO-0141).
+ */
+export async function latestAgentRunsOnTask(db: Db, input: { companyId: string; agentId: string; issueId: string }) {
   const runs = await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
     or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
@@ -41,9 +50,8 @@ export async function latestAgentWorkRunOnTask(db: Db, input: { companyId: strin
       continue;
     }
     // Every newer run passed over ended no later than this one: this run is the agent's latest work on the task.
-    if (endedAt(run) >= passedOverEndedAt) return run;
-    // A newer run retired after this one ended: the newer one stays the latest, as before.
-    return runs[0];
+    // Otherwise a newer run retired after this one ended: the newer one stays the latest, as before.
+    return { latest: runs[0], work: endedAt(run) >= passedOverEndedAt ? run : runs[0] };
   }
-  return runs[0];
+  return { latest: runs[0], work: runs[0] };
 }
