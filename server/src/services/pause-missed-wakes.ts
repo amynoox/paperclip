@@ -1,7 +1,10 @@
 import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { getExecutionBlocker } from "./execution-blocker.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON, BUDGET_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
 import { issueThreadInteractionAttentionAgentAllowed } from "./issue-thread-interaction-resolution.js";
+import { latestAgentWorkRunOnTask } from "./latest-agent-run.js";
+import { pauseCutRunLeftToResume } from "./pause-resume-continuation.js";
 
 /**
  * STUDIO-0028: wakes lost to an agent pause.
@@ -65,6 +68,20 @@ type Wakeup = (agentId: string, opts: {
 // `id` is the lost wake request; null for a card whose wake was never recorded.
 // `cut`: the lost wake had a run, cut by the pause (STUDIO-0105).
 type Missed = { id: string | null; finishedAt: Date; interactionId: string | null; cut?: boolean };
+
+/** The task's hold is the hold of the agent's latest work on it, a run the lifted pause cut, left to the resume. */
+async function holdLeftToResume(db: Db, input: { companyId: string; agentId: string; now?: Date }, issueId: string) {
+  const [agent] = await db.select({ lifecycleState: agents.lifecycleState, lifecycleOperation: agents.lifecycleOperation })
+    .from(agents).where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId))).limit(1);
+  const [task] = await db.select({ assigneeAgentId: issues.assigneeAgentId, status: issues.status }).from(issues)
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, issueId))).limit(1);
+  if (!agent || !task) return false;
+  const run = await latestAgentWorkRunOnTask(db, { companyId: input.companyId, agentId: input.agentId, issueId });
+  if (!run) return false;
+  const blocker = await getExecutionBlocker(db, input.companyId, issueId);
+  if (!blocker?.recoveryActionId || blocker.runId !== run.id) return false;
+  return pauseCutRunLeftToResume(db, { companyId: input.companyId, issueId, now: input.now ?? new Date(), run, agent, task });
+}
 
 export async function replayWakesMissedDuringPause(db: Db, input: {
   companyId: string;
@@ -211,6 +228,11 @@ export async function replayWakesMissedDuringPause(db: Db, input: {
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
     )).limit(1);
     if (live) continue;
+    // STUDIO-0141 (b): the task is held by the run this pause cut, and that hold is left to the resume, which runs
+    // after this replay (agent-lifecycle-driver.ts) and files the Retry that continues the task. A wake now could
+    // only be recorded as skipped behind the hold (`execution_reconciliation_required`), a receipt that wakes
+    // nothing. Production, 4 Dec 2026, 06:31:16: TR-5278, its Retry filed by the resume 68 s later.
+    if (!interactionId && await holdLeftToResume(db, input, issueId)) continue;
     try {
       await input.wakeup(input.agentId, {
         source: "automation",
