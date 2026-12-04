@@ -2,7 +2,7 @@ import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
-import { aiFallbackHasUsableStep, isAiFallbackLimitStop } from "../ai-fallback-chain.js";
+import { aiFallbackRetryDecision, isAiFallbackLimitStop } from "../ai-fallback-chain.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
@@ -524,18 +524,21 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       return { outcome: "not_scheduled" as const, reason: "The question has used its final redelivery.",
         issueId: readNonEmptyString(run.contextSnapshot.issueId) };
     }
-    // STUDIO-0138: a usage limit does not hold the retry until the reset when the
-    // agent's AI fallback chain has a usable step: the retry starts at once and
-    // moves the agent before it runs (provider-limit-wait). Read before the
-    // refusal of a limit with no reported reset, which would stop the role while
-    // the next account of its chain is free.
-    const fallbackStepFree = isAiFallbackLimitStop(run)
-      ? await aiFallbackHasUsableStep(db, agent, opts?.now ?? new Date()).catch((err: unknown) => {
+    // STUDIO-0138: with an AI fallback chain, a usage limit does not hold the
+    // retry until the failed account's reset. A usable step: the retry starts at
+    // once and moves the agent before it runs (provider-limit-wait). The whole
+    // chain full: the retry waits for the chain's earliest reset, and the
+    // chain_full alert is recorded once. Read before the refusal of a limit with
+    // no reported reset, which would stop the role while its chain still has a
+    // way forward.
+    const fallback = isAiFallbackLimitStop(run)
+      ? await aiFallbackRetryDecision(db, agent, { runId: run.id, now: opts?.now ?? new Date() }).catch((err: unknown) => {
         logger.warn({ err, runId: run.id }, "AI fallback chain unavailable for the retry schedule");
-        return false;
+        return null;
       })
-      : false;
-    if (!fallbackStepFree && isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
+      : null;
+    const fallbackStepFree = fallback?.kind === "move";
+    if (!fallback && isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     const preparation = parseObject(run.resultJson?.executionRecovery);
@@ -676,7 +679,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       transientRecovery?.errorFamily === "transient_upstream"
         ? resolveCodexTransientFallbackMode(nextAttempt)
         : null;
-    const transientRetryNotBefore = transientRecovery?.retryNotBefore ?? null;
+    let transientRetryNotBefore = transientRecovery?.retryNotBefore ?? null;
     const contextSnapshot = parseObject(run.contextSnapshot);
     // A retry inherits the durable authorization scope of its source run. Do
     // not promote an untrusted or legacy contextSnapshot.issueId into a new
@@ -725,6 +728,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     };
     if (!baseSchedule) return reportRetryExhausted();
 
+    // STUDIO-0138: a full chain retries at its earliest reset, not the failed account's.
+    if (fallback?.kind === "full") transientRetryNotBefore = fallback.resetAt;
     if (await legacyExecutionNeedsReconciliationWithEvidence(db, run)) {
       return {
         outcome: "not_scheduled" as const,
