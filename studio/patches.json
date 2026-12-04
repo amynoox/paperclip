@@ -3986,6 +3986,42 @@
         "3e4121ac9c"
       ],
       "origin": "The owner's word of 4 Dec 2026. Branch studio/ai-fallback-chain-42, on studio.41 (d0e054af60)."
+    },
+    {
+      "id": "STUDIO-0142",
+      "title": "AI fallback chain: each Claude account's usage is read before a run, so a free step is used again at once and a full one is passed over",
+      "status": "implemented-not-deployed",
+      "problem": "On 4 Dec 2026 the owner asked that Claude roles stay on Claude and move between subscriptions (ULTRA 1, ULTRA 2, then the studio account with paid credits) until one still has included usage, and that a role running on paid credits come back to a subscription as soon as one has usage again. With STUDIO-0138 the only evidence was the agent's own failed runs: a role came back only at the reset the provider had announced, and every role paid one failed run on an account another role had already found full.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Agent runtime: the AI fallback chain plan before a run; the agent settings page.",
+      "paths": [
+        "server/src/services/ai-fallback-usage.ts",
+        "server/src/services/ai-fallback-chain.ts",
+        "server/src/routes/agents.ts",
+        "server/src/__tests__/ai-fallback-chain.test.ts",
+        "ui/src/api/agents.ts",
+        "ui/src/components/ai-connections/AiFallbackChainField.tsx",
+        "ui/src/components/ai-connections/AiFallbackChainField.test.tsx"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-04",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched. The read reuses the upstream account usage probe (probeAiConnectionUsage, the same read as the usage check of the AI connections page); it sends no prompt and spends no model tokens."
+      },
+      "reason": "Before a run is dispatched, the chain plan reads the usage of each Claude step's account: one read per account, shared by every agent, kept two minutes, never waited for more than five seconds (the read still fills the cache). The windows judged for a step are the 5-hour and weekly windows, plus the window of the role's model when the read gives one (a structured window scoped to the model, or a flat seven_day_<family> window). All under 100 %: the step is free, its account-wide failures no longer count, and a model's failure stops counting once the read shows that model's window; a run stopped after the read still counts until the next read. One at 100 % or more: the step is passed over until that window's reset, without a failed run. The last step is never passed over by the read: it is the chain's last resort, paid credits included; paid credits are never a subscription window. A failed read, an answer without a 5-hour or weekly window, or a credential that cannot be read changes nothing (STUDIO-0138's rule) and writes one trace line per read, with identifiers and codes only. The retry schedule and the legacy hold judge with the cached reads only. The chain settings show, under each Claude step, the last read and its time, from the cache: showing them reads nothing.",
+      "validation": "Postgres integration (vitest, WSL), the provider read replaced by a fake that answers per account and counts its calls: the return to step 1 as soon as its account reads under its limits (a return before the announced reset), a run stopped after the read still counting, a full account passed over without a failed run by a second role with one read per account for both, an account added to the chain read and chosen, a Fable failure counting while the read gives no Fable window and no longer once it does, the last step kept even at 100 %, a failed read and an answer without a common window keeping STUDIO-0138's rule with one trace line per read and no token in any trace or in the settings answer. The real parser: a structured answer gives Fable as a weekly window scoped to model:<id>, a display name alone still matches the family, a flat seven_day_<family> window counts, paid credits and named groups never make a step full. jsdom: each step shows its last read and time. Counter-proof on studio/ai-fallback-chain-42 with only the read module added: the 5 chain tests and the settings test fail, the rest pass. 6 server files on the chain, the usage probe, the legacy hold, dispatch and the router: 196 passed; tsc unchanged (309, none in a touched file). UI: 2 files, 194 passed; tsc unchanged (9).",
+      "migration": "None. Nothing is read for an agent without a chain in use.",
+      "rollback": "Restore the previous tested server and UI payloads using the deployment procedure. The chain then follows failed runs only, as with STUDIO-0138.",
+      "retireWhen": "When upstream moves an agent between subscription accounts by their reported usage, both ways, without a failed run.",
+      "upgradeDecisions": [
+        "On an upstream update, keep the usage read in planAiFallback before the steps are judged, and the cached-only judgement for the retry schedule and the legacy hold.",
+        "If upstream changes the Claude usage answer (probeAiConnectionUsage), re-check that the 5-hour and weekly windows keep the ids five_hour and seven_day and that a model window keeps model:<name> in its scope."
+      ],
+      "commits": [
+        "7b8421a86a"
+      ],
+      "origin": "The owner's chain rule of 4 Dec 2026 (Claude roles stay on Claude and move between subscriptions). Branch studio/ai-usage-read-43, on studio/ai-fallback-chain-42 (96a613c3a5)."
     }
   ]
 }
