@@ -328,6 +328,7 @@ export type {
   AgentAccessState,
   AgentChainOfCommandEntry,
   AgentDetail,
+  AgentAiChainNow,
   ClearAgentErrorResponse,
   AgentPermissions,
   AgentProjectAccess,

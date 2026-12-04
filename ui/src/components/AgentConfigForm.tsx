@@ -2221,11 +2221,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               mark("runtime", "runtimeConfig", { ...(runtimeOverlay ?? runtimeConfig), aiConnection: binding });
               if (accountBoundCatalog && hashKey([modelAiBinding ?? null]) === hashKey([binding ?? null])) void refreshConnectionModels();
             }} />}
-          {/* STUDIO-0138: the accounts the agent moves along when a run stops on a usage limit. */}
+          {/* STUDIO-0138/0145: the role's AI chain; the block saves it on its own, between two runs on the server side. */}
           {!isCreate && selectedCompanyId && (adapterType === "claude_local" || adapterType === "codex_local") && (
-            <AiFallbackChainField companyId={selectedCompanyId} agentId={props.agent.id}
-              value={(runtimeOverlay ?? runtimeConfig).aiFallback}
-              onChange={chain => mark("runtime", "runtimeConfig", { ...(runtimeOverlay ?? runtimeConfig), aiFallback: chain })} />
+            <AiFallbackChainField companyId={selectedCompanyId} agentId={props.agent.id} runtimeConfig={runtimeConfig} />
           )}
 
           {showInlineAdapterTestEnvironmentFeedback && !props.compactTestFeedback && (testActionError || testEnvironment.error) && (

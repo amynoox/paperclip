@@ -169,7 +169,8 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       return null;
     });
     if (!plan) return null;
-    if (plan.target === plan.current) {
+    // STUDIO-0145: a chain just saved applies its step here, before the run starts, even on the step the agent matches.
+    if (plan.target === plan.current && !plan.chain.pendingApply) {
       // STUDIO-0144: the agent stays on its step; on the last step it may consume paid credits.
       await paidCredits(run, agent, plan, now);
       return null;
@@ -185,9 +186,14 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       logger.warn({ err, runId: run.id }, "SSH sign-in unknown before the AI fallback chain");
       ssh = "undecided";
     }
-    if (ssh === "host" || ssh === "undecided") return null;
+    // STUDIO-0145: a chain a person just saved still applies there, as it does at the save with no live run.
+    if (ssh === "undecided" || (ssh === "host" && !plan.chain.pendingApply)) return null;
     if (plan.target !== null) {
-      if (!(await applyAiFallbackStep(db, agent, plan, { runId: run.id, now }))) return null;
+      if (!(await applyAiFallbackStep(db, agent, plan, { runId: run.id, now }))) {
+        // STUDIO-0145: already on the step the chain just saved: the run starts as it is.
+        if (plan.target === plan.current) await paidCredits(run, agent, plan, now);
+        return null;
+      }
       // STUDIO-0144: arriving on the last step is reported at once when it consumes paid credits.
       await paidCredits(run, agent, { ...plan, current: plan.target }, now);
       const step = plan.chain.steps[plan.target]!;
