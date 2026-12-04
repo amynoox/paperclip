@@ -1,5 +1,5 @@
 import { runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
-import { aiFallbackHasUsableStep } from "../ai-fallback-chain.js";
+import { aiFallbackRetryDecision } from "../ai-fallback-chain.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
 import { notifyAttentionRetentionWork } from "../retention-work-notifications.js";
@@ -580,7 +580,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       transientRecovery?.errorFamily === "transient_upstream"
         ? resolveCodexTransientFallbackMode(nextAttempt)
         : null;
-    const transientRetryNotBefore = transientRecovery?.retryNotBefore ?? null;
+    let transientRetryNotBefore = transientRecovery?.retryNotBefore ?? null;
     const contextSnapshot = parseObject(run.contextSnapshot);
     // A retry inherits the durable authorization scope of its source run. Do
     // not promote an untrusted or legacy contextSnapshot.issueId into a new
@@ -628,15 +628,19 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
 
-    // STUDIO-0138: a usage limit does not hold the retry until the reset when the
-    // agent's AI fallback chain has a usable step: the retry moves the agent
-    // before it starts (the reconciliation hold is lifted in legacy-execution-recovery).
-    const fallbackStepFree = transientRecovery?.errorFamily === "provider_quota"
-      ? await aiFallbackHasUsableStep(db, agent, now).catch((err: unknown) => {
+    // STUDIO-0138: with an AI fallback chain, a usage limit does not hold the
+    // retry until the failed account's reset. A usable step: the retry starts at
+    // once and moves the agent before it runs (the reconciliation hold is lifted
+    // in legacy-execution-recovery). The whole chain full: the retry waits for the
+    // chain's earliest reset, and the chain_full alert is recorded once.
+    const fallback = transientRecovery?.errorFamily === "provider_quota"
+      ? await aiFallbackRetryDecision(db, agent, { runId: run.id, now }).catch((err: unknown) => {
         logger.warn({ err, runId: run.id }, "AI fallback chain unavailable for the retry schedule");
-        return false;
+        return null;
       })
-      : false;
+      : null;
+    const fallbackStepFree = fallback?.kind === "move";
+    if (fallback?.kind === "full") transientRetryNotBefore = fallback.resetAt;
     if (await legacyExecutionNeedsReconciliationWithEvidence(db, run)) {
       return {
         outcome: "not_scheduled" as const,

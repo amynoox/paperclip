@@ -387,3 +387,20 @@ export async function aiFallbackLiftsLegacyHold(db: Db, run: Pick<typeof heartbe
   const [agent] = await db.select().from(agents).where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
   return agent ? aiFallbackHasUsableStep(db, agent, new Date()) : false;
 }
+
+export type AiFallbackRetryDecision = { kind: "move" } | { kind: "full"; resetAt: Date } | null;
+
+/**
+ * How the retry of a run stopped on a usage limit is scheduled for an agent
+ * with a chain: at once when another step is usable; at the earliest reset of
+ * the chain when every step is out of allowance, with one chain_full alert.
+ */
+export async function aiFallbackRetryDecision(db: Db, agent: Agent, input: { runId: string; now: Date }): Promise<AiFallbackRetryDecision> {
+  const plan = await planAiFallback(db, agent, input.now);
+  if (!plan) return null;
+  if (plan.target !== null) return plan.target !== plan.current ? { kind: "move" } : null;
+  const resetAt = earliestChainReset(plan);
+  if (!resetAt) return null;
+  await recordAiFallbackChainFull(db, agent, plan, { runId: input.runId, resetAt, now: input.now });
+  return { kind: "full", resetAt };
+}

@@ -91,12 +91,14 @@ describePostgres("AI fallback chain", () => {
     { engine: "codex", label: "Codex" },
   ];
 
-  async function limitRun(f: { companyId: string; agentId: string }, connection: Record<string, unknown>, message: string, resetInHours: number, finishedMinutesAgo = 1) {
+  async function limitRun(f: { companyId: string; agentId: string }, connection: Record<string, unknown>, message: string, resetInHours: number, finishedMinutesAgo = 1,
+    extraResult: Record<string, unknown> = {}) {
     const finishedAt = new Date(Date.now() - finishedMinutesAgo * 60_000);
-    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", triggerDetail: "system",
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", triggerDetail: "system",
       status: "failed", errorCode: "provider_quota", error: message, startedAt: new Date(finishedAt.getTime() - 60_000), finishedAt,
       contextSnapshot: { aiConnection: connection },
-      resultJson: { errorFamily: "provider_quota", retryNotBefore: new Date(Date.now() + resetInHours * 60 * 60_000).toISOString() } });
+      resultJson: { errorFamily: "provider_quota", retryNotBefore: new Date(Date.now() + resetInHours * 60 * 60_000).toISOString(), ...extraResult } }).returning();
+    return run!;
   }
 
   const runOf = async (f: { companyId: string; agentId: string }) => (await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
@@ -218,6 +220,39 @@ describePostgres("AI fallback chain", () => {
     expect(await legacyExecutionNeedsReconciliationWithEvidence(db, second)).toBe(true);
     expect(await heartbeat.scheduleBoundedRetry(second.id)).toMatchObject({ outcome: "not_scheduled", errorCode: "legacy_execution_requires_reconciliation" });
     expect(await retryOf(second.id)).toBeUndefined();
+    // Held or not, the full chain is reported.
+    expect((await fallbackActivity(f.agentId)).filter(entry => entry.kind === "chain_full")).toHaveLength(1);
+  }, 60_000);
+
+  it("as a running server plays it: after Ultra 1, Ultra 2 and Codex, the retry waits for the chain's earliest reset and alerts once", async () => {
+    const heartbeat = heartbeatService(db);
+    const f = await seed(defaultSteps);
+    const retryOf = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId)))[0];
+    // A limit reported before any provider work: the run is retried, not held for reconciliation.
+    const beforeWork = { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } };
+    await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit · resets Dec 8 at 6am", 48, 30, beforeWork);
+    let plan = await planAiFallback(db, await agentOf(f.agentId), new Date());
+    expect(await applyAiFallbackStep(db, await agentOf(f.agentId), plan!, { runId: await runOf(f), now: new Date() })).toBe(true);
+    await limitRun(f, { provider: "anthropic", connectionId: C2, grantId: G2 }, "You've hit your weekly limit · resets Dec 8 at 6am", 10, 20, beforeWork);
+    plan = await planAiFallback(db, await agentOf(f.agentId), new Date());
+    expect(await applyAiFallbackStep(db, await agentOf(f.agentId), plan!, { runId: await runOf(f), now: new Date() })).toBe(true);
+    expect((await agentOf(f.agentId)).adapterType).toBe("codex_local");
+
+    // Codex reaches its limit last, with the latest reset of all: the chain's earliest is Ultra 2, in 10 hours.
+    const codexStop = await limitRun(f, { provider: "openai", connectionId: OPENAI }, "You’ve hit your usage limit. Try again later.", 40, 1, beforeWork);
+    expect(await heartbeat.scheduleBoundedRetry(codexStop.id)).toMatchObject({ outcome: "scheduled" });
+    const retry = await retryOf(codexStop.id);
+    expect(retry).toMatchObject({ status: "scheduled_retry" });
+    const tenHours = Date.now() + 10 * 60 * 60_000;
+    expect(Math.abs(retry!.scheduledRetryAt!.getTime() - tenHours)).toBeLessThan(5 * 60_000);
+    const alerts = (await fallbackActivity(f.agentId)).filter(entry => entry.kind === "chain_full");
+    expect(alerts).toHaveLength(1);
+    expect(Math.abs(Date.parse(alerts[0].resetAt) - tenHours)).toBeLessThan(5 * 60_000);
+
+    // A second stop before that reset does not repeat the alert.
+    const again = await limitRun(f, { provider: "openai", connectionId: OPENAI }, "You’ve hit your usage limit. Try again later.", 40, 0, beforeWork);
+    expect(await heartbeat.scheduleBoundedRetry(again.id)).toMatchObject({ outcome: "scheduled" });
+    expect((await fallbackActivity(f.agentId)).filter(entry => entry.kind === "chain_full")).toHaveLength(1);
   }, 60_000);
 
   it("tries a lighter model on the same account when only one model family is limited", async () => {
