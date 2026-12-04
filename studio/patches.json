@@ -4431,6 +4431,33 @@
       ],
       "commits": [],
       "origin": "The owner's rule of 4 Dec 2026 (never mix included subscription usage with usage that consumes paid credits; alert only on paid credits), lead A of the study of the same day. Branch studio/run-usage-state-43, on studio/setup-token-any-validity-43 (c90b41d831), itself on studio/lot-27-candidate-1 (0b17884c23)."
+    },
+    {
+      "id": "STUDIO-0146",
+      "title": "The resume makes the hold of a cut run that stranded-work recovery has not made yet, and continues the run",
+      "status": "implemented-not-deployed",
+      "problem": "Production, 4 Dec 2026 (TR-5097, then TR-5260): a pause cut a legacy run at 13:29:49 UTC. During the pause stranded-work recovery skips the paused role (STUDIO-0076), so the cut run's hold was not made. At 13:39:13 the resume reached the task, found no hold and wrote not_continued (not_held). At 13:39:25 stranded-work recovery made the hold (legacy_execution_requires_reconciliation); at 13:39:40 the settlement of unrecoverable executions blocked the task, since the STUDIO-0135 window no longer applies once the resume has looked. The task stayed blocked on a cancelled run until a person reconciled it.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The continuation of runs cut by a pause (pause-resume-continuation).",
+      "paths": [
+        "server/src/services/pause-resume-continuation.ts",
+        "server/src/services/pause-cut-resume-race.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-04",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched. The code extends downstream STUDIO-0076, STUDIO-0118 and STUDIO-0135."
+      },
+      "validation": "Embedded PostgreSQL (WSL), pause-cut-resume-race.test.ts, 3 new cases: with a person's resume and no hold made yet, the resume makes the hold with stranded-work recovery's own call, files the Retry (holdMadeAtResume) and continues the cut run; the task ends in_progress with no blocker. A resume with no person makes nothing (resumed_without_a_person); a queued wake on the task makes nothing (not_held). Existing not_held cases unchanged: a reconciled run and a run cut before it started get no hold. Server: tsc 309 errors, the unchanged baseline, none in a touched file; vitest 7 files, 194 passed, 2 failed (late-result-session-kept, 'a person stops the run, then an automatic wake comes', both engines), failing the same way with this change removed. Control: with the service file of 515a09634a, the first new case fails. Not run on the bench yet.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. No database change; the holdMadeAtResume detail of the request-filed entry is ignored by the previous version.",
+      "retireWhen": "A pinned upstream release continues the work a pause cut at the resume without a later stranded-work pass holding and blocking its tasks.",
+      "upgradeDecisions": [
+        "On an upstream change of terminalizeLegacyExecution or legacyExecutionNeedsReconciliationWithEvidence, keep the resume calling the same two functions, so the hold it makes is the one recovery would make; re-run pause-cut-resume-race.test.ts."
+      ],
+      "commits": [],
+      "origin": "Correction for TR-5260 (4 Dec 2026), a hold left on a cancelled run after a resume (TR-5097). Branch studio/legacy-hold-and-video-45, on studio.43 (515a09634a)."
     }
   ]
 }
