@@ -78,6 +78,17 @@ function hasCommonWindow(limits: AiConnectionUsageLimit[]) {
   return limits.some(limit => COMMON_WINDOWS.has(limit.id) && limit.usedPercent != null);
 }
 
+/** The connection's name for a trace line; null when it cannot be read. */
+async function connectionNameOf(db: Db, account: AiFallbackAccount): Promise<string | null> {
+  try {
+    const [row] = await db.select({ name: toolConnections.name }).from(toolConnections)
+      .where(and(eq(toolConnections.companyId, account.companyId), eq(toolConnections.id, account.connectionId))).limit(1);
+    return row?.name ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** The account's usage, from the cache while it is fresh, else one read shared by every caller. */
 export function readAccountUsage(db: Db, account: AiFallbackAccount): Promise<AccountUsageRead> {
   const key = keyOf(account);
@@ -95,13 +106,16 @@ export function readAccountUsage(db: Db, account: AiFallbackAccount): Promise<Ac
       };
       fresh.value = read;
       fresh.at = Date.now();
-      // Identifiers and codes only: never the credential or the provider's raw answer.
+      // The account's name as the studio gave it, and codes only: never an id, the credential or the provider's raw answer.
+      // The name is looked up beside the read, never in its way: the read's answer does not wait for the trace.
       if (read.status !== "ok") {
-        logger.warn({ connectionId: read.connectionId, status: read.status, errorCode: read.errorCode },
-          "AI fallback usage read failed; the chain keeps the evidence of failed runs");
+        const fields = { status: read.status, errorCode: read.errorCode };
+        void connectionNameOf(db, account).then(connectionName => logger.warn({ connectionName, ...fields },
+          "AI fallback usage read failed; the chain keeps the evidence of failed runs"));
       } else if (!hasCommonWindow(read.limits)) {
-        logger.warn({ connectionId: read.connectionId, windows: read.limits.map(limit => limit.id) },
-          "AI fallback usage read gave no 5-hour or weekly window; the chain keeps the evidence of failed runs");
+        const fields = { windows: read.limits.map(limit => limit.id) };
+        void connectionNameOf(db, account).then(connectionName => logger.warn({ connectionName, ...fields },
+          "AI fallback usage read gave no 5-hour or weekly window; the chain keeps the evidence of failed runs"));
       }
       return read;
     });
