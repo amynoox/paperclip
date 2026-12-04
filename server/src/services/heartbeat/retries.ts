@@ -1,4 +1,5 @@
 import { runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
+import { aiFallbackHasUsableStep } from "../ai-fallback-chain.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
 import { notifyAttentionRetentionWork } from "../retention-work-notifications.js";
@@ -627,6 +628,15 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
 
+    // STUDIO-0138: a usage limit does not hold the retry until the reset when the
+    // agent's AI fallback chain has a usable step: the retry moves the agent
+    // before it starts (the reconciliation hold is lifted in legacy-execution-recovery).
+    const fallbackStepFree = transientRecovery?.errorFamily === "provider_quota"
+      ? await aiFallbackHasUsableStep(db, agent, now).catch((err: unknown) => {
+        logger.warn({ err, runId: run.id }, "AI fallback chain unavailable for the retry schedule");
+        return false;
+      })
+      : false;
     if (await legacyExecutionNeedsReconciliationWithEvidence(db, run)) {
       return {
         outcome: "not_scheduled" as const,
@@ -665,7 +675,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     }
 
     const schedule =
-      transientRetryNotBefore &&
+      transientRetryNotBefore && !fallbackStepFree &&
       transientRetryNotBefore.getTime() > baseSchedule.dueAt.getTime()
         ? {
             ...baseSchedule,

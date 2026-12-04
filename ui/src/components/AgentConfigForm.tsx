@@ -8,6 +8,7 @@ import { adaptersApi } from "../api/adapters";
 import { canQualifyRunnerEnvironment, qualifyRunnerEnvironment } from "../lib/qualify-claude-setup";
 import { aiRoutingHarness } from "@paperclipai/shared";
 import { AiConnectionField } from "./ai-connections/AiConnectionField";
+import { AiFallbackChainField } from "./ai-connections/AiFallbackChainField";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
 import { testAgentSetup } from "@/lib/test-agent-setup";
 import { setupEfforts } from "../lib/agent-setup-fields";
@@ -1897,9 +1898,18 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             routerAdapterType={adapterType} value={aiRuntimeConnectionBindingSchema.safeParse((overlay.runtime.runtimeConfig as Record<string, unknown> | undefined)?.aiConnection ?? runtimeConfig.aiConnection).data}
             model={String(eff("adapterConfig", "model", config.model) ?? "")} environmentId={currentDefaultEnvironmentId || undefined} legacy
             onChange={binding => {
-              mark("runtime", "runtimeConfig", { ...runtimeConfig, aiConnection: binding });
+              // STUDIO-0138: keep an unsaved AI fallback chain edit when the account changes.
+              mark("runtime", "runtimeConfig", { ...runtimeConfig, ...((overlay.runtime.runtimeConfig as Record<string, unknown> | undefined) ?? {}), aiConnection: binding });
               if (accountBoundCatalog && hashKey([modelAiBinding ?? null]) === hashKey([binding ?? null])) void refreshConnectionModels();
             }} />}
+          {/* STUDIO-0138: the accounts the agent moves along when a run stops on a usage limit. */}
+          {!isCreate && selectedCompanyId && (adapterType === "claude_local" || adapterType === "codex_local") && (
+            <AiFallbackChainField companyId={selectedCompanyId} agentId={props.agent.id}
+              value={(overlay.runtime.runtimeConfig as Record<string, unknown> | undefined)?.aiFallback ?? runtimeConfig.aiFallback}
+              onChange={chain => mark("runtime", "runtimeConfig", {
+                ...runtimeConfig, ...((overlay.runtime.runtimeConfig as Record<string, unknown> | undefined) ?? {}), aiFallback: chain,
+              })} />
+          )}
 
           {showInlineAdapterTestEnvironmentFeedback && !props.compactTestFeedback && (testActionError || testEnvironment.error) && (
             <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">

@@ -3948,6 +3948,40 @@
         "d3bca68afb"
       ],
       "origin": "The owner's word of 3 Dec 2026. Branch studio/no-github-star-prompt-41, on studio.40 (01f9e80a)."
+    },
+    {
+      "id": "STUDIO-0138",
+      "title": "AI fallback chain: an agent moves to its next account on a usage limit and comes back after the reset",
+      "status": "implemented-not-deployed",
+      "problem": "On 4 Dec 2026 the owner asked that an agent whose AI account is out of allowance carry on by itself: on another Claude account, then on Codex as a last resort, and come back once the provider's reset has passed. Until now the agent waited for the reset and any move was made by hand. Reading the code also showed that on this version a legacy run stopped on a usage limit is held for reconciliation instead of being retried at the reset.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Agent runtime: the provider usage limit wait, the bounded retry, the agent settings page.",
+      "paths": [
+        "server/src/services/ai-fallback-chain.ts",
+        "server/src/services/heartbeat/provider-limit-wait.ts",
+        "server/src/services/heartbeat/retries.ts",
+        "server/src/routes/agents.ts",
+        "server/src/__tests__/ai-fallback-chain.test.ts",
+        "ui/src/components/ai-connections/AiFallbackChainField.tsx",
+        "ui/src/components/ai-connections/AiFallbackChainField.test.tsx",
+        "ui/src/components/AgentConfigForm.tsx"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-04",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched. Upstream AI connection pools (round_robin, usage_aware) cover a related need, but they pin a task to one member, read provider usage to choose (usage_aware), and leave the agent's engine unchanged; none of the three fits this need."
+      },
+      "validation": "Postgres integration (vitest, WSL): the second account after a weekly limit, then Codex with the agent's last Codex model and effort, the whole chain full (the wake waits for the earliest reset, one alert), the return to the first account once its reset has passed, a lighter model on the same account when only one model family is limited, a passing saturation ignored, the immediate retry when a step is usable and today's hold when none is. jsdom: the chain editor on the agent settings page.",
+      "migration": "None. The chain lives in the agent's runtimeConfig.aiFallback; nothing is set by default, so behaviour is unchanged until the owner fills the chain of an agent.",
+      "rollback": "Restore the previous tested server and UI payloads using the deployment procedure. A chain left in runtimeConfig is then ignored.",
+      "retireWhen": "When upstream moves an agent between accounts and engines on a usage limit without reading provider usage.",
+      "upgradeDecisions": [
+        "On an upstream update, keep the chain step before the provider usage limit wait in deferRunForProviderLimit.",
+        "Keep the chain check before the legacy reconciliation hold in scheduleBoundedRetryForRun, and only for the provider_quota family."
+      ],
+      "commits": [],
+      "origin": "The owner's word of 4 Dec 2026. Branch studio/ai-fallback-chain-42, on studio.41 (d0e054af60)."
     }
   ]
 }
