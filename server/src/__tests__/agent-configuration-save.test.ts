@@ -89,6 +89,23 @@ describePostgres("agent configuration save latency", () => {
     expect(allocate).not.toHaveBeenCalled(); expect(probe).not.toHaveBeenCalled(); expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
+  it("STUDIO-0143: removes the AI connection only on an explicit request", async () => {
+    await db.update(agents).set({ runtimeConfig: { aiConnection: binding, heartbeat: { enabled: false } } }).where(eq(agents.id, agent.id));
+    const kept = await request(app).patch(`/api/agents/${agent.id}`).send({ runtimeConfig: { heartbeat: { enabled: false } } });
+    expect(kept.status, JSON.stringify(kept.body)).toBe(200);
+    expect((await readAgent()).runtimeConfig.aiConnection).toEqual(binding);
+    const refused = await request(app).patch(`/api/agents/${agent.id}`).send({ clearAiConnection: true, runtimeConfig: { aiConnection: binding } });
+    expect(refused.status).toBe(422);
+    expect((await request(app).patch(`/api/agents/${agent.id}`).send({ clearAiConnection: true })).status).toBe(422);
+    expect((await readAgent()).runtimeConfig.aiConnection).toEqual(binding);
+    const cleared = await request(app).patch(`/api/agents/${agent.id}`).send({ clearAiConnection: true, runtimeConfig: { heartbeat: { enabled: false } } });
+    expect(cleared.status, JSON.stringify(cleared.body)).toBe(200);
+    const saved = await readAgent();
+    expect(saved.runtimeConfig).toEqual({ heartbeat: { enabled: false } });
+    expect(Object.keys(saved)).not.toContain("clearAiConnection");
+    expect(allocate).not.toHaveBeenCalled(); expect(probe).not.toHaveBeenCalled();
+  });
+
   it("saves a roster connection edit without a runtime probe and rejects a stale retry", async () => {
     const patch = { runtimeSettings: { harness: "codex_local", aiConnection: binding,
       expected: { model: "gpt-5.6-sol", aiConnection: null } } };

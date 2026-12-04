@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -19,7 +19,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 import * as childProcess from "node:child_process";
-import { createSshCommandManagedRuntimeRunner, runSshCommand } from "./ssh.js";
+import { buildSshSpawnTarget, createSshCommandManagedRuntimeRunner, runSshCommand } from "./ssh.js";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -92,5 +92,124 @@ describe("SSH command-managed argv", () => {
     });
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe("two words\n");
+  });
+
+  describe("STUDIO-0143: environment values never ride the ssh command line", () => {
+    const secret = "sk-ant-oat01-sentinel 'quoted' $(printf x)\nsecond line";
+    let savedTmp: string | undefined;
+    let envDir = "";
+
+    async function useEnvDir() {
+      envDir = await mkdtemp(path.join(os.tmpdir(), "ssh-env-file-"));
+      roots.push(envDir);
+      savedTmp = process.env.TMPDIR;
+      process.env.TMPDIR = envDir;
+      vi.mocked(childProcess.spawn).mockClear();
+      vi.mocked(childProcess.execFile).mockClear();
+    }
+    afterEach(() => {
+      if (savedTmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmp;
+      savedTmp = undefined;
+    });
+
+    function sshArgv() {
+      return [
+        ...vi.mocked(childProcess.spawn).mock.calls,
+        ...vi.mocked(childProcess.execFile).mock.calls,
+      ].map((call) => [call[0], ...(call[1] as string[])].join(" "));
+    }
+    function expectNoValueOnArgv() {
+      const argv = sshArgv();
+      expect(argv.length).toBeGreaterThan(0);
+      for (const line of argv) {
+        expect(line).not.toContain("sentinel");
+        expect(line).not.toContain("second line");
+      }
+    }
+    const spec = (cwd: string) => ({
+      host: "fixture.invalid", username: "fixture", port: 22,
+      remoteCwd: cwd, remoteWorkspacePath: cwd,
+      privateKey: null, knownHosts: null, strictHostKeyChecking: true,
+    });
+
+    it.each([false, true])("runner (stdin=%s): the command sees the value, the argv does not, no file is left", async (withStdin) => {
+      const run = await runner();
+      await useEnvDir();
+      const result = await run.execute({
+        command: "printenv", args: ["CLAUDE_CODE_OAUTH_TOKEN"],
+        env: { CLAUDE_CODE_OAUTH_TOKEN: secret },
+        ...(withStdin ? { stdin: "ignored" } : {}),
+        timeoutMs: 5000,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toBe(secret + "\n");
+      expectNoValueOnArgv();
+      expect(await readdir(envDir)).toEqual([]);
+    });
+
+    it("runSshCommand: an environment without stdin goes inline on stdin", async () => {
+      const cwd = await mkdtemp(path.join(os.tmpdir(), "ssh-env-inline-"));
+      roots.push(cwd);
+      await useEnvDir();
+      const result = await runSshCommand(spec(cwd), "printenv CLAUDE_CODE_OAUTH_TOKEN",
+        { env: { CLAUDE_CODE_OAUTH_TOKEN: secret }, timeoutMs: 5000 });
+      expect(result.stdout).toBe(secret + "\n");
+      expectNoValueOnArgv();
+      // One connection, no file.
+      expect(sshArgv()).toHaveLength(1);
+      expect(await readdir(envDir)).toEqual([]);
+    });
+
+    it("runSshCommand: a failed command with stdin leaves no file", async () => {
+      const cwd = await mkdtemp(path.join(os.tmpdir(), "ssh-env-fail-"));
+      roots.push(cwd);
+      await useEnvDir();
+      await expect(runSshCommand(spec(cwd), "exit 3",
+        { env: { CLAUDE_CODE_OAUTH_TOKEN: secret }, stdin: "", timeoutMs: 5000 })).rejects.toBeTruthy();
+      expectNoValueOnArgv();
+      expect(await readdir(envDir)).toEqual([]);
+    });
+
+    it("spawn target: the value reaches the command through a removed 0600 file", async () => {
+      const cwd = await mkdtemp(path.join(os.tmpdir(), "ssh-env-spawn-"));
+      roots.push(cwd);
+      await useEnvDir();
+      const target = await buildSshSpawnTarget({
+        spec: spec(cwd), command: "printenv", args: ["CLAUDE_CODE_OAUTH_TOKEN"],
+        env: { CLAUDE_CODE_OAUTH_TOKEN: secret, PAPERCLIP_RUN_ID: "run-1" },
+      });
+      expect([target.command, ...target.args].join(" ")).not.toContain("sentinel");
+      // The uploaded file exists until the command starts, readable by its owner only.
+      const files = await readdir(envDir);
+      expect(files).toHaveLength(1);
+      const { stat } = await import("node:fs/promises");
+      expect((await stat(path.join(envDir, files[0]!))).mode & 0o777).toBe(0o600);
+
+      const output = await new Promise<string>((resolve, reject) => {
+        const child = childProcess.spawn("ssh", target.args, { stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        child.stdout!.on("data", (chunk) => { stdout += String(chunk); });
+        child.on("error", reject);
+        child.on("close", (code) => (code === 0 ? resolve(stdout) : reject(new Error(`exit ${code}`))));
+      });
+      expect(output).toBe(secret + "\n");
+      expect(await readdir(envDir)).toEqual([]);
+      await target.cleanup();
+      expectNoValueOnArgv();
+    });
+
+    it("spawn target: cleanup removes the file when the command never started", async () => {
+      const cwd = await mkdtemp(path.join(os.tmpdir(), "ssh-env-unused-"));
+      roots.push(cwd);
+      await useEnvDir();
+      const target = await buildSshSpawnTarget({
+        spec: spec(cwd), command: "true", args: [], env: { CLAUDE_CODE_OAUTH_TOKEN: secret },
+      });
+      expect(await readdir(envDir)).toHaveLength(1);
+      await target.cleanup();
+      expect(await readdir(envDir)).toEqual([]);
+      expectNoValueOnArgv();
+    });
   });
 });

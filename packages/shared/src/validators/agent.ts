@@ -177,6 +177,10 @@ export const updateAgentSchema = objectWithoutDefaults(
     permissions: z.never().optional(),
     runtimeSettings: agentRuntimeSettingsPatchSchema.optional(),
     replaceAdapterConfig: z.boolean().optional(),
+    // STUDIO-0143: an explicit request to remove the agent's AI connection, so it
+    // runs again on the account of the machine it runs on. A save that only omits
+    // runtimeConfig.aiConnection keeps the saved connection.
+    clearAiConnection: z.literal(true).optional(),
     expectedConfigurationRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     status: z.enum(["paused", "idle", "terminated"]).optional(),
     spentMonthlyCents: z.never().optional(),

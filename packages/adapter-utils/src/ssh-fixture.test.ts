@@ -471,7 +471,9 @@ describe("ssh env-lab fixture", () => {
       },
       command: "node",
       args: ["--version"],
-      env: { FOO: "bar" },
+      // STUDIO-0143: with an environment the build uploads it to the host
+      // first; that path is covered in ssh-command-managed.test.ts.
+      env: {},
     });
 
     // The remote script rides the last ssh argument. The SSH target is an
@@ -494,7 +496,8 @@ describe("ssh env-lab fixture", () => {
     // quotes are escaped. Assert the command still runs: cd, env, and the argv.
     expect(remoteScript).toContain("cd ");
     expect(remoteScript).toContain("/srv/paperclip/workspace");
-    expect(remoteScript).toContain("exec env ");
+    expect(remoteScript).toContain("exec ");
+    expect(remoteScript).not.toContain("exec env ");
     expect(remoteScript).toContain("node");
     expect(remoteScript).toContain("--version");
     await target.cleanup();

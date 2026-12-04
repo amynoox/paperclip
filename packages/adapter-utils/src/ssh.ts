@@ -62,21 +62,15 @@ export function createSshCommandManagedRuntimeRunner(input: {
       const command = commandInput.command.trim();
       const args = commandInput.args ?? [];
       const cwd = commandInput.cwd?.trim() || defaultCwd;
-      const envEntries = Object.entries(commandInput.env ?? {})
-        .filter((entry): entry is [string, string] => typeof entry[1] === "string");
-      for (const [key] of envEntries) {
-        if (!isValidShellEnvKey(key)) {
-          throw new Error(`Invalid SSH environment variable key: ${key}`);
-        }
-      }
-      const envPrefix = envEntries.length > 0
-        ? `env ${envEntries.map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} `
-        : "";
-      const commandScript = `exec ${envPrefix}${[shellQuote(command), ...args.map((arg) => shellQuote(arg))].join(" ")}`;
+      // STUDIO-0143: validated here so a bad key rejects; the values go to
+      // runSshCommand, which keeps them off the ssh command line.
+      const envEntries = sshEnvEntries(commandInput.env);
+      const commandScript = `exec ${[shellQuote(command), ...args.map((arg) => shellQuote(arg))].join(" ")}`;
       const remoteCommand = `cd ${shellQuote(cwd)} && ${commandScript}`;
 
       try {
         const result = await runSshCommand(input.spec, remoteCommand, {
+          env: Object.fromEntries(envEntries),
           stdin: commandInput.stdin,
           timeoutMs: commandInput.timeoutMs,
           maxBuffer: maxBufferBytes,
@@ -160,6 +154,69 @@ export function shellQuote(value: string) {
 
 function isValidShellEnvKey(value: string) {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(value);
+}
+
+/**
+ * STUDIO-0143: environment values never ride the ssh command line. The ssh
+ * argv is readable by any local user (`ps`) on the Paperclip host, and the
+ * remote `sh -c` argv on the target host, so a value placed there (a managed
+ * subscription token, a run token) was exposed on both. Values now reach the
+ * remote shell on stdin: inline when the command has no stdin of its own, or
+ * through a 0600 file uploaded on stdin by a separate ssh command, read and
+ * removed by the remote script before any value is exported, and removed again
+ * on cleanup. Only the keys, which are validated names, remain on the argv.
+ */
+type SshEnvEntry = [string, string];
+
+function sshEnvEntries(env: Record<string, unknown> | undefined): SshEnvEntry[] {
+  const entries = Object.entries(env ?? {})
+    .filter((entry): entry is SshEnvEntry => typeof entry[1] === "string");
+  for (const [key] of entries) {
+    if (!isValidShellEnvKey(key)) {
+      throw new Error(`Invalid SSH environment variable key: ${key}`);
+    }
+  }
+  return entries;
+}
+
+function sshEnvScript(entries: SshEnvEntry[]) {
+  return entries.map(([key, value]) => `export ${key}=${shellQuote(value)}\n`).join("");
+}
+
+const SSH_ENV_VAR = "__paperclip_env";
+/** Reads the environment script from stdin into a shell variable (not exported). */
+const SSH_ENV_READ_STDIN = `${SSH_ENV_VAR}=$(cat)`;
+/** Exports what the variable holds, then forgets it. */
+const SSH_ENV_APPLY = `eval "$${SSH_ENV_VAR}" && unset ${SSH_ENV_VAR}`;
+
+/** Reads the uploaded file into the variable and removes the file before anything is exported. */
+function sshEnvFileRead(remotePath: string) {
+  const quoted = shellQuote(remotePath);
+  return `{ ${SSH_ENV_VAR}=$(cat ${quoted}); __paperclip_env_rc=$?; rm -f ${quoted}; [ "$__paperclip_env_rc" -eq 0 ]; }`;
+}
+
+const SSH_ENV_FILE_PATTERN = /^\/[A-Za-z0-9._/-]+$/;
+
+/** Uploads the environment script to a new 0600 file on the target; returns its path. */
+async function uploadSshEnvFile(config: SshConnectionConfig, entries: SshEnvEntry[], timeoutMs?: number) {
+  const result = await runSshCommand(
+    config,
+    'umask 077 && f=$(mktemp "${TMPDIR:-/tmp}/paperclip-env.XXXXXXXXXX") && cat > "$f" && printf "%s\\n" "$f"',
+    { stdin: sshEnvScript(entries), timeoutMs: timeoutMs ?? 15_000 },
+  );
+  const remotePath = result.stdout.split("\n").map((line) => line.trim()).filter(Boolean).at(-1) ?? "";
+  if (!SSH_ENV_FILE_PATTERN.test(remotePath)) {
+    throw new Error("SSH environment upload returned no usable remote path");
+  }
+  return remotePath;
+}
+
+async function removeSshEnvFile(config: SshConnectionConfig, remotePath: string) {
+  try {
+    await runSshCommand(config, `rm -f ${shellQuote(remotePath)}`, { timeoutMs: 10_000 });
+  } catch {
+    // Best effort: the remote script removes the file before the command starts.
+  }
 }
 
 export function parseSshRemoteExecutionSpec(value: unknown): SshRemoteExecutionSpec | null {
@@ -1204,20 +1261,23 @@ export async function runSshCommand(
   } = {},
 ): Promise<SshCommandResult> {
   let cleanup: () => Promise<void> = () => Promise.resolve();
+  let envFile: string | null = null;
+  let succeeded = false;
   try {
+    const envEntries = sshEnvEntries(options.env);
+    // STUDIO-0143: the values reach the remote shell on stdin, never on the
+    // argv. A command without stdin of its own receives them inline; one with
+    // stdin gets them through an uploaded 0600 file the script reads and removes.
+    const envInline = envEntries.length > 0 && options.stdin == null;
+    if (envEntries.length > 0 && !envInline) {
+      envFile = await uploadSshEnvFile(config, envEntries, options.timeoutMs);
+    }
     const auth = await createSshAuthArgs(config);
     cleanup = auth.cleanup;
     const sshArgs = [...auth.args];
-    const envEntries = Object.entries(options.env ?? {})
-      .filter((entry): entry is [string, string] => typeof entry[1] === "string");
-    for (const [key] of envEntries) {
-      if (!isValidShellEnvKey(key)) {
-        throw new Error(`Invalid SSH environment variable key: ${key}`);
-      }
-    }
 
-    // Mirror buildSshSpawnTarget: source the login profiles first, then run
-    // `env KEY=VAL cmd` so user-supplied identity overrides win over anything a
+    // Mirror buildSshSpawnTarget: source the login profiles first, then export
+    // the environment so user-supplied identity overrides win over anything a
     // profile re-exports. The SSH target is an operator-configured host, not a
     // Paperclip sandbox image, so it can expose `node` or an agent CLI only
     // through a login profile; a non-login SSH command would miss that PATH.
@@ -1227,16 +1287,19 @@ export async function runSshCommand(
     // .bash_profile typically sources .bashrc itself; only source .bashrc
     // directly when no .bash_profile exists, so a host that adds nvm in
     // .bashrc still resolves node without a double-run of the setup.
-    const envArgs = envEntries.map(([key, value]) => `${key}=${shellQuote(value)}`);
+    // The inline environment is read before the profiles, so no profile can
+    // consume it from stdin.
     const remoteScript = [
+      ...(envInline ? [SSH_ENV_READ_STDIN] : []),
       'if [ -f /etc/profile ]; then . /etc/profile >/dev/null 2>&1 || true; fi',
       'if [ -f "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 || true; fi',
       'if [ -f "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile" >/dev/null 2>&1 || true; elif [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc" >/dev/null 2>&1 || true; fi',
       'if [ -f "$HOME/.zprofile" ]; then . "$HOME/.zprofile" >/dev/null 2>&1 || true; fi',
-      envArgs.length > 0
-        ? `exec env ${envArgs.join(" ")} sh -c ${shellQuote(remoteCommand)}`
-        : `exec sh -c ${shellQuote(remoteCommand)}`,
+      ...(envFile ? [sshEnvFileRead(envFile)] : []),
+      ...(envEntries.length > 0 ? [SSH_ENV_APPLY] : []),
+      `exec sh -c ${shellQuote(remoteCommand)}`,
     ].join(" && ");
+    const stdin = envInline ? sshEnvScript(envEntries) : options.stdin;
 
     sshArgs.push(
       "-p",
@@ -1249,9 +1312,9 @@ export async function runSshCommand(
     // forwarded to the machine (the default client config sends LANG and LC_*), and
     // OpenSSH sets only LC_CTYPE itself, so its connection diagnostics stay in English.
     try {
-      return options.stdin != null
+      const result = stdin != null
         ? await spawnText("ssh", sshArgs, {
-            stdin: options.stdin,
+            stdin,
             timeout: options.timeoutMs ?? 15_000,
             maxBuffer: options.maxBuffer ?? 1024 * 128,
           })
@@ -1259,10 +1322,14 @@ export async function runSshCommand(
             timeout: options.timeoutMs ?? 15_000,
             maxBuffer: options.maxBuffer ?? 1024 * 128,
           });
+      succeeded = true;
+      return result;
     } catch (error) {
       throw withSshConnectFailureCause(error);
     }
   } finally {
+    // A command that succeeded went through the script, which removed the file.
+    if (envFile && !succeeded) await removeSshEnvFile(config, envFile);
     await cleanup();
   }
 }
@@ -1282,13 +1349,22 @@ export async function buildSshSpawnTarget(input: {
       throw new Error(`Invalid SSH environment variable key: ${key}`);
     }
   }
-  const auth = await createSshAuthArgs(input.spec);
+  const envEntries = sshEnvEntries(input.env);
+  // STUDIO-0143: the spawned command keeps stdin for itself, so the values go
+  // through a 0600 file uploaded on stdin; the script reads and removes it
+  // before exporting anything, and cleanup removes it again if the command
+  // never started.
+  const envFile = envEntries.length > 0 ? await uploadSshEnvFile(input.spec, envEntries) : null;
+  let auth: Awaited<ReturnType<typeof createSshAuthArgs>>;
+  try {
+    auth = await createSshAuthArgs(input.spec);
+  } catch (error) {
+    if (envFile) await removeSshEnvFile(input.spec, envFile);
+    throw error;
+  }
   const sshArgs = [...auth.args];
-  const envArgs = Object.entries(input.env)
-    .filter((entry): entry is [string, string] => typeof entry[1] === "string")
-    .map(([key, value]) => `${key}=${shellQuote(value)}`);
   const remoteCommandParts = [shellQuote(input.command), ...input.args.map((arg) => shellQuote(arg))].join(" ");
-  // Source the login profiles first, then run `env KEY=VAL cmd` so
+  // Source the login profiles first, then export the environment so
   // user-supplied identity overrides win over anything a profile re-exports.
   // The SSH target is an operator-configured host, not a Paperclip sandbox
   // image, so it can expose `node` or an agent CLI only through a login
@@ -1304,10 +1380,9 @@ export async function buildSshSpawnTarget(input: {
     'if [ -f "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 || true; fi',
     'if [ -f "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile" >/dev/null 2>&1 || true; elif [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc" >/dev/null 2>&1 || true; fi',
     'if [ -f "$HOME/.zprofile" ]; then . "$HOME/.zprofile" >/dev/null 2>&1 || true; fi',
+    ...(envFile ? [sshEnvFileRead(envFile), SSH_ENV_APPLY] : []),
     `cd ${shellQuote(input.spec.remoteCwd)}`,
-    envArgs.length > 0
-      ? `exec env ${envArgs.join(" ")} ${remoteCommandParts}`
-      : `exec ${remoteCommandParts}`,
+    `exec ${remoteCommandParts}`,
   ].join(" && ");
 
   sshArgs.push(
@@ -1320,7 +1395,10 @@ export async function buildSshSpawnTarget(input: {
   return {
     command: "ssh",
     args: sshArgs,
-    cleanup: auth.cleanup,
+    cleanup: async () => {
+      if (envFile) await removeSshEnvFile(input.spec, envFile);
+      await auth.cleanup();
+    },
   };
 }
 
