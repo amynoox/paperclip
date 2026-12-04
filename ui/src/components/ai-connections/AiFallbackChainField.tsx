@@ -116,7 +116,7 @@ export function AiFallbackChainField({ companyId, agentId, value, readOnly, onCh
       </div>
       <p className="text-xs text-muted-foreground">
         When a run stops on a usage limit, the agent moves to the next step. It comes back up the chain once the provider's reset has passed, always between two runs.
-        Before a run, Paperclip also reads each Claude account's usage (one read per account, shared by all agents, kept two minutes): a step under its limits is used again at once, a full step is passed over. The last step is never passed over by this read.
+        Before a run, BlackBird also reads each Claude account's usage (one read per account, shared by all agents, kept two minutes): a step under its limits is used again at once, a full step is passed over. The last step is never passed over by this read.
         The first step is the agent's own account. A Codex step uses the model and effort the agent last had on Codex unless you set them here.
       </p>
       <ol className="space-y-2">
