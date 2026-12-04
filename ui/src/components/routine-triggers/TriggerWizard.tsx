@@ -209,7 +209,7 @@ export function RoutineTriggerWizard({
       ? `Choose how to start “${routineTitle}”. You can add another trigger later.`
       : schedule
         ? draft.step === 1
-          ? "Choose when Paperclip should start this routine automatically."
+          ? "Choose when BlackBird should start this routine automatically."
           : "This schedule starts the routine automatically. You can pause or change it later."
         : draft.step === 1
           ? "Copy these details into the sending app, then save its webhook settings."

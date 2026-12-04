@@ -131,7 +131,7 @@ describe("IssueScheduledRetryCard", () => {
       error: "Selected model is at capacity. Please try a different model.", errorCode: "native_provider_overloaded" }} />);
     expect(container.textContent).toContain("Model at capacity");
     expect(container.textContent).toContain("Selected model is at capacity");
-    expect(container.textContent).toContain("Paperclip will retry automatically");
+    expect(container.textContent).toContain("BlackBird will retry automatically");
     expect(container.textContent).not.toContain("Native session failed");
   });
 
