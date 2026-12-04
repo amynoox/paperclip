@@ -13,6 +13,9 @@ import { currentProcessSpaceHash } from "./controller-process-identity.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import { environmentService } from "./environments.js";
 import { settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
+import { legacyExecutionNeedsReconciliationWithEvidence, legacyReconciliationRunFields, terminalizeLegacyExecution }
+  from "./legacy-execution-recovery.js";
+import { latestAgentWorkRunOnTask } from "./latest-agent-run.js";
 import { PAUSE_CUT_WORK_CONTINUED, PAUSE_CUT_WORK_KEPT, PAUSE_CUT_WORK_NOT_CONTINUED, PAUSE_CUT_WORK_REQUEST_FILED }
   from "./pause-resume-continuation.js";
 
@@ -65,7 +68,7 @@ describe("a task whose run a pause cut, when the settlement passes before the re
    * recovery leaves it while the role is paused. The process number the run recorded is now used by another program,
    * born later than the recorded engine (the numbers wrapped).
    */
-  async function fixture(options: { taskStatus?: string } = {}) {
+  async function fixture(options: { taskStatus?: string; held?: boolean } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), cutRunId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Resume race", issuePrefix: `Q${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Feedback Manager", role: "engineer",
@@ -93,13 +96,13 @@ describe("a task whose run a pause cut, when the settlement passes before the re
     await db.insert(environmentLeases).values({ companyId, environmentId: environment.id, heartbeatRunId: cutRunId, issueId,
       provider: "local", status: "expired", leasePolicy: "ephemeral", releasedAt: new Date(finishedAt.getTime() + 70_000),
       metadata: { agentId, driver: "local" } });
-    const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
-      cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${cutRunId}`, status: "active",
-      ownerType: "board", returnOwnerAgentId: agentId, previousOwnerAgentId: agentId, nextAction: "Reconcile the cut run.",
-      evidence: { runId: cutRunId } }).returning();
+    const [hold] = options.held === false ? [] : await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
+      kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${cutRunId}`,
+      status: "active", ownerType: "board", returnOwnerAgentId: agentId, previousOwnerAgentId: agentId,
+      nextAction: "Reconcile the cut run.", evidence: { runId: cutRunId } }).returning();
     // The agent is busy elsewhere: an admitted run stays queued instead of launching a provider.
     await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running" });
-    return { companyId, agentId, issueId, cut: { id: cutRunId }, hold: hold! };
+    return { companyId, agentId, issueId, cut: { id: cutRunId }, hold: hold ?? null };
   }
   type Fixture = Awaited<ReturnType<typeof fixture>>;
   async function roleResumes(f: Fixture, by: typeof PERSON | null = PERSON) {
@@ -146,7 +149,7 @@ describe("a task whose run a pause cut, when the settlement passes before the re
     try { await roleResumes(f); } finally { settlementAt = null; }
     expect((await task(f)).status).toBe("blocked");
     expect(await settlements(f)).toMatchObject([{ outcome: "blocked", replay: "not_authorized" }]);
-    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ recoveryActionId: f.hold.id, runId: f.cut.id,
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ recoveryActionId: f.hold!.id, runId: f.cut.id,
       cause: "legacy_execution_requires_reconciliation" });
     expect(await continuations(f)).toHaveLength(0);
     expect(await retries(f)).toHaveLength(0);
@@ -163,6 +166,58 @@ describe("a task whose run a pause cut, when the settlement passes before the re
     expect((await task(f)).status).toBe("blocked");
     expect(await settlements(f)).toMatchObject([{ outcome: "blocked" }]);
     expect(await continuations(f)).toHaveLength(0);
+  });
+
+  // STUDIO-0145: production, 4 Dec 2026 (TR-5097). The pause cut the run; while the role was paused stranded-work
+  // recovery skipped the task, so no hold was made. The resume found none and filed nothing (`not_held`); twelve
+  // seconds later stranded-work recovery made the hold, and the settlement blocked the task for good.
+  describe("a cut run whose hold was not made yet when the resume reaches its task", () => {
+    /** What stranded-work recovery does on a task whose latest run is a stopped legacy run (recovery/service.ts). */
+    async function strandedWorkRecoveryPasses(f: Fixture) {
+      const latest = await latestAgentWorkRunOnTask(db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId });
+      if (latest?.id !== f.cut.id || await getExecutionBlocker(db, f.companyId, f.issueId)) return;
+      const [source] = await db.select(legacyReconciliationRunFields).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.cut.id));
+      if (source && await legacyExecutionNeedsReconciliationWithEvidence(db, source))
+        await terminalizeLegacyExecution({ db, run: source, status: source.status, fromStatuses: [source.status] });
+    }
+    const holds = async (f: Fixture) => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+
+    it("the resume makes the hold as stranded-work recovery would, and continues the cut run: nothing blocks the task", async () => {
+      const f = await fixture({ held: false });
+      await roleResumes(f);
+      await strandedWorkRecoveryPasses(f);
+      await settleUnrecoverableExecutions(db);
+      expect((await task(f)).status).toBe("in_progress");
+      expect(await settlements(f)).not.toContainEqual(expect.objectContaining({ outcome: "blocked" }));
+      const started = await continuations(f);
+      expect(started).toHaveLength(1);
+      expect(started[0]).toMatchObject({ agentId: f.agentId, contextSnapshot: { previousRunId: f.cut.id } });
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+      expect(await traceList(f)).toEqual([PAUSE_CUT_WORK_REQUEST_FILED, PAUSE_CUT_WORK_CONTINUED]);
+      const made = await holds(f);
+      expect(made).toHaveLength(1);
+      expect(made[0]).toMatchObject({ cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${f.cut.id}` });
+      expect(made[0]!.status).not.toBe("active");
+      const [filed] = await db.select().from(activityLog).where(and(eq(activityLog.entityId, f.issueId),
+        eq(activityLog.action, PAUSE_CUT_WORK_REQUEST_FILED)));
+      expect(filed!.details).toMatchObject({ holdMadeAtResume: true });
+    });
+
+    it("a resume no person asked for makes no hold: unchanged", async () => {
+      const f = await fixture({ held: false });
+      await roleResumes(f, null);
+      expect(await holds(f)).toHaveLength(0);
+      expect(await traceList(f)).toEqual([`${PAUSE_CUT_WORK_NOT_CONTINUED}:resumed_without_a_person`]);
+    });
+
+    it("a task a wake request already waits for: no hold is made, as stranded-work recovery would make none", async () => {
+      const f = await fixture({ held: false });
+      await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+        reason: "issue_assigned", status: "queued", payload: { issueId: f.issueId } });
+      await roleResumes(f);
+      expect(await holds(f)).toHaveLength(0);
+      expect(await traceList(f)).toEqual([`${PAUSE_CUT_WORK_NOT_CONTINUED}:not_held`]);
+    });
   });
 
   describe("a task blocked for a real reason stays blocked", () => {
