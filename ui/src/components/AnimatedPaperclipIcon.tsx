@@ -1,6 +1,7 @@
 import type { SVGProps } from "react";
 import { cn } from "../lib/utils";
 import { useBlockingPageGate } from "../hooks/usePageContentReady";
+import { BLACKBIRD_MARK_PATH } from "./BlackBirdMark";
 
 export function AnimatedPaperclipIcon({ className, ...props }: SVGProps<SVGSVGElement>) {
   return (
@@ -12,18 +13,15 @@ export function AnimatedPaperclipIcon({ className, ...props }: SVGProps<SVGSVGEl
     >
       <path
         className="paperclip-thinking-icon-path"
-        d="M16 6 l-8.414 8.586 a2.000 2.000 0 0 0 2.828 2.828 l8.414 -8.586 a4.000 4.000 0 1 0 -5.657 -5.657 l-8.379 8.551 a6.000 6.000 0 1 0 8.485 8.485 l8.379 -8.551"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
+        d={BLACKBIRD_MARK_PATH}
+        fill="currentColor"
+        fillRule="evenodd"
       />
     </svg>
   );
 }
 
-/** Full-page loading state: a large, centered, gray animated paperclip. */
+/** Full-page loading state: the BlackBird logo, large, centered and gray, revealed left to right. */
 export function PaperclipLoading({ className }: { className?: string }) {
   // While a full-page loading state is on screen the page has not loaded.
   useBlockingPageGate();
