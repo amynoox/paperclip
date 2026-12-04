@@ -2,6 +2,7 @@ import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
+import { aiFallbackHasUsableStep, isAiFallbackLimitStop } from "../ai-fallback-chain.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
@@ -523,7 +524,18 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       return { outcome: "not_scheduled" as const, reason: "The question has used its final redelivery.",
         issueId: readNonEmptyString(run.contextSnapshot.issueId) };
     }
-    if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
+    // STUDIO-0138: a usage limit does not hold the retry until the reset when the
+    // agent's AI fallback chain has a usable step: the retry starts at once and
+    // moves the agent before it runs (provider-limit-wait). Read before the
+    // refusal of a limit with no reported reset, which would stop the role while
+    // the next account of its chain is free.
+    const fallbackStepFree = isAiFallbackLimitStop(run)
+      ? await aiFallbackHasUsableStep(db, agent, opts?.now ?? new Date()).catch((err: unknown) => {
+        logger.warn({ err, runId: run.id }, "AI fallback chain unavailable for the retry schedule");
+        return false;
+      })
+      : false;
+    if (!fallbackStepFree && isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     const preparation = parseObject(run.resultJson?.executionRecovery);
@@ -751,7 +763,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     }
 
     const schedule =
-      transientRetryNotBefore &&
+      transientRetryNotBefore && !fallbackStepFree &&
       transientRetryNotBefore.getTime() > baseSchedule.dueAt.getTime()
         ? {
             ...baseSchedule,

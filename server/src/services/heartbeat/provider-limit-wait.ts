@@ -19,6 +19,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { logActivity, publishActivity } from "../activity-log.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import type { ActivityPublication } from "../../types/activity-publication.js";
+import { applyAiFallbackStep, earliestChainLimit, planAiFallback, recordAiFallbackChainFull } from "../ai-fallback-chain.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -79,6 +80,11 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
     if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
     const now = new Date();
+    // STUDIO-0138: an agent with an AI fallback chain moves to the next step that
+    // is not out of allowance before its work starts, and waits only when every
+    // step is out of allowance.
+    const chained = await moveAlongAiFallbackChain(run, agent, options, now);
+    if (chained !== null) return chained;
     // The limit belongs to the credential it was reported on. A run that would
     // use another account, or whose limited account was revoked, is not held.
     // Most agents have no live limit, so resolving the account waits for one.
@@ -110,20 +116,107 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       : cooldown.resetReported
       ? `This agent's provider usage limit has a reported reset at ${resetAt}. Work is held; a retry must recheck availability before starting work.`
       : `This agent's provider usage limit has no reported reset time. Work is held; a retry can recheck availability after ${resetAt}; the limit may still apply then.`;
-    const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
-      error: message, errorCode: "provider_limit_wait", finishedAt: now,
-      resultJson: {
-        executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false },
+    return holdRunUntil(run, agent, now, {
+      retryAt: cooldown.resetAt, message, errorCode: "provider_limit_wait",
+      reason: "Waiting for the agent's provider usage limit to reset",
+      result: {
         providerLimitWait: {
           resetAt, resetReported: cooldown.resetReported, category: cooldown.category,
           sourceRunId: cooldown.sourceRunId, grantId: cooldown.grantId, actionUrl: `/agents/${agent.id}/runtime`,
           ...(quotaScope !== null ? { quotaScope } : {}),
         },
-        cancellation: {
-          source: "control_plane", expected: true, initiator: { type: "system" },
-          reason: "Waiting for the agent's provider usage limit to reset", recordedAt: now.toISOString(),
+        retryAt: resetAt,
+      },
+      event: {
+        scheduled: `Waiting to recheck the provider usage limit after ${resetAt} before starting work`,
+        payload: { resetAt, resetReported: cooldown.resetReported, category: cooldown.category, sourceRunId: cooldown.sourceRunId },
+      },
+    });
+  }
+
+  /**
+   * STUDIO-0138. Null when the chain has nothing to do: no chain in use, the
+   * current step is usable, the harness signs in with the SSH host's own login,
+   * or the move could not be written. The usual wait then applies. Otherwise
+   * the run is held: one second after a move, so it starts again at once under
+   * the new settings, or until the chain's earliest reset when every step is out
+   * of allowance. Safe on the second call once the environment is known: a held
+   * run is no longer running, and a move checks the settings it read.
+   */
+  async function moveAlongAiFallbackChain(
+    run: HeartbeatRun, agent: Agent, options: { sshAuthentication?: SshAuthentication }, now: Date,
+  ): Promise<boolean | null> {
+    const plan = await planAiFallback(db, agent, now).catch((err: unknown) => {
+      logger.warn({ err, runId: run.id }, "AI fallback chain unavailable before dispatch");
+      return null;
+    });
+    if (!plan || plan.target === plan.current) return null;
+    // On an SSH host that keeps its own sign-in the agent's selected account is
+    // not used, so a move would change nothing. Undecided: dispatch checks again
+    // once the environment is known.
+    let ssh: SshAuthentication | "undecided" = null;
+    try {
+      ssh = options.sshAuthentication !== undefined ? options.sshAuthentication
+        : deps.sshAuthentication ? await deps.sshAuthentication(agent, run) : null;
+    } catch (err) {
+      logger.warn({ err, runId: run.id }, "SSH sign-in unknown before the AI fallback chain");
+      ssh = "undecided";
+    }
+    if (ssh === "host" || ssh === "undecided") return null;
+    if (plan.target !== null) {
+      if (!(await applyAiFallbackStep(db, agent, plan, { runId: run.id, now }))) return null;
+      const step = plan.chain.steps[plan.target]!;
+      const moved = { fromStep: plan.current + 1, toStep: plan.target + 1, engine: step.engine };
+      // No reset time and no usage-limit code: this one-second wait is not a usage limit card.
+      return holdRunUntil(run, agent, now, {
+        retryAt: new Date(now.getTime() + 1000), errorCode: "ai_fallback_move",
+        message: `Paperclip moved this agent to step ${moved.toStep} of its AI fallback chain (${step.engine}). This work starts again at once.`,
+        reason: "Moved to the next step of the agent's AI fallback chain",
+        result: { aiFallbackMove: moved },
+        event: { scheduled: `Moved to step ${moved.toStep} of the AI fallback chain; this work starts again at once`, payload: moved },
+      });
+    }
+    const earliest = earliestChainLimit(plan);
+    if (!earliest) return null;
+    const resetAt = earliest.resetAt.toISOString();
+    await recordAiFallbackChainFull(db, agent, plan, { runId: run.id, resetAt: earliest.resetAt, now })
+      .catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to record the full AI fallback chain"));
+    return holdRunUntil(run, agent, now, {
+      retryAt: earliest.resetAt, errorCode: "provider_limit_wait",
+      message: `Every account of this agent's AI fallback chain is out of allowance. The first one is expected to reset at ${resetAt}. Work is held; a retry must recheck availability before starting work.`,
+      reason: "Waiting for the first account of the agent's AI fallback chain to reset",
+      result: {
+        providerLimitWait: {
+          resetAt, resetReported: earliest.resetReported, category: "quota_exhausted",
+          sourceRunId: earliest.sourceRunId, grantId: null, actionUrl: `/agents/${agent.id}/runtime`, aiFallbackChainFull: true,
         },
         retryAt: resetAt,
+      },
+      event: {
+        scheduled: `Every step of the AI fallback chain is out of allowance; waiting to recheck after ${resetAt} before starting work`,
+        payload: { resetAt, resetReported: earliest.resetReported, category: "quota_exhausted", sourceRunId: earliest.sourceRunId },
+      },
+    });
+  }
+
+  /**
+   * Cancels the claimed run before any provider work and gives its wake one
+   * retry at `retryAt`, or releases its task when that retry cannot be set.
+   */
+  async function holdRunUntil(run: HeartbeatRun, agent: Agent, now: Date, hold: {
+    retryAt: Date; message: string; errorCode: string; reason: string; result: Record<string, unknown>;
+    event: { scheduled: string; payload: Record<string, unknown> };
+  }): Promise<boolean> {
+    const { message } = hold;
+    const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
+      error: message, errorCode: hold.errorCode, finishedAt: now,
+      resultJson: {
+        executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false },
+        ...hold.result,
+        cancellation: {
+          source: "control_plane", expected: true, initiator: { type: "system" },
+          reason: hold.reason, recordedAt: now.toISOString(),
+        },
       },
     });
     if (!cancelled.updated) return true;
@@ -139,7 +232,8 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
           const retry = await scheduleBoundedRetryForRun(deferred, agent, {
             now, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
             maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
-            delayMs: Math.max(1000, cooldown.resetAt.getTime() - now.getTime() + 1000),
+            // A usage limit is rechecked one second after its reset; a chain move starts again after one second.
+            delayMs: Math.max(1000, hold.retryAt.getTime() - now.getTime() + (hold.errorCode === "provider_limit_wait" ? 1000 : 0)),
           });
           scheduled = retry.outcome === "scheduled";
           if (!scheduled) break;
@@ -150,9 +244,9 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       await appendRunEvent(deferred, {
         eventType: "lifecycle", stream: "system", level: scheduled ? "info" : "warn",
         message: scheduled
-          ? `Waiting to recheck the provider usage limit after ${resetAt} before starting work`
+          ? hold.event.scheduled
           : "Waiting for provider availability; this wake could not schedule its recheck and released the task",
-        payload: { resetAt, resetReported: cooldown.resetReported, category: cooldown.category, sourceRunId: cooldown.sourceRunId, retryScheduled: scheduled },
+        payload: { ...hold.event.payload, retryScheduled: scheduled },
       }).catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to record the provider limit wait"));
       await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: message })
         .catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to settle the provider limit wakeup"));
