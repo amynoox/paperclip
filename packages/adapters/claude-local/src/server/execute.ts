@@ -1265,6 +1265,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
               : {}),
             ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
+            ...(parsedStream.rateLimit ? { claudeRateLimit: parsedStream.rateLimit } : {}),
           },
           ...(announcedSession ?? {}),
           clearSession: Boolean(opts.clearSessionOnMissingSession && !announcedSession),
@@ -1406,6 +1407,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ...(transientRetryNotBefore ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(providerQuota && transientRetryNotBefore ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
+        // STUDIO-0144: included usage or paid credits, as the run itself reported it.
+        ...(parsedStream.rateLimit ? { claudeRateLimit: parsedStream.rateLimit } : {}),
       };
 
       return {
