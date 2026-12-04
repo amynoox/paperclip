@@ -5,6 +5,7 @@ import {
   aiSubscriptionNeedsIsolatedLogin,
   type AiConnectionUsage,
   type AiConnectionUsageLimit,
+  type AiConnectionUsageOverage,
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { probeAiConnectionUsage } from "./ai-connection-usage.js";
@@ -34,8 +35,13 @@ export type AccountUsageRead = {
   errorCode: string | null;
   checkedAt: string;
   limits: AiConnectionUsageLimit[];
+  /** What the account does past its included usage: continue on paid credits, or stop. Null when the read does not say. */
+  overage: { enabled: boolean | null; available: boolean | null } | null;
 };
-type ProbeResult = Pick<AiConnectionUsage, "status" | "checkedAt" | "limits"> & { errorCode?: string | null };
+type ProbeResult = Pick<AiConnectionUsage, "status" | "checkedAt" | "limits"> & {
+  errorCode?: string | null;
+  overage?: Pick<AiConnectionUsageOverage, "enabled" | "available"> | null;
+};
 type Probe = (db: Db, account: AiFallbackAccount) => Promise<ProbeResult>;
 
 async function probeAccount(db: Db, account: AiFallbackAccount): Promise<ProbeResult> {
@@ -84,6 +90,8 @@ export function readAccountUsage(db: Db, account: AiFallbackAccount): Promise<Ac
       const read: AccountUsageRead = {
         connectionId: account.connectionId, grantId: account.grantId, status: result.status,
         errorCode: result.errorCode ?? null, checkedAt: result.checkedAt, limits: result.limits ?? [],
+        // Only the two flags: never an amount, a balance or anything that names the account.
+        overage: result.overage ? { enabled: result.overage.enabled ?? null, available: result.overage.available ?? null } : null,
       };
       fresh.value = read;
       fresh.at = Date.now();
@@ -168,4 +176,27 @@ export function judgeAccountUsage(read: AccountUsageRead | null, roleModel: stri
     return Number.isFinite(at) && at > now.getTime() ? at : fallback;
   });
   return { state: "full", until: new Date(Math.max(...resets)), windows };
+}
+
+/**
+ * The owner's rule of 4 Dec 2026: included usage and usage that consumes paid
+ * credits are never mixed. For one account and one role's model:
+ * - "included": the read shows the role's windows under their limits;
+ * - "paid_credits": a window is full and the account continues on paid credits;
+ * - "no_credits": a window is full and the account stops there (no paid credits);
+ * - "unknown": the read failed, gave no 5-hour or weekly window, or does not say
+ *   whether a full account continues on paid credits.
+ */
+export type AiFallbackUsageState = "included" | "paid_credits" | "no_credits" | "unknown";
+
+export function accountUsageState(read: AccountUsageRead | null, roleModel: string, now: Date): {
+  state: AiFallbackUsageState; until: Date | null;
+} {
+  const judged = judgeAccountUsage(read, roleModel, now);
+  if (!judged) return { state: "unknown", until: null };
+  if (judged.state === "free") return { state: "included", until: null };
+  const overage = read!.overage;
+  if (overage?.enabled === true && overage.available !== false) return { state: "paid_credits", until: judged.until };
+  if (overage && (overage.enabled === false || overage.available === false)) return { state: "no_credits", until: judged.until };
+  return { state: "unknown", until: judged.until };
 }

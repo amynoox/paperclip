@@ -19,7 +19,10 @@ import { parseObject } from "../../adapters/utils.js";
 import { logActivity, publishActivity } from "../activity-log.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import type { ActivityPublication } from "../../types/activity-publication.js";
-import { applyAiFallbackStep, earliestChainLimit, planAiFallback, recordAiFallbackChainFull } from "../ai-fallback-chain.js";
+import {
+  applyAiFallbackStep, earliestChainLimit, planAiFallback, recordAiFallbackChainFull, recordAiFallbackPaidCredits,
+  type AiFallbackPlan,
+} from "../ai-fallback-chain.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -60,6 +63,17 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     releaseIssueExecutionAndPromote, finalizeAgentStatus,
   } = deps;
 
+  async function paidCredits(run: HeartbeatRun, agent: Agent, plan: AiFallbackPlan, now: Date) {
+    await recordAiFallbackPaidCredits(db, agent, plan, { runId: run.id, now })
+      .catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to record the AI fallback paid credits state"));
+  }
+
+  async function notePaidCredits(run: HeartbeatRun, agent: Agent) {
+    const now = new Date();
+    const plan = await planAiFallback(db, agent, now).catch(() => null);
+    if (plan) await paidCredits(run, agent, plan, now);
+  }
+
   /**
    * An agent whose provider account recently reported an exhausted allowance
    * would fail new work the same way. Before any workspace or provider work,
@@ -76,9 +90,13 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       sshAuthentication?: SshAuthentication;
     },
   ): Promise<boolean> {
-    if (options.resumingAdmittedRun || options.conversation) return false;
-    if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
+    if (options.resumingAdmittedRun) return false;
     if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
+    if (options.conversation || (run.invocationSource === "on_demand" && run.triggerDetail === "manual")) {
+      // These start whatever the chain says; on the last step they may still consume paid credits. Never delays them.
+      void notePaidCredits(run, agent);
+      return false;
+    }
     const now = new Date();
     // STUDIO-0138: an agent with an AI fallback chain moves to the next step that
     // is not out of allowance before its work starts, and waits only when every
@@ -150,7 +168,12 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       logger.warn({ err, runId: run.id }, "AI fallback chain unavailable before dispatch");
       return null;
     });
-    if (!plan || plan.target === plan.current) return null;
+    if (!plan) return null;
+    if (plan.target === plan.current) {
+      // STUDIO-0144: the agent stays on its step; on the last step it may consume paid credits.
+      await paidCredits(run, agent, plan, now);
+      return null;
+    }
     // On an SSH host that keeps its own sign-in the agent's selected account is
     // not used, so a move would change nothing. Undecided: dispatch checks again
     // once the environment is known.
@@ -165,6 +188,8 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     if (ssh === "host" || ssh === "undecided") return null;
     if (plan.target !== null) {
       if (!(await applyAiFallbackStep(db, agent, plan, { runId: run.id, now }))) return null;
+      // STUDIO-0144: arriving on the last step is reported at once when it consumes paid credits.
+      await paidCredits(run, agent, { ...plan, current: plan.target }, now);
       const step = plan.chain.steps[plan.target]!;
       const moved = { fromStep: plan.current + 1, toStep: plan.target + 1, engine: step.engine };
       // No reset time and no usage-limit code: this one-second wait is not a usage limit card.
