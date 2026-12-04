@@ -168,7 +168,7 @@ describe("a task whose run a pause cut, when the settlement passes before the re
     expect(await continuations(f)).toHaveLength(0);
   });
 
-  // STUDIO-0145: production, 4 Dec 2026 (TR-5097). The pause cut the run; while the role was paused stranded-work
+  // STUDIO-0146: production, 4 Dec 2026 (TR-5097). The pause cut the run; while the role was paused stranded-work
   // recovery skipped the task, so no hold was made. The resume found none and filed nothing (`not_held`); twelve
   // seconds later stranded-work recovery made the hold, and the settlement blocked the task for good.
   describe("a cut run whose hold was not made yet when the resume reaches its task", () => {

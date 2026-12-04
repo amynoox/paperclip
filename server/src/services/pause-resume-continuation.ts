@@ -34,7 +34,7 @@ import type { PauseResumeOperation, ResumeRequester } from "../modules/agent-lif
  * STUDIO-0118: when nothing is filed because no person asked, the source is refused, the task is blocked for another
  * reason or waits for a blocker, the cut run's own hold is settled, on the same server proof, as the Board's
  * reconciliation settles it (`agent.pause_cut_hold_settled`); the task's status is not touched.
- * STUDIO-0145: a cut legacy run whose hold was not made yet (stranded-work recovery skips a paused role's tasks) gets
+ * STUDIO-0146: a cut legacy run whose hold was not made yet (stranded-work recovery skips a paused role's tasks) gets
  * it at the resume, by stranded-work recovery's own call, before anything is decided (`holdMadeAtResume` on the
  * entries); otherwise the resume found no hold, filed nothing, and the hold made a moment later blocked the task.
  *
@@ -259,7 +259,7 @@ async function continueOne(db: Db, input: PauseResumeContinuation, issueId: stri
   if (evaluated) return null;
 
   const person = input.requestedBy;
-  // STUDIO-0145: the cut run's hold, not made yet, is made now as stranded-work recovery would make it a moment later.
+  // STUDIO-0146: the cut run's hold, not made yet, is made now as stranded-work recovery would make it a moment later.
   const holdMadeAtResume = Boolean(person && RETRY_ACTOR_SOURCES.includes(person.source)
     && await holdCutRunNotHeldYet(db, { companyId, agentId, issueId, cutRunId: cut.id, task }));
   const entry = (action: string, details: Record<string, unknown>): LogActivityInput => ({ companyId, actorType: "system",
@@ -386,7 +386,7 @@ class NotFiled extends Error {
 }
 
 /**
- * STUDIO-0145. Production, 4 Dec 2026 (TR-5097, TR-5260): a pause cut a legacy run at 13:29:49; while the role was
+ * STUDIO-0146. Production, 4 Dec 2026 (TR-5097, TR-5260): a pause cut a legacy run at 13:29:49; while the role was
  * paused, stranded-work recovery skipped its task (STUDIO-0076), so no hold was made. The resume reached the task at
  * 13:39:13, found no hold and filed nothing (`not_held`); twelve seconds later stranded-work recovery made the hold
  * (terminalizeLegacyExecution, recovery/service.ts), and the settlement of unrecoverable executions blocked the task

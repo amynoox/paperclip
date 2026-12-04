@@ -4433,7 +4433,7 @@
       "origin": "The owner's rule of 4 Dec 2026 (never mix included subscription usage with usage that consumes paid credits; alert only on paid credits), lead A of the study of the same day. Branch studio/run-usage-state-43, on studio/setup-token-any-validity-43 (c90b41d831), itself on studio/lot-27-candidate-1 (0b17884c23)."
     },
     {
-      "id": "STUDIO-0145",
+      "id": "STUDIO-0146",
       "title": "The resume makes the hold of a cut run that stranded-work recovery has not made yet, and continues the run",
       "status": "implemented-not-deployed",
       "problem": "Production, 4 Dec 2026 (TR-5097, then TR-5260): a pause cut a legacy run at 13:29:49 UTC. During the pause stranded-work recovery skips the paused role (STUDIO-0076), so the cut run's hold was not made. At 13:39:13 the resume reached the task, found no hold and wrote not_continued (not_held). At 13:39:25 stranded-work recovery made the hold (legacy_execution_requires_reconciliation); at 13:39:40 the settlement of unrecoverable executions blocked the task, since the STUDIO-0135 window no longer applies once the resume has looked. The task stayed blocked on a cancelled run until a person reconciled it.",
