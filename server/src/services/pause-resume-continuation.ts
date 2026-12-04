@@ -34,6 +34,9 @@ import type { PauseResumeOperation, ResumeRequester } from "../modules/agent-lif
  * STUDIO-0118: when nothing is filed because no person asked, the source is refused, the task is blocked for another
  * reason or waits for a blocker, the cut run's own hold is settled, on the same server proof, as the Board's
  * reconciliation settles it (`agent.pause_cut_hold_settled`); the task's status is not touched.
+ * STUDIO-0145: a cut legacy run whose hold was not made yet (stranded-work recovery skips a paused role's tasks) gets
+ * it at the resume, by stranded-work recovery's own call, before anything is decided (`holdMadeAtResume` on the
+ * entries); otherwise the resume found no hold, filed nothing, and the hold made a moment later blocked the task.
  *
  * The task's activity says what happened, with who asked and how that person was signed in:
  * - `agent.pause_cut_work_not_continued`: nothing was filed, with the reason;
@@ -256,11 +259,15 @@ async function continueOne(db: Db, input: PauseResumeContinuation, issueId: stri
   if (evaluated) return null;
 
   const person = input.requestedBy;
+  // STUDIO-0145: the cut run's hold, not made yet, is made now as stranded-work recovery would make it a moment later.
+  const holdMadeAtResume = Boolean(person && RETRY_ACTOR_SOURCES.includes(person.source)
+    && await holdCutRunNotHeldYet(db, { companyId, agentId, issueId, cutRunId: cut.id, task }));
   const entry = (action: string, details: Record<string, unknown>): LogActivityInput => ({ companyId, actorType: "system",
     actorId: PAUSE_RESUME_ACTOR_ID, agentId, action, entityType: "issue", entityId: issueId,
     details: { interruptedRunId: cut.id, readyOperationId,
       ...(person ? { resumedByUserId: person.userId, actorSource: person.source } : {}),
-      ...(replacesRetryRequestId ? { replacesRetryRequestId } : {}), ...details } });
+      ...(replacesRetryRequestId ? { replacesRetryRequestId } : {}), ...(holdMadeAtResume ? { holdMadeAtResume } : {}),
+      ...details } });
   const refuse = async (reason: string, details: Record<string, unknown> = {}) => {
     await recordOnce(db, write, entry(PAUSE_CUT_WORK_NOT_CONTINUED, { reason, ...details }));
     return "notContinued" as const;
@@ -277,8 +284,8 @@ async function continueOne(db: Db, input: PauseResumeContinuation, issueId: stri
   };
   if (!person) return refuseAfterSettlingOwnHold("resumed_without_a_person");
   if (!RETRY_ACTOR_SOURCES.includes(person.source)) return refuseAfterSettlingOwnHold("resume_source_not_allowed");
-  // No hold: a run cut before it started, a reconciled run, or a task a person's request already released. The
-  // task's ordinary wakes start it; this files nothing.
+  // No hold: a run that needs no reconciliation, a reconciled run, or a task a person's request already released.
+  // The task's ordinary wakes start it; this files nothing. (A cut run whose hold was simply not made yet got it above.)
   if (!blocker?.recoveryActionId) return refuse("not_held");
   if (blocker.runId !== cut.id) return refuse("held_for_another_reason",
     { recoveryActionId: blocker.recoveryActionId, cause: blocker.cause });
@@ -376,6 +383,47 @@ async function recordOnce(db: Db, write: Record_, input: LogActivityInput) {
 /** A refusal decided inside the filing transaction: it rolls back whatever that transaction wrote. */
 class NotFiled extends Error {
   constructor(readonly reason: string) { super(reason); }
+}
+
+/**
+ * STUDIO-0145. Production, 4 Dec 2026 (TR-5097, TR-5260): a pause cut a legacy run at 13:29:49; while the role was
+ * paused, stranded-work recovery skipped its task (STUDIO-0076), so no hold was made. The resume reached the task at
+ * 13:39:13, found no hold and filed nothing (`not_held`); twelve seconds later stranded-work recovery made the hold
+ * (terminalizeLegacyExecution, recovery/service.ts), and the settlement of unrecoverable executions blocked the task
+ * at 13:39:40, because the resume had already looked at it (STUDIO-0135). The task stayed blocked until a person
+ * with the right to reconcile it came. "No hold" meant "no hold yet", not "nothing to reconcile".
+ *
+ * Makes the hold now, with the very call stranded-work recovery makes on a task whose latest run is a stopped legacy
+ * run that needs reconciliation, so that the resume treats it at once on its usual path (the Retry in the person's
+ * name, its stop proof, or STUDIO-0118's settlement). Only for an open task not under review, no live run on it
+ * other than the cut run, no live wake request for it (stranded-work recovery skips such a task too), no hold on it
+ * yet and none ever made for this run (a reconciled run gets none again), the cut run legacy, started (a run cut
+ * before it started did no work) and still needing reconciliation. True when a hold was made.
+ */
+async function holdCutRunNotHeldYet(db: Db, input: { companyId: string; agentId: string; issueId: string; cutRunId: string;
+  task: { status: string; executionRunId: string | null; checkoutRunId: string | null } }) {
+  const { companyId, agentId, issueId, cutRunId, task } = input;
+  if (!["todo", "in_progress"].includes(task.status)) return false;
+  if ([task.executionRunId, task.checkoutRunId].some(runId => runId && runId !== cutRunId)) return false;
+  if ((await getExecutionBlocker(db, companyId, issueId))?.recoveryActionId) return false;
+  // A hold already made for this run, even one a person has since reconciled, is never made again.
+  const [made] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+    eq(issueRecoveryActions.fingerprint, `legacy-execution:${cutRunId}`))).limit(1);
+  if (made) return false;
+  const [liveWake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, LIVE_WAKE_STATUSES),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).limit(1);
+  if (liveWake) return false;
+  const { legacyReconciliationRunFields, legacyExecutionNeedsReconciliationWithEvidence, terminalizeLegacyExecution } =
+    await import("./legacy-execution-recovery.js");
+  const [run] = await db.select(legacyReconciliationRunFields).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, cutRunId))).limit(1);
+  // A run the pause cut before it started did no work: the resume leaves it as before (not_held).
+  if (!run || run.agentId !== agentId || run.runtimeMode !== "legacy" || !run.startedAt) return false;
+  if (!await legacyExecutionNeedsReconciliationWithEvidence(db, run)) return false;
+  await terminalizeLegacyExecution({ db, run, status: run.status, fromStatuses: [run.status] });
+  return Boolean((await getExecutionBlocker(db, companyId, issueId))?.recoveryActionId);
 }
 
 type OwnBlock = { recoveryActionId: string; statusVersion: number; previousStatus: string };
