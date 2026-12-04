@@ -4232,7 +4232,9 @@
         "On an upstream update, replace the word Paperclip by BlackBird in new visible UI texts only; keep agent prompts (agent-onboarding-prompt, dot and grok setup prompts, Slack and GitHub setup prompts, webhookAgentInstructions, the first onboarding task title), texts that must match server text (successful-run-handoff, adjacent-errors, the Paperclip Review check), and the names of upstream services and editions (Paperclip Cloud, Paperclip Labs, Paperclip EE and Enterprise).",
         "Keep the experimental settings cards in alphabetical order of their displayed titles: BlackBird Runner sorts before Built-in Agents, BlackBird Developer Mode before Managed Environment Only."
       ],
-      "commits": [],
+      "commits": [
+        "7d891868d7"
+      ],
       "origin": "The owner's word of 4 Dec 2026. Branch studio/blackbird-name-43, on 96a613c3 (studio.43 server lot)."
     }
   ]
