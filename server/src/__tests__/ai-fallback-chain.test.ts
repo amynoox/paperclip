@@ -588,6 +588,32 @@ describePostgres("AI fallback chain", () => {
       .toEqual({ enabled: false, steps });
   });
 
+  it("STUDIO-0145: a save that changes nothing a step sets keeps the pending switch", () => {
+    const steps = [{ engine: "claude", connectionId: C2, grantId: G2, model: "claude-sonnet-5-5" }, { engine: "claude", connectionId: C1, grantId: G1 }];
+    const runtimeConfig = { aiConnection: claudeBinding(C1, G1), aiFallback: { enabled: true, steps, pendingApply: "current" } };
+    const pending = { adapterType: "claude_local", adapterConfig: homeClaude, runtimeConfig };
+    // The same settings sent again with an empty key, or with another setting the chain does not set: the mark stays.
+    expect(settleAiChainOnSave(pending, "claude_local", { ...homeClaude, env: {} }, runtimeConfig)).toBe(runtimeConfig);
+    expect(settleAiChainOnSave(pending, "claude_local", { ...homeClaude, cwd: "/work/other" }, runtimeConfig)).toBe(runtimeConfig);
+    // A model changed by hand still cancels it.
+    expect((settleAiChainOnSave(pending, "claude_local", { ...homeClaude, env: {}, model: "claude-haiku-5-5" }, runtimeConfig)!.aiFallback as any).pendingApply)
+      .toBeUndefined();
+    // Codex: the legacy effort key sent under its new name is the same effort.
+    const codexChain = { enabled: true, steps: [{ engine: "codex", model: "gpt-5.5" }], pendingApply: "current" };
+    const codex = { adapterType: "codex_local", adapterConfig: { model: "gpt-5.4", reasoningEffort: "high" }, runtimeConfig: { aiFallback: codexChain } };
+    expect(settleAiChainOnSave(codex, "codex_local", { model: "gpt-5.4", modelReasoningEffort: "high" }, codex.runtimeConfig)).toBe(codex.runtimeConfig);
+
+    // On a step that set the model, the role's own settings are kept aside: other settings of the save go there, with its own model.
+    const ownAside = { adapterConfig: homeClaude, aiConnection: claudeBinding(C1, G1) };
+    const onStep = {
+      adapterType: "claude_local", adapterConfig: { ...homeClaude, model: "claude-sonnet-5-5" },
+      runtimeConfig: { aiConnection: claudeBinding(C2, G2), aiFallback: { enabled: true, steps, saved: { claude: ownAside }, pendingApply: "saved" } },
+    };
+    const next = settleAiChainOnSave(onStep, "claude_local", { ...onStep.adapterConfig, env: { LANG: "fr" } }, onStep.runtimeConfig)!;
+    expect(next.aiFallback).toMatchObject({ pendingApply: "saved", saved: { claude: { adapterConfig: { ...homeClaude, env: { LANG: "fr" } }, aiConnection: claudeBinding(C1, G1) } } });
+    expect(settleAiChainOnSave(onStep, "claude_local", onStep.adapterConfig, onStep.runtimeConfig)).toBe(onStep.runtimeConfig);
+  });
+
   /**
    * STUDIO-0142. The provider read is replaced by a fake that answers per
    * account and counts its calls; no test reads a real account or holds a token.

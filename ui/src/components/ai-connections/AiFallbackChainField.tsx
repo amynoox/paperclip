@@ -244,6 +244,9 @@ export function AiFallbackChainField({ companyId, agentId, runtimeConfig, readOn
       {usage.data?.pending && !dirty && (
         <p className="text-xs text-muted-foreground">Saved during a run: the role takes its step before its next run.</p>
       )}
+      {stored.enabled && usage.data?.current === -1 && !usage.data.pending && !dirty && (
+        <p className="text-xs text-muted-foreground">The role runs on settings set by hand, on none of these steps: the chain leaves it there until it is saved again.</p>
+      )}
       <ol className="space-y-2">
         {draft.steps.map((step, index) => {
           const fieldId = `${baseId}-step-${index}`;
