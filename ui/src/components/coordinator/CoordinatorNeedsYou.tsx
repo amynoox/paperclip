@@ -29,6 +29,7 @@ import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
 import { readIssueReviewPolicyMetadata } from "@/lib/review-policy";
 import { CoordinatorDecisionReceipt as Receipt } from "./CoordinatorDecisionReceipt";
 import { DecisionNotificationsControl } from "@/components/DecisionNotificationsControl";
+import { coordinatorDecisionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { cn } from "@/lib/utils";
@@ -233,7 +234,7 @@ export function CoordinatorNeedsYou() {
         <div className="min-h-0 flex-1 overflow-y-auto p-4"><HistoryPanel companyId={selectedCompanyId} agents={agentQuery.data ?? []} onClose={closeHistory} mobile /></div>
       </SheetContent>
     </Sheet> : null}
-    <header className="flex items-center justify-between gap-3"><h1 className="text-2xl font-medium">Inbox</h1><div className="flex flex-wrap items-center justify-end gap-2"><DecisionNotificationsControl companyId={selectedCompanyId} /><Button variant="ghost" onClick={showHistory}><History className="size-4" />Decision history</Button></div></header>
+    <header className="flex items-center justify-between gap-3"><h1 className="text-2xl font-medium">Inbox</h1><div className="flex flex-wrap items-center justify-end gap-2"><DecisionNotificationsControl companyId={selectedCompanyId} badgeCount={feed.data ? coordinatorDecisionCount(feed.data) : undefined} /><Button variant="ghost" onClick={showHistory}><History className="size-4" />Decision history</Button></div></header>
     <div data-canonical-toolbar="coordinator-decisions" role="toolbar" aria-label="Decisions controls" className="flex flex-wrap items-center gap-2">
       <ToolbarSearch query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search decisions or task IDs…" />
       <NativeSelect aria-label="Filter decisions by agent" value={agentFilter} onChange={(event) => setAgentFilter(event.target.value)} className="w-auto max-w-full min-w-0 truncate"><option value="">All agents</option>{(agentQuery.data ?? []).map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</NativeSelect>

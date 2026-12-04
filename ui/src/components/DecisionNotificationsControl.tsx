@@ -13,7 +13,7 @@ type State = "checking" | "off" | "on" | "busy" | "unavailable";
  * and not yet subscribed; once on, it offers to turn them off. Each new decision
  * waiting for the reader then arrives as a notification, the Inbox count as badge.
  */
-export function DecisionNotificationsControl({ companyId, environment }: { companyId: string | null | undefined; environment?: WebPushEnvironment }) {
+export function DecisionNotificationsControl({ companyId, badgeCount, environment }: { companyId: string | null | undefined; badgeCount?: number; environment?: WebPushEnvironment }) {
   const eligible = !!companyId && canOfferDecisionNotifications(environment);
   const publicKey = useQuery({
     queryKey: ["push", "public-key"],
@@ -66,12 +66,15 @@ export function DecisionNotificationsControl({ companyId, environment }: { compa
         applicationServerKey: applicationServerKeyFromBase64Url(publicKey.data.publicKey),
       });
       await pushApi.subscribe(companyId, subscription.toJSON());
+      // iOS refuses the badge before permission and the page re-syncs it only when
+      // the count changes: put the Inbox count on the icon as soon as it is granted.
+      if (badgeCount !== undefined) syncAppBadge(badgeCount, environment);
       setState("on");
     } catch {
       setError("Notifications could not be turned on.");
       setState("off");
     }
-  }, [container, notification, publicKey.data, companyId]);
+  }, [container, notification, publicKey.data, companyId, badgeCount, environment]);
 
   const disable = useCallback(async () => {
     if (!container) return;
