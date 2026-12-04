@@ -4005,6 +4005,15 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/agents/{id}/ai-fallback/usage",
+  tags: ["agents"],
+  summary: "Get the last usage read of each Claude step of the agent's AI fallback chain (cache only)",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/agents/{id}/config-revisions",
   tags: ["agents"],
   summary: "List agent config revisions",
