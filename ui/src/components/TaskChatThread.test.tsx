@@ -6049,6 +6049,6 @@ it("explains a missing provider runtime with an installation repair", () => {
   expect(container.textContent).toContain("Runtime missing");
   const toggle = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-collapsible-marker"] button[aria-expanded]')!;
   flushSync(() => toggle.click());
-  expect(container.textContent).toContain("Reinstall or rebuild Paperclip");
+  expect(container.textContent).toContain("Reinstall or rebuild BlackBird");
   expect(container.textContent).toContain("test the agent's runtime");
 });

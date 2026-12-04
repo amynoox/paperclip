@@ -209,7 +209,7 @@ function GitHubPassingScore({
       <p id={`${id}-help`} className="text-xs text-muted-foreground">
         {value === null
           ? "Publishes a neutral check without a score requirement. GitHub can accept neutral checks for merging."
-          : "Paperclip passes the check when a complete review of the latest commit meets this score. Lower scores fail. This does not approve the PR."}
+          : "BlackBird passes the check when a complete review of the latest commit meets this score. Lower scores fail. This does not approve the PR."}
       </p>
       <p className="text-xs text-muted-foreground">
         To block merging, require the <strong>Paperclip Review</strong> check from this App in your GitHub branch rules.{" "}
@@ -927,7 +927,7 @@ export function GitHubAccessEditor({
             </>
           )}
           <p className="text-xs text-muted-foreground">
-            The member accountable for automatically created Paperclip tasks.
+            The member accountable for automatically created BlackBird tasks.
             GitHub authors remain recorded separately. This grants no access to
             the member’s personal credentials.
           </p>
