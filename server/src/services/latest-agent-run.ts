@@ -1,0 +1,57 @@
+import { and, desc, eq, or, sql } from "drizzle-orm";
+import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { isGovernancePauseStop } from "./governance-pause-stop.js";
+
+type Run = typeof heartbeatRuns.$inferSelect;
+
+/** How many of the agent's latest runs on a task are read to find its latest work. */
+const LATEST_RUNS_READ = 20;
+
+/**
+ * STUDIO-0141: a run cancelled before it ever started, by anything but a pause, that ended no later than an older run
+ * of the agent on the task: a duplicate that newer bookkeeping retired (production: `issue_disposition_repair_superseded`)
+ * while the older run kept working. It did no work, so it does not hide the older run.
+ */
+function retiredBeforeStart(run: Run) {
+  return run.status === "cancelled" && run.startedAt === null && !isGovernancePauseStop(run);
+}
+
+const ENDED_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
+/** When the run ended; a run that has not ended yet ends after any other. */
+const endedAt = (run: Run) => run.finishedAt?.getTime()
+  ?? (ENDED_STATUSES.includes(run.status) ? run.updatedAt.getTime() : Number.POSITIVE_INFINITY);
+
+/**
+ * The agent's latest run on the task, as the continuation rules read it: the latest by creation, except that a run
+ * retired before it started (see `retiredBeforeStart`) is passed over when an older run ended after it or at the same
+ * time. Production, 3 Dec 2026 (TR-3402): run dcffb5c6 worked for twenty minutes and a pause cut it; run 2193d8b2,
+ * created two seconds after it, was cancelled a minute later without ever starting. The resume read 2193d8b2 as the
+ * latest run, wrote nothing for the task, and the task's hold blocked it.
+ */
+export async function latestAgentWorkRunOnTask(db: Db, input: { companyId: string; agentId: string; issueId: string }) {
+  return (await latestAgentRunsOnTask(db, input)).work;
+}
+
+/**
+ * Both readings of the agent's latest run on the task: `latest`, the latest by creation, and `work`, the latest work
+ * (`latestAgentWorkRunOnTask`). A Retry may name either: a Board Retry from the hold of a run retired before it started
+ * names that run (STUDIO-0110), the resume of a pause names the run the pause cut (STUDIO-0141).
+ */
+export async function latestAgentRunsOnTask(db: Db, input: { companyId: string; agentId: string; issueId: string }) {
+  const runs = await db.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`)))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(LATEST_RUNS_READ);
+  let passedOverEndedAt = Number.NEGATIVE_INFINITY;
+  for (const run of runs) {
+    if (retiredBeforeStart(run)) {
+      passedOverEndedAt = Math.max(passedOverEndedAt, endedAt(run));
+      continue;
+    }
+    // Every newer run passed over ended no later than this one: this run is the agent's latest work on the task.
+    // Otherwise a newer run retired after this one ended: the newer one stays the latest, as before.
+    return { latest: runs[0], work: endedAt(run) >= passedOverEndedAt ? run : runs[0] };
+  }
+  return { latest: runs[0], work: runs[0] };
+}
