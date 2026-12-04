@@ -3960,6 +3960,7 @@
         "server/src/services/ai-fallback-chain.ts",
         "server/src/services/heartbeat/provider-limit-wait.ts",
         "server/src/services/heartbeat/retries.ts",
+        "server/src/services/legacy-execution-recovery.ts",
         "server/src/routes/agents.ts",
         "server/src/__tests__/ai-fallback-chain.test.ts",
         "ui/src/components/ai-connections/AiFallbackChainField.tsx",
@@ -3972,7 +3973,7 @@
         "queries": [],
         "details": "Not searched. Upstream AI connection pools (round_robin, usage_aware) cover a related need, but they pin a task to one member, read provider usage to choose (usage_aware), and leave the agent's engine unchanged; none of the three fits this need."
       },
-      "validation": "Postgres integration (vitest, WSL): the second account after a weekly limit, then Codex with the agent's last Codex model and effort, the whole chain full (the wake waits for the earliest reset, one alert), the return to the first account once its reset has passed, a lighter model on the same account when only one model family is limited, a passing saturation ignored, the immediate retry when a step is usable and today's hold when none is. jsdom: the chain editor on the agent settings page.",
+      "validation": "Postgres integration (vitest, WSL): the second account after a weekly limit, then Codex with the agent's last Codex model and effort, the whole chain full (the wake waits for the earliest reset, one alert), the return to the first account once its reset has passed, a lighter model on the same account when only one model family is limited, a passing saturation ignored, the immediate retry when a step is usable and today's hold when none is. jsdom: the chain editor on the agent settings page. Regression on the assembled head: 8 server files, 809 passed, 13 failed, the same 13 in heartbeat-process-recovery.test.ts as on studio.40 intact; tsc unchanged (309, none in a touched file). UI: 16 files, 344 passed; tsc unchanged (9, storybook).",
       "migration": "None. The chain lives in the agent's runtimeConfig.aiFallback; nothing is set by default, so behaviour is unchanged until the owner fills the chain of an agent.",
       "rollback": "Restore the previous tested server and UI payloads using the deployment procedure. A chain left in runtimeConfig is then ignored.",
       "retireWhen": "When upstream moves an agent between accounts and engines on a usage limit without reading provider usage.",
@@ -3980,7 +3981,9 @@
         "On an upstream update, keep the chain step before the provider usage limit wait in deferRunForProviderLimit.",
         "Keep the chain check before the legacy reconciliation hold in scheduleBoundedRetryForRun, and only for the provider_quota family."
       ],
-      "commits": [],
+      "commits": [
+        "26c3d78dce"
+      ],
       "origin": "The owner's word of 4 Dec 2026. Branch studio/ai-fallback-chain-42, on studio.41 (d0e054af60)."
     }
   ]
