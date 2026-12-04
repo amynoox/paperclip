@@ -1,4 +1,5 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { aiFallbackLiftsLegacyHold } from "./ai-fallback-chain.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { notifyInstructionCollection } from "./instruction-collection-notifications.js";
@@ -119,8 +120,12 @@ export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run
   // when the task was reopened, and was held as a cut execution that no Retry could ever release.
   if (await isSuppressedScheduledRetryVerified(db, run)) return false;
   if (await isInterruptedNativePreparation(db, run)) return false;
-  return await hasUnrestoredRemoteWorkspace(db, run) ||
-    (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run))
+  if (await hasUnrestoredRemoteWorkspace(db, run)) return true;
+  // STUDIO-0138: a usage limit the agent's AI fallback chain moves past needs no reconciliation. Never when files
+  // must be recovered. A savepoint keeps a failed read from aborting the transaction that settles the run.
+  if (legacyExecutionNeedsReconciliation(run) && !hasRequiredWorkspaceRecovery(run.resultJson) && !hasWorkspaceRestoreFailure(run.resultJson)
+      && await db.transaction(savepoint => aiFallbackLiftsLegacyHold(savepoint as unknown as Db, run)).catch(() => false)) return false;
+  return (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run))
       && !(await isPreDispatchExecutionWaitVerified(db, run)));
 }
 

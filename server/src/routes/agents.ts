@@ -46,6 +46,7 @@ import {
 } from "@paperclipai/shared";
 import { toolConnections } from "@paperclipai/db";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { aiFallbackChainSchema } from "../services/ai-fallback-chain.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
 import { antigravityConnectionModels } from "../services/antigravity-connection-models.js";
 import { resolveAntigravityCandidateAdmission, resolveKimiCandidateAdmission } from "../services/native-runtime/acpx-qualification.js";
@@ -5642,6 +5643,22 @@ export function agentRoutes(
         existing.runtimeConfig,
       );
       requestedRuntimeConfig = req.actor.source === "mcp_oauth" ? { ...existing.runtimeConfig, ...runtimeConfig } : runtimeConfig;
+      // STUDIO-0138: the AI fallback chain is checked here; its accounts must be Claude accounts this actor may use.
+      if (requestedRuntimeConfig.aiFallback !== undefined && requestedRuntimeConfig.aiFallback !== null) {
+        const chain = aiFallbackChainSchema.safeParse(requestedRuntimeConfig.aiFallback);
+        if (!chain.success) throw unprocessable("Invalid AI fallback chain", { issues: chain.error.issues });
+        const visible = await aiConnectionService(db).list(existing.companyId, responsibleUserForAiRequest(req) ?? "");
+        for (const step of chain.data.steps) {
+          if (step.engine !== "claude") continue;
+          if (!visible.some(account => account.id === step.connectionId && account.grantId === step.grantId && account.provider === "anthropic")) {
+            throw unprocessable("Choose a Claude account you may use in this company for each step of the AI fallback chain");
+          }
+        }
+        // The copies the server keeps to return to an engine survive a save that does not send them.
+        const keptSaved = asRecord(asRecord(existing.runtimeConfig.aiFallback)?.saved);
+        requestedRuntimeConfig = { ...requestedRuntimeConfig,
+          aiFallback: { ...chain.data, ...(!chain.data.saved && keptSaved ? { saved: keptSaved } : {}) } };
+      }
     }
     const touchesAdapterConfiguration =
       hasOwn(patchData, "adapterType") ||

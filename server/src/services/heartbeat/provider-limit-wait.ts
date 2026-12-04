@@ -4,6 +4,7 @@ import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { agentProviderLimitCooldown } from "../native-runtime/native-startup-retry.js";
 import { parseObject } from "../../adapters/utils.js";
+import { applyAiFallbackStep, earliestChainReset, planAiFallback, recordAiFallbackChainFull } from "../ai-fallback-chain.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -46,6 +47,34 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
     if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
     const now = new Date();
+    // STUDIO-0138: an agent with an AI fallback chain waits only when every step is out of allowance.
+    const plan = await planAiFallback(db, agent, now).catch((err: unknown) => {
+      logger.warn({ err, runId: run.id }, "AI fallback chain unavailable before dispatch");
+      return null;
+    });
+    if (plan) {
+      if (plan.target === plan.current) return false;
+      if (plan.target !== null) {
+        if (await applyAiFallbackStep(db, agent, plan, { runId: run.id, now })) {
+          // The run was claimed under the previous settings; it starts again at once under the new ones.
+          return deferUntil(run, agent, now, {
+            resetAt: new Date(now.getTime() + 1000), resetReported: true, category: "ai_fallback", sourceRunId: run.id,
+            message: `Paperclip moved this agent to step ${plan.target + 1} of its AI fallback chain (${plan.chain.steps[plan.target]!.engine}). This work starts again at once.`,
+          });
+        }
+        // The move did not happen: the agent waits as it would without a chain.
+      } else {
+        const resetAt = earliestChainReset(plan);
+        if (resetAt) {
+          await recordAiFallbackChainFull(db, agent, plan, { runId: run.id, resetAt, now })
+            .catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to record the full AI fallback chain"));
+          return deferUntil(run, agent, now, {
+            resetAt, resetReported: true, category: "quota_exhausted", sourceRunId: plan.limits[0]?.sourceRunId ?? null,
+            message: `Every account of this agent's AI fallback chain is out of allowance. The first one is expected to reset at ${resetAt.toISOString()}. Paperclip will start this work then.`,
+          });
+        }
+      }
+    }
     const cooldown = await agentProviderLimitCooldown(db, {
       companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
     }).catch((err: unknown) => {
@@ -54,10 +83,19 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       return null;
     });
     if (!cooldown) return false;
+    return deferUntil(run, agent, now, {
+      ...cooldown,
+      message: `The provider usage limit for this agent is expected to reset at ${cooldown.resetAt.toISOString()}${
+        cooldown.resetReported ? "" : " (no reset time was reported, so Paperclip waits one hour)"
+      }. Paperclip will start this work then.`,
+    });
+  }
+
+  async function deferUntil(run: HeartbeatRun, agent: Agent, now: Date, cooldown: {
+    resetAt: Date; resetReported: boolean; category: string; sourceRunId: string | null; message: string;
+  }): Promise<boolean> {
     const resetAt = cooldown.resetAt.toISOString();
-    const message = `The provider usage limit for this agent is expected to reset at ${resetAt}${
-      cooldown.resetReported ? "" : " (no reset time was reported, so Paperclip waits one hour)"
-    }. Paperclip will start this work then.`;
+    const message = cooldown.message;
     const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
       error: message, errorCode: "provider_limit_wait", finishedAt: now,
       resultJson: {
