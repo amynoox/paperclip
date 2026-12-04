@@ -42,6 +42,7 @@ import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
 import { timeAgo } from "@/lib/timeAgo";
 import { CoordinatorDecisionReceipt as Receipt } from "./CoordinatorDecisionReceipt";
 import { DecisionNotificationsControl } from "@/components/DecisionNotificationsControl";
+import { coordinatorDecisionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
 import { CoordinatorReviewPanel, needsYouArtifact, needsYouArtifactLabel, needsYouMentionedArtifact, type NeedsYouArtifact } from "./CoordinatorReviewPanel";
 import { BlockedTaskCardBody, RecoveryCardBody, ReviewTaskCardBody } from "./NeedsYouCardBodies";
@@ -514,7 +515,7 @@ export function CoordinatorNeedsYou() {
           options={[{ value: "type", label: "By type" }, { value: "task", label: "By task" }, { value: "agent", label: "By agent" },
             { value: "project", label: "By project" }, { value: "none", label: "No grouping" }]} />
         {/* STUDIO-0140: "Enable notifications" of the installed app (renders nothing elsewhere). */}
-        <DecisionNotificationsControl companyId={selectedCompanyId} />
+        <DecisionNotificationsControl companyId={selectedCompanyId} badgeCount={feed.data ? coordinatorDecisionCount(feed.data) : undefined} />
         <DropdownMenu>
           <DropdownMenuTrigger asChild><Button variant="ghost" size="sm" data-attention-view-menu>View<ChevronDown className="size-4" /></Button></DropdownMenuTrigger>
           <DropdownMenuContent align="end" collisionPadding={8} className="w-(--sz-260px)">
