@@ -8,6 +8,7 @@ import { OFF_SURFACE_ATTENTION_SPACING_MS } from "@/lib/query-invalidation-batch
 import { useCoordinatorWorkspaceEnabled } from "./useCoordinatorWorkspaceEnabled";
 import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey, coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { useLocation } from "@/lib/router";
+import { syncAppBadge } from "@/lib/web-push";
 
 /** Navigation never starts a full-feed read. Reuse it on pages that own one;
  * elsewhere (including `/decisions/queues/:key`, which uses a queue-specific
@@ -51,7 +52,12 @@ export function useCoordinatorAttentionCount(companyId: string | null | undefine
     schedule();
     return () => window.clearTimeout(timer);
   }, [canRead, companyId, nextSnoozeAt, queryClient]);
-  return canRead ? coordinatorDecisionCount(latest) : 0;
+  const count = canRead ? coordinatorDecisionCount(latest) : 0;
+  // STUDIO-0140: the app icon badge follows the Inbox decision count each time it
+  // is read, so opening the app re-syncs a badge left by a push. Nothing before a first read.
+  const known = canRead && latest !== undefined;
+  useEffect(() => { if (known) syncAppBadge(count); }, [known, count]);
+  return count;
 }
 
 /** STUDIO-0136: the Inbox badge is the number of decisions waiting for the

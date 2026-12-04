@@ -150,6 +150,7 @@ import { z } from "zod";
 import { logger } from "../middleware/logger.js";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { assertAddresseeWakeIssue } from "./addressee-wake-issue.js";
+import { queueDecisionPush } from "./decision-push.js";
 import { planOwnerCardRoute, recordOwnerCardRoute } from "./recovery/owner-attention.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
@@ -3706,6 +3707,8 @@ export function issueThreadInteractionService(
         interactionKind: "connection_intent",
         usedDeprecatedResolverPolicyAlias: false,
       });
+      // STUDIO-0140: a new connection card waits for its addressee.
+      if (inserted) queueDecisionPush(db, issue.companyId, { sourceKind: "issue_thread_interaction", subjectId: interaction.id });
       return interaction;
     },
     updateConnectionIntentPhase: async (
@@ -5876,6 +5879,10 @@ export function issueThreadInteractionService(
         interactionKind: interaction.kind,
         usedDeprecatedResolverPolicyAlias,
       });
+      // STUDIO-0140: a new card notifies the devices of each person whose Inbox
+      // decision count counts it (decision-push.ts reads that rule; a card an
+      // agent can answer is not in any person's feed, so it rings nobody).
+      queueDecisionPush(db, issue.companyId, { sourceKind: "issue_thread_interaction", subjectId: interaction.id });
       return interaction;
     },
 

@@ -36,6 +36,7 @@ const apiPrefixes: Record<string, string> = {
   "fast-responses.ts": "/api",
   "prompt-injection-prevention.ts": "/api",
   "attention.ts": "/api",
+  "push.ts": "/api",
   "approvals.ts": "/api",
   "assets.ts": "/api",
   "auth.ts": "/api/auth",
