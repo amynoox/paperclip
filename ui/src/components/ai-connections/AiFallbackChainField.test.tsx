@@ -129,6 +129,27 @@ it("refuses a duplicate step before saving and reorders steps", async () => {
   expect(container.textContent).toContain("A chain in use needs at least two steps.");
 });
 
+it("says when the role runs on hand settings, on none of the steps", async () => {
+  const handLine = "The role runs on settings set by hand, on none of these steps: the chain leaves it there until it is saved again.";
+  runtimeConfig = { aiFallback: { enabled: true, steps: [
+    { engine: "claude", connectionId: "ultra-1", grantId: "ultra-1-grant" },
+    { engine: "claude", connectionId: "ultra-2", grantId: "ultra-2-grant" },
+  ] } };
+  render();
+  await settle();
+  expect(container.textContent).toContain(handLine);
+  expect(container.textContent).not.toContain("runs now");
+  // A switch still to come, or a role on a step: no such line.
+  flushSync(() => root.unmount());
+  mocks.aiFallbackUsage.mockResolvedValue({ steps: [], current: -1, pending: true });
+  root = createRoot(container);
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render();
+  await settle();
+  expect(container.textContent).toContain("Saved during a run: the role takes its step before its next run.");
+  expect(container.textContent).not.toContain(handLine);
+});
+
 it("shows the usage line, the runs now badge on the current step and the last resort", async () => {
   const checkedAt = "2026-12-04T09:41:00.000Z";
   const window = (id: string, label: string, usedPercent: number) => ({ id, label, usedPercent, resetsAt: null });

@@ -587,10 +587,13 @@ export async function describeAiChainNow(
  * STUDIO-0145, on a save of the agent: settles the mark of a chain still to
  * apply. A chain whose steps or switch changed is marked, so its highest usable
  * step becomes what the role runs on, at once with no live run or before the
- * next run. A chain left as it was keeps its mark, unless the role's settings
- * were changed by hand in this save: the chain then stays out of the way, as it
- * always did for settings that match none of its steps. Returns the runtime
- * config to save, or `next` unchanged.
+ * next run. A chain left as it was keeps its mark, unless the role's engine,
+ * model, effort or account were changed by hand in this save: the chain then
+ * stays out of the way, as it always did for settings that match none of its
+ * steps. Other settings (such as `env`) are not the chain's: changing them keeps
+ * the mark, and when the role's own settings are kept aside they go there too,
+ * so the switch does not undo them. Returns the runtime config to save, or
+ * `next` unchanged.
  */
 export function settleAiChainOnSave(
   existing: Pick<Agent, "adapterType" | "adapterConfig" | "runtimeConfig">,
@@ -606,18 +609,45 @@ export function settleAiChainOnSave(
   const storedParsed = aiFallbackChainSchema.safeParse(record(existing.runtimeConfig).aiFallback);
   const stored = storedParsed.success ? storedParsed.data : null;
   const chain = parsed.data;
-  const byHand = nextAdapterType !== existing.adapterType
-    || !isDeepStrictEqual(nextAdapterConfig, record(existing.adapterConfig))
-    || !isDeepStrictEqual(runtime.aiConnection ?? null, record(existing.runtimeConfig).aiConnection ?? null);
+  // Only what a step sets counts as a hand change: a save that also sends other settings, or an empty key, is not one.
+  const byHand = !isDeepStrictEqual(
+    chainSettings(nextAdapterType, nextAdapterConfig, runtime.aiConnection),
+    chainSettings(existing.adapterType, record(existing.adapterConfig), record(existing.runtimeConfig).aiConnection),
+  );
   const changed = !stored || stored.enabled !== chain.enabled || !isDeepStrictEqual(stored.steps, chain.steps);
   let pendingApply: "current" | "saved" | undefined;
   if (!chain.enabled || (nextAdapterType !== "claude_local" && nextAdapterType !== "codex_local")) pendingApply = undefined;
   // Settings set by hand in the same save are the role's own; otherwise they may be a step's.
   else if (changed) pendingApply = byHand ? "current" : aiFallbackOwnSettingsAt(existing, stored);
   else pendingApply = byHand ? undefined : stored?.pendingApply;
-  if (pendingApply === chain.pendingApply) return next;
-  const { pendingApply: _previous, ...rest } = chain;
-  return { ...runtime, aiFallback: { ...rest, ...(pendingApply ? { pendingApply } : {}) } };
+  const saved = pendingApply === "saved" ? keepOtherSettings(chain.saved, nextAdapterType, nextAdapterConfig) : chain.saved;
+  if (pendingApply === chain.pendingApply && saved === chain.saved) return next;
+  const { pendingApply: _previous, saved: _saved, ...rest } = chain;
+  return { ...runtime, aiFallback: { ...rest, ...(saved ? { saved } : {}), ...(pendingApply ? { pendingApply } : {}) } };
+}
+
+/** STUDIO-0145: what a step sets on the role (engine, model, effort, account); other settings, such as `env`, are not the chain's. */
+function chainSettings(adapterType: string, adapterConfig: Record<string, unknown>, aiConnection: unknown) {
+  const model = typeof adapterConfig.model === "string" && adapterConfig.model ? adapterConfig.model : null;
+  const connection = Object.keys(record(aiConnection)).length > 0 ? aiConnection : null;
+  return { adapterType, model, effort: agentEffort(adapterType, adapterConfig) ?? null, aiConnection: connection };
+}
+
+const CHAIN_KEYS = ["model", "effort", "modelReasoningEffort", "reasoningEffort"];
+
+/**
+ * STUDIO-0145: the role's own settings kept aside take the other settings of
+ * this save, with their own model and effort, so the pending switch keeps them.
+ */
+function keepOtherSettings(saved: AiFallbackChain["saved"], adapterType: string, adapterConfig: Record<string, unknown>): AiFallbackChain["saved"] {
+  const engine = adapterType === "codex_local" ? "codex" : "claude";
+  const kept = record(saved?.[engine]);
+  if (Object.keys(kept).length === 0) return saved;
+  const own = record(kept.adapterConfig);
+  const merged: Record<string, unknown> = Object.fromEntries(Object.entries(adapterConfig).filter(([key]) => !CHAIN_KEYS.includes(key)));
+  for (const key of CHAIN_KEYS) if (own[key] !== undefined) merged[key] = own[key];
+  if (isDeepStrictEqual(merged, own)) return saved;
+  return { ...saved, [engine]: { ...kept, adapterConfig: merged } };
 }
 
 /** The earliest reset among the steps that are out of allowance. */
