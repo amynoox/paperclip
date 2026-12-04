@@ -4,7 +4,10 @@ import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { agentProviderLimitCooldown } from "../native-runtime/native-startup-retry.js";
 import { parseObject } from "../../adapters/utils.js";
-import { applyAiFallbackStep, earliestChainReset, planAiFallback, recordAiFallbackChainFull } from "../ai-fallback-chain.js";
+import {
+  applyAiFallbackStep, earliestChainReset, planAiFallback, recordAiFallbackChainFull, recordAiFallbackPaidCredits,
+  type AiFallbackPlan,
+} from "../ai-fallback-chain.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -31,6 +34,17 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     releaseIssueExecutionAndPromote, finalizeAgentStatus,
   } = deps;
 
+  async function paidCredits(run: HeartbeatRun, agent: Agent, plan: AiFallbackPlan, now: Date) {
+    await recordAiFallbackPaidCredits(db, agent, plan, { runId: run.id, now })
+      .catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to record the AI fallback paid credits state"));
+  }
+
+  async function notePaidCredits(run: HeartbeatRun, agent: Agent) {
+    const now = new Date();
+    const plan = await planAiFallback(db, agent, now).catch(() => null);
+    if (plan) await paidCredits(run, agent, plan, now);
+  }
+
   /**
    * An agent whose provider account recently reported an exhausted allowance
    * would fail new work the same way. Before any workspace or provider work,
@@ -43,9 +57,13 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     agent: Agent,
     options: { resumingAdmittedRun: boolean; conversation: boolean },
   ): Promise<boolean> {
-    if (options.resumingAdmittedRun || options.conversation) return false;
-    if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
+    if (options.resumingAdmittedRun) return false;
     if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
+    if (options.conversation || (run.invocationSource === "on_demand" && run.triggerDetail === "manual")) {
+      // These start whatever the chain says; on the last step they may still consume paid credits. Never delays them.
+      void notePaidCredits(run, agent);
+      return false;
+    }
     const now = new Date();
     // STUDIO-0138: an agent with an AI fallback chain waits only when every step is out of allowance.
     const plan = await planAiFallback(db, agent, now).catch((err: unknown) => {
@@ -53,9 +71,14 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       return null;
     });
     if (plan) {
-      if (plan.target === plan.current) return false;
+      if (plan.target === plan.current) {
+        await paidCredits(run, agent, plan, now);
+        return false;
+      }
       if (plan.target !== null) {
         if (await applyAiFallbackStep(db, agent, plan, { runId: run.id, now })) {
+          // Arriving on the last step: reported at once when it consumes paid credits.
+          await paidCredits(run, agent, { ...plan, current: plan.target }, now);
           // The run was claimed under the previous settings; it starts again at once under the new ones.
           return deferUntil(run, agent, now, {
             resetAt: new Date(now.getTime() + 1000), resetReported: true, category: "ai_fallback", sourceRunId: run.id,

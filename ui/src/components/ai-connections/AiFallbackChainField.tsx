@@ -1,6 +1,7 @@
 import { useId } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { agentsApi, type AiFallbackUsageView } from "@/api/agents";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -20,6 +21,32 @@ export interface AiFallbackChainValue {
 }
 
 const CODEX = "codex";
+
+type UsageStep = AiFallbackUsageView["steps"][number];
+
+function clock(iso: string) {
+  const date = new Date(iso);
+  return Number.isFinite(date.getTime()) ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : iso;
+}
+
+/** STUDIO-0142: what the last read of the step's account said, from the server's cache. */
+function StepUsage({ usage }: { usage: UsageStep | undefined }) {
+  if (!usage) return null;
+  const read = usage.read;
+  if (!read) return <p className="w-full text-xs text-muted-foreground">Usage not read yet.</p>;
+  if (read.status !== "ok" || read.state === null) {
+    return <p className="w-full text-xs text-muted-foreground">
+      Usage could not be read at {clock(read.checkedAt)}{read.errorCode ? ` (${read.errorCode})` : ""}: this step follows the failed runs.
+    </p>;
+  }
+  return (
+    <p className="w-full text-xs text-muted-foreground">
+      Usage read at {clock(read.checkedAt)}
+      {read.windows.map(window => ` · ${window.label} ${window.usedPercent == null ? "?" : Math.round(window.usedPercent)} %`).join("")}
+      {read.state === "full" && (usage.last ? " · full, kept as the last resort" : " · full, passed over")}
+    </p>
+  );
+}
 
 function readValue(value: unknown): AiFallbackChainValue {
   const record = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -41,6 +68,14 @@ export function AiFallbackChainField({ companyId, agentId, value, readOnly, onCh
     queryKey: ["ai-connections", companyId, agentId],
     queryFn: () => aiConnectionsApi.list(companyId, agentId),
   });
+  const usage = useQuery({
+    queryKey: ["agents", companyId, agentId, "ai-fallback-usage"],
+    queryFn: () => agentsApi.aiFallbackUsage(agentId, companyId),
+    enabled: chain.steps.some(step => step.engine === "claude"),
+    refetchInterval: 60_000,
+  });
+  const usageOf = (step: AiFallbackStepValue, index: number) => step.engine !== "claude" ? undefined
+    : usage.data?.steps.find(entry => entry.index === index && entry.connectionId === step.connectionId && entry.grantId === step.grantId);
   const claudeAccounts = (accounts.data?.connections ?? []).filter(account => account.provider === "anthropic" && account.method === "subscription");
   const hasCodex = chain.steps.some(step => step.engine === "codex");
   const update = (steps: AiFallbackStepValue[], enabled = chain.enabled) => onChange({ ...chain, enabled, steps });
@@ -81,6 +116,7 @@ export function AiFallbackChainField({ companyId, agentId, value, readOnly, onCh
       </div>
       <p className="text-xs text-muted-foreground">
         When a run stops on a usage limit, the agent moves to the next step. It comes back up the chain once the provider's reset has passed, always between two runs.
+        Before a run, BlackBird also reads each Claude account's usage (one read per account, shared by all agents, kept two minutes): a step under its limits is used again at once, a full step is passed over. The last step is never passed over by this read.
         The first step is the agent's own account. A Codex step uses the model and effort the agent last had on Codex unless you set them here.
       </p>
       <ol className="space-y-2">
@@ -114,6 +150,7 @@ export function AiFallbackChainField({ companyId, agentId, value, readOnly, onCh
                 <Button type="button" size="sm" variant="ghost" disabled={readOnly || index === chain.steps.length - 1} aria-label={`Move step ${index + 1} down`} onClick={() => move(index, 1)}>↓</Button>
                 <Button type="button" size="sm" variant="ghost" disabled={readOnly} aria-label={`Remove step ${index + 1}`} onClick={() => update(chain.steps.filter((_, i) => i !== index))}>✕</Button>
               </div>
+              <StepUsage usage={usageOf(step, index)} />
             </li>
           );
         })}
