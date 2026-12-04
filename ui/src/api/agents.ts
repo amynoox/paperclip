@@ -107,6 +107,23 @@ function withCompanyScope(path: string, companyId?: string) {
   return `${path}${separator}companyId=${encodeURIComponent(companyId)}`;
 }
 
+/** STUDIO-0142: the last usage read of each Claude step of an agent's AI fallback chain. */
+export interface AiFallbackUsageView {
+  steps: Array<{
+    index: number;
+    connectionId: string;
+    grantId: string;
+    last: boolean;
+    read: null | {
+      status: "ok" | "unsupported" | "unavailable" | "error";
+      errorCode: string | null;
+      checkedAt: string;
+      state: "full" | "free" | null;
+      windows: Array<{ id: string; label: string; usedPercent: number | null; resetsAt: string | null }>;
+    };
+  }>;
+}
+
 function agentPath(id: string, companyId?: string, suffix = "") {
   return withCompanyScope(`/agents/${encodeURIComponent(id)}${suffix}`, companyId);
 }
@@ -234,6 +251,8 @@ export const agentsApi = {
     api.delete<{ ok: true }>(agentPath(agentId, companyId, `/keys/${encodeURIComponent(keyId)}`)),
   runtimeState: (id: string, companyId?: string) =>
     api.get<AgentRuntimeState>(agentPath(id, companyId, "/runtime-state")),
+  aiFallbackUsage: (id: string, companyId?: string) =>
+    api.get<AiFallbackUsageView>(agentPath(id, companyId, "/ai-fallback/usage")),
   taskSessions: (id: string, companyId?: string) =>
     api.get<AgentTaskSession[]>(agentPath(id, companyId, "/task-sessions")),
   resetSession: (id: string, taskKey?: string | null, companyId?: string) =>

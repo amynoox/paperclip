@@ -46,7 +46,7 @@ import {
 } from "@paperclipai/shared";
 import { toolConnections } from "@paperclipai/db";
 import { aiConnectionService } from "../services/ai-connections.js";
-import { aiFallbackChainSchema } from "../services/ai-fallback-chain.js";
+import { aiFallbackChainSchema, describeAiFallbackUsage } from "../services/ai-fallback-chain.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
 import { antigravityConnectionModels } from "../services/antigravity-connection-models.js";
 import { resolveAntigravityCandidateAdmission, resolveKimiCandidateAdmission } from "../services/native-runtime/acpx-qualification.js";
@@ -4269,6 +4269,18 @@ export function agentRoutes(
     }
     await assertCanReadAgent(req, agent);
     res.json(redactAgentConfiguration(agent));
+  });
+
+  // STUDIO-0142: the last usage read of each Claude step of the agent's chain. Cache only: nothing is read here.
+  router.get("/agents/:id/ai-fallback/usage", async (req, res) => {
+    const id = req.params.id as string;
+    const agent = await svc.getById(id);
+    if (!agent) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    await assertCanReadAgent(req, agent);
+    res.json({ steps: describeAiFallbackUsage(agent, new Date()) });
   });
 
   router.get("/agents/:id/config-revisions", async (req, res) => {
