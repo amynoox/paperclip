@@ -59,9 +59,9 @@ afterEach(async () => {
 });
 
 async function flush() { for (let i = 0; i < 4; i += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); }
-async function render(environment: WebPushEnvironment, companyId: string | null = "company-1") {
+async function render(environment: WebPushEnvironment, companyId: string | null = "company-1", badgeCount?: number) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  await act(async () => root.render(<QueryClientProvider client={client}><DecisionNotificationsControl companyId={companyId} environment={environment} /></QueryClientProvider>));
+  await act(async () => root.render(<QueryClientProvider client={client}><DecisionNotificationsControl companyId={companyId} badgeCount={badgeCount} environment={environment} /></QueryClientProvider>));
   await flush();
 }
 const button = (text: string) => [...container.querySelectorAll("button")].find((entry) => entry.textContent?.includes(text));
@@ -99,10 +99,20 @@ describe("Enable notifications (STUDIO-0140)", () => {
     expect(button("Turn off notifications")).toBeTruthy();
   });
 
+  it("puts the Inbox count on the app icon as soon as notifications are turned on", async () => {
+    const device = fakeDevice();
+    await render(device.environment, "company-1", 3);
+    expect(device.navigatorStub.setAppBadge).not.toHaveBeenCalled();
+    await click("Enable notifications");
+    expect(api.subscribe).toHaveBeenCalledTimes(1);
+    expect(device.navigatorStub.setAppBadge).toHaveBeenCalledWith(3);
+  });
+
   it("stays off when permission is refused and saves nothing", async () => {
     const device = fakeDevice({ grant: "denied" });
-    await render(device.environment);
+    await render(device.environment, "company-1", 3);
     await click("Enable notifications");
+    expect(device.navigatorStub.setAppBadge).not.toHaveBeenCalled();
     expect(device.pushManager.subscribe).not.toHaveBeenCalled();
     expect(api.subscribe).not.toHaveBeenCalled();
     expect(container.textContent).toBe("");
