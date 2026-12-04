@@ -4431,6 +4431,51 @@
       ],
       "commits": [],
       "origin": "The owner's rule of 4 Dec 2026 (never mix included subscription usage with usage that consumes paid credits; alert only on paid credits), lead A of the study of the same day. Branch studio/run-usage-state-43, on studio/setup-token-any-validity-43 (c90b41d831), itself on studio/lot-27-candidate-1 (0b17884c23)."
+    },
+    {
+      "id": "STUDIO-0145",
+      "title": "AI chain per role: Claude steps with an effort, Codex steps on a shared OpenAI subscription, step 1 applied between runs, the chain shown in the agents list",
+      "status": "implemented-not-deployed",
+      "problem": "The owner's order of 4 Dec 2026 asks for one AI chain per role, chosen in the role's settings: each step an engine, an account, a model and an effort, the role running on step 1 and moving down and back up by usage. With STUDIO-0138 to 0144 a chain took Claude steps with a model only, a single Codex step always on the role's own sign-in, and a saved chain changed nothing until a failed run: step 1 was not what the role ran on. An OpenAI subscription shared in the company could not be a step, its usage was not read, and nothing checked that an account of a step was one the role may use (the OpenAI subscription of the Studio Secretary must stay his alone). The agents list did not say what each role runs on now.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Agent runtime: the AI fallback chain (schema, plan, apply), the dispatch gate, the agents route; the AI connections list; the agent settings page and the agents list.",
+      "paths": [
+        "packages/shared/src/ai-connections.ts",
+        "packages/shared/src/index.ts",
+        "packages/shared/src/types/agent.ts",
+        "packages/shared/src/types/index.ts",
+        "server/src/services/ai-fallback-chain.ts",
+        "server/src/services/ai-fallback-usage.ts",
+        "server/src/services/ai-connections.ts",
+        "server/src/services/heartbeat/provider-limit-wait.ts",
+        "server/src/routes/agents.ts",
+        "server/src/__tests__/ai-fallback-chain.test.ts",
+        "server/src/__tests__/ai-connections.test.ts",
+        "ui/src/api/agents.ts",
+        "ui/src/components/AgentConfigForm.tsx",
+        "ui/src/components/ai-connections/AiFallbackChainField.tsx",
+        "ui/src/components/ai-connections/AiFallbackChainField.test.tsx",
+        "ui/src/components/agents/AiChainNowLine.tsx",
+        "ui/src/pages/Agents.tsx",
+        "ui/src/pages/Agents.production.tsx"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-04",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched. The chain is the studio's own (STUDIO-0138); the OpenAI usage read reuses the upstream account usage probe (probeAiConnectionUsage, the Codex usage answer)."
+      },
+      "reason": "Schema: up to 8 steps, at least two when in use; a Claude step takes an optional effort (adapterConfig.effort), a Codex step an optional effort (modelReasoningEffort) and an optional shared OpenAI subscription (connectionId and grantId together); no limit on Codex steps; two steps with the same engine, account, model and effort are refused. The current step is the one whose account, model and effort match the role's settings, a step without a model or an effort meaning the role's own. Step 1 is what the role runs on: a save that changes the steps or the switch marks the chain (pendingApply); with no live run the highest usable step is applied in the same request, with a live run the mark stays and the dispatch gate applies it before the next run (the claimed run starts again one second later under the new settings). Settings changed by hand in a save that leaves the chain as it was drop the mark: the chain stays out of the way, as it always did for settings that match none of its steps. The code never modifies a chain by itself. Moving down and back up keeps STUDIO-0138, 0142 and 0144: included usage and paid credits stay apart, paid_credits_run and the Discord alert are unchanged, the last step is kept even when full. A Codex step on a shared OpenAI subscription is read through the same probe (codex.primary_window and codex.secondary_window are its 5-hour and weekly windows; credits left give paid_credits, none give no_credits); a Codex step on the role's own sign-in has no usage read and moves down on a run stopped at a limit and back up after the provider's reset. An OpenAI subscription becomes a choice only once connected as a shared account. The route checks every account step: a Claude step needs an Anthropic account shared in the company that the caller may use, a Codex account step an OpenAI subscription shared the same way, and both must be permitted for this agent (installed for the company or for the agent); the errors name the step and the account. The settings page shows an AI chain block (engine, account, model, effort per step, the last usage read, the step running now, the last resort); the agents list shows under each role a line engine · account · model · effort from the server's cache only, red when the role runs on paid credits, opening the role's AI chain.",
+      "validation": "Windows worktree, embedded Postgres. Server vitest: ai-fallback-chain 26 passed, including the schema (duplicate step refused, several Codex steps, a Codex account needs both ids, at most 8 steps), the real OpenAI usage parser with a mocked answer (included, paid_credits, unlimited credits, no_credits, unknown), a Claude step's effort then a Codex step on a shared OpenAI subscription then the role's own sign-in applied in turn, the CEO and Super Dev Unity all-Claude chains giving the same settings and activities as before, step 1 of a saved chain applied at once with no live run, kept for the next dispatch with a live run and settled without a move when the role is already on it, and settings changed by hand dropping the mark; ai-connections -t STUDIO-0145 1 passed (an OpenAI subscription installed for the Studio Secretary only: agentPermitted true for him and false for another role; the PATCH is accepted for him, refused with 422 and the step and account named for the other role, a repeated step and a personal account refused); heartbeat-provider-limit-wait and ai-fallback-run-usage 7 passed. UI vitest: AiFallbackChainField 3 passed. Server tsc: 439 errors in this Windows worktree, none on a changed line (the 15 in ai-connections.test.ts are on unchanged lines); UI tsc: 9 errors, all in storybook/support/feature-map, the baseline recorded by STUDIO-0142. Not run on the bench yet.",
+      "migration": "None. Chains saved before keep their steps; a step without an effort or an account behaves as before.",
+      "rollback": "Restore the previous tested server and UI payloads using the deployment procedure. Before that, remove any second Codex step, Codex account step or step effort from the saved chains: the previous schema refuses them.",
+      "retireWhen": "When upstream offers a per-agent chain of engines and accounts, applied between runs and moved by usage both ways.",
+      "upgradeDecisions": [
+        "On an upstream update of PATCH /agents/:id, keep the chain check (schema, accounts visible and permitted for the agent) and applyAiFallbackOnSave after the update.",
+        "If upstream changes the Codex usage answer (codexLimits in ai-connection-usage.ts), re-check that the 5-hour and weekly windows keep the ids codex.primary_window and codex.secondary_window and that credits still map to overage.available."
+      ],
+      "commits": [],
+      "origin": "The owner's order of 4 Dec 2026 for an AI chain per role (validated mockup of the same day). Branch studio/ai-chain-per-role-44, on 515a09634a."
     }
   ]
 }

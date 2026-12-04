@@ -13,7 +13,8 @@ import { aiConnectionService } from "./ai-connections.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "./system-recovery-state.js";
 
 /**
- * STUDIO-0142: the usage a Claude subscription account reports, read once per
+ * STUDIO-0142: the usage a Claude subscription account reports (and, since
+ * STUDIO-0145, a company-shared OpenAI subscription used by Codex), read once per
  * account and shared by every agent whose AI fallback chain names it. A read
  * sends no prompt and spends no model tokens. It is kept for a short while, so
  * planning a run and showing the chain never read more than once per account
@@ -24,8 +25,12 @@ import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "./system-recovery-state.js";
 export const AI_FALLBACK_USAGE_TTL_MS = 2 * 60_000;
 /** Planning a run never waits longer than this for a read; the read still fills the cache. */
 const PLAN_WAIT_MS = 5_000;
-/** The windows every model of the account counts against. */
-const COMMON_WINDOWS = new Set(["five_hour", "seven_day"]);
+/**
+ * The windows every model of the account counts against: Claude's 5-hour and
+ * weekly windows, and (STUDIO-0145) the primary and secondary windows of a
+ * Codex subscription (5 hours and a week on ChatGPT plans).
+ */
+const COMMON_WINDOWS = new Set(["five_hour", "seven_day", "codex.primary_window", "codex.secondary_window"]);
 
 export type AiFallbackAccount = { companyId: string; connectionId: string; grantId: string };
 export type AccountUsageRead = {
@@ -53,13 +58,18 @@ async function probeAccount(db: Db, account: AiFallbackAccount): Promise<ProbeRe
     .limit(1);
   if (!row) return unavailable;
   const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
-  // Only the company-shared Claude subscriptions a chain step can bind to.
-  if (!metadata.success || metadata.data.provider !== "anthropic" || metadata.data.method !== "subscription"
-    || row.grant.kind !== "organization") return unavailable;
+  // Only the company-shared subscriptions a chain step can bind to: Claude, and (STUDIO-0145) OpenAI for Codex.
+  if (!metadata.success || (metadata.data.provider !== "anthropic" && metadata.data.provider !== "openai")
+    || metadata.data.method !== "subscription" || row.grant.kind !== "organization") return unavailable;
   if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active"
     || row.connection.healthStatus !== "ok" || aiSubscriptionNeedsIsolatedLogin(row.connection.config)) return unavailable;
   const value = await aiConnectionService(db).credential(row);
-  return probeAiConnectionUsage(metadata.data, value);
+  const result = await probeAiConnectionUsage(metadata.data, value);
+  // A Codex subscription reports its credits, not a switch: credits left means a full account continues on them.
+  if (metadata.data.provider === "openai" && result.overage) {
+    return { ...result, overage: { ...result.overage, enabled: result.overage.enabled ?? result.overage.available } };
+  }
+  return result;
 }
 
 type Entry = { at: number; value: AccountUsageRead | null; promise: Promise<AccountUsageRead> };
