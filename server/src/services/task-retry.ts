@@ -8,7 +8,7 @@ import { userStopBoundaryAt } from "./run-cancellation.js";
 import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { randomUUID } from "node:crypto";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
-import { latestAgentWorkRunOnTask } from "./latest-agent-run.js";
+import { latestAgentRunsOnTask } from "./latest-agent-run.js";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, HttpError } from "../errors.js";
@@ -214,10 +214,13 @@ export async function retireSupersededTaskRetry(db: Db, input: {
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (latest?.id === input.sourceRunId) return false;
-  // STUDIO-0141: a run of that agent retired before it started, with a code the attempt reading above keeps, is not
-  // newer work either (latest-agent-run.ts).
-  if (owner && (await latestAgentWorkRunOnTask(db, { companyId: input.companyId, agentId: owner.agentId,
-    issueId: input.issueId }))?.id === input.sourceRunId) return false;
+  // STUDIO-0141: a Retry that names the agent's latest run (any run, STUDIO-0110) or its latest work (a run retired
+  // before it started with a code the attempt reading above keeps is not newer work) is not superseded either
+  // (latest-agent-run.ts).
+  if (owner) {
+    const runs = await latestAgentRunsOnTask(db, { companyId: input.companyId, agentId: owner.agentId, issueId: input.issueId });
+    if (runs.latest?.id === input.sourceRunId || runs.work?.id === input.sourceRunId) return false;
+  }
   const [wake] = await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.requestId),
     inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
@@ -342,10 +345,12 @@ function admitTaskRetry(input: TaskRetryRequest) {
       .where(and(onTask, eq(heartbeatRuns.agentId, issue.assigneeAgentId)))
       .orderBy(...attemptOrder).limit(1) : [];
     // STUDIO-0141: a run of the assignee retired before it started does not hide its work (latest-agent-run.ts): the
-    // click may also name the assignee's latest work.
-    const work = issue.assigneeAgentId ? await latestAgentWorkRunOnTask(tx as unknown as Db,
+    // click may also name the assignee's latest work, or its latest run of any kind (a Board Retry from the hold of a
+    // run retired before it started names that run, STUDIO-0110). Any other click is read against the attempt.
+    const assigneeRuns = issue.assigneeAgentId ? await latestAgentRunsOnTask(tx as unknown as Db,
       { companyId: issue.companyId, agentId: issue.assigneeAgentId, issueId: issue.id }) : undefined;
-    const latest = work && input.observedRunId === work.id ? work : attempt;
+    const latest = [assigneeRuns?.work, assigneeRuns?.latest].find((run) => run !== undefined && input.observedRunId === run.id)
+      ?? attempt;
     // A click that names another agent's run (the task's latest) was made on that agent's state. It may continue
     // the assignee only when the assignee's own latest run is itself interrupted: otherwise it would start the
     // assignee again on finished work, and the agent whose failure the person saw would not be retried.

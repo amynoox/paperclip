@@ -32,13 +32,24 @@ const endedAt = (run: Run) => run.finishedAt?.getTime()
  * hold blocked it.
  */
 export async function latestAgentWorkRunOnTask(db: Db, input: { companyId: string; agentId: string; issueId: string }) {
+  return (await latestAgentRunsOnTask(db, input)).work;
+}
+
+/**
+ * Both readings of the agent's latest run on the task: `latest`, the latest by creation, any run, and `work`, the
+ * latest work (`latestAgentWorkRunOnTask`). A Retry may name either: a Board Retry from the hold of a run retired
+ * before it started names that run (STUDIO-0110), the resume of a pause names the run the pause cut (STUDIO-0141).
+ */
+export async function latestAgentRunsOnTask(db: Db, input: { companyId: string; agentId: string; issueId: string }) {
   const rows = await db.select({ ...getTableColumns(heartbeatRuns), attempt: sql<boolean>`${taskAttemptCondition()}` })
     .from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(LATEST_RUNS_READ);
-  const attempts = rows.filter((row) => row.attempt).map(({ attempt: _attempt, ...run }): Run => run);
+  const runs = rows.map(({ attempt, ...run }) => ({ run: run as Run, attempt }));
+  const latest: Run | undefined = runs[0]?.run;
+  const attempts = runs.filter((row) => row.attempt).map((row) => row.run);
   let passedOverEndedAt = Number.NEGATIVE_INFINITY;
   for (const run of attempts) {
     if (retiredBeforeStart(run)) {
@@ -47,7 +58,7 @@ export async function latestAgentWorkRunOnTask(db: Db, input: { companyId: strin
     }
     // Every newer run passed over ended no later than this one: this run is the agent's latest work on the task.
     // Otherwise a newer run retired after this one ended: the newer one stays the latest attempt, as before.
-    return endedAt(run) >= passedOverEndedAt ? run : attempts[0];
+    return { latest, work: endedAt(run) >= passedOverEndedAt ? run : attempts[0] };
   }
-  return attempts[0];
+  return { latest, work: attempts[0] };
 }
