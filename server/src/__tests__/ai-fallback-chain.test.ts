@@ -6,8 +6,11 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns } from "@paperclipai/db";
 import {
-  aiFallbackChainSchema, aiFallbackHasUsableStep, applyAiFallbackStep, classifyUsageLimit, earliestChainReset, planAiFallback,
+  aiFallbackChainSchema, aiFallbackHasUsableStep, applyAiFallbackStep, classifyUsageLimit, describeAiFallbackUsage, earliestChainReset, planAiFallback,
 } from "../services/ai-fallback-chain.js";
+import { judgeAccountUsage, setAiFallbackUsageProbeForTests, type AccountUsageRead } from "../services/ai-fallback-usage.js";
+import { probeAiConnectionUsage } from "../services/ai-connection-usage.js";
+import { logger } from "../middleware/logger.js";
 import { createProviderLimitWait } from "../services/heartbeat/provider-limit-wait.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../services/legacy-execution-recovery.js";
@@ -38,6 +41,67 @@ describe("usage limit classification", () => {
     expect(aiFallbackChainSchema.safeParse({ enabled: true, steps: [c1, c1] }).success).toBe(false);
     expect(aiFallbackChainSchema.safeParse({ enabled: true, steps: [c1, { engine: "codex" }, { engine: "codex", model: "x" }] }).success).toBe(false);
     expect(aiFallbackChainSchema.safeParse({ enabled: true, steps: [c1, { ...c1, model: "claude-opus-5-5" }, { engine: "codex" }] }).success).toBe(true);
+  });
+});
+
+/**
+ * STUDIO-0142: how the provider's answer becomes the windows the chain judges.
+ * The answer goes through the real parser; only the network is replaced.
+ */
+describe("usage read of a Claude account", () => {
+  const answer = (body: unknown) => probeAiConnectionUsage({ provider: "anthropic", method: "subscription" }, "token", {
+    request: vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify(body), { status: 200 })),
+  });
+  const asRead = (result: Awaited<ReturnType<typeof answer>>): AccountUsageRead => ({
+    connectionId: "c", grantId: "g", status: result.status, errorCode: result.errorCode ?? null, checkedAt: result.checkedAt, limits: result.limits,
+  });
+  const now = new Date();
+  const inHours = (hours: number) => new Date(now.getTime() + hours * 60 * 60_000).toISOString();
+
+  it("judges the 5-hour and weekly windows, plus the window of the role's model, whatever shape the answer has", async () => {
+    // Structured answer: Fable comes as a weekly window scoped to its model.
+    const structured = asRead(await answer({ limits: [
+      { kind: "session", percent: 40, resets_at: inHours(2) },
+      { kind: "weekly_all", percent: 70, resets_at: inHours(50) },
+      { kind: "weekly_scoped", percent: 100, resets_at: inHours(30), scope: { model: { id: "claude-fable-5-2", display_name: "Fable" } } },
+    ] }));
+    expect(structured.limits.map(limit => [limit.id, limit.scope])).toEqual([
+      ["five_hour", null], ["seven_day", null], ["weekly_scoped.2", "model:claude-fable-5-2"],
+    ]);
+    const fable = judgeAccountUsage(structured, "claude-fable-5-2", now);
+    expect(fable).toMatchObject({ state: "full", until: new Date(inHours(30)) });
+    expect(fable!.windows.map(window => window.id)).toEqual(["five_hour", "seven_day", "weekly_scoped.2"]);
+    // The same account is free for a role on another model.
+    expect(judgeAccountUsage(structured, "claude-opus-5-5", now)).toMatchObject({ state: "free", coversModel: false });
+    // Only a display name: the family still matches.
+    const byName = asRead(await answer({ limits: [{ kind: "session", percent: 10 }, { kind: "weekly_all", percent: 10 },
+      { kind: "weekly_scoped", percent: 30, scope: { model: { display_name: "Fable" } } }] }));
+    expect(judgeAccountUsage(byName, "claude-fable-5-2", now)).toMatchObject({ state: "free", coversModel: true });
+    // Flat answer: a model window named after the family.
+    const flat = asRead(await answer({ five_hour: { utilization: 12, resets_at: inHours(1) }, seven_day: { utilization: 100, resets_at: inHours(20) },
+      seven_day_fable: { utilization: 50 }, extra_usage: { is_enabled: true, utilization: 100, used_credits: 5000, monthly_limit: 5000 } }));
+    expect(judgeAccountUsage(flat, "claude-fable-5-2", now)).toMatchObject({ state: "full", until: new Date(inHours(20)) });
+    // Paid credits are not a subscription window: spent credits alone never make a step full.
+    const creditsOnly = asRead(await answer({ five_hour: { utilization: 12 }, seven_day: { utilization: 30 },
+      extra_usage: { is_enabled: true, utilization: 100, used_credits: 5000, monthly_limit: 5000 } }));
+    expect(judgeAccountUsage(creditsOnly, "claude-fable-5-2", now)).toMatchObject({ state: "free", coversModel: false });
+    // A named group is an allowance of its own, not the account's.
+    const grouped = asRead(await answer({ five_hour: { utilization: 5 }, seven_day: { utilization: 5 },
+      limits: [{ kind: "weekly_all", group: "chat", percent: 100 }] }));
+    expect(judgeAccountUsage(grouped, "claude-fable-5-2", now)).toMatchObject({ state: "free" });
+  });
+
+  it("decides nothing on a failed read or an answer without a 5-hour or weekly window", async () => {
+    const failed = await probeAiConnectionUsage({ provider: "anthropic", method: "subscription" }, "token", {
+      request: vi.fn<typeof fetch>().mockResolvedValue(new Response("{}", { status: 429 })) });
+    expect(failed).toMatchObject({ status: "error", errorCode: "rate_limited" });
+    expect(judgeAccountUsage(asRead(failed), "claude-fable-5-2", now)).toBeNull();
+    const odd = asRead(await answer({ seven_day_oauth_apps: { utilization: 100 } }));
+    expect(odd.status).toBe("ok");
+    expect(judgeAccountUsage(odd, "claude-fable-5-2", now)).toBeNull();
+    // A full window without a usable reset waits the default hour, as a failure without one does.
+    const noReset = asRead(await answer({ five_hour: { utilization: 100 }, seven_day: { utilization: 10 } }));
+    expect(judgeAccountUsage(noReset, "x", now)).toMatchObject({ state: "full", until: new Date(now.getTime() + 60 * 60_000) });
   });
 });
 
@@ -292,4 +356,149 @@ describePostgres("AI fallback chain", () => {
       .where(eq(agents.id, manual.agentId));
     expect(await planAiFallback(db, await agentOf(manual.agentId), new Date())).toBeNull();
   }, 60_000);
+
+  /**
+   * STUDIO-0142. The provider read is replaced by a fake that answers per
+   * account and counts its calls; no test reads a real account or holds a token.
+   */
+  describe("with the usage each account reports", () => {
+    const C3 = randomUUID(), G3 = randomUUID();
+    type Shape = { five?: number; week?: number; model?: [string, number] } | "fail" | "odd";
+    let shapes: Record<string, Shape> = {};
+    const calls: string[] = [];
+    const window = (id: string, usedPercent: number, scope: string | null = null) => ({ id, label: id, scope, usedPercent, windowDurationSeconds: null,
+      resetsAt: new Date(Date.now() + 30 * 60 * 60_000).toISOString(), used: null, limit: null, remaining: null, unit: "percent", allowed: null,
+      remainingPercent: Math.max(0, 100 - usedPercent), limitReached: usedPercent >= 100 });
+    const SECRET = "sk-ant-oat01-never-in-a-trace";
+    function install(next: Record<string, Shape>) {
+      shapes = next;
+      calls.length = 0;
+      setAiFallbackUsageProbeForTests(async (_db, account) => {
+        calls.push(account.connectionId);
+        const shape = shapes[account.connectionId];
+        // A read that fails on the credential: the error carries a token, which must never reach a trace.
+        if (!shape || shape === "fail") throw new Error(`could not use ${SECRET}`);
+        if (shape === "odd") return { status: "ok", checkedAt: new Date().toISOString(), limits: [window("seven_day_oauth_apps", 100) as any] };
+        return { status: "ok", checkedAt: new Date().toISOString(), limits: [
+          ...(shape.five === undefined ? [] : [window("five_hour", shape.five)]),
+          ...(shape.week === undefined ? [] : [window("seven_day", shape.week)]),
+          ...(shape.model ? [window("weekly_scoped.2", shape.model[1], `model:${shape.model[0]}`)] : []),
+        ] as any };
+      });
+    }
+    afterAll(() => setAiFallbackUsageProbeForTests());
+
+    const ultra = [
+      { engine: "claude", connectionId: C1, grantId: G1, label: "Subscription Claude ULTRA 1" },
+      { engine: "claude", connectionId: C2, grantId: G2, label: "Subscription Claude ULTRA 2" },
+      { engine: "claude", connectionId: C3, grantId: G3, label: "Claude du studio" },
+    ];
+    async function secondRole(f: { companyId: string }, aiConnection = claudeBinding(C1, G1)) {
+      const agentId = randomUUID();
+      await db.insert(agents).values({ id: agentId, companyId: f.companyId, name: "Game Designer", adapterType: "claude_local", status: "idle",
+        adapterConfig: homeClaude, runtimeConfig: { aiConnection, aiFallback: { enabled: true, steps: ultra } } });
+      return { companyId: f.companyId, agentId };
+    }
+
+    it("comes back to step 1 as soon as its account reads under its limits, without waiting for the announced reset", async () => {
+      const f = await seed(ultra);
+      // Ultra 1 stopped a run 10 minutes ago and announced a reset in two days.
+      await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit · resets Dec 8 at 6am", 48, 10);
+      install({});
+      // Counter-proof: no usable read, studio.42's rule: step 2 until the reset.
+      let plan = await planAiFallback(db, await agentOf(f.agentId), new Date());
+      expect(plan).toMatchObject({ current: 0, target: 1 });
+      expect(await applyAiFallbackStep(db, await agentOf(f.agentId), plan!, { runId: await runOf(f), now: new Date() })).toBe(true);
+      expect((await agentOf(f.agentId)).runtimeConfig.aiConnection).toEqual(claudeBinding(C2, G2));
+      plan = await planAiFallback(db, await agentOf(f.agentId), new Date());
+      expect(plan).toMatchObject({ current: 1, target: 1 });
+      // The read shows Ultra 1 under its limits: back to step 1 at once.
+      install({ [C1]: { five: 20, week: 96 }, [C2]: { five: 10, week: 10 }, [C3]: { five: 0, week: 0 } });
+      plan = await planAiFallback(db, await agentOf(f.agentId), new Date());
+      expect(plan).toMatchObject({ current: 1, target: 0 });
+      expect(await applyAiFallbackStep(db, await agentOf(f.agentId), plan!, { runId: await runOf(f), now: new Date() })).toBe(true);
+      expect((await agentOf(f.agentId)).runtimeConfig.aiConnection).toEqual(claudeBinding(C1, G1));
+      expect((await fallbackActivity(f.agentId)).at(-1)).toMatchObject({ kind: "return", fromStep: 2, toStep: 1 });
+      // A run that stops after that read still counts until the next read.
+      await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit · resets Dec 8 at 6am", 48, 0);
+      plan = await planAiFallback(db, await agentOf(f.agentId), new Date());
+      expect(plan).toMatchObject({ current: 0, target: 1 });
+      expect(calls.filter(id => id === C1)).toHaveLength(1);
+    }, 60_000);
+
+    it("passes over a full account without a failed run, for a second role too, with one read per account", async () => {
+      const first = await seed(ultra);
+      const second = await secondRole(first);
+      install({ [C1]: { five: 30, week: 100 }, [C2]: { five: 10, week: 40 }, [C3]: { five: 0, week: 0 } });
+      // No run ever failed on Ultra 1: the read alone passes it over.
+      for (const role of [first, second]) {
+        const plan = await planAiFallback(db, await agentOf(role.agentId), new Date());
+        expect(plan).toMatchObject({ current: 0, target: 1, limits: [] });
+        expect(plan!.blockedUntil[0]).toBeInstanceOf(Date);
+        expect(await applyAiFallbackStep(db, await agentOf(role.agentId), plan!, { runId: await runOf(role), now: new Date() })).toBe(true);
+      }
+      expect((await agentOf(second.agentId)).runtimeConfig.aiConnection).toEqual(claudeBinding(C2, G2));
+      // One read per account for both roles, not one per role.
+      expect([...calls].sort()).toEqual([C1, C2, C3].sort());
+      // Counter-proof: the read failing, the second role would have stayed on Ultra 1 and paid a failed run there.
+      const third = await secondRole(first);
+      install({});
+      expect(await planAiFallback(db, await agentOf(third.agentId), new Date())).toMatchObject({ current: 0, target: 0 });
+    }, 60_000);
+
+    it("reads an account added to the chain, and a role's model window when the read gives it", async () => {
+      const f = await seed(ultra.slice(0, 2), { ...homeClaude, model: "claude-fable-5-2" });
+      install({ [C1]: { five: 10, week: 50, model: ["claude-fable-5-2", 100] }, [C2]: { five: 100, week: 60 }, [C3]: { five: 5, week: 5 } });
+      // Ultra 1 is full for Fable, Ultra 2 for everyone; Ultra 2 is the last step, so it stays the last resort.
+      expect(await planAiFallback(db, await agentOf(f.agentId), new Date())).toMatchObject({ current: 0, target: 1 });
+      // The studio account is added at the end of the chain: it is read and chosen, Ultra 2 is passed over.
+      await db.update(agents).set({ runtimeConfig: { aiConnection: claudeBinding(C1, G1), aiFallback: { enabled: true, steps: ultra } } }).where(eq(agents.id, f.agentId));
+      expect(await planAiFallback(db, await agentOf(f.agentId), new Date())).toMatchObject({ current: 0, target: 2 });
+      expect(calls).toContain(C3);
+      // A Fable failure counts while the read gives no Fable window, and stops counting once it does.
+      const g = await seed(ultra, { ...homeClaude, model: "claude-fable-5-2" });
+      await limitRun(g, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your Fable limit · resets Dec 8 at 6am", 48, 10);
+      install({ [C1]: { five: 10, week: 50 }, [C2]: { five: 10, week: 10 }, [C3]: { five: 0, week: 0 } });
+      expect(await planAiFallback(db, await agentOf(g.agentId), new Date())).toMatchObject({ current: 0, target: 1 });
+      install({ [C1]: { five: 10, week: 50, model: ["Fable", 40] }, [C2]: { five: 10, week: 10 }, [C3]: { five: 0, week: 0 } });
+      expect(await planAiFallback(db, await agentOf(g.agentId), new Date())).toMatchObject({ current: 0, target: 0 });
+    }, 60_000);
+
+    it("never passes over the last step, even full of subscription usage", async () => {
+      const f = await seed(ultra);
+      install({ [C1]: { five: 100, week: 100 }, [C2]: { five: 100, week: 100 }, [C3]: { five: 100, week: 100 } });
+      const plan = await planAiFallback(db, await agentOf(f.agentId), new Date());
+      expect(plan).toMatchObject({ current: 0, target: 2 });
+      expect(plan!.blockedUntil[2]).toBeNull();
+      // Counter-proof: the same account placed before the last step is passed over.
+      const g = await seed([ultra[2], ultra[0], ultra[1]]);
+      await db.update(agents).set({ runtimeConfig: { aiConnection: claudeBinding(C3, G3), aiFallback: { enabled: true, steps: [ultra[2], ultra[0], ultra[1]] } } }).where(eq(agents.id, g.agentId));
+      expect((await planAiFallback(db, await agentOf(g.agentId), new Date()))!.blockedUntil[0]).toBeInstanceOf(Date);
+    }, 60_000);
+
+    it("keeps studio.42's behaviour when the read fails or answers oddly, with one trace line and no token", async () => {
+      const warn = vi.spyOn(logger, "warn");
+      try {
+        const f = await seed(ultra);
+        await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit · resets Dec 8 at 6am", 48, 10);
+        install({ [C1]: "fail", [C2]: "odd", [C3]: { five: 0, week: 0 } });
+        for (let i = 0; i < 3; i++) expect(await planAiFallback(db, await agentOf(f.agentId), new Date())).toMatchObject({ current: 0, target: 1 });
+        const traces = warn.mock.calls.filter(call => String(call[1]).startsWith("AI fallback usage read"));
+        // One line per account read, not per plan.
+        expect(traces).toHaveLength(2);
+        expect(traces[0]![0]).toMatchObject({ connectionId: C1, status: "unavailable", errorCode: "credential_unreadable" });
+        expect(JSON.stringify(warn.mock.calls)).not.toContain(SECRET);
+        // Showing the chain reads nothing and gives each step its last read.
+        const before = calls.length;
+        const shown = describeAiFallbackUsage(await agentOf(f.agentId), new Date());
+        expect(calls).toHaveLength(before);
+        expect(shown.map(step => [step.index, step.read?.status, step.read?.state, step.last])).toEqual([
+          [0, "unavailable", null, false], [1, "ok", null, false], [2, "ok", "free", true],
+        ]);
+        expect(JSON.stringify(shown)).not.toContain(SECRET);
+      } finally {
+        warn.mockRestore();
+      }
+    }, 60_000);
+  });
 });

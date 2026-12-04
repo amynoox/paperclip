@@ -8,14 +8,18 @@ import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "./system-recovery-state.js";
 import { parseProviderQuotaClockReset } from "./provider-quota-reset.js";
 import { logActivity } from "./activity-log.js";
 import { agentService } from "./agents.js";
+import { cachedAccountUsage, judgeAccountUsage, readAccountUsageForPlan, type AccountUsageRead } from "./ai-fallback-usage.js";
 
 /**
  * STUDIO-0138: an ordered chain of AI accounts for one agent. When a run stops
  * on a real usage limit, the agent moves to the next step whose account is not
  * known to be out of allowance, and comes back up the chain once the provider's
  * reported reset has passed. Every move happens before a run starts, never
- * during one. Nothing here reads a provider's usage: the only evidence is the
- * agent's own stopped runs.
+ * during one. The evidence is the agent's own stopped runs and, for Claude
+ * subscription steps, the usage each account reports (STUDIO-0142): a step the
+ * read shows under its limits is free again at once, a step it shows full is
+ * passed over without a failed run. The last step is never judged full by the
+ * read: it is the last resort, paid credits included.
  */
 
 type Agent = typeof agents.$inferSelect;
@@ -112,6 +116,8 @@ export type ConnectionLimit = {
   resetAt: Date;
   resetReported: boolean;
   sourceRunId: string;
+  /** When the run stopped: a usage read taken before it does not clear it. */
+  observedAt: Date;
 };
 
 /**
@@ -165,7 +171,7 @@ export async function activeConnectionLimits(db: Db, input: { companyId: string;
     const resetReported = Number.isFinite(resetAt);
     if (!resetReported) resetAt = row.observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS;
     if (resetAt <= now) continue;
-    limits.push({ provider, connectionId, scope, resetAt: new Date(resetAt), resetReported, sourceRunId: row.id });
+    limits.push({ provider, connectionId, scope, resetAt: new Date(resetAt), resetReported, sourceRunId: row.id, observedAt: row.observedAt });
   }
   return limits;
 }
@@ -225,13 +231,15 @@ export type AiFallbackPlan = {
   blockedUntil: Array<Date | null | "unavailable">;
   sources: { claude: EngineSource | null; codex: EngineSource | null };
   limits: ConnectionLimit[];
+  /** STUDIO-0142: what each Claude step's account read said, by step; null when not read or not a Claude step. */
+  usage: Array<AccountUsageRead | null>;
 };
 
 function isModelStep(step: AiFallbackStep | undefined) {
   return step?.engine === "claude" && step.model !== undefined;
 }
 
-function currentStep(agent: Agent, chain: AiFallbackChain): number {
+function currentStep(agent: Pick<Agent, "adapterType" | "adapterConfig" | "runtimeConfig">, chain: AiFallbackChain): number {
   if (agent.adapterType === "codex_local") return chain.steps.findIndex(step => step.engine === "codex");
   const binding = record(record(agent.runtimeConfig).aiConnection);
   const model = record(agent.adapterConfig).model;
@@ -240,7 +248,11 @@ function currentStep(agent: Agent, chain: AiFallbackChain): number {
   return chain.steps.findIndex(step => step.engine === "claude" && step.connectionId === binding.connectionId && step.model === undefined);
 }
 
-export async function planAiFallback(db: Db, agent: Agent, now: Date): Promise<AiFallbackPlan | null> {
+/**
+ * `readUsage: false` judges with the cached reads only, for callers inside a
+ * transaction or a retry schedule; the dispatch of a run reads.
+ */
+export async function planAiFallback(db: Db, agent: Agent, now: Date, options: { readUsage?: boolean } = {}): Promise<AiFallbackPlan | null> {
   const chain = readAiFallbackChain(agent);
   if (!chain) return null;
   const current = currentStep(agent, chain);
@@ -251,7 +263,19 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date): Promise<A
     engineSource(db, agent, chain, "claude", onModelStep),
     chain.steps.some(step => step.engine === "codex") ? engineSource(db, agent, chain, "codex", false) : Promise.resolve(null),
   ]);
-  const blockedUntil = chain.steps.map((step): Date | null | "unavailable" => {
+  const last = chain.steps.length - 1;
+  // STUDIO-0142: one read per account, shared by every agent, before the steps are judged.
+  const reads = new Map<string, AccountUsageRead | null>();
+  await Promise.all(chain.steps.map(async (step) => {
+    if (step.engine !== "claude" || !claude) return;
+    const key = `${step.connectionId}:${step.grantId}`;
+    if (reads.has(key)) return;
+    reads.set(key, null);
+    const account = { companyId: agent.companyId, connectionId: step.connectionId, grantId: step.grantId };
+    reads.set(key, options.readUsage === false ? cachedAccountUsage(account, { fresh: true }) : await readAccountUsageForPlan(db, account));
+  }));
+  const usage = chain.steps.map(step => step.engine === "claude" ? reads.get(`${step.connectionId}:${step.grantId}`) ?? null : null);
+  const blockedUntil = chain.steps.map((step, index): Date | null | "unavailable" => {
     if (step.engine === "codex") {
       if (!codex) return "unavailable";
       const hits = limits.filter(limit => limit.provider === "openai");
@@ -259,12 +283,59 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date): Promise<A
     }
     if (!claude) return "unavailable";
     const model = String(step.model ?? claude.adapterConfig.model ?? "").toLowerCase();
-    const hits = limits.filter(limit => limit.provider === "anthropic" && limit.connectionId === step.connectionId
+    let hits = limits.filter(limit => limit.provider === "anthropic" && limit.connectionId === step.connectionId
       && (limit.scope.scope === "account" || (model !== "" && model.includes(limit.scope.model))));
+    const judged = judgeAccountUsage(usage[index] ?? null, model, now);
+    // A full account is passed over before any run fails there; never the last step, the chain's last resort.
+    if (judged?.state === "full" && index !== last) return judged.until;
+    // Under its limits: the account's failures no longer count. A model's failure counts until the read shows that model's window.
+    // A run stopped after the read still counts: the read is older than what the run saw.
+    if (judged?.state === "free") {
+      const checkedAt = Date.parse(usage[index]!.checkedAt);
+      hits = hits.filter(hit => (hit.scope.scope === "model" && !judged.coversModel) || !(hit.observedAt.getTime() <= checkedAt));
+    }
     return hits.length ? new Date(Math.max(...hits.map(hit => hit.resetAt.getTime()))) : null;
   });
   const target = blockedUntil.findIndex(value => value === null);
-  return { chain, current, target: target >= 0 ? target : null, blockedUntil, sources: { claude, codex }, limits };
+  return { chain, current, target: target >= 0 ? target : null, blockedUntil, sources: { claude, codex }, limits, usage };
+}
+
+export type AiFallbackUsageStep = {
+  index: number;
+  connectionId: string;
+  grantId: string;
+  last: boolean;
+  read: null | {
+    status: AccountUsageRead["status"];
+    errorCode: string | null;
+    checkedAt: string;
+    state: "full" | "free" | null;
+    windows: Array<{ id: string; label: string; usedPercent: number | null; resetsAt: string | null }>;
+  };
+};
+
+/**
+ * STUDIO-0142: what the last read of each Claude step's account said, for the
+ * chain's settings. Only the cache is consulted: showing the chain reads nothing.
+ */
+export function describeAiFallbackUsage(agent: Pick<Agent, "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig">, now: Date): AiFallbackUsageStep[] {
+  const chain = readAiFallbackChain(agent);
+  if (!chain) return [];
+  const current = currentStep(agent, chain);
+  const ownModel = agent.adapterType === "claude_local" && !isModelStep(chain.steps[current])
+    ? record(agent.adapterConfig).model : record(record(chain.saved?.claude).adapterConfig).model;
+  const last = chain.steps.length - 1;
+  return chain.steps.flatMap((step, index): AiFallbackUsageStep[] => {
+    if (step.engine !== "claude") return [];
+    const read = cachedAccountUsage({ companyId: agent.companyId, connectionId: step.connectionId, grantId: step.grantId });
+    const base = { index, connectionId: step.connectionId, grantId: step.grantId, last: index === last };
+    if (!read) return [{ ...base, read: null }];
+    const judged = judgeAccountUsage(read, String(step.model ?? ownModel ?? ""), now);
+    return [{ ...base, read: {
+      status: read.status, errorCode: read.errorCode, checkedAt: read.checkedAt, state: judged?.state ?? null,
+      windows: (judged?.windows ?? []).map(limit => ({ id: limit.id, label: limit.label, usedPercent: limit.usedPercent, resetsAt: limit.resetsAt })),
+    } }];
+  });
 }
 
 /** The earliest reset among the steps that are out of allowance. */
@@ -367,7 +438,7 @@ export async function recordAiFallbackChainFull(db: Db, agent: Agent, plan: AiFa
 
 /** True when the agent's chain has a usable step other than the one it is on. */
 export async function aiFallbackHasUsableStep(db: Db, agent: Agent, now: Date): Promise<boolean> {
-  const plan = await planAiFallback(db, agent, now);
+  const plan = await planAiFallback(db, agent, now, { readUsage: false });
   return Boolean(plan && plan.target !== null && plan.target !== plan.current);
 }
 
@@ -396,7 +467,7 @@ export type AiFallbackRetryDecision = { kind: "move" } | { kind: "full"; resetAt
  * the chain when every step is out of allowance, with one chain_full alert.
  */
 export async function aiFallbackRetryDecision(db: Db, agent: Agent, input: { runId: string; now: Date }): Promise<AiFallbackRetryDecision> {
-  const plan = await planAiFallback(db, agent, input.now);
+  const plan = await planAiFallback(db, agent, input.now, { readUsage: false });
   if (!plan) return null;
   if (plan.target !== null) return plan.target !== plan.current ? { kind: "move" } : null;
   const resetAt = earliestChainReset(plan);
