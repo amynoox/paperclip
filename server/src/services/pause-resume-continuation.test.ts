@@ -303,6 +303,59 @@ describe("the runs a pause cut, when the role resumes", () => {
       await expectContinued(f);
     });
 
+    // STUDIO-0141: production, 3 Dec 2026 (TR-3402). Run dcffb5c6 worked and the pause cut it; run 2193d8b2, created
+    // two seconds after it, was cancelled `issue_disposition_repair_superseded` a minute later, never started. The
+    // resume took 2193d8b2 for the agent's latest run on the task, wrote nothing, and the hold blocked the task.
+    it("a run created just after the cut run and retired before it started does not hide it", async () => {
+      const f = await fixture();
+      const cutEnded = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.cut.id)))[0]!;
+      const retiredAt = new Date(cutEnded.finishedAt!.getTime() - 20 * 60_000);
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation",
+        triggerDetail: "system", status: "cancelled", runtimeMode: "legacy", errorCode: "issue_disposition_repair_superseded",
+        contextSnapshot: { issueId: f.issueId }, createdAt: new Date(cutEnded.createdAt.getTime() + 2000),
+        finishedAt: retiredAt, updatedAt: retiredAt });
+      await roleResumes(f);
+      await expectContinued(f);
+    });
+
+    it("a run retired before it started, after the cut run ended, stays the latest: nothing is continued", async () => {
+      const f = await fixture();
+      const cutEnded = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.cut.id)))[0]!;
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation",
+        triggerDetail: "system", status: "cancelled", runtimeMode: "legacy", errorCode: "cancelled",
+        contextSnapshot: { issueId: f.issueId }, createdAt: new Date(cutEnded.createdAt.getTime() + 2000),
+        finishedAt: new Date(), updatedAt: new Date() });
+      await roleResumes(f);
+      await expectNotLookedAt(f);
+    });
+
+    // STUDIO-0141 (b): production, 4 Dec 2026, 06:31:16 (TR-5278). The replay of the wakes lost to the pause woke the
+    // role on a task held by its cut run; the wake was only recorded as skipped behind the hold, and the resume filed
+    // the Retry a minute later. The replay leaves such a task to the resume.
+    const lostWake = (f: Task, minutesAgo: number) => db.insert(agentWakeupRequests).values({ companyId: f.companyId,
+      agentId: f.agentId, source: "automation", triggerDetail: "system", reason: "agent.not_invokable", status: "skipped", payload: { issueId: f.issueId }, finishedAt: new Date(Date.now() - minutesAgo * 60_000) } as never);
+    const replayed = async (f: Task) => (await wakes(f)).filter(wake => wake.requestedByActorId === "pause-missed-wakes");
+    it("a wake lost during the pause on a task its cut run holds is left to the resume: no skipped wake, one Retry", async () => {
+      const f = await fixture();
+      await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - 13.5 * HOUR) }).where(eq(heartbeatRuns.id, f.cut.id));
+      await lostWake(f, 1);
+      await roleResumes(f);
+      await expectContinued(f);
+      expect(await replayed(f)).toHaveLength(0);
+    });
+
+    it("a wake lost during the pause on a task nothing holds is still replayed", async () => {
+      const f = await fixture({ neverStarted: true });
+      await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - 13.5 * HOUR) }).where(eq(heartbeatRuns.id, f.cut.id));
+      await lostWake(f, 1);
+      const calls: Array<Record<string, unknown>> = [];
+      const { replayWakesMissedDuringPause } = await import("./pause-missed-wakes.js");
+      const out = await replayWakesMissedDuringPause(db, { companyId: f.companyId, agentId: f.agentId,
+        wakeup: async (_agentId, opts) => { calls.push(opts.payload); } });
+      expect(out.woken).toBe(1);
+      expect(calls).toMatchObject([{ issueId: f.issueId, mutation: "pause_lifted" }]);
+    });
+
     it("every task the pause cut, in one resume", async () => {
       const f = await fixture();
       const second = { ...f, ...await cutTask(f) }, third = { ...f, ...await cutTask(f, { lease: "ssh" }) };
