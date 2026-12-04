@@ -118,6 +118,7 @@ import {
 import { z } from "zod";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { assertAddresseeWakeIssue } from "./addressee-wake-issue.js";
+import { queueDecisionPush } from "./decision-push.js";
 import { planOwnerCardRoute, recordOwnerCardRoute } from "./recovery/owner-attention.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { authorizationService } from "./authorization.js";
@@ -3126,6 +3127,8 @@ export function issueThreadInteractionService(
         interactionKind: "connection_intent",
         usedDeprecatedResolverPolicyAlias: false,
       });
+      // STUDIO-0140: a new connection card waits for its addressee.
+      if (inserted) queueDecisionPush(db, issue.companyId, { sourceKind: "issue_thread_interaction", subjectId: interaction.id });
       return interaction;
     },
     updateConnectionIntentPhase: async (
@@ -4379,6 +4382,10 @@ export function issueThreadInteractionService(
         interactionKind: interaction.kind,
         usedDeprecatedResolverPolicyAlias,
       });
+      // STUDIO-0140: a new card that waits for a person notifies that person's devices.
+      if (!interaction.addresseeAgentId) {
+        queueDecisionPush(db, issue.companyId, { sourceKind: "issue_thread_interaction", subjectId: interaction.id });
+      }
       return interaction;
     },
 
