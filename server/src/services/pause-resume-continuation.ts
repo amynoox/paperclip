@@ -4,8 +4,8 @@ import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
+import { latestAgentWorkRunOnTask } from "./latest-agent-run.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON, BUDGET_PAUSE_STOP_REASON, isGovernancePauseStop } from "./governance-pause-stop.js";
-import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import type { PauseResumeOperation, ResumeRequester } from "../modules/agent-lifecycle/index.js";
 
 /**
@@ -158,11 +158,7 @@ export async function pauseCutRunLeftToResume(db: Db, input: {
   if (!isGovernancePauseStop(run) || cutForBudget(run)) return false;
   if ((run.finishedAt ?? run.updatedAt).getTime() < lifted.pausedAt.getTime()) return false;
   if (input.task.assigneeAgentId !== run.agentId || !OPEN_TASK_STATUSES.includes(input.task.status)) return false;
-  const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, run.agentId),
-    or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`)))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  const latest = await latestAgentWorkRunOnTask(db, { companyId: input.companyId, agentId: run.agentId, issueId: input.issueId });
   if (latest?.id !== run.id) return false;
   const [budgetClaim] = await db.select({ id: budgetResumeClaims.runId }).from(budgetResumeClaims)
     .where(eq(budgetResumeClaims.runId, run.id)).limit(1);
@@ -236,12 +232,11 @@ async function continueOne(db: Db, input: PauseResumeContinuation, issueId: stri
   // Closed, or no longer this agent's task: not its work any more.
   if (!task) return null;
   // The agent's latest attempt, as the Retry reads it (task-retry.ts): a run retired before it started (superseded,
-  // or a suppressed repair) is not an attempt and does not hide the run the pause cut.
-  const onTask = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
-    or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`), taskAttemptCondition());
-  const [cut] = await db.select(cutRunFields).from(heartbeatRuns).where(onTask)
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  // or a suppressed repair) is not an attempt and does not hide the run the pause cut. STUDIO-0141: nor does a run
+  // retired before it started with another code, when the cut run ended after it (latest-agent-run.ts).
+  const latest = await latestAgentWorkRunOnTask(db, { companyId, agentId, issueId });
+  const cut = latest ? { id: latest.id, status: latest.status, resultJson: latest.resultJson,
+    endedAt: latest.finishedAt ?? latest.updatedAt } : undefined;
   // The agent already ran on the task after the cut, or its latest run ended another way: nothing to continue.
   if (!cut || !isGovernancePauseStop(cut) || cutForBudget(cut)) return null;
   // A run an earlier pause cut is not this resume's, unless the lifted pause cancelled the request filed for it:
