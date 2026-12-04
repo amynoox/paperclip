@@ -2064,31 +2064,20 @@ html:has(.paperclip-app-shell[data-mobile="true"] [data-task-chat-shell]) #root 
   transform-origin: 50% 50%;
 }
 
+/* The filled BlackBird logo is revealed left to right, then wiped the same way,
+   with an invisible pause: a 1 s loop. */
 @keyframes paperclip-thinking-draw {
   0% {
-    stroke-dasharray: 0 85.717;
-    stroke-dashoffset: -85.717;
-    opacity: 1;
+    clip-path: inset(0 100% 0 0);
     animation-timing-function: cubic-bezier(0.455, 0.03, 0.515, 0.955);
   }
   39.0625% {
-    stroke-dasharray: 85.717 85.717;
-    stroke-dashoffset: 0;
-    opacity: 1;
+    clip-path: inset(0);
     animation-timing-function: cubic-bezier(0.55, 0.055, 0.675, 0.19);
   }
-  78.125% {
-    stroke-dasharray: 0 85.717;
-    stroke-dashoffset: 0;
-    opacity: 1;
-  }
-  78.225% {
-    opacity: 0;
-  }
+  78.125%,
   100% {
-    stroke-dasharray: 0 85.717;
-    stroke-dashoffset: 0;
-    opacity: 0;
+    clip-path: inset(0 0 0 100%);
   }
 }
 
@@ -2151,9 +2140,7 @@ html:has(.paperclip-app-shell[data-mobile="true"] [data-task-chat-shell]) #root 
 
   .paperclip-thinking-icon-path {
     animation: none;
-    opacity: 1;
-    stroke-dasharray: 85.717 85.717;
-    stroke-dashoffset: 0;
+    clip-path: none;
   }
 }
 
