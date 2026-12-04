@@ -720,10 +720,17 @@ describePostgres("AI fallback chain", () => {
         await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit · resets Dec 8 at 6am", 48, 10);
         install({ [C1]: "fail", [C2]: "odd", [C3]: { five: 0, week: 0 } });
         for (let i = 0; i < 3; i++) expect(await planAiFallback(db, await agentOf(f.agentId), new Date())).toMatchObject({ current: 0, target: 1 });
-        const traces = warn.mock.calls.filter(call => String(call[1]).startsWith("AI fallback usage read"));
-        // One line per account read, not per plan.
-        expect(traces).toHaveLength(2);
-        expect(traces[0]![0]).toMatchObject({ connectionId: C1, status: "unavailable", errorCode: "credential_unreadable" });
+        const traceLines = () => warn.mock.calls.filter(call => String(call[1]).startsWith("AI fallback usage read"));
+        // One line per account read, not per plan; the line is written beside the read, so it may come just after.
+        await vi.waitFor(() => expect(traceLines()).toHaveLength(2));
+        const traces = traceLines();
+        expect(traces.map(call => call[0])).toEqual(expect.arrayContaining([
+          expect.objectContaining({ status: "unavailable", errorCode: "credential_unreadable" }),
+        ]));
+        // The account is named by the studio's label, never by an id.
+        for (const trace of traces) expect(trace[0]).toHaveProperty("connectionName");
+        expect(JSON.stringify(traces)).not.toContain(C1);
+        expect(JSON.stringify(traces)).not.toContain(C2);
         expect(JSON.stringify(warn.mock.calls)).not.toContain(SECRET);
         // Showing the chain reads nothing and gives each step its last read.
         const before = calls.length;
