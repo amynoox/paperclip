@@ -95,7 +95,7 @@ describe("SSH command-managed argv", () => {
   });
 
   describe("STUDIO-0143: environment values never ride the ssh command line", () => {
-    const secret = "sk-ant-oat01-sentinel 'quoted' $(printf x)\nsecond line";
+    const secret = "token-sentinel 'quoted' $(printf x)\nsecond line";
     let savedTmp: string | undefined;
     let envDir = "";
 
@@ -137,8 +137,8 @@ describe("SSH command-managed argv", () => {
       const run = await runner();
       await useEnvDir();
       const result = await run.execute({
-        command: "printenv", args: ["CLAUDE_CODE_OAUTH_TOKEN"],
-        env: { CLAUDE_CODE_OAUTH_TOKEN: secret },
+        command: "printenv", args: ["ACCOUNT_TOKEN"],
+        env: { ACCOUNT_TOKEN: secret },
         ...(withStdin ? { stdin: "ignored" } : {}),
         timeoutMs: 5000,
       });
@@ -152,8 +152,8 @@ describe("SSH command-managed argv", () => {
       const cwd = await mkdtemp(path.join(os.tmpdir(), "ssh-env-inline-"));
       roots.push(cwd);
       await useEnvDir();
-      const result = await runSshCommand(spec(cwd), "printenv CLAUDE_CODE_OAUTH_TOKEN",
-        { env: { CLAUDE_CODE_OAUTH_TOKEN: secret }, timeoutMs: 5000 });
+      const result = await runSshCommand(spec(cwd), "printenv ACCOUNT_TOKEN",
+        { env: { ACCOUNT_TOKEN: secret }, timeoutMs: 5000 });
       expect(result.stdout).toBe(secret + "\n");
       expectNoValueOnArgv();
       // One connection, no file.
@@ -166,7 +166,7 @@ describe("SSH command-managed argv", () => {
       roots.push(cwd);
       await useEnvDir();
       await expect(runSshCommand(spec(cwd), "exit 3",
-        { env: { CLAUDE_CODE_OAUTH_TOKEN: secret }, stdin: "", timeoutMs: 5000 })).rejects.toBeTruthy();
+        { env: { ACCOUNT_TOKEN: secret }, stdin: "", timeoutMs: 5000 })).rejects.toBeTruthy();
       expectNoValueOnArgv();
       expect(await readdir(envDir)).toEqual([]);
     });
@@ -176,8 +176,8 @@ describe("SSH command-managed argv", () => {
       roots.push(cwd);
       await useEnvDir();
       const target = await buildSshSpawnTarget({
-        spec: spec(cwd), command: "printenv", args: ["CLAUDE_CODE_OAUTH_TOKEN"],
-        env: { CLAUDE_CODE_OAUTH_TOKEN: secret, PAPERCLIP_RUN_ID: "run-1" },
+        spec: spec(cwd), command: "printenv", args: ["ACCOUNT_TOKEN"],
+        env: { ACCOUNT_TOKEN: secret, PAPERCLIP_RUN_ID: "run-1" },
       });
       expect([target.command, ...target.args].join(" ")).not.toContain("sentinel");
       // The uploaded file exists until the command starts, readable by its owner only.
@@ -204,7 +204,7 @@ describe("SSH command-managed argv", () => {
       roots.push(cwd);
       await useEnvDir();
       const target = await buildSshSpawnTarget({
-        spec: spec(cwd), command: "true", args: [], env: { CLAUDE_CODE_OAUTH_TOKEN: secret },
+        spec: spec(cwd), command: "true", args: [], env: { ACCOUNT_TOKEN: secret },
       });
       expect(await readdir(envDir)).toHaveLength(1);
       await target.cleanup();
