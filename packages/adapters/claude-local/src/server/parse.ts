@@ -160,6 +160,53 @@ export function claudeInvocationCostUsd(totalCostUsd: unknown, baseline: ClaudeS
   return total - before;
 }
 
+/**
+ * STUDIO-0144: what the Claude CLI's `rate_limit_event` said about the account
+ * during one run. `isUsingOverage` tells included subscription usage (false)
+ * from usage that consumes paid credits (true). The event is not documented,
+ * so an event whose shape is not recognised is ignored and the run says
+ * nothing (state unknown).
+ */
+export type ClaudeRateLimitSnapshot = {
+  status: "allowed" | "allowed_warning" | "rejected";
+  isUsingOverage: boolean | null;
+  /** True when any recognised event of the run reported paid credits in use. */
+  overageSeen: boolean;
+  overageStatus: string | null;
+  rateLimitType: string | null;
+  resetsAt: string | null;
+  overageResetsAt: string | null;
+  utilization: number | null;
+};
+
+const CLAUDE_RATE_LIMIT_STATUSES = new Set(["allowed", "allowed_warning", "rejected"]);
+
+function epochSecondsToIso(value: unknown): string | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  const date = new Date(value * 1000);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/** One `rate_limit_event`, normalised; null when its shape is not the known one. */
+export function readClaudeRateLimitEvent(event: Record<string, unknown>): Omit<ClaudeRateLimitSnapshot, "overageSeen"> | null {
+  const info = event.rate_limit_info;
+  if (typeof info !== "object" || info === null || Array.isArray(info)) return null;
+  const raw = info as Record<string, unknown>;
+  const status = typeof raw.status === "string" && CLAUDE_RATE_LIMIT_STATUSES.has(raw.status) ? raw.status : null;
+  if (!status) return null;
+  if (raw.isUsingOverage !== undefined && typeof raw.isUsingOverage !== "boolean") return null;
+  const utilization = typeof raw.utilization === "number" && Number.isFinite(raw.utilization) ? raw.utilization : null;
+  return {
+    status: status as ClaudeRateLimitSnapshot["status"],
+    isUsingOverage: typeof raw.isUsingOverage === "boolean" ? raw.isUsingOverage : null,
+    overageStatus: typeof raw.overageStatus === "string" ? raw.overageStatus : null,
+    rateLimitType: typeof raw.rateLimitType === "string" ? raw.rateLimitType : null,
+    resetsAt: epochSecondsToIso(raw.resetsAt),
+    overageResetsAt: epochSecondsToIso(raw.overageResetsAt),
+    utilization,
+  };
+}
+
 export function parseClaudeStreamJson(stdout: string, options: { sessionBaseline?: ClaudeSessionTotals | null } = {}) {
   return createClaudeStreamParser(options)(stdout);
 }
@@ -182,6 +229,7 @@ export function createClaudeStreamParser(options: { sessionBaseline?: ClaudeSess
   const observedTotals = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
   // `result.usage` covers one message; summed, it is this invocation's main loop.
   const resultUsageTotals = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
+  let rateLimit: ClaudeRateLimitSnapshot | null = null;
 
   return (stdout: string) => {
     for (const rawLine of stdout.split(/\r?\n/)) {
@@ -194,6 +242,12 @@ export function createClaudeStreamParser(options: { sessionBaseline?: ClaudeSess
       if (type === "system" && asString(event.subtype, "") === "init") {
         sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
         model = asString(event.model, model);
+        continue;
+      }
+
+      if (type === "rate_limit_event") {
+        const read = readClaudeRateLimitEvent(event);
+        if (read) rateLimit = { ...read, overageSeen: (rateLimit?.overageSeen ?? false) || read.isUsingOverage === true };
         continue;
       }
 
@@ -247,6 +301,7 @@ export function createClaudeStreamParser(options: { sessionBaseline?: ClaudeSess
         resultJson: null as Record<string, unknown> | null,
         invocationModelUsage: {} as Record<string, unknown>,
         sessionTotals: null as ClaudeSessionTotals | null,
+        rateLimit,
       };
     }
 
@@ -270,6 +325,7 @@ export function createClaudeStreamParser(options: { sessionBaseline?: ClaudeSess
       resultJson: finalResult,
       invocationModelUsage,
       sessionTotals: claudeSessionTotals(sessionId, finalResult),
+      rateLimit,
     };
   };
 }

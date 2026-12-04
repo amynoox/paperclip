@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { and, desc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
-import { activityLog, agentConfigRevisions, agents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { activityLog, agentConfigRevisions, agents, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
 import { readProviderFailure } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
@@ -12,6 +12,7 @@ import {
   accountUsageState, cachedAccountUsage, judgeAccountUsage, readAccountUsageForPlan,
   type AccountUsageRead, type AiFallbackUsageState,
 } from "./ai-fallback-usage.js";
+import { connectionRunUsage, readClaudeRunRateLimit, type ConnectionRunUsage } from "./ai-fallback-run-usage.js";
 
 /**
  * STUDIO-0138: an ordered chain of AI accounts for one agent. When a run stops
@@ -252,17 +253,23 @@ export type AiFallbackStepUsage = {
   checkedAt: string | null;
   /** Why the state is unknown: a code, never the provider's text. */
   errorCode: string | null;
+  /** STUDIO-0144: the usage read of the account, or the latest run made on it when the read cannot tell. */
+  source: "usage_read" | "run" | null;
 };
 
-function stepUsage(read: AccountUsageRead | null, model: string, now: Date): AiFallbackStepUsage {
+function stepUsage(read: AccountUsageRead | null, model: string, now: Date, run: ConnectionRunUsage | null = null): AiFallbackStepUsage {
   const judged = accountUsageState(read, model, now);
+  // STUDIO-0144: the read decides when it can; otherwise what the account said in its latest run.
+  if (judged.state === "unknown" && run) {
+    return { state: run.state, until: run.until?.toISOString() ?? null, checkedAt: run.observedAt.toISOString(), errorCode: null, source: "run" };
+  }
   let errorCode: string | null = null;
   if (judged.state === "unknown") {
     if (!read) errorCode = "not_read";
     else if (read.status !== "ok") errorCode = read.errorCode ?? read.status;
     else errorCode = judged.until ? "overage_unreported" : "no_usage_window";
   }
-  return { state: judged.state, until: judged.until?.toISOString() ?? null, checkedAt: read?.checkedAt ?? null, errorCode };
+  return { state: judged.state, until: judged.until?.toISOString() ?? null, checkedAt: read?.checkedAt ?? null, errorCode, source: read ? "usage_read" : null };
 }
 
 function isModelStep(step: AiFallbackStep | undefined) {
@@ -288,10 +295,17 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date, options: {
   const current = currentStep(agent, chain);
   if (current < 0) return null; // Settings changed by hand outside the chain: the chain stays out of the way.
   const onModelStep = isModelStep(chain.steps[current]);
-  const [limits, claude, codex] = await Promise.all([
+  const claudeConnections = chain.steps.flatMap(step => step.engine === "claude" ? [step.connectionId] : []);
+  const [limits, claude, codex, runUsage] = await Promise.all([
     activeConnectionLimits(db, { companyId: agent.companyId, agentId: agent.id, now }),
     engineSource(db, agent, chain, "claude", onModelStep),
     chain.steps.some(step => step.engine === "codex") ? engineSource(db, agent, chain, "codex", false) : Promise.resolve(null),
+    // STUDIO-0144: missing run evidence must not stop the chain; it then behaves as before.
+    connectionRunUsage(db, { companyId: agent.companyId, connectionIds: claudeConnections, now })
+      .catch((err: unknown) => {
+        logger.warn({ err, agentId: agent.id }, "AI fallback run usage unavailable");
+        return new Map<string, ConnectionRunUsage>();
+      }),
   ]);
   const last = chain.steps.length - 1;
   // STUDIO-0142: one read per account, shared by every agent, before the steps are judged.
@@ -306,7 +320,7 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date, options: {
   }));
   const usage = chain.steps.map(step => step.engine === "claude" ? reads.get(`${step.connectionId}:${step.grantId}`) ?? null : null);
   const modelOf = (step: AiFallbackStep) => String(step.model ?? claude?.adapterConfig.model ?? "").toLowerCase();
-  const usageState = chain.steps.map((step, index) => step.engine === "claude" && claude ? stepUsage(usage[index] ?? null, modelOf(step), now) : null);
+  const usageState = chain.steps.map((step, index) => step.engine === "claude" && claude ? stepUsage(usage[index] ?? null, modelOf(step), now, runUsage.get(step.connectionId) ?? null) : null);
   const blockedUntil = chain.steps.map((step, index): Date | null | "unavailable" => {
     if (step.engine === "codex") {
       if (!codex) return "unavailable";
@@ -326,7 +340,16 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date, options: {
       const checkedAt = Date.parse(usage[index]!.checkedAt);
       hits = hits.filter(hit => (hit.scope.scope === "model" && !judged.coversModel) || !(hit.observedAt.getTime() <= checkedAt));
     }
-    return hits.length ? new Date(Math.max(...hits.map(hit => hit.resetAt.getTime()))) : null;
+    // STUDIO-0144: when the read cannot tell, the latest run on the account decides.
+    const run = judged ? null : runUsage.get(step.connectionId) ?? null;
+    if (run?.state === "included") {
+      // A later run on included usage: the account's older failures no longer count; a model's failure still does.
+      hits = hits.filter(hit => hit.scope.scope === "model" || hit.observedAt.getTime() >= run.observedAt.getTime());
+    }
+    const resets = hits.map(hit => hit.resetAt.getTime());
+    // Included usage spent (paid credits in use, or the limit reached): the step is left until it comes back. Never the last step.
+    if (run && run.state !== "included" && run.until && index !== last) resets.push(run.until.getTime());
+    return resets.length ? new Date(Math.max(...resets)) : null;
   });
   const target = blockedUntil.findIndex(value => value === null);
   return { chain, current, target: target >= 0 ? target : null, blockedUntil, sources: { claude, codex }, limits, usage, usageState };
@@ -503,6 +526,8 @@ async function writePaidCredits(db: Db, agent: Agent, plan: AiFallbackPlan, inpu
   const usage = plan.usageState[last];
   if (plan.current !== last || step?.engine !== "claude" || !usage) return null;
   if (usage.state === "no_credits") return null;
+  // STUDIO-0144: a state told by a run is reported by the run itself (paid_credits_run), never twice.
+  if (usage.source === "run") return null;
   const rows = await db.select({ details: activityLog.details }).from(activityLog).where(and(
     eq(activityLog.companyId, agent.companyId), eq(activityLog.entityId, agent.id), eq(activityLog.action, "agent.updated"),
     gte(activityLog.createdAt, new Date(input.now.getTime() - EPISODE_WINDOW_MS)),
@@ -532,6 +557,82 @@ async function writePaidCredits(db: Db, agent: Agent, plan: AiFallbackPlan, inpu
     },
   });
   return kind;
+}
+
+const paidCreditsRunQueue = new Map<string, Promise<unknown>>();
+const RUN_FINISHED = ["succeeded", "failed", "timed_out"];
+
+function runConnection(contextSnapshot: unknown): string | null {
+  const connection = record(record(contextSnapshot).aiConnection);
+  return connection.provider === "anthropic" && typeof connection.connectionId === "string" ? connection.connectionId : null;
+}
+
+/**
+ * STUDIO-0144, the owner's rule of 4 Dec 2026: included subscription usage and
+ * usage that consumes paid credits are never mixed. A finished run that itself
+ * reported paid credits in use (`claudeRateLimit.overageSeen`) writes one
+ * `paid_credits_run` activity, for any agent on a Claude account, with or
+ * without a chain, "Studio Anthropic" included. Runs on included usage write
+ * nothing. One record per streak: none when the agent's previous finished run
+ * on the same account already reported paid credits. A run without the event,
+ * or with a shape not known, writes nothing. No account address and no
+ * credential are written. One agent's records are written one at a time here.
+ */
+export function recordPaidCreditsRun(db: Db, agent: Agent, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "status" | "contextSnapshot" | "resultJson" | "finishedAt" | "updatedAt">, now: Date): Promise<boolean> {
+  const previous = paidCreditsRunQueue.get(agent.id) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(() => writePaidCreditsRun(db, agent, run, now));
+  const settled = next.catch(() => undefined);
+  paidCreditsRunQueue.set(agent.id, settled);
+  void settled.then(() => { if (paidCreditsRunQueue.get(agent.id) === settled) paidCreditsRunQueue.delete(agent.id); });
+  return next;
+}
+
+async function writePaidCreditsRun(db: Db, agent: Agent, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "status" | "contextSnapshot" | "resultJson" | "finishedAt" | "updatedAt">, now: Date): Promise<boolean> {
+  if (!RUN_FINISHED.includes(run.status)) return false;
+  const rateLimit = readClaudeRunRateLimit(record(run.resultJson).claudeRateLimit);
+  if (!rateLimit?.overageSeen) return false;
+  const connectionId = runConnection(run.contextSnapshot);
+  const observedAt = run.finishedAt ?? run.updatedAt;
+  const earlier = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson })
+    .from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), ne(heartbeatRuns.id, run.id),
+      inArray(heartbeatRuns.status, RUN_FINISHED),
+      gte(heartbeatRuns.startedAt, new Date(now.getTime() - EVIDENCE_WINDOW_MS)),
+      sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt}) <= ${observedAt.toISOString()}::timestamptz`,
+      sql`${heartbeatRuns.resultJson} ? 'claudeRateLimit'`,
+    )).orderBy(desc(sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})`)).limit(EPISODE_ROWS);
+  const before = earlier.find(row => runConnection(row.contextSnapshot) === connectionId);
+  // The streak goes on: already reported by the run that started it.
+  if (before && readClaudeRunRateLimit(record(before.resultJson).claudeRateLimit)?.overageSeen) return false;
+  const chain = readAiFallbackChain(agent);
+  const index = chain && connectionId
+    ? chain.steps.findIndex(step => step.engine === "claude" && step.connectionId === connectionId) : -1;
+  const step = index >= 0 ? chain!.steps[index] : undefined;
+  // The account's name as the studio gave it ("Studio Anthropic"), never its id or address.
+  const [connection] = connectionId
+    ? await db.select({ name: toolConnections.name }).from(toolConnections)
+      .where(and(eq(toolConnections.companyId, agent.companyId), eq(toolConnections.id, connectionId))).limit(1)
+    : [];
+  await logActivity(db, {
+    companyId: agent.companyId, actorType: "system", actorId: "system", action: "agent.updated",
+    entityType: "agent", entityId: agent.id, agentId: agent.id, runId: run.id,
+    details: {
+      aiFallback: {
+        // The fields of the usage-read paid_credits record, plus what only a run can tell.
+        kind: "paid_credits_run", step: step ? index + 1 : null,
+        model: String((step?.engine === "claude" ? step.model : undefined) ?? record(agent.adapterConfig).model ?? "") || null,
+        lastStep: step ? index === chain!.steps.length - 1 : null, agentName: agent.name,
+        checkedAt: observedAt.toISOString(), errorCode: null, stepLabel: step ? describeStep(step, index) : null,
+        recordedAt: now.toISOString(), usageState: rateLimit.isUsingOverage === true ? "paid_credits" : "included",
+        includedAgainAt: rateLimit.resetsAt,
+        runId: run.id, connectionName: connection?.name ?? null, usingPaidCreditsAtEnd: rateLimit.isUsingOverage === true,
+        rateLimitType: rateLimit.rateLimitType, overageStatus: rateLimit.overageStatus,
+      },
+    },
+  });
+  return true;
 }
 
 /** True when the agent's chain has a usable step other than the one it is on. */

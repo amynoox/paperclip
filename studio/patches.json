@@ -4396,6 +4396,41 @@
       ],
       "commits": [],
       "origin": "The owner's account chain rule of 4 Dec 2026 (a role keeps its engine and moves between subscriptions), for the roles signed in under their own unix account. Branch studio/ssh-env-off-argv-43, on studio/lot-27-candidate-1 (0b17884c23)."
+    },
+    {
+      "id": "STUDIO-0144",
+      "title": "AI fallback chain: each Claude run's own rate limit event tells included usage from paid credits; a run on paid credits is recorded as its own activity",
+      "status": "implemented-not-deployed",
+      "problem": "STUDIO-0142 reads each Claude account's usage before a run, but the usage route refuses the setup-token keys the studio's subscription connections use, so the chain had no usage evidence for them and kept STUDIO-0138's behaviour: a step was left only after a failed run. The owner's rule of 4 Dec 2026 also requires that included subscription usage and usage that consumes paid credits are never mixed: the studio account is a subscription with included usage too, and he must be alerted only when a run actually consumes paid credits, never while a role runs on included usage.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "claude-local adapter: the stream-json parser and the run result; agent runtime: the AI fallback chain plan before a run and the run completion.",
+      "paths": [
+        "packages/adapters/claude-local/src/server/parse.ts",
+        "packages/adapters/claude-local/src/server/execute.ts",
+        "packages/adapters/claude-local/src/server/parse.rate-limit.test.ts",
+        "server/src/services/ai-fallback-run-usage.ts",
+        "server/src/services/ai-fallback-chain.ts",
+        "server/src/services/heartbeat/run-completion.ts",
+        "server/src/__tests__/ai-fallback-run-usage.test.ts",
+        "server/src/__tests__/ai-fallback-chain.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-04",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched. Upstream's claude-local parser ignores the rate_limit_event lines of the stream on 2026.1110.0."
+      },
+      "reason": "The Claude CLI writes a rate_limit_event line in its stream-json output (status allowed, allowed_warning or rejected; resetsAt in epoch seconds; rateLimitType; overageStatus; isUsingOverage). The parser keeps the last recognised event of the run and whether paid credits were in use at any point of it; the adapter stores it as claudeRateLimit in the run result. Before a run, the chain plan reads, for each Claude step's connection, the latest finished run of the company on it (8 days, 400 rows): paid credits in use at its end, or the run refused at its limit, leaves the step until the reset the event gives (the default provider wait when it gives none), between two runs and never on the last step; a later run on included usage lifts the account-wide limits observed before it. The usage read of STUDIO-0142 still wins whenever it gives a judgement. A run without the event, or with an event of another shape, gives no state: the chain behaves as before, and no alert is written. At the end of a finished run whose event reports paid credits, one activity is written per streak (not again while the same agent's previous run on the same connection was already on paid credits): action agent.updated, details.aiFallback.kind paid_credits_run, with the keys of the paid_credits record of STUDIO-0142 (step, model, lastStep, agentName, checkedAt as the run's end, errorCode null, stepLabel, recordedAt, usageState paid_credits, or included when paid credits were used earlier in the run but not at its end, includedAgainAt) plus runId, connectionName, usingPaidCreditsAtEnd, rateLimitType and overageStatus; no connection id, grant id or address. The usage-read paid_credits activity of STUDIO-0142 is not written from a run's state.",
+      "validation": "WSL: claude-local tsc 0 errors; claude-local vitest 3 files, 162 passed (parse.rate-limit.test.ts: included usage, paid credits in use and seen earlier in the run, rejected with a reset, event absent, unknown shapes). Server: tsc 309 errors, the unchanged baseline, none in a touched file; vitest 4 files, 57 passed (ai-fallback-run-usage, ai-fallback-chain incl. paid_credits_run once per streak and nothing on included usage, heartbeat-provider-limit-wait, ai-connection-usage). Not run on the bench yet.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested server payload using the deployment procedure. claudeRateLimit stays in the stored run results and is ignored by the previous code.",
+      "retireWhen": "When upstream reads the Claude CLI rate limit event and tells included usage from paid credits in its own fallback.",
+      "upgradeDecisions": [
+        "On an upstream update of the claude-local parser, keep readClaudeRateLimitEvent and the claudeRateLimit result key; re-run parse.rate-limit.test.ts.",
+        "On a Claude CLI update, check that the stream still carries rate_limit_event with rate_limit_info.status and isUsingOverage; if it changes shape, runs give no state (the behaviour of before) until the reader is adapted."
+      ],
+      "commits": [],
+      "origin": "The owner's rule of 4 Dec 2026 (never mix included subscription usage with usage that consumes paid credits; alert only on paid credits), lead A of the study of the same day. Branch studio/run-usage-state-43, on studio/setup-token-any-validity-43 (c90b41d831), itself on studio/lot-27-candidate-1 (0b17884c23)."
     }
   ]
 }

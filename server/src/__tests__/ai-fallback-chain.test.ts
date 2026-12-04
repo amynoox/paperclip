@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns } from "@paperclipai/db";
+import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, toolApplications, toolConnections } from "@paperclipai/db";
 import {
   aiFallbackChainSchema, aiFallbackHasUsableStep, applyAiFallbackStep, classifyUsageLimit, describeAiFallbackUsage, earliestChainReset, planAiFallback,
+  recordPaidCreditsRun,
 } from "../services/ai-fallback-chain.js";
 import { accountUsageState, judgeAccountUsage, setAiFallbackUsageProbeForTests, type AccountUsageRead } from "../services/ai-fallback-usage.js";
 import { probeAiConnectionUsage } from "../services/ai-connection-usage.js";
@@ -576,6 +577,139 @@ describePostgres("AI fallback chain", () => {
         install({ [C1]: full, [C2]: full, [C3]: { ...full, credits } });
         expect(await dispatch(g, { resumingAdmittedRun: false, conversation: true })).toBe(false);
         await vi.waitFor(async () => expect(paid(await kinds(g.agentId))).toEqual(["paid_credits"]));
+      }, 60_000);
+    });
+
+    /**
+     * STUDIO-0144: the usage route refuses the setup-token keys; the CLI's own
+     * rate_limit_event, kept by the adapter as `claudeRateLimit`, tells the chain
+     * and the studio what each run consumed. The reads here fail on purpose.
+     */
+    describe("with what each run reported", () => {
+      const inHours = (hours: number) => new Date(Date.now() + hours * 60 * 60_000).toISOString();
+      async function usageRun(f: { companyId: string; agentId: string }, connectionId: string | null, claudeRateLimit: unknown, finishedMinutesAgo = 1,
+        status: "succeeded" | "failed" | "timed_out" = "succeeded") {
+        const finishedAt = new Date(Date.now() - finishedMinutesAgo * 60_000);
+        const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", triggerDetail: "system",
+          status, startedAt: new Date(finishedAt.getTime() - 60_000), finishedAt,
+          contextSnapshot: connectionId ? { aiConnection: { provider: "anthropic", connectionId, grantId: G1 } } : {},
+          resultJson: claudeRateLimit === undefined ? { summary: "done" } : { summary: "done", claudeRateLimit } }).returning();
+        return run!;
+      }
+      const included = (resetsAt = inHours(40)) => ({ status: "allowed", isUsingOverage: false, overageSeen: false, rateLimitType: "seven_day", resetsAt });
+      const onCredits = (resetsAt = inHours(40)) => ({ status: "allowed_warning", isUsingOverage: true, overageSeen: true,
+        rateLimitType: "seven_day_overage_included", overageStatus: "allowed", resetsAt });
+      const fail = () => install({ [C1]: "fail", [C2]: "fail", [C3]: "fail" });
+
+      it("leaves a step whose included usage is spent between two runs, and comes back at the time the run gave", async () => {
+        const f = await seed(ultra);
+        fail();
+        // Included usage: the step stays.
+        await usageRun(f, C1, included(), 30);
+        let plan = await planAiFallback(db, await agentOf(f.agentId), new Date());
+        expect(plan).toMatchObject({ current: 0, target: 0 });
+        expect(plan!.usageState[0]).toMatchObject({ state: "included", source: "run", errorCode: null });
+        // The next run consumed paid credits: the next wake goes to step 2, until included usage comes back.
+        const resetsAt = inHours(40);
+        await usageRun(f, C1, onCredits(resetsAt), 5);
+        plan = await planAiFallback(db, await agentOf(f.agentId), new Date());
+        expect(plan).toMatchObject({ current: 0, target: 1 });
+        expect(plan!.blockedUntil[0]).toEqual(new Date(resetsAt));
+        expect(plan!.usageState[0]).toMatchObject({ state: "paid_credits", until: resetsAt, source: "run" });
+        // A run refused at its limit: same, the limit reached.
+        const g = await seed(ultra);
+        await usageRun(g, C2, { status: "rejected", isUsingOverage: false, resetsAt: inHours(20) });
+        await db.update(agents).set({ runtimeConfig: { aiConnection: claudeBinding(C2, G2), aiFallback: { enabled: true, steps: ultra } } }).where(eq(agents.id, g.agentId));
+        plan = await planAiFallback(db, await agentOf(g.agentId), new Date());
+        expect(plan).toMatchObject({ current: 1, target: 0 });
+        // Once the reset passes, the step is free again and the agent goes back up the chain.
+        await db.update(heartbeatRuns).set({ resultJson: { claudeRateLimit: onCredits(inHours(-1)) } })
+          .where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "succeeded"), sql`${heartbeatRuns.resultJson} -> 'claudeRateLimit' ->> 'isUsingOverage' = 'true'`));
+        expect(await planAiFallback(db, await agentOf(f.agentId), new Date())).toMatchObject({ current: 0, target: 0 });
+      }, 60_000);
+
+      it("lets a later run on included usage lift the account's older limit, and never passes over the last step", async () => {
+        const f = await seed(ultra);
+        fail();
+        await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit · resets Dec 8 at 6am", 48, 60);
+        expect(await planAiFallback(db, await agentOf(f.agentId), new Date())).toMatchObject({ target: 1 });
+        await usageRun(f, C1, included(), 2);
+        expect(await planAiFallback(db, await agentOf(f.agentId), new Date())).toMatchObject({ target: 0 });
+        // The studio account, last step, on paid credits: it stays usable.
+        const g = await seed(ultra);
+        await usageRun(g, C1, onCredits()); await usageRun(g, C2, onCredits()); await usageRun(g, C3, onCredits());
+        const plan = await planAiFallback(db, await agentOf(g.agentId), new Date());
+        expect(plan).toMatchObject({ target: 2 });
+        expect(plan!.blockedUntil[2]).toBeNull();
+      }, 60_000);
+
+      it("keeps today's behaviour when the latest run has no event or an unknown shape", async () => {
+        const f = await seed(ultra);
+        fail();
+        await usageRun(f, C1, onCredits(), 30);
+        await usageRun(f, C1, undefined, 5);
+        let plan = await planAiFallback(db, await agentOf(f.agentId), new Date());
+        expect(plan).toMatchObject({ current: 0, target: 0 });
+        expect(plan!.usageState[0]).toMatchObject({ state: "unknown", source: "usage_read" });
+        await usageRun(f, C1, { state: "paid", isUsingOverage: true }, 1);
+        plan = await planAiFallback(db, await agentOf(f.agentId), new Date());
+        expect(plan).toMatchObject({ current: 0, target: 0 });
+        // The last step's paid credits are told by the run itself, not by the read-based alert.
+        const h = await seed(ultra);
+        await db.update(agents).set({ runtimeConfig: { aiConnection: claudeBinding(C3, G3), aiFallback: { enabled: true, steps: ultra } } }).where(eq(agents.id, h.agentId));
+        await usageRun(h, C1, onCredits()); await usageRun(h, C2, onCredits()); await usageRun(h, C3, onCredits());
+        const deps = { setRunStatusIfRunning: vi.fn(), setWakeupStatus: vi.fn(), appendRunEvent: vi.fn(), scheduleBoundedRetryForRun: vi.fn(),
+          releaseIssueExecutionAndPromote: vi.fn(), finalizeAgentStatus: vi.fn() };
+        const [next] = await db.insert(heartbeatRuns).values({ companyId: h.companyId, agentId: h.agentId, status: "running",
+          invocationSource: "automation", triggerDetail: "system", contextSnapshot: {} }).returning();
+        expect(await createProviderLimitWait(db, deps as never).deferRunForProviderLimit(next!, await agentOf(h.agentId), { resumingAdmittedRun: false, conversation: false })).toBe(false);
+        expect((await fallbackActivity(h.agentId)).map(entry => entry.kind)).toEqual([]);
+      }, 60_000);
+
+      it("records one paid_credits_run per streak, for any agent on a Claude account, and nothing on included usage", async () => {
+        const f = await seed(ultra);
+        const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, applicationKey: `anthropic-${randomUUID()}`,
+          name: "Anthropic", type: "mcp_http", status: "active" }).returning();
+        const [studio] = await db.insert(toolConnections).values({ companyId: f.companyId, applicationId: application!.id, name: "Studio Anthropic",
+          uid: `studio-${randomUUID()}`, transport: "mcp_remote", status: "active", enabled: true }).returning();
+        const steps = [ultra[0], ultra[1], { ...ultra[2], connectionId: studio!.id }];
+        await db.update(agents).set({ runtimeConfig: { aiConnection: claudeBinding(studio!.id, G3), aiFallback: { enabled: true, steps } } }).where(eq(agents.id, f.agentId));
+        const agent = await agentOf(f.agentId);
+        const kinds = async (agentId: string) => (await fallbackActivity(agentId)).map(entry => entry.kind);
+        // Included usage: nothing.
+        expect(await recordPaidCreditsRun(db, agent, await usageRun(f, studio!.id, included(), 50), new Date())).toBe(false);
+        // The first run on paid credits: one record, with what the Notifier needs.
+        const resetsAt = inHours(40);
+        const first = await usageRun(f, studio!.id, onCredits(resetsAt), 40);
+        expect(await recordPaidCreditsRun(db, agent, first, new Date())).toBe(true);
+        expect((await fallbackActivity(f.agentId)).at(-1)).toEqual({
+          kind: "paid_credits_run", step: 3, model: "claude-opus-5-5", lastStep: true, agentName: "Dev Unity",
+          checkedAt: (first.finishedAt ?? first.updatedAt).toISOString(), errorCode: null, stepLabel: "Claude du studio",
+          recordedAt: expect.any(String), usageState: "paid_credits", includedAgainAt: resetsAt,
+          runId: first.id, connectionName: "Studio Anthropic", usingPaidCreditsAtEnd: true,
+          rateLimitType: "seven_day_overage_included", overageStatus: "allowed",
+        });
+        // The streak goes on: no second record. A run back on included usage ends it; the next paid run is recorded again.
+        expect(await recordPaidCreditsRun(db, agent, await usageRun(f, studio!.id, onCredits(resetsAt), 30), new Date())).toBe(false);
+        expect(await recordPaidCreditsRun(db, agent, await usageRun(f, studio!.id, included(), 20), new Date())).toBe(false);
+        // Paid credits seen earlier in a run that ended on included usage still count.
+        expect(await recordPaidCreditsRun(db, agent, await usageRun(f, studio!.id, { ...included(), overageSeen: true }, 10), new Date())).toBe(true);
+        expect((await fallbackActivity(f.agentId)).at(-1)).toMatchObject({ usingPaidCreditsAtEnd: false, usageState: "included" });
+        // No event, an unknown shape, or a run still running: nothing.
+        expect(await recordPaidCreditsRun(db, agent, await usageRun(f, studio!.id, undefined, 5), new Date())).toBe(false);
+        expect(await recordPaidCreditsRun(db, agent, await usageRun(f, studio!.id, { isUsingOverage: true }, 4), new Date())).toBe(false);
+        expect(await recordPaidCreditsRun(db, agent, { ...(await usageRun(f, studio!.id, onCredits(), 3)), status: "running" }, new Date())).toBe(false);
+        expect(await kinds(f.agentId)).toEqual(["paid_credits_run", "paid_credits_run"]);
+        // An agent without a chain, on the same account: recorded too, without a step.
+        const solo = randomUUID();
+        await db.insert(agents).values({ id: solo, companyId: f.companyId, name: "Quest Writer", adapterType: "claude_local", status: "idle",
+          adapterConfig: homeClaude, runtimeConfig: { aiConnection: claudeBinding(studio!.id, G3) } });
+        expect(await recordPaidCreditsRun(db, await agentOf(solo), await usageRun({ companyId: f.companyId, agentId: solo }, studio!.id, onCredits()), new Date())).toBe(true);
+        expect((await fallbackActivity(solo)).at(-1)).toMatchObject({ kind: "paid_credits_run", agentName: "Quest Writer", connectionName: "Studio Anthropic",
+          step: null, stepLabel: null, lastStep: null });
+        // No account id, grant or address in any of these records.
+        const written = JSON.stringify([...(await fallbackActivity(f.agentId)), ...(await fallbackActivity(solo))]);
+        for (const secret of [studio!.id, C1, C2, G1, G2, G3, "@"]) expect(written).not.toContain(secret);
       }, 60_000);
     });
 
