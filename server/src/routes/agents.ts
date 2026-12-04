@@ -5819,6 +5819,17 @@ export function agentRoutes(
     // from the patch so it never reaches the update values.
     const applyStoredClaudeLogin = patchData.applyStoredClaudeLogin === true;
     delete patchData.applyStoredClaudeLogin;
+    // STUDIO-0143: removing the AI connection is explicit. It needs a runtimeConfig
+    // without aiConnection, so the save below does not put the saved one back.
+    const clearAiConnection = patchData.clearAiConnection === true;
+    delete patchData.clearAiConnection;
+    if (clearAiConnection) {
+      const runtimeConfig = asRecord(patchData.runtimeConfig);
+      if (!runtimeConfig || hasOwn(runtimeConfig, "aiConnection")) {
+        throw unprocessable("Send runtimeConfig without aiConnection to remove the agent's AI connection");
+      }
+      if (req.actor.source === "mcp_oauth") throw unprocessable("Remove the agent's AI connection from the board");
+    }
     if (hasOwn(patchData, "adapterConfig")) {
       const adapterConfig = asRecord(patchData.adapterConfig);
       if (!adapterConfig) {
@@ -6017,7 +6028,7 @@ export function agentRoutes(
         hasOwn(patchData, "defaultEnvironmentId") ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId);
     }
     if (existing.runtimeConfig.aiConnection && requestedRuntimeConfig && !requestedRuntimeConfig.aiConnection
-      && !isAgentSetupDraft(existing)) {
+      && !clearAiConnection && !isAgentSetupDraft(existing)) {
       const existingBinding = aiRuntimeConnectionBindingSchema.safeParse(existing.runtimeConfig.aiConnection).data;
       if (existingBinding && agentHarnessType(existing.adapterType, existing.adapterConfig) === agentHarnessType(requestedAdapterType, nextAiConfig)
         && (existingBinding.mode === "router" || isAiConnectionCompatible(existingBinding,
