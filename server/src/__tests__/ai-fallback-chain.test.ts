@@ -8,7 +8,7 @@ import { activityLog, agentConfigRevisions, agents, authUsers, companies, compan
 import {
   aiFallbackChainSchema, aiFallbackHasUsableStep, applyAiFallbackStep, classifyUsageLimit, describeAiFallbackUsage, earliestChainReset, planAiFallback,
 } from "../services/ai-fallback-chain.js";
-import { judgeAccountUsage, setAiFallbackUsageProbeForTests, type AccountUsageRead } from "../services/ai-fallback-usage.js";
+import { accountUsageState, judgeAccountUsage, setAiFallbackUsageProbeForTests, type AccountUsageRead } from "../services/ai-fallback-usage.js";
 import { probeAiConnectionUsage } from "../services/ai-connection-usage.js";
 import { logger } from "../middleware/logger.js";
 import { createProviderLimitWait } from "../services/heartbeat/provider-limit-wait.js";
@@ -54,6 +54,7 @@ describe("usage read of a Claude account", () => {
   });
   const asRead = (result: Awaited<ReturnType<typeof answer>>): AccountUsageRead => ({
     connectionId: "c", grantId: "g", status: result.status, errorCode: result.errorCode ?? null, checkedAt: result.checkedAt, limits: result.limits,
+    overage: result.overage ? { enabled: result.overage.enabled, available: result.overage.available } : null,
   });
   const now = new Date();
   const inHours = (hours: number) => new Date(now.getTime() + hours * 60 * 60_000).toISOString();
@@ -102,6 +103,24 @@ describe("usage read of a Claude account", () => {
     // A full window without a usable reset waits the default hour, as a failure without one does.
     const noReset = asRead(await answer({ five_hour: { utilization: 100 }, seven_day: { utilization: 10 } }));
     expect(judgeAccountUsage(noReset, "x", now)).toMatchObject({ state: "full", until: new Date(now.getTime() + 60 * 60_000) });
+  });
+
+  it("tells included usage from usage that consumes paid credits, and an account that stops at its limit", async () => {
+    const full = { five_hour: { utilization: 12, resets_at: inHours(1) }, seven_day: { utilization: 100, resets_at: inHours(20) } };
+    // Under its limits: included, whatever the paid credits say.
+    expect(accountUsageState(asRead(await answer({ five_hour: { utilization: 12 }, seven_day: { utilization: 30 },
+      extra_usage: { is_enabled: true, used_credits: 100, monthly_limit: 5000 } })), "claude-opus-5-5", now)).toEqual({ state: "included", until: null });
+    // Full, paid credits on with credit left: the account continues on paid credits.
+    expect(accountUsageState(asRead(await answer({ ...full, extra_usage: { is_enabled: true, used_credits: 100, monthly_limit: 5000 } })), "claude-opus-5-5", now))
+      .toEqual({ state: "paid_credits", until: new Date(inHours(20)) });
+    expect(accountUsageState(asRead(await answer({ ...full, spend: { enabled: true } })), "claude-opus-5-5", now)).toMatchObject({ state: "paid_credits" });
+    // Full, paid credits off or spent: the account stops at its limit.
+    expect(accountUsageState(asRead(await answer({ ...full, extra_usage: { is_enabled: false } })), "claude-opus-5-5", now)).toMatchObject({ state: "no_credits" });
+    expect(accountUsageState(asRead(await answer({ ...full, extra_usage: { is_enabled: true, used_credits: 5000, monthly_limit: 5000 } })), "claude-opus-5-5", now))
+      .toMatchObject({ state: "no_credits" });
+    // Full and the read says nothing of paid credits, or the read failed: unknown.
+    expect(accountUsageState(asRead(await answer(full)), "claude-opus-5-5", now)).toEqual({ state: "unknown", until: new Date(inHours(20)) });
+    expect(accountUsageState(null, "claude-opus-5-5", now)).toEqual({ state: "unknown", until: null });
   });
 });
 
@@ -169,7 +188,8 @@ describePostgres("AI fallback chain", () => {
     status: "running", invocationSource: "automation", triggerDetail: "system", contextSnapshot: {} }).returning())[0]!.id;
   const agentOf = async (agentId: string) => (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!;
   const fallbackActivity = async (agentId: string) => (await db.select().from(activityLog)
-    .where(and(eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.updated"))))
+    .where(and(eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.updated")))
+    .orderBy(activityLog.createdAt))
     .map(row => (row.details as Record<string, any>)?.aiFallback).filter(Boolean);
 
   it("moves to the second account, then to Codex, waits when the whole chain is full, and comes back", async () => {
@@ -363,7 +383,7 @@ describePostgres("AI fallback chain", () => {
    */
   describe("with the usage each account reports", () => {
     const C3 = randomUUID(), G3 = randomUUID();
-    type Shape = { five?: number; week?: number; model?: [string, number] } | "fail" | "odd";
+    type Shape = { five?: number; week?: number; model?: [string, number]; credits?: { enabled: boolean | null; available: boolean | null } } | "fail" | "odd";
     let shapes: Record<string, Shape> = {};
     const calls: string[] = [];
     const window = (id: string, usedPercent: number, scope: string | null = null) => ({ id, label: id, scope, usedPercent, windowDurationSeconds: null,
@@ -379,7 +399,7 @@ describePostgres("AI fallback chain", () => {
         // A read that fails on the credential: the error carries a token, which must never reach a trace.
         if (!shape || shape === "fail") throw new Error(`could not use ${SECRET}`);
         if (shape === "odd") return { status: "ok", checkedAt: new Date().toISOString(), limits: [window("seven_day_oauth_apps", 100) as any] };
-        return { status: "ok", checkedAt: new Date().toISOString(), limits: [
+        return { status: "ok", checkedAt: new Date().toISOString(), overage: shape.credits ?? null, limits: [
           ...(shape.five === undefined ? [] : [window("five_hour", shape.five)]),
           ...(shape.week === undefined ? [] : [window("seven_day", shape.week)]),
           ...(shape.model ? [window("weekly_scoped.2", shape.model[1], `model:${shape.model[0]}`)] : []),
@@ -475,6 +495,89 @@ describePostgres("AI fallback chain", () => {
       await db.update(agents).set({ runtimeConfig: { aiConnection: claudeBinding(C3, G3), aiFallback: { enabled: true, steps: [ultra[2], ultra[0], ultra[1]] } } }).where(eq(agents.id, g.agentId));
       expect((await planAiFallback(db, await agentOf(g.agentId), new Date()))!.blockedUntil[0]).toBeInstanceOf(Date);
     }, 60_000);
+
+    describe("on the last step, included usage and paid credits apart", () => {
+      const credits = { enabled: true, available: null };
+      const full = { five: 30, week: 100 };
+      const deps = () => ({
+        setRunStatusIfRunning: vi.fn(async () => ({ updated: true, run: null })),
+        setWakeupStatus: vi.fn(async () => undefined),
+        appendRunEvent: vi.fn(async () => undefined),
+        scheduleBoundedRetryForRun: vi.fn(async () => ({ outcome: "scheduled" })),
+        releaseIssueExecutionAndPromote: vi.fn(async () => undefined),
+        finalizeAgentStatus: vi.fn(async () => undefined),
+      });
+      async function dispatch(f: { companyId: string; agentId: string }, options = { resumingAdmittedRun: false, conversation: false }) {
+        const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running",
+          invocationSource: "automation", triggerDetail: "system", contextSnapshot: {} }).returning();
+        return createProviderLimitWait(db, deps() as never).deferRunForProviderLimit(run!, await agentOf(f.agentId), options);
+      }
+      const kinds = async (agentId: string) => (await fallbackActivity(agentId)).map(entry => entry.kind);
+      const paid = (list: string[]) => list.filter(kind => kind.startsWith("paid_credits"));
+
+      it("moves silently on included usage, and alerts once per episode only when the studio account consumes paid credits", async () => {
+        const f = await seed(ultra);
+        // Both subscriptions full, the studio account under its limits: a silent move, marked as the last step.
+        install({ [C1]: full, [C2]: full, [C3]: { five: 0, week: 10, credits } });
+        expect(await dispatch(f)).toBe(true);
+        expect((await fallbackActivity(f.agentId)).at(-1)).toMatchObject({ kind: "switch", fromStep: 1, toStep: 3, lastStep: true,
+          usageState: { state: "included", until: null, errorCode: null } });
+        expect(await dispatch(f)).toBe(false);
+        expect(paid(await kinds(f.agentId))).toEqual([]);
+        // Its included usage runs out and it continues on paid credits: one alert, the work goes on.
+        install({ [C1]: full, [C2]: full, [C3]: { ...full, credits } });
+        expect(await dispatch(f)).toBe(false);
+        expect(await dispatch(f)).toBe(false);
+        expect(paid(await kinds(f.agentId))).toEqual(["paid_credits"]);
+        const alert = (await fallbackActivity(f.agentId)).at(-1);
+        expect(alert).toMatchObject({ kind: "paid_credits", agentName: "Dev Unity", step: 3, stepLabel: "Claude du studio", lastStep: true,
+          usageState: "paid_credits", model: "claude-opus-5-5", includedAgainAt: expect.any(String), checkedAt: expect.any(String), errorCode: null });
+        // Included again: the episode ends, once.
+        install({ [C1]: full, [C2]: full, [C3]: { five: 0, week: 10, credits } });
+        expect(await dispatch(f)).toBe(false);
+        expect(await dispatch(f)).toBe(false);
+        expect(paid(await kinds(f.agentId))).toEqual(["paid_credits", "paid_credits_end"]);
+        // A read that cannot tell: a distinct alert, once; then paid credits confirmed: the paid credits alert too.
+        install({ [C1]: full, [C2]: full, [C3]: full });
+        expect(await dispatch(f)).toBe(false);
+        install({ [C1]: full, [C2]: full, [C3]: "fail" });
+        expect(await dispatch(f)).toBe(false);
+        expect(paid(await kinds(f.agentId))).toEqual(["paid_credits", "paid_credits_end", "paid_credits_unknown"]);
+        expect((await fallbackActivity(f.agentId)).at(-1)).toMatchObject({ kind: "paid_credits_unknown", usageState: "unknown", errorCode: "overage_unreported" });
+        install({ [C1]: full, [C2]: full, [C3]: { ...full, credits } });
+        expect(await dispatch(f)).toBe(false);
+        expect(paid(await kinds(f.agentId))).toEqual(["paid_credits", "paid_credits_end", "paid_credits_unknown", "paid_credits"]);
+        // Ultra 1 has included usage again: it wins, the return closes the episode.
+        install({ [C1]: { five: 0, week: 50 }, [C2]: full, [C3]: { ...full, credits } });
+        expect(await dispatch(f)).toBe(true);
+        expect((await fallbackActivity(f.agentId)).at(-1)).toMatchObject({ kind: "return", fromStep: 3, toStep: 1, lastStep: false,
+          usageState: { state: "included" } });
+        // No account address, no token, no connection in any of these activities.
+        const written = JSON.stringify(await fallbackActivity(f.agentId));
+        for (const secret of [SECRET, C1, C2, C3, G1, G2, G3, "@"]) expect(written).not.toContain(secret);
+      }, 60_000);
+
+      it("alerts at once on arriving full on paid credits, never when the account stops at its limit, and for a conversation turn too", async () => {
+        const f = await seed(ultra);
+        install({ [C1]: full, [C2]: full, [C3]: { ...full, credits } });
+        expect(await dispatch(f)).toBe(true);
+        expect((await kinds(f.agentId)).slice(-2)).toEqual(["switch", "paid_credits"]);
+        expect((await fallbackActivity(f.agentId)).at(-2)).toMatchObject({ toStep: 3, lastStep: true, usageState: { state: "paid_credits" } });
+        expect(await dispatch(f)).toBe(false);
+        expect(paid(await kinds(f.agentId))).toEqual(["paid_credits"]);
+        // A studio account without paid credits stops at its limit: no alert (a run that fails there reports the full chain).
+        const g = await seed(ultra);
+        install({ [C1]: full, [C2]: full, [C3]: { ...full, credits: { enabled: false, available: false } } });
+        expect(await dispatch(g)).toBe(true);
+        expect(await dispatch(g)).toBe(false);
+        expect(paid(await kinds(g.agentId))).toEqual([]);
+        expect((await fallbackActivity(g.agentId)).at(-1)).toMatchObject({ kind: "switch", usageState: { state: "no_credits" } });
+        // A conversation turn starts at once; on paid credits it is still reported.
+        install({ [C1]: full, [C2]: full, [C3]: { ...full, credits } });
+        expect(await dispatch(g, { resumingAdmittedRun: false, conversation: true })).toBe(false);
+        await vi.waitFor(async () => expect(paid(await kinds(g.agentId))).toEqual(["paid_credits"]));
+      }, 60_000);
+    });
 
     it("keeps studio.42's behaviour when the read fails or answers oddly, with one trace line and no token", async () => {
       const warn = vi.spyOn(logger, "warn");
