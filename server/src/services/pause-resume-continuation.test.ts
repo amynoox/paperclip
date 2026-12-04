@@ -303,6 +303,32 @@ describe("the runs a pause cut, when the role resumes", () => {
       await expectContinued(f);
     });
 
+    // STUDIO-0141: production, 3 Dec 2026 (TR-3402). Run dcffb5c6 worked and the pause cut it; run 2193d8b2, created
+    // two seconds after it, was cancelled `issue_disposition_repair_superseded` a minute later, never started. The
+    // resume took 2193d8b2 for the agent's latest run on the task, wrote nothing, and the hold blocked the task.
+    it("a run created just after the cut run and retired before it started does not hide it", async () => {
+      const f = await fixture();
+      const cutEnded = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.cut.id)))[0]!;
+      const retiredAt = new Date(cutEnded.finishedAt!.getTime() - 20 * 60_000);
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation",
+        triggerDetail: "system", status: "cancelled", runtimeMode: "legacy", errorCode: "issue_disposition_repair_superseded",
+        contextSnapshot: { issueId: f.issueId }, createdAt: new Date(cutEnded.createdAt.getTime() + 2000),
+        finishedAt: retiredAt, updatedAt: retiredAt });
+      await roleResumes(f);
+      await expectContinued(f);
+    });
+
+    it("a run retired before it started, after the cut run ended, stays the latest: nothing is continued", async () => {
+      const f = await fixture();
+      const cutEnded = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.cut.id)))[0]!;
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation",
+        triggerDetail: "system", status: "cancelled", runtimeMode: "legacy", errorCode: "cancelled",
+        contextSnapshot: { issueId: f.issueId }, createdAt: new Date(cutEnded.createdAt.getTime() + 2000),
+        finishedAt: new Date(), updatedAt: new Date() });
+      await roleResumes(f);
+      await expectNotLookedAt(f);
+    });
+
     it("every task the pause cut, in one resume", async () => {
       const f = await fixture();
       const second = { ...f, ...await cutTask(f) }, third = { ...f, ...await cutTask(f, { lease: "ssh" }) };
