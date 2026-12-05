@@ -3690,6 +3690,9 @@ function estimatedJsonBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
 
+/** STUDIO-0173: a list taking at least this long logs its phases at info level, below it at debug. */
+const ISSUE_LIST_SLOW_LOG_MS = 1_000;
+
 function logIssueListRequest(input: {
   req: Request;
   res: Response;
@@ -9181,8 +9184,9 @@ export function issueRoutes(
       );
     }
     // STUDIO-0071: read after the revalidation above, which can clear a hold.
-    const executionHolds = await readListExecutionHolds(companyId, result.map((issue) => issue.id),
-      (id) => recoveryActionByIssue.get(id)?.id);
+    // STUDIO-0173: timed as its own phase.
+    const executionHolds = await time("execution_holds", () => readListExecutionHolds(companyId, result.map((issue) => issue.id),
+      (id) => recoveryActionByIssue.get(id)?.id));
     if (compactView) {
       const compactResult = result.map((issue) =>
         ({ ...toCompactIssue({
@@ -9294,6 +9298,13 @@ export function issueRoutes(
 
   router.get("/companies/:companyId/issues", async (req, res) => {
     const startedAt = Date.now();
+    // STUDIO-0173: a caller that gives up (a bridge iteration timeout, for example)
+    // closes the connection before the list is computed. Record when, to compare
+    // with the server's own phases in the issue_list_phases line below.
+    let clientClosedAfterMs: number | null = null;
+    res.once("close", () => {
+      if (!res.writableFinished) clientClosedAfterMs = Date.now() - startedAt;
+    });
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     if (isTaskBridgeKeyActor(req)) {
@@ -9672,6 +9683,32 @@ export function issueRoutes(
           : undefined,
       ),
     );
+    if (coordinated.response) {
+      // STUDIO-0173: one line per list with its phases, the run id, whether a
+      // search was given (never its text) and when the caller gave up, if it did.
+      // A slow list, or one its caller gave up on, goes where operators read the
+      // server log; a fast one stays at debug.
+      const phases = new Map<string, number>(coordinated.response.kind !== "inbox" ? coordinated.response.serverTimingPhases ?? [] : []);
+      for (const [phase, duration] of timing.phases()) phases.set(phase, duration);
+      const durationMs = Date.now() - startedAt;
+      const closedAfterMs: number | null = clientClosedAfterMs;
+      const phaseLog = {
+        event: "issue_list_phases",
+        companyId,
+        runId: req.actor.runId ?? null,
+        actorType: requestKey.actor.actorType,
+        cacheKeyHash: requestKey.keyHash,
+        queryKeys: requestKey.queryKeys,
+        search: typeof listFilters.q === "string" && listFilters.q.trim().length > 0,
+        cacheStatus: coordinated.cacheStatus,
+        durationMs,
+        clientClosedAfterMs: closedAfterMs,
+        rows: Array.isArray(coordinated.response.body) ? coordinated.response.body.length : null,
+        phases: Object.fromEntries([...phases].map(([phase, duration]) => [phase, Math.round(duration)])),
+      };
+      if (durationMs >= ISSUE_LIST_SLOW_LOG_MS || closedAfterMs !== null) logger.info(phaseLog, "issue list phases");
+      else logger.debug(phaseLog, "issue list phases");
+    }
     if (!coordinated.response) {
       const body = {
         error: "Too many concurrent issue-list requests for this actor/client",
