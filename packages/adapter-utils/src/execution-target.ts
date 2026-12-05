@@ -1860,7 +1860,9 @@ function buildBridgeResponseHeaders(response: Response): Record<string, string> 
   // server reads that header to map the 504 to a terminal 409. If the forward
   // drops the header, the server keeps the retryable 504 and a caller that
   // retries 5xx can repeat a mutation that already committed.
-  for (const key of ["content-type", "etag", "last-modified", "x-paperclip-bridge-outcome"]) {
+  // `server-timing` carries only closed phase names and durations, so a caller in
+  // the sandbox can read where the host spent the time of a slow read.
+  for (const key of ["content-type", "etag", "last-modified", "server-timing", "x-paperclip-bridge-outcome"]) {
     const value = response.headers.get(key);
     if (value && value.trim().length > 0) out[key] = value.trim();
   }

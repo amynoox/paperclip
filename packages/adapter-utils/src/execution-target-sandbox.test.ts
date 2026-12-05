@@ -3039,6 +3039,50 @@ describe("sandbox adapter execution targets", () => {
     }
   });
 
+  it("forwards the host Server-Timing header so a sandbox caller can read the phases of a slow list", async () => {
+    // The issue list route reports its phases (closed names, durations only) in
+    // `Server-Timing`. The forward keeps that header, so a role reading through
+    // the bridge sees where the host spent the time of a successful read.
+    const rootDir = await createSandboxRoot("paperclip-execution-target-bridge-server-timing-");
+    const remoteCwd = path.join(rootDir, "workspace");
+    const runtimeRootDir = path.join(remoteCwd, ".paperclip-runtime", "codex");
+    await mkdir(runtimeRootDir, { recursive: true });
+
+    const serverTiming = "paperclip_issue_list;dur=4012.3, issue_list_list_query;dur=3990.1";
+    const apiServer = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json", "server-timing": serverTiming });
+      res.end("[]");
+    });
+    await new Promise<void>((resolve, reject) => {
+      apiServer.once("error", reject);
+      apiServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = apiServer.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected the Server-Timing test API server to listen on a TCP port.");
+    }
+
+    const bridge = await startAdapterExecutionTargetPaperclipBridge({
+      runId: "run-bridge-server-timing",
+      target: queueSandboxTarget(remoteCwd),
+      runtimeRootDir,
+      adapterKey: "codex",
+      hostApiToken: "real-run-jwt",
+      hostApiUrl: `http://127.0.0.1:${address.port}`,
+    });
+    try {
+      const response = await fetch(`${bridge!.env.PAPERCLIP_API_URL}/api/companies/company-1/issues?q=search`, {
+        headers: { authorization: `Bearer ${bridge!.env.PAPERCLIP_API_KEY}` },
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("server-timing")).toBe(serverTiming);
+      await expect(response.json()).resolves.toEqual([]);
+    } finally {
+      await bridge?.stop();
+      await new Promise<void>((resolve) => apiServer.close(() => resolve()));
+    }
+  });
+
   it("forwards bridge traffic to the local listen origin even when public API URLs are configured", async () => {
     const rootDir = await createSandboxRoot("paperclip-execution-target-bridge-local-");
     const remoteCwd = path.join(rootDir, "workspace");
