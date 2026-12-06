@@ -10,6 +10,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { AuthPage } from "./Auth";
 import { CliAuthPage } from "./CliAuth";
 import { ApiError } from "../api/client";
+import { BLACKBIRD_MARK_PATH } from "../components/BlackBirdMark";
 
 const getSessionMock = vi.hoisted(() => vi.fn());
 const signInEmailMock = vi.hoisted(() => vi.fn());
@@ -200,6 +201,35 @@ describe("AuthPage", () => {
     // Programmatic labels.
     expect(container.querySelector('label[for="email"]')).not.toBeNull();
     expect(container.querySelector('label[for="password"]')).not.toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("shows the BlackBird mark and name in the header of both sign-in and sign-up", async () => {
+    const { root } = await mount();
+
+    const expectBlackBirdHeader = () => {
+      const brand = container.querySelector('[data-testid="auth-brand"]');
+      expect(brand).not.toBeNull();
+      expect(brand?.textContent).toBe("BlackBird");
+      expect(brand?.querySelector("svg path")?.getAttribute("d")).toBe(BLACKBIRD_MARK_PATH);
+      expect(container.textContent).not.toMatch(/paperclip/i);
+    };
+
+    expectBlackBirdHeader();
+
+    const createOne = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent === "Create one",
+    );
+    await act(async () => {
+      createOne?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flushReact();
+
+    expect(container.querySelector('input[name="name"]')).not.toBeNull();
+    expectBlackBirdHeader();
 
     await act(async () => {
       root.unmount();

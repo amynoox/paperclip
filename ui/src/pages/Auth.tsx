@@ -13,7 +13,7 @@ import { Button } from "@/components/ui/button";
 import { AsciiArtAnimation } from "@/components/AsciiArtAnimation";
 import { PaperclipLoading } from "@/components/AnimatedPaperclipIcon";
 import { ThemeToggle } from "@/components/ThemeToggle";
-import { PaperclipLockup } from "../components/PaperclipLockup";
+import { BlackBirdMark } from "../components/BlackBirdMark";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 
 type AuthMode = "sign_in" | "sign_up";
@@ -126,8 +126,9 @@ export function AuthPage() {
       {/* Left half — form */}
       <div className="w-full md:w-1/2 flex flex-col overflow-y-auto">
         <div className="w-full max-w-md mx-auto my-auto px-8 py-12">
-          <div className="mb-8">
-            <PaperclipLockup className="h-5 w-auto" />
+          <div className="mb-8 flex items-center gap-2 text-foreground" data-testid="auth-brand">
+            <BlackBirdMark className="h-6 w-6 shrink-0" />
+            <span className="text-base font-semibold tracking-tight">BlackBird</span>
           </div>
 
           <h1 className="text-xl font-semibold">
