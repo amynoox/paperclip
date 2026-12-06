@@ -266,7 +266,7 @@ export function restoreHoldReleasedForCurrentOwnerPredicate() {
     sql`exists (select 1 from ${heartbeatRuns} stopped
       join ${issues} task on task.company_id = stopped.company_id and task.id = ${issueRecoveryActions.sourceIssueId}
       where stopped.company_id = ${issueRecoveryActions.companyId}
-        and stopped.id::text = ${sourceRunId}
+        and stopped.id = ${canonicalExecutionUuid(sourceRunId)}
         and stopped.status in ('failed', 'timed_out', 'interrupted', 'cancelled')
         and stopped.finished_at is not null
         and task.assignee_agent_id is not null
@@ -316,6 +316,9 @@ export function restoreHoldReleasedForCurrentOwnerPredicate() {
  */
 export function formerOwnerLegacyHoldReleasedCondition(action: { companyId: SQL; sourceIssueId: SQL; cause: SQL; status: SQL; evidence: SQL }) {
   // JSON reads are NULL for other holds. Callers negate this, so it must be strictly true or false.
+  // The stopped run is read by its key (canonicalExecutionUuid gives NULL, never an error, for a malformed id):
+  // `stopped.id::text = ...` read every run of the company and unpacked each result_json, about 7 GB of reads and
+  // 69 s for one held task in production on 6 Dec 2026, repeated for each held task of every task list.
   return sql`coalesce((
     ${action.cause} = 'legacy_execution_requires_reconciliation'
     and ${action.status} not in ('active', 'escalated')
@@ -323,7 +326,7 @@ export function formerOwnerLegacyHoldReleasedCondition(action: { companyId: SQL;
     and exists (select 1 from ${heartbeatRuns} stopped
       join ${issues} task on task.company_id = stopped.company_id and task.id = ${action.sourceIssueId}
       where stopped.company_id = ${action.companyId}
-        and stopped.id::text = coalesce(${action.evidence}->>'runId', ${action.evidence}->>'sourceRunId')
+        and stopped.id = ${canonicalExecutionUuid(sql`coalesce(${action.evidence}->>'runId', ${action.evidence}->>'sourceRunId')`)}
         and stopped.runtime_mode = 'legacy'
         and stopped.status in ('failed', 'timed_out', 'interrupted', 'cancelled')
         and stopped.finished_at is not null
