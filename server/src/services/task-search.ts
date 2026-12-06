@@ -83,12 +83,16 @@ export function taskSearchScore(search: TaskSearch): SQL<number> {
  * The tagged comment/document sets are evaluated once, not once per task.
  */
 export function taskSearchCtes(companyId: string, search: TaskSearch, includeContext = true, fallbackFilters?: SQL, readCondition?: SQL<boolean>,
-  includeDocuments = true): SQL {
+  includeDocuments = true, scopeFilters?: SQL): SQL {
   const n = search.tokens.length;
+  // A list search only returns tasks that pass its filters (project, status...). With scopeFilters, the
+  // comment, document and fuzzy-title scans read those tasks only, instead of every task of the company.
+  // Keep scopeFilters to cheap columns: access rules stay where they are below.
+  const inScope = (column: SQL) => scopeFilters ? sql` AND ${column} IN (SELECT id FROM search_scope)` : sql``;
   const comments = n === 0 || !includeContext ? sql`SELECT NULL::uuid AS issue_id, 0 AS ord WHERE false`
     : sql.join(search.patterns.map((_, index) => sql`
       SELECT c.issue_id, ${index}::int AS ord FROM issue_comments c
-      WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL AND ${taskSearchTermMatch(sql`c.body`, search, index)}
+      WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL${inScope(sql`c.issue_id`)} AND ${taskSearchTermMatch(sql`c.body`, search, index)}
       GROUP BY c.issue_id
     `), sql` UNION ALL `);
   // STUDIO-0102: a reader that may not read documents does not search in them either (includeDocuments false).
@@ -96,7 +100,7 @@ export function taskSearchCtes(companyId: string, search: TaskSearch, includeCon
     : sql.join(search.patterns.map((_, index) => sql`
       SELECT d.issue_id, ${index}::int AS ord FROM issue_documents d
       JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
-      WHERE d.company_id = ${companyId} AND (${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchTermMatch(sql`body.latest_body`, search, index)})
+      WHERE d.company_id = ${companyId}${inScope(sql`d.issue_id`)} AND (${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchTermMatch(sql`body.latest_body`, search, index)})
       GROUP BY d.issue_id
     `), sql` UNION ALL `);
   const titleTerms = search.patterns.map((_, index) => taskSearchTermMatch(sql`issues.title`, search, index));
@@ -159,12 +163,16 @@ export function taskSearchCtes(companyId: string, search: TaskSearch, includeCon
         issues.id IN (SELECT issue_id FROM document_matches) AS document_match
       FROM issues
   `;
+  const scope = scopeFilters ? sql`search_scope AS MATERIALIZED (
+      SELECT issues.id FROM issues
+      WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${scopeFilters}
+    ),` : sql``;
   return sql`
-    WITH comment_matches AS MATERIALIZED (${comments}),
+    WITH ${scope} comment_matches AS MATERIALIZED (${comments}),
     document_matches AS MATERIALIZED (${documents}),
     literal_candidates AS MATERIALIZED (
       SELECT issues.id FROM issues
-      WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
+      WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}${inScope(sql`issues.id`)}
         AND ${n === 0 ? sql`${search.normalizedQuery.length === 0}` : sql`(
           ${taskSearchAny(sql`issues.title`, search)}
           OR ${taskSearchAny(sql`issues.identifier`, search)}
@@ -187,7 +195,7 @@ export function taskSearchCtes(companyId: string, search: TaskSearch, includeCon
         JOIN issues ON issues.id = literal.id
         ${fallbackFilters ? sql`WHERE ${fallbackFilters}` : sql``}
       )
-        AND issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
+        AND issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}${inScope(sql`issues.id`)}
         AND ${fuzzy}
     ), matched AS MATERIALIZED (
       SELECT * FROM literal_matches
