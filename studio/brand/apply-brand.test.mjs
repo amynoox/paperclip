@@ -17,6 +17,7 @@ test("identifiers and contracts stay", () => {
     "X-Paperclip-Run-Id", "@paperclipai/shared", "PAPERCLIP_API_URL", "paperclip issue list",
     "PaperclipRunner", "Paperclip Review", "check_name=Paperclip%20Review", "Paperclip/1.0", "Paperclip/ChatAttachments/2",
     "user.name=Paperclip", "https://paperclip.dev/schemas/prp/v1/result.schema.json",
+    "Paperclip connections", "Paperclip projects",
   ]) assert.equal(brandText(s), s, s);
 });
 
@@ -48,6 +49,12 @@ test("scripts: literals, templates and regexes change; keys and imports do not",
   assert.match(out, /"X-Paperclip-Run-Id"/);
   assert.match(out, /const Paperclip = 3;/);
   assert.equal(brandScript(out).code, out, "a second pass changes nothing");
+});
+
+test("runtime gateway names stay: Codex makes MCP server names of them", () => {
+  const code = 'servers.push({ name: "Paperclip connections", url }); servers.unshift({ name: "Paperclip projects", url });';
+  const { code: out } = brandScript(code);
+  assert.equal(out, code);
 });
 
 test("a file that does not parse is left as is", () => {

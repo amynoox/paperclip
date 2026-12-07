@@ -4562,6 +4562,34 @@
       ],
       "commits": [],
       "origin": "Owner order of 7 Dec 2026, piece 9, from the bench finding on the logo pull request. Branch studio/board-chat-phone-52, on studio.48 (d808f4b164)."
+    },
+    {
+      "id": "STUDIO-0149",
+      "title": "Brand pass: keep the runtime MCP gateway names \"Paperclip connections\" and \"Paperclip projects\"",
+      "status": "implemented-not-deployed",
+      "problem": "The brand pass (STUDIO-0147) turned the runtime gateway names \"Paperclip connections\" and \"Paperclip projects\" in services/heartbeat/runtime-execution into \"BlackBird connections\" and \"BlackBird projects\". The Codex adapter makes the MCP server names of each run from them (sanitized: paperclip-connections, paperclip-projects), so they became blackbird-connections and blackbird-projects. A role profile that approves tools of paperclip-connections or paperclip-projects then declares those servers with approval sub-tables only, and Codex refuses the configuration (invalid transport): every run of such a role fails at launch.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Brand pass configuration (studio/brand).",
+      "paths": [
+        "studio/brand/brand.json",
+        "studio/brand/apply-brand.test.mjs",
+        "studio/brand/README.md"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-07",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched: the brand pass is a studio patch."
+      },
+      "validation": "node --test studio/brand/apply-brand.test.mjs: the two names stay in brandText, and a script that pushes them as server names comes out unchanged from brandScript. The brand pass replayed on the runtime-execution dist of studio.49 leaves both names as \"Paperclip connections\" and \"Paperclip projects\".",
+      "migration": "None. The MCP server names go back to paperclip-connections and paperclip-projects, the names the role profiles already approve.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "The brand pass is retired, or the gateway names stop being used as MCP server names.",
+      "upgradeDecisions": [
+        "On an upstream merge that renames or adds a runtime MCP gateway, add its display name to keepWhenStartingWith before the brand pass runs, and re-run apply-brand.test.mjs."
+      ],
+      "commits": [],
+      "origin": "Owner order of 7 Dec 2026, after the Infra Manager runs failed on studio.49. Branch studio/brand-keep-gateway-names-53, on 6a6f4ebcc4."
     }
   ]
 }

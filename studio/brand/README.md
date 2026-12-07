@@ -48,6 +48,7 @@ Kept, because other systems read them (list B):
 | `user.name=Paperclip` git author | commits made by agents in game repositories | history and author filters change mid-stream |
 | `X-Paperclip-*` headers | the runner, the plugins, webhook senders, the board UI | every sender and reader at once, including Discord and webhook clients |
 | `@paperclipai/*` packages, `PAPERCLIP_*` environment variables | the build, the installed program, worker hosts, the plugins | a full rename of packages, services and host settings |
+| `Paperclip connections`, `Paperclip projects` runtime gateway names | the Codex adapter, which turns them into the MCP server names `paperclip-connections` and `paperclip-projects` of each run, and the tool approvals of role profiles that name those servers | a role profile that approves `paperclip-connections.*` or `paperclip-projects.*` tools no longer loads (Codex: invalid transport), so every profile changes at the same moment |
 | `paperclip` CLI, MCP server name, skill names, `[paperclip]` log prefixes | role prompts, worker configurations, log readers | every role fiche, skill and worker setting |
 | `paperclip.dev` schema ids, `http://paperclip.local` | stored documents and the runner protocol | stored data no longer validates |
 | lower-case and upper-case forms, the word glued to another word | code identifiers, slugs, database values | not readable text; no change planned |
