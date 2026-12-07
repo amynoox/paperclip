@@ -63,7 +63,7 @@ export function decisionPushPayload(item: AttentionItem, badgeCount: number): De
   };
 }
 
-async function boardActorFor(db: Db, companyId: string, userId: string): Promise<AuthorizationActor | null> {
+export async function boardActorFor(db: Db, companyId: string, userId: string): Promise<AuthorizationActor | null> {
   if (userId === "local-board") return { type: "board", userId, isInstanceAdmin: true, source: "local_implicit" };
   const [membership] = await db.select({ role: companyMemberships.membershipRole }).from(companyMemberships)
     .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
