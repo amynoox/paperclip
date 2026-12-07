@@ -10,7 +10,6 @@ import { tenantSignInReturnPath } from "@/lib/cloudLinks";
 import { queryKeys } from "../lib/queryKeys";
 import { getRememberedInvitePath } from "../lib/invite-memory";
 import { Button } from "@/components/ui/button";
-import { AsciiArtAnimation } from "@/components/AsciiArtAnimation";
 import { PaperclipLoading } from "@/components/AnimatedPaperclipIcon";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { BlackBirdMark } from "../components/BlackBirdMark";
@@ -240,9 +239,12 @@ export function AuthPage() {
         </div>
       </div>
 
-      {/* Right half — ASCII art animation (hidden on mobile) */}
-      <div className="hidden md:block w-1/2 overflow-hidden">
-        <AsciiArtAnimation />
+      {/* Right half — the BlackBird logo, large and centred (hidden on mobile) */}
+      <div
+        className="hidden md:flex w-1/2 items-center justify-center overflow-hidden text-foreground"
+        data-testid="auth-art"
+      >
+        <BlackBirdMark className="h-auto w-1/2 max-w-80" />
       </div>
     </div>
   );

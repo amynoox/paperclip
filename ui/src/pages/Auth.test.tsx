@@ -32,12 +32,6 @@ vi.mock("../api/auth", () => ({
   },
 }));
 
-// The ASCII art animation drives a canvas/requestAnimationFrame loop that adds
-// nothing to these assertions, so stub it out.
-vi.mock("@/components/AsciiArtAnimation", () => ({
-  AsciiArtAnimation: () => null,
-}));
-
 // The auth page renders a ThemeToggle, which reads ThemeContext. The provider
 // lives in main.tsx (above the router), so mock the hook here the same way
 // SidebarAccountMenu.test.tsx does.
@@ -207,7 +201,7 @@ describe("AuthPage", () => {
     });
   });
 
-  it("shows the BlackBird mark and name in the header of both sign-in and sign-up", async () => {
+  it("shows the BlackBird mark and name in the header, and the large mark on the right half, in sign-in and sign-up", async () => {
     const { root } = await mount();
 
     const expectBlackBirdHeader = () => {
@@ -215,6 +209,10 @@ describe("AuthPage", () => {
       expect(brand).not.toBeNull();
       expect(brand?.textContent).toBe("BlackBird");
       expect(brand?.querySelector("svg path")?.getAttribute("d")).toBe(BLACKBIRD_MARK_PATH);
+      const art = container.querySelector('[data-testid="auth-art"]');
+      expect(art?.className).toContain("hidden md:flex");
+      expect(art?.querySelectorAll("svg")).toHaveLength(1);
+      expect(art?.querySelector("svg path")?.getAttribute("d")).toBe(BLACKBIRD_MARK_PATH);
       expect(container.textContent).not.toMatch(/paperclip/i);
     };
 
