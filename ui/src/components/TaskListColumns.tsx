@@ -156,7 +156,7 @@ export function TaskListColumnSettings({ visibleColumns, onVisibleColumnsChange,
       <DropdownMenuTrigger asChild>
         <Button type="button" variant="ghost" size="icon-xs" className="task-list-settings-trigger" aria-label="Columns"><Ellipsis aria-hidden /></Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="task-list-options" aria-label="Columns">
+      <DropdownMenuContent align="end" stayBelow className="task-list-options" aria-label="Columns">
         <DropdownMenuLabel asChild><FlyoutHeader className="task-list-options-heading">Columns</FlyoutHeader></DropdownMenuLabel>
         <FlyoutOptions className="task-list-options-items">
           {order.map(id => (
