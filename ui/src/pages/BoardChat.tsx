@@ -9,6 +9,7 @@ import {
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCompany } from "../context/CompanyContext";
+import { useSidebar } from "@/context/SidebarContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useDialogState } from "../context/DialogContext";
 import { agentsApi } from "../api/agents";
@@ -90,6 +91,11 @@ function TypingBubble() {
 
 export function BoardChat() {
   const { selectedCompanyId, selectedCompany } = useCompany();
+  // Phone: the app shell scrolls the document (Layout's main has an auto
+  // height), so the desktop chain of bounded heights gives the absolute
+  // message viewport 0 px. On a phone the thread is laid out in the page
+  // flow, the page scrolls, and the composer sticks above the bottom nav.
+  const { isMobile } = useSidebar();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
 
@@ -197,10 +203,14 @@ export function BoardChat() {
   const wasNearBottomRef = useRef(true);
 
   const scrollToLatest = useCallback((behavior: ScrollBehavior = "smooth") => {
-    messagesEndRef.current?.scrollIntoView({ behavior, block: "end" });
+    // Phone: the page scrolls and the composer is sticky over the end of the
+    // thread, so scrolling the end marker into view would leave the last
+    // message under the composer. Go to the end of the page instead.
+    if (isMobile) window.scrollTo({ top: document.documentElement.scrollHeight, behavior });
+    else messagesEndRef.current?.scrollIntoView({ behavior, block: "end" });
     wasNearBottomRef.current = true;
     setHasNewBelow(false);
-  }, []);
+  }, [isMobile]);
 
   // Welcome typing intro: staged reveal of typing → welcome bubble → chips.
   // The timers don't start until the data needed to render the welcome is
@@ -444,6 +454,11 @@ export function BoardChat() {
   useEffect(() => {
     if (hasRestoredScrollRef.current) return;
     if (sortedComments.length === 0) return;
+    if (isMobile) {
+      window.scrollTo({ top: document.documentElement.scrollHeight });
+      hasRestoredScrollRef.current = true;
+      return;
+    }
     const container = scrollContainerRef.current;
     if (!container) return;
 
@@ -461,7 +476,7 @@ export function BoardChat() {
 
     container.scrollTop = container.scrollHeight;
     hasRestoredScrollRef.current = true;
-  }, [sortedComments.length]);
+  }, [sortedComments.length, isMobile]);
 
   // User sent a message: always scroll so their just-typed message is in
   // view, even if they were scrolled up reading history.
@@ -486,6 +501,16 @@ export function BoardChat() {
   }, [sortedComments.length, streamingText, statusText, scrollToLatest]);
 
   useEffect(() => {
+    if (isMobile) {
+      const handlePageScroll = () => {
+        const page = document.documentElement;
+        const near = page.scrollHeight - window.scrollY - window.innerHeight <= 80;
+        wasNearBottomRef.current = near;
+        if (near) setHasNewBelow(false);
+      };
+      window.addEventListener("scroll", handlePageScroll, { passive: true });
+      return () => window.removeEventListener("scroll", handlePageScroll);
+    }
     const container = scrollContainerRef.current;
     if (!container) return;
     let rafId: number | null = null;
@@ -510,7 +535,7 @@ export function BoardChat() {
       container.removeEventListener("scroll", handleScroll);
       if (rafId != null) cancelAnimationFrame(rafId);
     };
-  }, []);
+  }, [isMobile]);
 
   // Elapsed timer for thinking state — tick at 100ms so the tenths place
   // updates smoothly and the wait feels quicker than a whole-second counter.
@@ -656,7 +681,7 @@ export function BoardChat() {
   }
 
   return (
-    <div className="flex h-(--sz-calc-29) flex-col -m-6">
+    <div className={cn("flex flex-col -m-6", !isMobile && "h-(--sz-calc-29)")} data-testid="board-chat-root">
       <div
         ref={splitContainerRef}
         className="flex min-h-0 min-w-0 flex-1 flex-row"
@@ -715,10 +740,13 @@ export function BoardChat() {
             </div>
           </div>
           {/* Messages — scroll viewport flush right so the scrollbar sits on the pane/divider edge */}
-          <div className="relative min-h-0 min-w-0 flex-1">
+          <div className={cn("relative min-w-0", !isMobile && "min-h-0 flex-1")}>
           <div
             ref={scrollContainerRef}
-            className="scrollbar-auto-hide absolute inset-0 overflow-y-auto overflow-x-hidden"
+            data-testid="board-chat-messages"
+            className={cn(
+              !isMobile && "scrollbar-auto-hide absolute inset-0 overflow-y-auto overflow-x-hidden",
+            )}
           >
             {/* pb clears the floating glass dock (PAP-131) so the last bubble can
                  scroll fully above the composer. */}
@@ -931,7 +959,7 @@ export function BoardChat() {
               onClick={() => scrollToLatest("smooth")}
               aria-label="Jump to latest messages"
               // design-allow(card-pattern): floating scroll-to-bottom <button>, not a content card (C5a Run 3)
-              className="absolute bottom-24 left-1/2 z-20 grid h-8 w-8 -translate-x-1/2 place-items-center rounded-full border border-border bg-card text-foreground shadow-md transition-colors duration-150 hover:bg-accent hover:border-muted-foreground/30"
+              className={cn(isMobile ? "fixed bottom-52" : "absolute bottom-24", "left-1/2 z-20 grid h-8 w-8 -translate-x-1/2 place-items-center rounded-full border border-border bg-card text-foreground shadow-md transition-colors duration-150 hover:bg-accent hover:border-muted-foreground/30")}
             >
               <ArrowDown className="h-4 w-4" />
             </button>
@@ -949,7 +977,14 @@ export function BoardChat() {
                mask is gone — the dock carries the task-style soft top fade instead
                (mirrors IssueChatThread's composer dock). pointer-events pass through
                the fade so the scrollbar stays usable; the composer re-enables them. */}
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-background via-background/95 to-background/0 px-6 pt-6 pb-5">
+          <div
+            data-testid="board-chat-dock"
+            className={cn(
+              "pointer-events-none z-10",
+              isMobile ? "sticky bottom-(--tc-composer-bottom)" : "absolute inset-x-0 bottom-0",
+              "bg-gradient-to-t from-background via-background/95 to-background/0 px-6 pt-6 pb-5",
+            )}
+          >
             <ChatComposer
               ref={composerRef}
               value={input}
@@ -963,6 +998,20 @@ export function BoardChat() {
               sendLabel="Send message"
               className="pointer-events-auto"
             />
+            {isMobile && (
+              // Phone: the feed toggle rides just above the sticky dock, so it
+              // never covers the send button, whatever the composer height.
+              <Button
+                type="button"
+                size="icon"
+                variant="secondary"
+                className="pointer-events-auto absolute -top-12 right-4 h-10 w-10 rounded-full shadow-lg"
+                aria-label="Open agent feed"
+                onClick={() => setMobileFeedOpen(true)}
+              >
+                <Activity className="h-4 w-4" />
+              </Button>
+            )}
           </div>
         </div>
 
@@ -989,17 +1038,19 @@ export function BoardChat() {
       {/* Mobile: floating feed toggle + sheet drawer */}
       <div className="md:hidden">
         <Sheet open={mobileFeedOpen} onOpenChange={setMobileFeedOpen}>
-          <SheetTrigger asChild>
-            <Button
-              type="button"
-              size="icon"
-              variant="secondary"
-              className="fixed bottom-20 right-4 z-20 h-10 w-10 rounded-full shadow-lg"
-              aria-label="Open agent feed"
-            >
-              <Activity className="h-4 w-4" />
-            </Button>
-          </SheetTrigger>
+          {!isMobile && (
+            <SheetTrigger asChild>
+              <Button
+                type="button"
+                size="icon"
+                variant="secondary"
+                className="fixed bottom-20 right-4 z-20 h-10 w-10 rounded-full shadow-lg"
+                aria-label="Open agent feed"
+              >
+                <Activity className="h-4 w-4" />
+              </Button>
+            </SheetTrigger>
+          )}
           <SheetContent side="bottom" className="h-(--sz-70vh) p-0 rounded-t-xl">
             <ActivityFeed />
           </SheetContent>

@@ -25,6 +25,7 @@ const mockIssuesApi = vi.hoisted(() => ({
   listFeedbackVotes: vi.fn(),
 }));
 const mockDialogState = vi.hoisted(() => ({ onboardingOpen: false }));
+const mockSidebar = vi.hoisted(() => ({ isMobile: false }));
 
 vi.mock("../api/agents", () => ({ agentsApi: mockAgentsApi }));
 vi.mock("../api/goals", () => ({ goalsApi: mockGoalsApi }));
@@ -39,6 +40,10 @@ vi.mock("../context/CompanyContext", () => ({
 
 vi.mock("../context/BreadcrumbContext", () => ({
   useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
+}));
+
+vi.mock("@/context/SidebarContext", () => ({
+  useSidebar: () => ({ isMobile: mockSidebar.isMobile }),
 }));
 
 vi.mock("../context/DialogContext", () => ({
@@ -123,6 +128,7 @@ describe("BoardChat staged typing intro", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     mockDialogState.onboardingOpen = false;
+    mockSidebar.isMobile = false;
     mockAgentsApi.list.mockResolvedValue([CEO_AGENT]);
     mockGoalsApi.list.mockResolvedValue([
       { id: "goal-1", title: "Build affordable robots", status: "active" },
@@ -266,6 +272,54 @@ describe("BoardChat staged typing intro", () => {
     await advance(2000);
     expect(hasWelcome(container)).toBe(true);
     expect(hasTypingDots(container)).toBe(false);
+  });
+
+  // Phone: the shell scrolls the document, so a bounded-height chain with an
+  // absolute message viewport measures 0 px. The thread must be in page flow.
+  it("lays the thread out in page flow on a phone, composer sticky", async () => {
+    mockSidebar.isMobile = true;
+    await render();
+    const root = container.querySelector('[data-testid="board-chat-root"]')!;
+    const messages = container.querySelector('[data-testid="board-chat-messages"]')!;
+    const dock = container.querySelector('[data-testid="board-chat-dock"]')!;
+    expect(root.className).not.toContain("h-(--sz-calc-29)");
+    expect(messages.className).not.toContain("absolute");
+    expect(messages.className).not.toContain("overflow-y-auto");
+    expect(messages.parentElement!.className).not.toContain("flex-1");
+    expect(dock.className).toContain("sticky");
+    expect(dock.className).not.toContain("absolute");
+  });
+
+  it("on a phone, opens on the end of the page, not the end marker under the composer", async () => {
+    mockSidebar.isMobile = true;
+    mockIssuesApi.listComments.mockResolvedValue([USER_COMMENT]);
+    const scrollTo = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    const intoView = vi.spyOn(Element.prototype, "scrollIntoView");
+    await render();
+    expect(scrollTo).toHaveBeenCalledWith({ top: document.documentElement.scrollHeight });
+    expect(intoView).not.toHaveBeenCalled();
+    scrollTo.mockRestore();
+    intoView.mockRestore();
+  });
+
+  it("on a phone, puts the agent feed toggle in the composer dock", async () => {
+    mockSidebar.isMobile = true;
+    await render();
+    const dock = container.querySelector('[data-testid="board-chat-dock"]')!;
+    const toggles = document.querySelectorAll('[aria-label="Open agent feed"]');
+    expect(toggles.length).toBe(1);
+    expect(dock.contains(toggles[0])).toBe(true);
+    expect(toggles[0].className).toContain("-top-12");
+  });
+
+  it("keeps the bounded desktop layout with its own scroll viewport", async () => {
+    await render();
+    const root = container.querySelector('[data-testid="board-chat-root"]')!;
+    const messages = container.querySelector('[data-testid="board-chat-messages"]')!;
+    const dock = container.querySelector('[data-testid="board-chat-dock"]')!;
+    expect(root.className).toContain("h-(--sz-calc-29)");
+    expect(messages.className).toContain("absolute inset-0 overflow-y-auto");
+    expect(dock.className).toContain("absolute inset-x-0 bottom-0");
   });
 });
 

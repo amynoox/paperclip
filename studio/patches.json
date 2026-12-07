@@ -4535,6 +4535,33 @@
       ],
       "commits": [],
       "origin": "Owner order of 7 Dec 2026, piece 13: no readable upstream name, BlackBird instead. Branch studio/blackbird-name-51, on studio.48 (d808f4b164)."
+    },
+    {
+      "id": "STUDIO-0148",
+      "title": "Board chat on a phone: lay the thread out in page flow so it is not 0 px high",
+      "status": "implemented-not-deployed",
+      "problem": "At phone width (375x812) the Board chat thread has no height: the app shell scrolls the document (Layout's main has an auto height), so the page's bounded height chain (calc(100% + 3rem), flex-1, absolute inset-0 viewport) gives the message viewport 0 px. No message is visible and the thinking status is hidden. Upstream fixed the same failure for the task thread (PAP-360) but not for this page.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Board chat page layout (ui/src/pages/BoardChat.tsx).",
+      "paths": [
+        "ui/src/pages/BoardChat.tsx",
+        "ui/src/pages/BoardChat.test.tsx"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-07",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched. The task-thread fix (PAP-360) is already in the tree and is the model followed here."
+      },
+      "validation": "vitest src/pages/BoardChat.test.tsx: 8 passed, among them a phone case (thread in page flow, no absolute viewport, composer sticky) and a desktop case (bounded layout kept). Control: the two new cases fail on the unchanged page. tsc of ui: no error in BoardChat. Bench of 7 Dec at 21ad3d2d08: thread 1516 px against 0 at 375x812 and 443x900, desktop identical; two phone remainders, now fixed: the agent feed toggle covered the send button (it now rides above the sticky dock), and the last message opened under the composer (the page now scrolls to its end). vitest: 10 passed; the two new cases fail on the previous page.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "Upstream lays the Board chat out in page flow on phones.",
+      "upgradeDecisions": [
+        "On an upstream merge that touches BoardChat.tsx, keep the isMobile branches of the root, message viewport, jump button and composer dock, and re-run BoardChat.test.tsx."
+      ],
+      "commits": [],
+      "origin": "Owner order of 7 Dec 2026, piece 9, from the bench finding on the logo pull request. Branch studio/board-chat-phone-52, on studio.48 (d808f4b164)."
     }
   ]
 }
