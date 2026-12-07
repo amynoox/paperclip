@@ -11,12 +11,13 @@ built-in Markdown.
 tree names the studio product: the upstream sources keep their text untouched, and
 `studio/brand/apply-brand.mjs` puts the name in the built files.
 
-The pass runs at the end of three builds:
+The pass runs at the end of four builds:
 
 - `ui` build: `vite build && node ../studio/brand/apply-brand.mjs dist`
 - `server` build: `... && node ../studio/brand/apply-brand.mjs dist` (covers onboarding
   assets, built-ins and the vendored runner copied into `server/dist`)
 - root build: `pnpm -r build && node studio/brand/apply-brand.mjs --dists-under packages`
+- server runtime bundle (container image): `node scripts/bundle-runtime.mjs && node ../studio/brand/apply-brand.mjs dist-runtime`
 
 It can also run over an installed program, for a pose that copies built files without
 running these builds:
