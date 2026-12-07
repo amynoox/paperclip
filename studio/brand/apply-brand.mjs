@@ -33,6 +33,8 @@ const WORD_AFTER = /[A-Za-z0-9_]/;
 export function wordPositions(text, config = brand) {
   const from = config.replaces;
   const out = [];
+  // A string that is exactly one of these names stays whole (the same words inside a sentence still change).
+  if ((config.keepWholeString ?? []).includes(text)) return out;
   let i = text.indexOf(from);
   while (i !== -1) {
     const before = i > 0 ? text[i - 1] : "";

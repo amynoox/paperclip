@@ -55,6 +55,8 @@ test("runtime gateway names stay: Codex makes MCP server names of them", () => {
   const code = 'servers.push({ name: "Paperclip connections", url }); servers.unshift({ name: "Paperclip projects", url });';
   const { code: out } = brandScript(code);
   assert.equal(out, code);
+  assert.equal(brandText("Removing the key stops new Paperclip connections."), "Removing the key stops new BlackBird connections.");
+  assert.equal(brandText("Paperclip projects and tasks"), "BlackBird projects and tasks");
 });
 
 test("a file that does not parse is left as is", () => {
