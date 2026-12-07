@@ -1236,6 +1236,16 @@ html:has(.paperclip-app-shell[data-mobile="true"] [data-task-chat-shell]) #root 
   padding-bottom: 0;
 }
 
+/* A tablet or a foldable that keeps the wide layout: iOS lays its on-screen
+   keyboard over the page without shrinking 100dvh, so the composer stayed under
+   it. While the keyboard is up, the conversation shrinks to the visible part
+   and the composer sits right above the keyboard. */
+.paperclip-app-shell:not([data-mobile="true"])[data-keyboard-open="true"]:has([data-task-chat-shell]) {
+  position: fixed;
+  inset: 0;
+  height: var(--mobile-chat-viewport-height);
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root {
     --motion-mobile-nav-enter: 0ms;

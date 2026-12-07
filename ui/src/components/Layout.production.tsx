@@ -180,7 +180,8 @@ export function Layout() {
   const scrollMemory = useRef(new NavigationScrollMemory());
   const activeScrollKey = useRef<string>(location.key);
   const mobileNavVisible = useMobileNavVisibility(isMobile, location.pathname);
-  const mobileViewportRef = useMobileVisualViewport(isMobile);
+  // The wide layout of a tablet or a foldable needs it too, while its on-screen keyboard is up.
+  const mobileViewportRef = useMobileVisualViewport(true);
   // STUDIO-0115: on a phone screen wider than usual (or a folding one) the sections are a rail on the right.
   const sectionRail = useSectionRailMode(isMobile).active;
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
