@@ -4571,6 +4571,7 @@
       "observedOnUpstream": "2026.1110.0",
       "owner": "Brand pass configuration (studio/brand).",
       "paths": [
+        "studio/brand/apply-brand.mjs",
         "studio/brand/brand.json",
         "studio/brand/apply-brand.test.mjs",
         "studio/brand/README.md"
@@ -4581,12 +4582,12 @@
         "queries": [],
         "details": "Not searched: the brand pass is a studio patch."
       },
-      "validation": "node --test studio/brand/apply-brand.test.mjs: the two names stay in brandText, and a script that pushes them as server names comes out unchanged from brandScript. The brand pass replayed on the runtime-execution dist of studio.49 leaves both names as \"Paperclip connections\" and \"Paperclip projects\".",
+      "validation": "node --test studio/brand/apply-brand.test.mjs: a string that is exactly one of the two names stays (keepWholeString), a script that pushes them as server names comes out unchanged from brandScript, and the same words inside a sentence still change. Replay of the whole pass with this configuration over the @paperclipai dist folders of studio.48 and the six compiled modules of studio.49: the only file that differs from the studio.49 result is services/heartbeat/runtime-execution.js (the two names), now byte for byte the studio.48 file; a second pass changes nothing.",
       "migration": "None. The MCP server names go back to paperclip-connections and paperclip-projects, the names the role profiles already approve.",
       "rollback": "Restore the previous tested application payload using the deployment procedure.",
       "retireWhen": "The brand pass is retired, or the gateway names stop being used as MCP server names.",
       "upgradeDecisions": [
-        "On an upstream merge that renames or adds a runtime MCP gateway, add its display name to keepWhenStartingWith before the brand pass runs, and re-run apply-brand.test.mjs."
+        "On an upstream merge that renames or adds a runtime MCP gateway, add its display name to keepWholeString before the brand pass runs, and re-run apply-brand.test.mjs."
       ],
       "commits": [],
       "origin": "Owner order of 7 Dec 2026, after the Infra Manager runs failed on studio.49. Branch studio/brand-keep-gateway-names-53, on 6a6f4ebcc4."

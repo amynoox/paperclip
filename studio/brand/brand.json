@@ -5,7 +5,9 @@
     "Paperclip Review",
     "Paperclip%20Review",
     "Paperclip/1.0",
-    "Paperclip/ChatAttachments",
+    "Paperclip/ChatAttachments"
+  ],
+  "keepWholeString": [
     "Paperclip connections",
     "Paperclip projects"
   ],
