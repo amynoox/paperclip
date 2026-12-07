@@ -8686,9 +8686,28 @@ export function issueService(db: Db) {
       const issueSource = (filters?.oneChildPerParent
         ? db.selectDistinctOn([issues.parentId], selectedFields)
         : db.select(selectedFields)).from(issues);
+      // The list's cheap column filters (already in `conditions`) also bound the search scans, so a project
+      // search reads that project's comments, documents and titles only. Without such a filter, nothing changes.
+      const searchScope = [
+        filters?.issueIds ? inArray(issues.id, filters.issueIds) : undefined,
+        filters?.parentIds ? inArray(issues.parentId, filters.parentIds) : undefined,
+        filters?.parentId ? eq(issues.parentId, filters.parentId) : undefined,
+        filters?.projectId ? eq(issues.projectId, filters.projectId) : undefined,
+        statuses.length ? inArray(issues.status, statuses) : undefined,
+        assigneeAgentFilter === null ? isNull(issues.assigneeAgentId)
+          : assigneeAgentFilter ? eq(issues.assigneeAgentId, assigneeAgentFilter) : undefined,
+        filters?.assigneeUserId ? eq(issues.assigneeUserId, filters.assigneeUserId) : undefined,
+        filters?.workspaceId
+          ? or(eq(issues.executionWorkspaceId, filters.workspaceId), eq(issues.projectWorkspaceId, filters.workspaceId))
+          : undefined,
+        filters?.executionWorkspaceId ? eq(issues.executionWorkspaceId, filters.executionWorkspaceId) : undefined,
+        filters?.originKind ? eq(issues.originKind, filters.originKind) : undefined,
+        filters?.originId ? eq(issues.originId, filters.originId) : undefined,
+      ].filter((condition): condition is SQL => condition !== undefined);
       const searchedSource = hasSearch
         ? issueSource.innerJoin(sql`(
-            ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), filters?.readCondition, !filters?.excludeDocumentSearch)}
+            ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), filters?.readCondition, !filters?.excludeDocumentSearch,
+              searchScope.length > 0 ? and(...searchScope) : undefined)}
             SELECT m.id, ${taskSearchScore(taskSearch)} AS score FROM matched m
           ) task_search`, sql`task_search.id = ${issues.id}`)
         : issueSource;
