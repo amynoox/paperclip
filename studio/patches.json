@@ -4503,6 +4503,38 @@
       ],
       "commits": [],
       "origin": "Correction for TR-5260 (4 Dec 2026), a hold left on a cancelled run after a resume (TR-5097). Branch studio/legacy-hold-and-video-45, on studio.43 (515a09634a)."
+    },
+    {
+      "id": "STUDIO-0147",
+      "title": "Show the studio product name, BlackBird, in every readable text, from one name file and a pass on the built files",
+      "status": "implemented-not-deployed",
+      "problem": "The owner wants no readable mention of the upstream product name: pages, tab titles, the installed app name, help, errors, sign-in, settings, server emails and notifications, ticket and comment texts, run-start texts. The upstream sources hold the name in about 14 000 text pieces of 5 400 files; editing them would conflict at every upstream merge.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The studio product name (studio/brand).",
+      "paths": [
+        "studio/brand/brand.json",
+        "studio/brand/apply-brand.mjs",
+        "studio/brand/apply-brand.test.mjs",
+        "studio/brand/README.md",
+        "package.json",
+        "ui/package.json",
+        "server/package.json"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-07",
+        "repository": "paperclipai/paperclip",
+        "queries": [],
+        "details": "Not searched. A downstream rename; upstream keeps its own name."
+      },
+      "validation": "node --test studio/brand/apply-brand.test.mjs: 7 passed (readable words, identifiers and contracts kept, help links unlinked, regular expressions accept both names, scripts and JSON change values but not keys or imports, unparsable file left as is, second pass changes nothing). UI built with vite from the studio.48 tree, then the pass: 20 files, 292 texts changed; --check afterwards: 0. Case-insensitive search of the served UI files: 1808 before, 1450 after; the readable capitalised words left are the Paperclip Review check name and two regular expressions that accept both names; every other hit is an identifier of list B (README). Server and packages: not built here; proof on the bench. Bench of 7 Dec: server/dist and packages clean but for one tool description kept by a too wide rule (Paperclip/ followed by any word); the rule now names the two agent strings only, and a test covers the case. The runtime bundle (server/dist-runtime, built by build:runtime for the container image) gets the same pass.",
+      "migration": "None. Texts already stored keep the old name; regular expressions that read them accept both names.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure, or rebuild without the pass.",
+      "retireWhen": "The studio stops showing its own product name.",
+      "upgradeDecisions": [
+        "On an upstream merge, run --check on the built folders and the case-insensitive search of the proof; a new readable contract read by another system goes in brand.json keepWhenStartingWith before the pose."
+      ],
+      "commits": [],
+      "origin": "Owner order of 7 Dec 2026, piece 13: no readable upstream name, BlackBird instead. Branch studio/blackbird-name-51, on studio.48 (d808f4b164)."
     }
   ]
 }
