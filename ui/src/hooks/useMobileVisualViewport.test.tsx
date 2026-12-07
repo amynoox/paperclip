@@ -1,12 +1,22 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useMobileVisualViewport } from "./useMobileVisualViewport";
 
 function Host({ mobile = true, conversation = true }: { mobile?: boolean; conversation?: boolean }) {
   const ref = useMobileVisualViewport(mobile);
-  return <div ref={ref}><div data-task-chat-shell={conversation ? "" : undefined}>Chat shell</div></div>;
+  return (
+    <div ref={ref}>
+      <div data-task-chat-shell={conversation ? "" : undefined}>
+        Chat shell
+        <textarea aria-label="Other answer" />
+        <div contentEditable suppressContentEditableWarning tabIndex={0} aria-label="Comment" />
+      </div>
+    </div>
+  );
 }
 
 let root: Root;
@@ -113,4 +123,62 @@ it("does not suppress zoom panning when the keyboard was already open", () => {
   document.documentElement.scrollTop = 120;
   document.dispatchEvent(new Event("scroll"));
   expect(document.documentElement.scrollTop).toBe(120);
+});
+
+describe("the field being typed in stays visible above the on-screen keyboard", () => {
+  let revealed: Element[];
+  beforeEach(() => {
+    revealed = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 1; });
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    HTMLElement.prototype.scrollIntoView = function scrollIntoView(this: HTMLElement) { revealed.push(this); };
+  });
+  afterEach(() => {
+    Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  });
+
+  function openKeyboard() {
+    act(() => {
+      viewport.height = 358;
+      viewport.dispatchEvent(new Event("resize"));
+    });
+  }
+
+  it("brings the comment box back into view once the keyboard has shrunk the shell", () => {
+    act(() => root.render(<Host />));
+    const comment = container.querySelector<HTMLElement>('[aria-label="Comment"]')!;
+    comment.focus();
+    expect(revealed).toEqual([]);
+    openKeyboard();
+    expect(revealed).toEqual([comment]);
+    // Later resizes while the keyboard stays up (accessory bar, predictions) do not scroll again.
+    act(() => { viewport.height = 340; viewport.dispatchEvent(new Event("resize")); });
+    expect(revealed).toEqual([comment]);
+  });
+
+  it("brings the free answer of a question card into view when focus moves to it with the keyboard up", () => {
+    act(() => root.render(<Host />));
+    const comment = container.querySelector<HTMLElement>('[aria-label="Comment"]')!;
+    const other = container.querySelector<HTMLTextAreaElement>('[aria-label="Other answer"]')!;
+    comment.focus();
+    openKeyboard();
+    act(() => other.focus());
+    expect(revealed).toEqual([comment, other]);
+  });
+
+  it("leaves a page without an on-screen keyboard alone", () => {
+    act(() => root.render(<Host />));
+    const shell = container.firstElementChild as HTMLElement;
+    act(() => container.querySelector<HTMLTextAreaElement>('[aria-label="Other answer"]')!.focus());
+    act(() => { viewport.dispatchEvent(new Event("resize")); });
+    expect(shell.dataset.keyboardOpen).toBeUndefined();
+    expect(revealed).toEqual([]);
+  });
+});
+
+it("the wide layout shrinks the conversation only while the keyboard is up", () => {
+  const css = readFileSync(resolve(__dirname, "../index.css"), "utf8");
+  const rule = css.match(/\.paperclip-app-shell:not\(\[data-mobile="true"\]\)\[data-keyboard-open="true"\]:has\(\[data-task-chat-shell\]\) \{([^}]*)\}/);
+  expect(rule?.[1]).toContain("height: var(--mobile-chat-viewport-height)");
+  expect(rule?.[1]).toContain("position: fixed");
 });

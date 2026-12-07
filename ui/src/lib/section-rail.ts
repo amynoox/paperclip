@@ -491,6 +491,19 @@ export function railCollisionPadding(padding?: CollisionPadding): CollisionPaddi
   return { ...base, right: (base.right ?? 0) + railReservedRight, left: (base.left ?? 0) + railReservedLeft };
 }
 
+/**
+ * Placement for a toolbar flyout that must stay on screen on iOS Safari: always
+ * below its trigger, never flipped above it, re-measured every frame because the
+ * visible part of the page shrinks and moves with the keyboard and its accessory
+ * bar. The content bounds its own height and width to the space left below the
+ * trigger and scrolls inside.
+ */
+export const stayBelowPlacement = {
+  side: "bottom",
+  avoidCollisions: false,
+  updatePositionStrategy: "always",
+} as const;
+
 export interface RailBox {
   top: number;
   height: number;

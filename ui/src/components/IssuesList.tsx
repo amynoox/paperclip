@@ -1930,7 +1930,7 @@ function StreamlinedIssuesList({
                     <span className="min-w-4 text-xs tabular-nums">{viewState.boardColumnPageSize}</span>
                   </Button>
                 </PopoverTrigger>
-                <PopoverContent align="end" className="w-40 p-0">
+                <PopoverContent align="end" stayBelow className="w-40 p-0">
                   <div className="p-2 space-y-0.5">
                     {KANBAN_COLUMN_PAGE_SIZE_OPTIONS.map((pageSize) => (
                       <button
@@ -2006,7 +2006,7 @@ function StreamlinedIssuesList({
                   <ArrowUpDown className="h-3.5 w-3.5" />
                 </Button>
               </PopoverTrigger>
-              <PopoverContent align="end" className="w-48 p-0">
+              <PopoverContent align="end" stayBelow className="w-48 p-0">
                 <div className="p-2 space-y-0.5">
                   {/* PAP-411: "priority" sort option hidden behind SHOW_TASK_PRIORITY_UI (comparator stays dormant). */}
                   {([
@@ -2053,7 +2053,7 @@ function StreamlinedIssuesList({
                   <Layers className="h-3.5 w-3.5" />
                 </Button>
               </PopoverTrigger>
-              <PopoverContent align="end" className="w-44 p-0">
+              <PopoverContent align="end" stayBelow className="w-44 p-0">
                 <div className="p-2 space-y-0.5">
                   {/* PAP-411: "priority" group-by option hidden behind SHOW_TASK_PRIORITY_UI (group logic stays dormant). */}
                   {([

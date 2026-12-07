@@ -210,8 +210,9 @@ export function IssueFiltersPopover({
       <PopoverContent
         aria-label="Filters"
         align="end"
+        stayBelow
         className={refreshed ? "task-filters-popover" : streamlined
-          ? "w-(--sz-calc-10) max-h-(--sz-calc-9) overflow-y-auto overscroll-contain p-0"
+          ? "w-(--sz-calc-10) max-h-[min(var(--radix-popover-content-available-height),var(--sz-calc-9))] overflow-y-auto overscroll-contain p-0"
           : "w-(--sz-calc-10) p-0"}
       >
         {refreshed ? <IssueFilterPanel enableLiveRunsFilter={enableLiveRunsFilter} enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter} enableRoutineTasksFilter={enableRoutineTasksFilter} state={state} onChange={onChange} activeFilterCount={activeFilterCount} agents={agents} projects={projects} labels={labels} creators={creators} currentUserId={currentUserId} onClear={clearFilters} /> : <div className="space-y-3 p-3">
