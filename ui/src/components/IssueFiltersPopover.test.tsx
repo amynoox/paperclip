@@ -110,7 +110,7 @@ describe("IssueFiltersPopover", () => {
     expect(popoverContent?.querySelector('[data-filter-options="workspaces"]')).toBeNull();
     expect(popoverContent?.textContent).not.toContain("Workspace");
     expect(popoverContent?.className).toContain("overflow-y-auto");
-    expect(popoverContent?.className).toContain("max-h-(--sz-calc-9)");
+    expect(popoverContent?.className).toContain("max-h-[min(var(--radix-popover-content-available-height),var(--sz-calc-9))]");
     expect(popoverContent?.querySelectorAll(".overflow-y-auto").length).toBe(0);
 
     const layoutGrid = Array.from(popoverContent?.querySelectorAll("div") ?? []).find((element) =>
