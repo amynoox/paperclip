@@ -290,6 +290,28 @@ describe("BoardChat staged typing intro", () => {
     expect(dock.className).not.toContain("absolute");
   });
 
+  it("on a phone, opens on the end of the page, not the end marker under the composer", async () => {
+    mockSidebar.isMobile = true;
+    mockIssuesApi.listComments.mockResolvedValue([USER_COMMENT]);
+    const scrollTo = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    const intoView = vi.spyOn(Element.prototype, "scrollIntoView");
+    await render();
+    expect(scrollTo).toHaveBeenCalledWith({ top: document.documentElement.scrollHeight });
+    expect(intoView).not.toHaveBeenCalled();
+    scrollTo.mockRestore();
+    intoView.mockRestore();
+  });
+
+  it("on a phone, puts the agent feed toggle in the composer dock", async () => {
+    mockSidebar.isMobile = true;
+    await render();
+    const dock = container.querySelector('[data-testid="board-chat-dock"]')!;
+    const toggles = document.querySelectorAll('[aria-label="Open agent feed"]');
+    expect(toggles.length).toBe(1);
+    expect(dock.contains(toggles[0])).toBe(true);
+    expect(toggles[0].className).toContain("-top-12");
+  });
+
   it("keeps the bounded desktop layout with its own scroll viewport", async () => {
     await render();
     const root = container.querySelector('[data-testid="board-chat-root"]')!;

@@ -203,10 +203,14 @@ export function BoardChat() {
   const wasNearBottomRef = useRef(true);
 
   const scrollToLatest = useCallback((behavior: ScrollBehavior = "smooth") => {
-    messagesEndRef.current?.scrollIntoView({ behavior, block: "end" });
+    // Phone: the page scrolls and the composer is sticky over the end of the
+    // thread, so scrolling the end marker into view would leave the last
+    // message under the composer. Go to the end of the page instead.
+    if (isMobile) window.scrollTo({ top: document.documentElement.scrollHeight, behavior });
+    else messagesEndRef.current?.scrollIntoView({ behavior, block: "end" });
     wasNearBottomRef.current = true;
     setHasNewBelow(false);
-  }, []);
+  }, [isMobile]);
 
   // Welcome typing intro: staged reveal of typing → welcome bubble → chips.
   // The timers don't start until the data needed to render the welcome is
@@ -451,7 +455,7 @@ export function BoardChat() {
     if (hasRestoredScrollRef.current) return;
     if (sortedComments.length === 0) return;
     if (isMobile) {
-      messagesEndRef.current?.scrollIntoView({ block: "end" });
+      window.scrollTo({ top: document.documentElement.scrollHeight });
       hasRestoredScrollRef.current = true;
       return;
     }
@@ -955,7 +959,7 @@ export function BoardChat() {
               onClick={() => scrollToLatest("smooth")}
               aria-label="Jump to latest messages"
               // design-allow(card-pattern): floating scroll-to-bottom <button>, not a content card (C5a Run 3)
-              className={cn(isMobile ? "fixed bottom-40" : "absolute bottom-24", "left-1/2 z-20 grid h-8 w-8 -translate-x-1/2 place-items-center rounded-full border border-border bg-card text-foreground shadow-md transition-colors duration-150 hover:bg-accent hover:border-muted-foreground/30")}
+              className={cn(isMobile ? "fixed bottom-52" : "absolute bottom-24", "left-1/2 z-20 grid h-8 w-8 -translate-x-1/2 place-items-center rounded-full border border-border bg-card text-foreground shadow-md transition-colors duration-150 hover:bg-accent hover:border-muted-foreground/30")}
             >
               <ArrowDown className="h-4 w-4" />
             </button>
@@ -994,6 +998,20 @@ export function BoardChat() {
               sendLabel="Send message"
               className="pointer-events-auto"
             />
+            {isMobile && (
+              // Phone: the feed toggle rides just above the sticky dock, so it
+              // never covers the send button, whatever the composer height.
+              <Button
+                type="button"
+                size="icon"
+                variant="secondary"
+                className="pointer-events-auto absolute -top-12 right-4 h-10 w-10 rounded-full shadow-lg"
+                aria-label="Open agent feed"
+                onClick={() => setMobileFeedOpen(true)}
+              >
+                <Activity className="h-4 w-4" />
+              </Button>
+            )}
           </div>
         </div>
 
@@ -1020,17 +1038,19 @@ export function BoardChat() {
       {/* Mobile: floating feed toggle + sheet drawer */}
       <div className="md:hidden">
         <Sheet open={mobileFeedOpen} onOpenChange={setMobileFeedOpen}>
-          <SheetTrigger asChild>
-            <Button
-              type="button"
-              size="icon"
-              variant="secondary"
-              className="fixed bottom-20 right-4 z-20 h-10 w-10 rounded-full shadow-lg"
-              aria-label="Open agent feed"
-            >
-              <Activity className="h-4 w-4" />
-            </Button>
-          </SheetTrigger>
+          {!isMobile && (
+            <SheetTrigger asChild>
+              <Button
+                type="button"
+                size="icon"
+                variant="secondary"
+                className="fixed bottom-20 right-4 z-20 h-10 w-10 rounded-full shadow-lg"
+                aria-label="Open agent feed"
+              >
+                <Activity className="h-4 w-4" />
+              </Button>
+            </SheetTrigger>
+          )}
           <SheetContent side="bottom" className="h-(--sz-70vh) p-0 rounded-t-xl">
             <ActivityFeed />
           </SheetContent>

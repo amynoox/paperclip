@@ -4521,7 +4521,7 @@
         "queries": [],
         "details": "Not searched. The task-thread fix (PAP-360) is already in the tree and is the model followed here."
       },
-      "validation": "vitest src/pages/BoardChat.test.tsx: 8 passed, among them a phone case (thread in page flow, no absolute viewport, composer sticky) and a desktop case (bounded layout kept). Control: the two new cases fail on the unchanged page. tsc of ui: no error in BoardChat. Real height at 375x812 to be measured on the bench.",
+      "validation": "vitest src/pages/BoardChat.test.tsx: 8 passed, among them a phone case (thread in page flow, no absolute viewport, composer sticky) and a desktop case (bounded layout kept). Control: the two new cases fail on the unchanged page. tsc of ui: no error in BoardChat. Bench of 7 Dec at 21ad3d2d08: thread 1516 px against 0 at 375x812 and 443x900, desktop identical; two phone remainders, now fixed: the agent feed toggle covered the send button (it now rides above the sticky dock), and the last message opened under the composer (the page now scrolls to its end). vitest: 10 passed; the two new cases fail on the previous page.",
       "migration": "None.",
       "rollback": "Restore the previous tested application payload using the deployment procedure.",
       "retireWhen": "Upstream lays the Board chat out in page flow on phones.",
