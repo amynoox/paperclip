@@ -1294,6 +1294,114 @@ describe("issue execution policy transitions", () => {
         },
       });
     });
+
+    function approveFirstReview(policy: IssueExecutionPolicy) {
+      return applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_review",
+          assigneeAgentId: ctoAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "pending",
+            currentStageId: policy.stages[0].id,
+            currentStageIndex: 0,
+            currentStageType: "review",
+            currentParticipant: { type: "agent", agentId: ctoAgentId },
+            returnAssignee: { type: "agent", agentId: qaAgentId },
+            completedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+          },
+        },
+        policy,
+        requestedStatus: "done",
+        requestedAssigneePatch: {},
+        actor: { agentId: ctoAgentId },
+        commentBody: "Approved",
+      });
+    }
+
+    it("approving a review skips a later review stage held only by the return assignee", () => {
+      const policy = makePolicy([
+        { type: "review", participants: [{ type: "agent", agentId: ctoAgentId }] },
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+      ]);
+
+      const result = approveFirstReview(policy);
+
+      expect(result.decision).toMatchObject({ stageId: policy.stages[0].id, outcome: "approved" });
+      expect(result.patch.executionState).toMatchObject({
+        status: "completed",
+        currentStageId: null,
+        currentParticipant: null,
+        returnAssignee: { type: "agent", agentId: qaAgentId },
+        completedStageIds: [policy.stages[0].id, policy.stages[1].id],
+        lastDecisionOutcome: "approved",
+      });
+      expect(result.patch.status).toBeUndefined();
+      expect(result.patch.assigneeAgentId).toBeUndefined();
+    });
+
+    it("approving a review skips the self-review stage and advances to the following approval", () => {
+      const policy = makePolicy([
+        { type: "review", participants: [{ type: "agent", agentId: ctoAgentId }] },
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+        { type: "approval", participants: [{ type: "user", userId: ctoUserId }] },
+      ]);
+
+      const result = approveFirstReview(policy);
+
+      expect(result.patch).toMatchObject({
+        status: "in_review",
+        assigneeAgentId: null,
+        assigneeUserId: ctoUserId,
+        executionState: {
+          status: "pending",
+          currentStageId: policy.stages[2].id,
+          currentStageType: "approval",
+          currentParticipant: { type: "user", userId: ctoUserId },
+          returnAssignee: { type: "agent", agentId: qaAgentId },
+          completedStageIds: [policy.stages[0].id, policy.stages[1].id],
+        },
+      });
+    });
+
+    it("approving a review still excludes the return assignee when the next stage has another reviewer", () => {
+      const policy = makePolicy([
+        { type: "review", participants: [{ type: "agent", agentId: ctoAgentId }] },
+        {
+          type: "review",
+          participants: [
+            { type: "agent", agentId: qaAgentId },
+            { type: "agent", agentId: coderAgentId },
+          ],
+        },
+      ]);
+
+      const result = approveFirstReview(policy);
+
+      expect(result.patch).toMatchObject({
+        status: "in_review",
+        assigneeAgentId: coderAgentId,
+        executionState: {
+          status: "pending",
+          currentStageId: policy.stages[1].id,
+          currentParticipant: { type: "agent", agentId: coderAgentId },
+          returnAssignee: { type: "agent", agentId: qaAgentId },
+          completedStageIds: [policy.stages[0].id],
+        },
+      });
+    });
+
+    it("approving a review does not skip a later approval stage held only by the return assignee", () => {
+      const policy = makePolicy([
+        { type: "review", participants: [{ type: "agent", agentId: ctoAgentId }] },
+        { type: "approval", participants: [{ type: "agent", agentId: qaAgentId }] },
+      ]);
+
+      expect(() => approveFirstReview(policy)).toThrow("No eligible approval participant");
+    });
   });
 
   describe("final stage completion terminates the policy (#7893)", () => {
