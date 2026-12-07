@@ -4,7 +4,8 @@
   "keepWhenStartingWith": [
     "Paperclip Review",
     "Paperclip%20Review",
-    "Paperclip/"
+    "Paperclip/1.0",
+    "Paperclip/ChatAttachments"
   ],
   "keepWhenPrecededBy": [
     "user.name="

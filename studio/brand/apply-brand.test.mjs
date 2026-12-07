@@ -8,13 +8,14 @@ test("readable words take the new name", () => {
   assert.equal(brandText("Enable Paperclip-managed sign-in"), "Enable BlackBird-managed sign-in");
   assert.equal(brandText("Paperclip"), "BlackBird");
   assert.equal(brandText("[Paperclip request: 12]"), "[BlackBird request: 12]");
+  assert.equal(brandText("No host home or Paperclip/provider credentials"), "No host home or BlackBird/provider credentials");
   assert.equal(brandText("line\\nPaperclip is ready"), "line\\nBlackBird is ready");
 });
 
 test("identifiers and contracts stay", () => {
   for (const s of [
     "X-Paperclip-Run-Id", "@paperclipai/shared", "PAPERCLIP_API_URL", "paperclip issue list",
-    "PaperclipRunner", "Paperclip Review", "check_name=Paperclip%20Review", "Paperclip/1.0",
+    "PaperclipRunner", "Paperclip Review", "check_name=Paperclip%20Review", "Paperclip/1.0", "Paperclip/ChatAttachments/2",
     "user.name=Paperclip", "https://paperclip.dev/schemas/prp/v1/result.schema.json",
   ]) assert.equal(brandText(s), s, s);
 });

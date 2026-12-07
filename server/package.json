@@ -40,7 +40,7 @@
     "prepack": "pnpm run prepare:ui-dist && pnpm run build",
     "postpack": "rm -rf ui-dist",
     "clean": "rm -rf dist",
-    "build:runtime": "node scripts/bundle-runtime.mjs",
+    "build:runtime": "node scripts/bundle-runtime.mjs && node ../studio/brand/apply-brand.mjs dist-runtime",
     "start": "node dist/index.js",
     "prepare:runner-vendor": "node scripts/prepare-runner-vendor.mjs",
     "typecheck": "pnpm --filter @paperclipai/paperclip-runner run build:typescript && pnpm --filter @paperclipai/plugin-sdk ensure-build-deps && node scripts/typecheck-layers.mjs",
