@@ -1781,6 +1781,7 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/issues/issue-1/activity" },
       { method: "GET", path: "/api/issues/issue-1/comments" },
       { method: "GET", path: "/api/issues/issue-1/comments/c-1" },
+      { method: "GET", path: "/api/issues/issue-1/comments/by-client-request/req-1" },
       { method: "POST", path: "/api/issues/issue-1/comments" },
       { method: "GET", path: "/api/issues/issue-1/documents" },
       { method: "GET", path: "/api/issues/issue-1/documents/plan" },
@@ -1828,6 +1829,8 @@ describe("sandbox callback bridge", () => {
     const denied: Array<{ method: string; path: string }> = [
       { method: "POST", path: "/api/issues/issue-1/activity" },
       { method: "GET", path: "/api/issues/issue-1/activity/extra" },
+      { method: "POST", path: "/api/issues/issue-1/comments/by-client-request/req-1" },
+      { method: "GET", path: "/api/issues/issue-1/comments/by-client-request/req-1/extra" },
       { method: "GET", path: "/api/companies/co-1/activity" },
       { method: "GET", path: "/api/companies/co-1/audit/agent-actions" },
       { method: "GET", path: "/api/companies/co-1/agent-commentary" },

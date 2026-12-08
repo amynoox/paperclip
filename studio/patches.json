@@ -4655,6 +4655,49 @@
       ],
       "commits": [],
       "origin": "Ordered on 8 Dec 2026 after the read-only measures of the server saturation. Branch studio/bridge-handler-budget, on 2a8904cb72."
+    },
+    {
+      "id": "STUDIO-0152",
+      "title": "Agent writes: replay a comment or card answer whose response was lost instead of duplicating or refusing it",
+      "status": "implemented-not-deployed",
+      "problem": "An agent write could be committed on the server while its response was lost on the way back through the sandbox callback bridge (504 indeterminate). The agent then re-sent it: a comment was recorded twice, with a second activity entry and a second wake, and a card answer or rejection got a 409 although the first answer was recorded. The agent had no way to read back whether its write had landed.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Issue comments and thread interactions (server), bridge allowlist and header forwarding (packages/adapter-utils), paperclip skill docs.",
+      "paths": [
+        "server/src/routes/issues.ts",
+        "server/src/services/issues.ts",
+        "server/src/services/issue-thread-interactions.ts",
+        "server/src/__tests__/agent-write-idempotency-postgres.test.ts",
+        "server/src/__tests__/issue-thread-interaction-routes.test.ts",
+        "packages/adapter-utils/src/execution-target.ts",
+        "packages/adapter-utils/src/sandbox-callback-bridge.ts",
+        "packages/adapter-utils/src/sandbox-callback-bridge.test.ts",
+        "skills/paperclip/SKILL.md",
+        "skills/paperclip/references/api-reference.md"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-08",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs \"clientRequestId comment\"",
+          "gh search prs \"idempotent comment\"",
+          "gh search prs \"idempotency-key issues\"",
+          "gh search prs \"duplicate comment retry\"",
+          "gh search code by-client-request"
+        ],
+        "details": "No upstream change dedupes agent comments by clientRequestId at the route, adds a read-back by that key, or replays an already-resolved card answer. The unique index issue_comments_agent_client_request_uq is already in the base."
+      },
+      "validation": "vitest against PostgreSQL 18: agent-write-idempotency-postgres (6 new tests: comment sent twice gives one row and a 201 replay with unchanged activity and wake counts; same key with another body gives 409 client_request_id_reused; PATCH comment replay; read-back recorded, not_recorded and another agent's key hidden; card answered twice replays, another answer or actor keeps the 409; rejection replayed with the same reason) and six neighbouring comment and interaction suites, 7 files 447/447. Server typecheck: the same 48 existing errors on the base and with the change, none in a changed file. Bridge allowlist test extended with the read-back route (allowed for GET only, extra segment denied).",
+      "migration": "None. Uses the existing clientRequestId column and unique index of issue_comments. Respond and reject routes pass the new opt-in idempotentReplay option; accept is unchanged.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "Upstream makes agent comment writes and card answers idempotent and offers a read-back by request key.",
+      "upgradeDecisions": [
+        "On an upstream merge that touches addComment, the comment routes or answerQuestions/rejectInteraction, keep the lookup by (issue, author agent, clientRequestId) before insert, the unique-violation replay, and the replay with no activity, wake or status change.",
+        "Keep acceptInteraction out of the replay: its task creation and post-processing cannot be rebuilt by a replay.",
+        "Keep the read-back route in the bridge allowlist and x-paperclip-idempotent-replay in the forwarded response headers."
+      ],
+      "commits": [],
+      "origin": "Ordered on 8 Dec 2026 after the read-only measures of the server saturation, for writes whose bridge response was lost. Branch studio/agent-write-idempotency, on 2a8904cb72."
     }
   ]
 }
