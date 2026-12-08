@@ -173,6 +173,10 @@ export const runnerApiReference: Record<string, { section: string; description?:
       }
     ]
   },
+  "GET /api/issues/{}/comments/by-client-request/{}": {
+    "section": "Issues (Tasks)",
+    "description": "Read back your own comment by `clientRequestId`: `{ outcome: \"recorded\", comment }` or 404 `{ outcome: \"not_recorded\" }`"
+  },
   "POST /api/issues/{}/inbox-archive": {
     "section": "Issues (Tasks)",
     "description": "Archive issue from responsible user's inbox; optional `userId` requires saved target-user opt-in or cross-user grant"
