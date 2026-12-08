@@ -356,6 +356,7 @@ import {
   ISSUE_WAKE_DIAGNOSTICS_LOOKBACK_DAYS,
   ISSUE_WAKE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS,
   ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS,
+  type IssueCommentClientRequestReplay,
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
 } from "../services/issues.js";
@@ -423,7 +424,7 @@ import {
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
 import { addresseeWakeTarget, refuseAddresseeWakeIssue } from "../services/addressee-wake-issue.js";
-import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
+import { isIdempotentInteractionReplay, resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
 import {
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
@@ -3058,6 +3059,12 @@ export type IssueListPagination = {
 };
 
 export const ISSUE_LIST_HAS_MORE_HEADER = "X-Paperclip-Has-More";
+/** Set when a write answers a retry with the result it already recorded. */
+export const IDEMPOTENT_REPLAY_HEADER = "x-paperclip-idempotent-replay";
+
+function markIdempotentReplay(res: Response) {
+  res.setHeader(IDEMPOTENT_REPLAY_HEADER, "true");
+}
 export const ISSUE_LIST_LIMIT_HEADER = "X-Paperclip-Limit";
 export const ISSUE_LIST_NEXT_OFFSET_HEADER = "X-Paperclip-Next-Offset";
 export const ISSUE_LIST_NEXT_AFTER_ID_HEADER = "X-Paperclip-Next-After-Id";
@@ -15054,6 +15061,39 @@ export function issueRoutes(
     },
     validateIssueMutationBody(updateIssueRouteSchema),
     async (req, res) => {
+      try {
+        await updateIssueFromRequest(req, res);
+      } catch (err) {
+        if (res.headersSent || !req.body.comment) throw err;
+        const replay = await resolveAgentCommentRace(
+          req, req.params.id as string, req.body.commentClientRequestId, req.body.comment, err,
+        );
+        if (!replay) throw err;
+        const issue = await svc.getById(req.params.id as string);
+        if (!issue) throw err;
+        sendIssuePatchReplay(req, res, issue, replay);
+      }
+    },
+  );
+
+  // The agent comment of a PATCH commits in one transaction with the issue
+  // change, so a stored comment under the key proves the whole PATCH landed.
+  function sendIssuePatchReplay(
+    req: Request,
+    res: Response,
+    issue: { id: string; identifier: string | null; updatedAt: Date | string },
+    comment: unknown,
+  ) {
+    markIdempotentReplay(res);
+    if (prefersMinimalIssueUpdateResponse(req)) {
+      res.setHeader("Preference-Applied", "return=minimal");
+      res.json({ id: issue.id, identifier: issue.identifier, updatedAt: issue.updatedAt, changes: {}, comment });
+      return;
+    }
+    res.json({ ...issue, changes: {}, comment });
+  }
+
+  async function updateIssueFromRequest(req: Request, res: Response) {
       // Snapshot-guarded writes are policy-only. Do not admit task-control
       // actions that can stop execution before the service takes its row lock.
       if (req.body.expectedExecutionPolicy !== undefined && (
@@ -15071,6 +15111,17 @@ export function issueRoutes(
       );
       if (!existing) return;
       if (!(await assertIssueReadAllowed(req, res, existing))) return;
+      if (req.actor.type === "agent" && req.actor.agentId && req.body.comment && req.body.commentClientRequestId) {
+        // A retry of a PATCH whose response was lost: replay before any check
+        // that the first call's own change (status, lock, assignee) would fail.
+        const replay = await svc.findAgentCommentReplay(
+          existing.id, req.actor.agentId, req.body.commentClientRequestId, req.body.comment,
+        );
+        if (replay) {
+          sendIssuePatchReplay(req, res, existing, replay);
+          return;
+        }
+      }
       const nativeStageApproval = await assertNativeRunKeepsOwnExecutionLock(req, existing, req.body.status, { allowStageApproval: true });
       if (req.body.expectedStatusVersion !== undefined && (
         existing.statusVersion !== req.body.expectedStatusVersion || existing.status !== "backlog"
@@ -16220,7 +16271,7 @@ export function issueRoutes(
                 },
                 {
                   attachmentIds: commentAttachmentIds,
-                  clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
+                  clientRequestId: commentClientRequestId,
                   mirrorToSlack: actor.actorType === "user",
                   authorizationReason: issueMutationAuthorizationReason,
                   sourceTrust: transactionalCommentSourceTrust,
@@ -16834,7 +16885,7 @@ export function issueRoutes(
           },
           {
             authorizationReason: issueMutationAuthorizationReason,
-            clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
+            clientRequestId: commentClientRequestId,
             mirrorToSlack: actor.actorType === "user",
             sourceTrust: await sourceTrustForActorWrite(issue, actor),
           },
@@ -17614,8 +17665,7 @@ export function issueRoutes(
         return;
       }
       res.json({ ...issueResponse, changes, comment, ...(parentAdjusted ? { parentAdjusted } : {}) });
-    },
-  );
+  }
 
   router.delete("/issues/:id", async (req, res) => {
     const id = req.params.id as string;
@@ -19253,7 +19303,13 @@ export function issueRoutes(
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
         },
+        { idempotentReplay: true },
       );
+      if (isIdempotentInteractionReplay(interaction)) {
+        markIdempotentReplay(res);
+        res.json(interaction);
+        return;
+      }
 
       await logActivity(db, {
         companyId: issue.companyId,
@@ -19341,7 +19397,13 @@ export function issueRoutes(
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
         },
+        { idempotentReplay: true },
       );
+      if (isIdempotentInteractionReplay(interaction)) {
+        markIdempotentReplay(res);
+        res.json(interaction);
+        return;
+      }
 
       await logActivity(db, {
         companyId: issue.companyId,
@@ -19774,6 +19836,45 @@ export function issueRoutes(
     },
   );
 
+  // Read-back for a write whose response was lost: did the caller's own
+  // comment under this clientRequestId reach the server? Covers only comments
+  // the caller authored, so one caller cannot probe another caller's keys.
+  router.get("/issues/:id/comments/by-client-request/:clientRequestId", async (req, res) => {
+    const id = req.params.id as string;
+    const clientRequestId = req.params.clientRequestId as string;
+    const issue = await getAccessibleResource(
+      req,
+      res,
+      getIssueById(req, id),
+      "Issue not found",
+    );
+    if (!issue) return;
+    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const author =
+      req.actor.type === "agent" && req.actor.agentId
+        ? { agentId: req.actor.agentId }
+        : req.actor.type === "board" && req.actor.userId
+          ? { userId: req.actor.userId }
+          : null;
+    const comment = author
+      ? await svc.findCommentByClientRequest(issue.id, author, clientRequestId)
+      : null;
+    if (!comment) {
+      res.status(404).json({ outcome: "not_recorded" });
+      return;
+    }
+    const redacted = await runRedactions.redactForIssue(issue.companyId, issue.id, comment);
+    if (projectCommenterScopeOf(req)) {
+      const visible = redacted as { id: string; authorAgentId: string | null; body: string };
+      res.json({
+        outcome: "recorded",
+        comment: { id: visible.id, authorAgentId: visible.authorAgentId, body: visible.body },
+      });
+      return;
+    }
+    res.json({ outcome: "recorded", comment: redacted });
+  });
+
   router.get("/issues/:id/comments/:commentId", async (req, res) => {
     const id = req.params.id as string;
     const commentId = req.params.commentId as string;
@@ -20161,10 +20262,51 @@ export function issueRoutes(
     });
   }
 
+  // Resolves a concurrent agent retry that reached addComment after the first
+  // write committed: the service throws the stored comment, or the unique key
+  // on (issue, agent, clientRequestId) refuses the second insert.
+  async function resolveAgentCommentRace(
+    req: Request,
+    issueId: string,
+    clientRequestId: string | undefined,
+    body: string,
+    err: unknown,
+  ) {
+    // Matched by name, not instanceof, so a replay is recognised whatever
+    // module instance raised it.
+    if (err instanceof Error && err.name === "IssueCommentClientRequestReplay") {
+      return (err as IssueCommentClientRequestReplay).comment;
+    }
+    if (
+      req.actor.type === "agent" && req.actor.agentId && clientRequestId &&
+      isUniqueViolation(err, "issue_comments_agent_client_request_uq")
+    ) {
+      const issue = await svc.getById(issueId);
+      if (!issue) return null;
+      return svc.findAgentCommentReplay(issue.id, req.actor.agentId, clientRequestId, body);
+    }
+    return null;
+  }
+
   router.post(
     "/issues/:id/comments",
     validate(addIssueCommentSchema),
     async (req, res) => {
+      try {
+        await addIssueComment(req, res);
+      } catch (err) {
+        if (res.headersSent) throw err;
+        const replay = await resolveAgentCommentRace(
+          req, req.params.id as string, req.body.clientRequestId, req.body.body, err,
+        );
+        if (!replay) throw err;
+        markIdempotentReplay(res);
+        res.status(201).json(replay);
+      }
+    },
+  );
+
+  async function addIssueComment(req: Request, res: Response) {
       const id = req.params.id as string;
       const issue = await getAccessibleResource(
         req,
@@ -20274,6 +20416,18 @@ export function issueRoutes(
           });
           await externalObjectsSvc.syncCommentSafely(receipt.id);
           res.status(201).json(receipt);
+          return;
+        }
+      }
+      if (req.actor.type === "agent" && req.actor.agentId && req.body.clientRequestId) {
+        // A retry of a write whose response was lost: answer with the stored
+        // comment and repeat none of the side effects of the first call.
+        const replay = await svc.findAgentCommentReplay(
+          issue.id, req.actor.agentId, req.body.clientRequestId, req.body.body,
+        );
+        if (replay) {
+          markIdempotentReplay(res);
+          res.status(201).json(replay);
           return;
         }
       }
@@ -20619,7 +20773,7 @@ export function issueRoutes(
           presentation: commentPresentation,
           metadata: req.body.metadata ?? null,
           attachmentIds: req.body.attachmentIds,
-          clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
+          clientRequestId: req.body.clientRequestId,
           mirrorToSlack: actor.actorType === "user",
           sourceTrust,
         };
@@ -20732,7 +20886,7 @@ export function issueRoutes(
           presentation: commentPresentation,
           metadata: req.body.metadata ?? null,
           attachmentIds: req.body.attachmentIds,
-          clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
+          clientRequestId: req.body.clientRequestId,
           mirrorToSlack: actor.actorType === "user",
           authorizationReason: commentAuthorizationReason,
           sourceTrust: await sourceTrustForActorWrite(currentIssue, actor),
@@ -21261,8 +21415,7 @@ export function issueRoutes(
 
       await queueTaskWatchdogEvaluation(currentIssue, actor.runId);
       res.status(201).json(comment);
-    },
-  );
+  }
 
   router.post(
     "/issues/:id/feedback-votes",

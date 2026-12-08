@@ -238,6 +238,10 @@ export type InteractionResolutionMutationOptions = {
     tx: DbTransaction,
     interaction: IssueThreadInteraction,
   ) => Promise<void>;
+  /** A retry by the same actor with an equal answer or decision returns the
+   * stored interaction (see isIdempotentInteractionReplay) instead of a 409.
+   * Off by default so callers that treat the 409 as "already answered" keep it. */
+  idempotentReplay?: boolean;
 };
 
 const GITHUB_PULL_REQUEST_URL_PATTERN =
@@ -2211,6 +2215,42 @@ async function expireStaleRequestConfirmationTarget(
   return expired;
 }
 
+const replayedInteractions = new WeakSet<object>();
+
+/**
+ * True when a resolution call answered a retry with the interaction its first
+ * call already resolved. The caller must then skip that call's side effects
+ * (activity, deliveries, wakeups) and flag the response as a replay.
+ */
+export function isIdempotentInteractionReplay(interaction: object) {
+  return replayedInteractions.has(interaction);
+}
+
+function markInteractionReplay<T extends object>(interaction: T): T {
+  replayedInteractions.add(interaction);
+  return interaction;
+}
+
+/** Same resolver: the same agent, or the same human acting without an agent. */
+function resolvedBySameActor(row: IssueThreadInteractionRow, actor: InteractionActor) {
+  if (actor.systemId) return false;
+  if (actor.agentId) return row.resolvedByAgentId === actor.agentId;
+  if (actor.userId) return !row.resolvedByAgentId && row.resolvedByUserId === actor.userId;
+  return false;
+}
+
+/** Order-insensitive form of question answers: per question, its option set and text. */
+function canonicalQuestionAnswers(answers: unknown) {
+  if (!Array.isArray(answers)) return null;
+  const entries = answers.map((answer) => {
+    const value = (answer ?? {}) as { questionId?: unknown; optionIds?: unknown; otherText?: unknown };
+    const optionIds = Array.isArray(value.optionIds) ? [...new Set(value.optionIds.map(String))].sort() : [];
+    return [String(value.questionId), optionIds, typeof value.otherText === "string" ? value.otherText : ""] as const;
+  });
+  entries.sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
+  return JSON.stringify(entries);
+}
+
 export function issueThreadInteractionService(
   db: Db,
   opts: IssueThreadInteractionServiceOptions = {},
@@ -2415,6 +2455,68 @@ export function issueThreadInteractionService(
         "Retry once the local worktree has finished syncing.",
       { executionWorkspaceId, sourceRunId: args.sourceRunId },
     );
+  }
+
+  /**
+   * Runs one resolution attempt. When it is refused with a 409 because the
+   * interaction is no longer pending, and the stored resolution was made by
+   * the same actor with an equal answer, return the stored interaction marked
+   * as a replay instead: the caller lost the first response and retried.
+   */
+  async function withResolutionReplay<T extends IssueThreadInteraction>(
+    issue: { id: string; companyId: string },
+    interactionId: string,
+    actor: InteractionActor,
+    mutationOptions: InteractionResolutionMutationOptions,
+    sameResolution: (row: IssueThreadInteractionRow) => boolean,
+    resolve: () => Promise<T>,
+  ): Promise<T | IssueThreadInteraction> {
+    if (!mutationOptions.idempotentReplay) return resolve();
+    try {
+      return await resolve();
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.status !== 409) throw error;
+      const row = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.id, interactionId))
+        .then((rows) => rows[0] ?? null);
+      if (
+        !row || row.companyId !== issue.companyId || row.issueId !== issue.id ||
+        row.status === "pending" || !resolvedBySameActor(row, actor) || !sameResolution(row)
+      ) {
+        throw error;
+      }
+      return markInteractionReplay(hydrateInteraction(row));
+    }
+  }
+
+  function sameQuestionResolution(row: IssueThreadInteractionRow, input: RespondIssueThreadInteraction) {
+    if (row.kind !== "ask_user_questions" || row.status !== "answered") return false;
+    const stored = (row.result ?? {}) as { answers?: unknown; summaryMarkdown?: unknown };
+    if ((stored.summaryMarkdown ?? null) !== (input.summaryMarkdown ?? null)) return false;
+    const interaction = hydrateInteraction(row) as AskUserQuestionsInteraction;
+    let normalized: ReturnType<typeof normalizeQuestionAnswers>;
+    try {
+      normalized = normalizeQuestionAnswers({
+        questions: interaction.payload.questions,
+        textQuestionIds: new Set((interaction.payload.questionSet?.questions ?? [])
+          .filter((question) => question.answerMode === "text")
+          .map((question) => question.id)),
+        answers: input.answers,
+      });
+    } catch {
+      return false;
+    }
+    const storedAnswers = canonicalQuestionAnswers(stored.answers);
+    return storedAnswers !== null && storedAnswers === canonicalQuestionAnswers(normalized);
+  }
+
+  function sameConfirmationRejection(row: IssueThreadInteractionRow, input: RejectIssueThreadInteraction) {
+    if (row.kind !== "request_confirmation" && row.kind !== "request_checkbox_confirmation") return false;
+    const stored = (row.result ?? {}) as { outcome?: unknown; reason?: unknown };
+    if (row.status !== "rejected" || stored.outcome !== "rejected") return false;
+    return (stored.reason ?? null) === ((input.reason?.trim() ?? "") || null);
   }
 
   async function getPendingInteractionForResolution(args: {
@@ -4718,6 +4820,7 @@ export function issueThreadInteractionService(
       mutationOptions: InteractionResolutionMutationOptions = {},
     ) => {
       const data = rejectIssueThreadInteractionSchema.parse(input);
+      return withResolutionReplay(issue, interactionId, actor, mutationOptions, (row) => sameConfirmationRejection(row, data), async () => {
       const current = await getPendingInteractionForResolution({
         issue,
         interactionId,
@@ -4747,6 +4850,7 @@ export function issueThreadInteractionService(
             `Interactions of kind ${current.kind} cannot be rejected`,
           );
       }
+      });
     },
 
     submitItemVerdicts: async (
@@ -5640,7 +5744,7 @@ export function issueThreadInteractionService(
       input: RespondIssueThreadInteraction,
       actor: InteractionActor,
       mutationOptions: InteractionResolutionMutationOptions = {},
-    ) => {
+    ) => withResolutionReplay(issue, interactionId, actor, mutationOptions, (row) => sameQuestionResolution(row, input), async () => {
       const current = await db
         .select()
         .from(issueThreadInteractions)
@@ -5755,7 +5859,7 @@ export function issueThreadInteractionService(
       const answered = hydrateInteraction(updated);
       await emitInteractionResolvedTelemetry(db, answered);
       return answered;
-    },
+    }),
 
     dismissInteraction: async (
       issue: { id: string; companyId: string },

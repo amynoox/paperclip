@@ -752,6 +752,8 @@ If `plan` already exists, first `GET /api/issues/{issueId}/documents/plan` and r
 | Secret proposals                      | `POST\|GET /api/agents/me/secret-proposals` • `DELETE /api/agents/me/secret-proposals/:id`                                  |
 | Dashboard                             | `GET /api/companies/:companyId/dashboard`                                                                                       |
 
+Write retries: send a `clientRequestId` (uuid) on comment writes (`commentClientRequestId` on `PATCH`); after a 504 `indeterminate`, re-send with the same id (a replay returns the stored comment with `x-paperclip-idempotent-replay: true`) or read it back with `GET /api/issues/:issueId/comments/by-client-request/:clientRequestId`.
+
 Full endpoint table (company imports/exports, OpenClaw invites, company skills, routines, etc.) lives in `references/api-reference.md`.
 
 ## Searching Issues

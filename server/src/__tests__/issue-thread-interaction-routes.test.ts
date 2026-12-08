@@ -1226,7 +1226,7 @@ describe("issue thread interaction routes", () => {
       .send({ answers: [{ questionId: "scope", optionIds: ["phase-1"] }] });
     if (userId === "paperclip-id:chat-owner") {
       expect(response.status).toBe(200);
-      expect(mockInteractionService.answerQuestions).toHaveBeenCalledWith(expect.anything(), "interaction-2", expect.anything(), expect.objectContaining({ userId }));
+      expect(mockInteractionService.answerQuestions).toHaveBeenCalledWith(expect.anything(), "interaction-2", expect.anything(), expect.objectContaining({ userId }), { idempotentReplay: true });
       expect(mockQuestionResponseDeliveries.deliver).toHaveBeenCalledWith("interaction-2");
     } else {
       expect(response.status).toBe(403);
@@ -2770,6 +2770,7 @@ describe("issue thread interaction routes", () => {
       "interaction-2",
       expect.anything(),
       expect.objectContaining({ agentId: ASSIGNEE_AGENT_ID, runId: RUN_2, userId: null }),
+      { idempotentReplay: true },
     );
     expect(mockQuestionResponseDeliveries.deliver).toHaveBeenCalledWith("interaction-2");
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
@@ -2891,6 +2892,7 @@ describe("issue thread interaction routes", () => {
         agentId: ASSIGNEE_AGENT_ID,
         resolverPolicyRestriction: "anyone",
       }),
+      { idempotentReplay: true },
     );
   });
 
@@ -3387,6 +3389,8 @@ describe("issue thread interaction routes", () => {
       `interaction-${kind}`,
       body,
       expect.objectContaining({ agentId: CREATED_AGENT_ID, runId: RUN_9 }),
+      // Question answers and rejections opt in to idempotent replay.
+      ...(service === "answerQuestions" ? [{ idempotentReplay: true }] : []),
     );
   });
 
