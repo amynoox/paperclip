@@ -31,7 +31,12 @@ import {
   ADAPTER_DECLARED_WAIT_MAX_MS,
   ADAPTER_DECLARED_WAIT_NO_TRANSIENT_RETRY_CODES,
   ROUTER_REFUSAL_ERROR_CODES,
+  ROUTER_WAIT_NOTE_PREFIX,
+  adapterDeclaredWaitFixedNoteBodies,
   adapterDeclaredWaitMaxMs,
+  adapterDeclaredWaitNoteBody,
+  adapterDeclaredWaitNoteBodyForRun,
+  adapterDeclaredWaitRouterSentence,
   routerRefusalOutcome,
 } from "../services/recovery/adapter-declared-wait.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
@@ -57,6 +62,8 @@ describePostgres("stranded-work recovery and adapter-declared waits", () => {
   const modes = new Map<string, "wait" | "wait-transient" | "other-transient" | "stop-transient" | "unsettled-transient" | "stop-plain">();
   // STUDIO-0059: per-issue router refusal code (worst case: declared with a transient error family).
   const refusals = new Map<string, string>();
+  // STUDIO-0150: per-issue `routerWait` the adapter puts in the run's result (router 0.30.41).
+  const routerWaits = new Map<string, unknown>();
   const oldHome = process.env.PAPERCLIP_HOME;
   let home: string;
   const WAIT = "router_waiting_for_resources";
@@ -82,7 +89,11 @@ describePostgres("stranded-work recovery and adapter-declared waits", () => {
         dispatched.add(input.runId);
         const refusal = refusals.get(String(input.context.issueId));
         if (refusal) {
-          return { exitCode: 1, signal: null, timedOut: false, errorCode: refusal, errorMessage: "Refused by the worker router", errorFamily: "transient_upstream" as const };
+          const routerWait = routerWaits.get(String(input.context.issueId));
+          return {
+            exitCode: 1, signal: null, timedOut: false, errorCode: refusal, errorMessage: "Refused by the worker router", errorFamily: "transient_upstream" as const,
+            ...(routerWait === undefined ? {} : { resultJson: { routerWait, note: "free text of another field" } }),
+          };
         }
         const mode = modes.get(String(input.context.issueId));
         if (mode) {
@@ -109,7 +120,7 @@ describePostgres("stranded-work recovery and adapter-declared waits", () => {
     if (home) await rm(home, { recursive: true, force: true });
   });
 
-  type PriorRun = { minutesAgo: number; errorCode: string | null; status?: string; retry?: boolean; durationMinutes?: number };
+  type PriorRun = { minutesAgo: number; errorCode: string | null; status?: string; retry?: boolean; durationMinutes?: number; routerWait?: unknown };
 
   async function seed(status: "todo" | "in_progress" | "in_review" | "backlog" | "blocked", prior: PriorRun[],
     opts?: { review?: boolean; reviewer?: boolean }) {
@@ -130,7 +141,10 @@ describePostgres("stranded-work recovery and adapter-declared waits", () => {
         error: run.errorCode === WAIT ? "Waiting for a worker machine" : run.errorCode ? "run failed before issue advanced" : null,
         createdAt, startedAt: createdAt, updatedAt: new Date(createdAt.getTime() + (run.durationMinutes ?? 7) * 60_000),
         finishedAt: new Date(createdAt.getTime() + (run.durationMinutes ?? 7) * 60_000),
-        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          ...(run.routerWait === undefined ? {} : { routerWait: run.routerWait }),
+        },
         contextSnapshot: {
           issueId, taskId: issueId,
           wakeReason: run.retry ? "issue_assignment_recovery" : "issue_assigned",
@@ -654,6 +668,112 @@ describePostgres("stranded-work recovery and adapter-declared waits", () => {
     expect((await waitNotes(f.issueId)).map(row => row.body.includes(TICKET_BLOCKED))).toEqual([true]);
     await heartbeat.drainActiveRunExecutions();
   }, 180_000);
+
+  // STUDIO-0150: production, 8 Dec 2026, TR-5592. The assignee's machine was lent to a maintenance, other machines
+  // were free, and the fork's fixed note said "no worker machine is free". The router (0.30.41) now says which wait
+  // it is in `resultJson.routerWait`; the note takes that sentence, and nothing else of the run.
+  const LOAN_SENTENCE = "MAC-02, the machine this ticket reserved, is lent to a maintenance opened by a person since "
+    + "2026-12-08 03:10 UTC, for ticket TR-5587; no run of this ticket starts on it while the maintenance lasts, the "
+    + "reservation is kept, and the router wakes this ticket when the maintenance ends";
+  const sentenceNotes = async (issueId: string) => (await commentsOf(issueId)).filter(row => row.body.startsWith(ROUTER_WAIT_NOTE_PREFIX));
+  const OLD_WAIT_NOTE = "The worker router held this run (`router_waiting_for_resources`): no worker machine is free; the router "
+    + "keeps the request and wakes the assignee when one is. Nothing is retried meanwhile; past 12 h without progress, "
+    + "normal recovery takes over.";
+  const systemNote = (f: { companyId: string; issueId: string }, body: string, minutesAgo: number) => db.insert(issueComments).values({
+    companyId: f.companyId, issueId: f.issueId, authorType: "system", body, createdAt: new Date(Date.now() - minutesAgo * 60_000),
+  });
+
+  it("posts the router's own sentence as the note of a machine wait, from the run's routerWait only (TR-5592)", async () => {
+    const f = await seed("in_review", [], { review: true });
+    refusals.set(f.issueId, WAIT);
+    routerWaits.set(f.issueId, { version: 1, code: WAIT, kind: "loan", sentence: LOAN_SENTENCE });
+    const run = await commentWake(f);
+    refusals.delete(f.issueId);
+    routerWaits.delete(f.issueId);
+    // The adapter's result keeps the router's field on the failed run.
+    const stored = (await runsOf(f)).find(row => row.id === run.id)!;
+    expect((stored.resultJson as Record<string, unknown>).routerWait).toEqual({ version: 1, code: WAIT, kind: "loan", sentence: LOAN_SENTENCE });
+    for (let sweep = 0; sweep < 2; sweep += 1) await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    await heartbeat.drainActiveRunExecutions();
+    expect((await issueOf(f.issueId)).status).toBe("in_review");
+    expect((await runsOf(f)).map(row => row.id)).toEqual([run.id]);
+    expect(await actionsOf(f.issueId)).toHaveLength(0);
+    expect((await sentenceNotes(f.issueId)).map(row => row.body)).toEqual([`${ROUTER_WAIT_NOTE_PREFIX}${LOAN_SENTENCE}.`]);
+    expect(await waitNotes(f.issueId)).toHaveLength(0);
+    const texts = (await commentsOf(f.issueId)).map(row => row.body).join("\n");
+    // No text of another source: not the run's error message, not another field of its result.
+    expect(texts).not.toContain("Refused by the worker router");
+    expect(texts).not.toContain("free text of another field");
+    expect(texts).not.toContain("no worker machine is free");
+  }, 180_000);
+
+  it("falls back to the fixed note when routerWait is absent or invalid (older router, wrong version, code or length)", async () => {
+    const invalid: unknown[] = [
+      undefined,
+      null,
+      "lent",
+      [{ version: 1, code: WAIT, sentence: "a list" }],
+      { version: 2, code: WAIT, kind: "loan", sentence: LOAN_SENTENCE },
+      { version: "1", code: WAIT, kind: "loan", sentence: LOAN_SENTENCE },
+      { version: 1, code: STOP, kind: "loan", sentence: LOAN_SENTENCE },
+      { version: 1, kind: "loan", sentence: LOAN_SENTENCE },
+      { version: 1, code: WAIT, kind: "loan", sentence: "x".repeat(601) },
+      { version: 1, code: WAIT, kind: "loan", sentence: 42 },
+      { version: 1, code: WAIT, kind: "loan", sentence: " . " },
+    ];
+    for (const routerWait of invalid) {
+      const f = await seed("todo", [{ minutesAgo: 10, errorCode: WAIT, routerWait }]);
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+      expect((await issueOf(f.issueId)).status).toBe("todo");
+      expect(await sentenceNotes(f.issueId)).toHaveLength(0);
+      const notes = await waitNotes(f.issueId);
+      expect(notes.map(row => row.body)).toEqual([adapterDeclaredWaitNoteBody(WAIT)]);
+      expect(notes[0]!.body).toContain("the router holds this ticket and wakes the assignee when its wait ends; the run log says why");
+      expect(notes[0]!.body).not.toContain("no worker machine is free");
+    }
+    // At the limit, 600 characters pass.
+    const limit = await seed("todo", [{ minutesAgo: 10, errorCode: WAIT, routerWait: { version: 1, code: WAIT, kind: "loan", sentence: "y".repeat(600) } }]);
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId: limit.companyId });
+    expect((await sentenceNotes(limit.issueId)).map(row => row.body)).toEqual([`${ROUTER_WAIT_NOTE_PREFIX}${"y".repeat(600)}.`]);
+    await heartbeat.drainActiveRunExecutions();
+  }, 240_000);
+
+  it("keeps one note per series when the sentence changes and across the change of the fixed note", async () => {
+    // Two runs of one series with two sentences: one note, never a second.
+    const two = await seed("todo", [
+      { minutesAgo: 20, errorCode: WAIT, routerWait: { version: 1, code: WAIT, kind: "loan", sentence: LOAN_SENTENCE } },
+      { minutesAgo: 5, errorCode: WAIT, retry: true, routerWait: { version: 1, code: WAIT, kind: "machine", sentence: "No machine of the group is free" } },
+    ]);
+    for (let sweep = 0; sweep < 2; sweep += 1) await heartbeat.reconcileStrandedAssignedIssues({ companyId: two.companyId });
+    expect((await sentenceNotes(two.issueId)).map(row => row.body)).toEqual([`${ROUTER_WAIT_NOTE_PREFIX}No machine of the group is free.`]);
+    expect(await waitNotes(two.issueId)).toHaveLength(0);
+    // A fixed note posted by the previous version in this series still counts: no second note after the pose.
+    const posed = await seed("todo", [
+      { minutesAgo: 20, errorCode: WAIT },
+      { minutesAgo: 5, errorCode: WAIT, retry: true, routerWait: { version: 1, code: WAIT, kind: "loan", sentence: LOAN_SENTENCE } },
+    ]);
+    await systemNote(posed, OLD_WAIT_NOTE, 12);
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId: posed.companyId });
+    expect((await commentsOf(posed.issueId)).map(row => row.body)).toEqual([OLD_WAIT_NOTE]);
+    // A fixed note of today and a later sentence in the same series: still one note.
+    const fixedFirst = await seed("todo", [
+      { minutesAgo: 20, errorCode: WAIT },
+      { minutesAgo: 5, errorCode: WAIT, retry: true, routerWait: { version: 1, code: WAIT, kind: "loan", sentence: LOAN_SENTENCE } },
+    ]);
+    await systemNote(fixedFirst, adapterDeclaredWaitNoteBody(WAIT), 12);
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId: fixedFirst.companyId });
+    expect(await commentsOf(fixedFirst.issueId)).toHaveLength(1);
+    // A sentence note of an earlier series does not silence the next series.
+    const nextSeries = await seed("todo", [
+      { minutesAgo: 300, errorCode: WAIT }, { minutesAgo: 290, errorCode: "process_lost" },
+      { minutesAgo: 10, errorCode: WAIT, retry: true, routerWait: { version: 1, code: WAIT, kind: "loan", sentence: LOAN_SENTENCE } },
+    ]);
+    await systemNote(nextSeries, `${ROUTER_WAIT_NOTE_PREFIX}An earlier wait.`, 295);
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId: nextSeries.companyId });
+    expect((await sentenceNotes(nextSeries.issueId)).map(row => row.body).sort())
+      .toEqual([`${ROUTER_WAIT_NOTE_PREFIX}An earlier wait.`, `${ROUTER_WAIT_NOTE_PREFIX}${LOAN_SENTENCE}.`].sort());
+    await heartbeat.drainActiveRunExecutions();
+  }, 240_000);
 
   it("does not block again on a refusal older than the Board's return of the issue", async () => {
     const f = await seed("todo", [{ minutesAgo: 10, errorCode: RESERVED }]);
@@ -1402,5 +1522,46 @@ describePostgres("stranded-work recovery and adapter-declared waits", () => {
       await heartbeat.drainActiveRunExecutions();
       expect((await runsOf(again)).length).toBe(again.runIds.length + 1);
     }, 240_000);
+  });
+});
+
+// STUDIO-0150: the note's text alone, without a database.
+describe("the worker router's sentence in a declared wait's note", () => {
+  const WAIT = "router_waiting_for_resources";
+  const valid = { version: 1, code: WAIT, kind: "loan", sentence: "MAC-02 is lent to a maintenance for ticket TR-5587" };
+
+  it("takes the sentence of routerWait version 1 for the run's own code, trimmed, as one sentence", () => {
+    expect(adapterDeclaredWaitNoteBodyForRun(WAIT, valid)).toBe("Router wait: MAC-02 is lent to a maintenance for ticket TR-5587.");
+    expect(adapterDeclaredWaitNoteBodyForRun(WAIT, { ...valid, sentence: "  The reservation is set aside.  " })).toBe("Router wait: The reservation is set aside.");
+    expect(adapterDeclaredWaitRouterSentence(WAIT, { ...valid, sentence: "z".repeat(600) })).toBe("z".repeat(600));
+    // Any other wait code reads its own routerWait the same way.
+    expect(adapterDeclaredWaitNoteBodyForRun("router_ticket_blocked", { ...valid, code: "router_ticket_blocked" }))
+      .toBe("Router wait: MAC-02 is lent to a maintenance for ticket TR-5587.");
+  });
+
+  it("gives the fixed note for anything else", () => {
+    const fixed = adapterDeclaredWaitNoteBody(WAIT);
+    for (const routerWait of [
+      undefined, null, 1, "sentence", [valid],
+      { ...valid, version: 2 }, { ...valid, version: "1" }, { ...valid, version: undefined },
+      { ...valid, code: "router_ticket_blocked" }, { ...valid, code: undefined },
+      { ...valid, sentence: "z".repeat(601) }, { ...valid, sentence: 7 }, { ...valid, sentence: null }, { ...valid, sentence: "" }, { ...valid, sentence: " ... " },
+    ]) {
+      expect(adapterDeclaredWaitRouterSentence(WAIT, routerWait)).toBeNull();
+      expect(adapterDeclaredWaitNoteBodyForRun(WAIT, routerWait)).toBe(fixed);
+    }
+  });
+
+  it("no longer says that no machine is free, and still knows the body it said before", () => {
+    expect(adapterDeclaredWaitNoteBody(WAIT)).toBe(
+      "The worker router held this run (`router_waiting_for_resources`): the router holds this ticket and wakes the assignee "
+      + "when its wait ends; the run log says why. Nothing is retried meanwhile; past 12 h without progress, normal recovery takes over.",
+    );
+    expect(adapterDeclaredWaitFixedNoteBodies(WAIT)).toEqual([
+      adapterDeclaredWaitNoteBody(WAIT),
+      "The worker router held this run (`router_waiting_for_resources`): no worker machine is free; the router keeps the request "
+      + "and wakes the assignee when one is. Nothing is retried meanwhile; past 12 h without progress, normal recovery takes over.",
+    ]);
+    expect(adapterDeclaredWaitFixedNoteBodies("router_ticket_blocked")).toEqual([adapterDeclaredWaitNoteBody("router_ticket_blocked")]);
   });
 });
