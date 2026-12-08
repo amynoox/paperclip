@@ -4673,7 +4673,8 @@
         "packages/adapter-utils/src/sandbox-callback-bridge.ts",
         "packages/adapter-utils/src/sandbox-callback-bridge.test.ts",
         "skills/paperclip/SKILL.md",
-        "skills/paperclip/references/api-reference.md"
+        "skills/paperclip/references/api-reference.md",
+        "server/src/services/native-runtime/runner-api-reference.ts"
       ],
       "upstreamSearch": {
         "date": "2026-12-08",
