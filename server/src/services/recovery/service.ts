@@ -27,8 +27,10 @@ import {
   adapterDeclaredWaitMaxMs,
   adapterDeclaredWaitSeriesCodes,
   isAdapterDeclaredWaitErrorCode,
-  adapterDeclaredWaitNoteBody,
+  adapterDeclaredWaitFixedNoteBodies,
+  adapterDeclaredWaitNoteBodyForRun,
   DECLARED_WAIT_PAUSE_LIFTED_WAKE_REASON,
+  ROUTER_WAIT_NOTE_PREFIX,
   routerRefusalHandoverNote,
   routerRefusalNoteBody,
   routerRefusalOutcome,
@@ -65,6 +67,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  like,
   not,
   notExists,
   notInArray,
@@ -1062,10 +1065,33 @@ export function recoveryService(
     const code = run.errorCode;
     if (!code) return false;
     const seriesCodes = kind === "wait" ? [...adapterDeclaredWaitSeriesCodes(code)] : [code];
-    const noteBody = kind === "wait" ? adapterDeclaredWaitNoteBody : routerRefusalNoteBody;
     const seriesStart = await readAdapterDeclaredWaitStart(issue.companyId, issue.id, agentId, seriesCodes);
-    const body = noteBody(code);
-    const seriesBodies = seriesCodes.map(noteBody);
+    // STUDIO-0150: a declared wait's note carries the router's own sentence
+    // when the run's `resultJson.routerWait` gives a valid one (only that
+    // field is read, straight from the run row: the recovery reads keep only
+    // a few result keys), otherwise the fixed note of its code. Production,
+    // 8 Dec 2026 (TR-5592): "no worker machine is free" was posted while the
+    // assignee's machine was lent to a maintenance, with machines free.
+    let body: string;
+    let seriesBodies: string[];
+    if (kind === "wait") {
+      const [stored] = await db
+        .select({ routerWait: sql<unknown>`${heartbeatRuns.resultJson} -> 'routerWait'` })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, run.id)))
+        .limit(1);
+      body = adapterDeclaredWaitNoteBodyForRun(code, stored?.routerWait ?? null);
+      // Still one note per series: any fixed body the series' codes have had
+      // (before and after this change), or within the series any note that
+      // carries a router sentence (the sentence differs from run to run).
+      seriesBodies = seriesCodes.flatMap(adapterDeclaredWaitFixedNoteBodies);
+    } else {
+      body = routerRefusalNoteBody(code);
+      seriesBodies = seriesCodes.map(routerRefusalNoteBody);
+    }
+    const sameSeriesNote = kind === "wait" && seriesStart
+      ? or(inArray(issueComments.body, seriesBodies), like(issueComments.body, `${ROUTER_WAIT_NOTE_PREFIX}%`))
+      : inArray(issueComments.body, seriesBodies);
     return db.transaction(async (tx) => {
       const [current] = await tx
         .select({ id: issues.id, hiddenAt: issues.hiddenAt })
@@ -1081,7 +1107,7 @@ export function recoveryService(
           eq(issueComments.companyId, issue.companyId),
           eq(issueComments.issueId, issue.id),
           eq(issueComments.authorType, "system"),
-          inArray(issueComments.body, seriesBodies),
+          sameSeriesNote,
           seriesStart ? gte(issueComments.createdAt, seriesStart) : undefined,
         ))
         .limit(1);
