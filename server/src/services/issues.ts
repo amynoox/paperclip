@@ -291,6 +291,26 @@ export const ISSUE_LIST_MAX_LIMIT = 1000;
 export const ISSUE_BLOCKER_DIAGNOSTICS_MAX_BLOCKERS = 100;
 export const ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS = 50;
 export const ISSUE_WAKE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS = 50;
+
+export const CLIENT_REQUEST_ID_REUSED_CODE = "client_request_id_reused";
+
+export function clientRequestIdReusedError() {
+  return conflict("clientRequestId was already used for different content", {
+    code: CLIENT_REQUEST_ID_REUSED_CODE,
+  });
+}
+
+/**
+ * Thrown by addComment when an agent re-sends a comment it already wrote
+ * under the same clientRequestId. Carries the stored comment so the route can
+ * answer the retry exactly like the first write, without its side effects.
+ */
+export class IssueCommentClientRequestReplay extends Error {
+  constructor(readonly comment: IssueComment) {
+    super("Issue comment already recorded under this clientRequestId");
+    this.name = "IssueCommentClientRequestReplay";
+  }
+}
 export const ISSUE_WAKE_DIAGNOSTICS_LOOKBACK_DAYS = 14;
 export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_DEPTH = 8;
 export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_NODES = 100;
@@ -13412,6 +13432,63 @@ export function issueService(db: Db) {
       );
     },
 
+    /**
+     * Finds the comment an author wrote on an issue under a client request id.
+     * Exactly one of agentId or userId names the author; the lookup never
+     * crosses authors, so one caller cannot read another caller's keys.
+     */
+    findCommentByClientRequest: async (
+      issueId: string,
+      author: { agentId: string; userId?: never } | { userId: string; agentId?: never },
+      clientRequestId: string,
+    ) => {
+      const { censorUsernameInLogs } = await instanceSettings.getGeneral();
+      const comment = await db
+        .select()
+        .from(issueComments)
+        .where(and(
+          eq(issueComments.issueId, issueId),
+          author.agentId
+            ? eq(issueComments.authorAgentId, author.agentId)
+            : eq(issueComments.authorUserId, author.userId!),
+          eq(issueComments.clientRequestId, clientRequestId),
+        ))
+        .then((rows) => rows[0] ?? null);
+      if (!comment) return null;
+      const [projectedComment] = await projectHistoricalRunComments([comment]);
+      const [enrichedComment] = await enrichCommentsWithDerivedAgentAttribution(
+        [projectedComment ?? comment],
+      );
+      return redactIssueComment(
+        enrichedComment ?? projectedComment ?? comment,
+        censorUsernameInLogs,
+      );
+    },
+
+    /**
+     * Agent retry guard: returns the stored comment when this agent already
+     * wrote `body` under `clientRequestId` on the issue, null when the key is
+     * unused, and a 409 when the key was used for different content.
+     */
+    findAgentCommentReplay: async (
+      issueId: string,
+      agentId: string,
+      clientRequestId: string,
+      body: string,
+    ) => {
+      const [existing] = await db.select().from(issueComments).where(and(
+        eq(issueComments.issueId, issueId),
+        eq(issueComments.authorAgentId, agentId),
+        eq(issueComments.clientRequestId, clientRequestId),
+      ));
+      if (!existing) return null;
+      const { censorUsernameInLogs } = await instanceSettings.getGeneral();
+      if (existing.body !== redactCurrentUserText(body, { enabled: censorUsernameInLogs })) {
+        throw clientRequestIdReusedError();
+      }
+      return redactIssueComment(existing, censorUsernameInLogs);
+    },
+
     removeComment: async (commentId: string, actorAgentId?: string | null) => {
       const currentUserRedactionOptions = {
         enabled: (await instanceSettings.getGeneral()).censorUsernameInLogs,
@@ -13595,6 +13672,19 @@ export function issueService(db: Db) {
           return existing;
         }
       }
+      if (actor.agentId && options?.clientRequestId && !options.proactiveChatMessage) {
+        const [existing] = await dbOrTx.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
+          eq(issueComments.authorAgentId, actor.agentId), eq(issueComments.clientRequestId, options.clientRequestId)));
+        if (existing) {
+          if (existing.body !== redactedBody) throw clientRequestIdReusedError();
+          // Throw rather than return: the caller must not repeat the side
+          // effects of the first write, and a caller-owned transaction must
+          // roll back whatever it wrote before reaching this point.
+          throw new IssueCommentClientRequestReplay(
+            redactIssueComment(existing, currentUserRedactionOptions.enabled),
+          );
+        }
+      }
       if (options?.metadata?.chatMessage && !options.proactiveChatMessage) {
         throw forbidden("Chat message provenance is server-owned");
       }
@@ -13751,7 +13841,7 @@ export function issueService(db: Db) {
             : (options?.metadata ?? null),
         );
       let comment: typeof issueComments.$inferSelect | null = null;
-      if (createdByRunId && !options?.proactiveChatMessage && !(actor.userId && options?.clientRequestId)) {
+      if (createdByRunId && !options?.proactiveChatMessage && !((actor.userId || actor.agentId) && options?.clientRequestId)) {
         const existing = await dbOrTx
           .select()
           .from(issueComments)

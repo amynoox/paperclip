@@ -1862,7 +1862,12 @@ function buildBridgeResponseHeaders(response: Response): Record<string, string> 
   // retries 5xx can repeat a mutation that already committed.
   // `server-timing` carries only closed phase names and durations, so a caller in
   // the sandbox can read where the host spent the time of a slow read.
-  for (const key of ["content-type", "etag", "last-modified", "server-timing", "x-paperclip-bridge-outcome"]) {
+  // `x-paperclip-idempotent-replay` tells a caller that re-sent a write with the
+  // same clientRequestId that the server returned the stored result.
+  for (const key of [
+    "content-type", "etag", "last-modified", "server-timing", "x-paperclip-bridge-outcome",
+    "x-paperclip-idempotent-replay",
+  ]) {
     const value = response.headers.get(key);
     if (value && value.trim().length > 0) out[key] = value.trim();
   }
