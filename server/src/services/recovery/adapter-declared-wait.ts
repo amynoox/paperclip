@@ -8,7 +8,11 @@
 // release.
 // - router_waiting_for_resources: the worker router keeps the request in its
 //   registry, without limit, and wakes the assignee (the reservation's
-//   executor) with `worker_router_group_ready` once a machine is free.
+//   executor) when its wait ends: `worker_router_group_ready` once a machine
+//   is free, `worker_router_loan_returned` once a machine lent to a
+//   maintenance comes back, and likewise for a reservation set aside or the
+//   project's tools. The router (0.30.41 and later) says which wait it is in
+//   `resultJson.routerWait` (see adapterDeclaredWaitNoteBodyForRun).
 // - router_provider_stop_unverified: the link to the worker machine was cut
 //   during the run, so its stop could not be proven; the router (0.30.10 and
 //   later) keeps the dispatch open, proves the stop once the machine answers,
@@ -339,7 +343,7 @@ export function adapterDeclaredWaitMaxMs(code: string | null | undefined): numbe
 // STUDIO-0059 (second review): the note posted once per series of a declared
 // wait, in review as in work, so a held issue is not silent until its bound.
 const ADAPTER_DECLARED_WAIT_MEANINGS: Readonly<Record<string, string>> = Object.freeze({
-  router_waiting_for_resources: "no worker machine is free; the router keeps the request and wakes the assignee when one is",
+  router_waiting_for_resources: "the router holds this ticket and wakes the assignee when its wait ends; the run log says why",
   router_provider_stop_unverified: "the link to the worker machine was cut and the engine's stop is not proven yet; the router proves it and wakes the assignee",
   router_previous_dispatch_unsettled: "the previous dispatch is not settled yet; the router settles it and wakes the assignee",
   router_readmission_not_drained: "the router's receipts of an earlier dispatch are not settled yet; the next run passes once they are",
@@ -349,11 +353,60 @@ const ADAPTER_DECLARED_WAIT_MEANINGS: Readonly<Record<string, string>> = Object.
 // STUDIO-0076: reason of the start given, when a pause lifts, to a task that waits on a declared wait.
 export const DECLARED_WAIT_PAUSE_LIFTED_WAKE_REASON = "issue_declared_wait_pause_lifted";
 
-export function adapterDeclaredWaitNoteBody(code: string): string {
-  const meaning = ADAPTER_DECLARED_WAIT_MEANINGS[code] ?? "the worker router declared a wait";
+// STUDIO-0150: meanings posted by earlier versions, kept only so a note already
+// posted under them still counts for its series (no second note after a pose).
+// Production, 8 Dec 2026 (TR-5592): the first one was posted while the
+// assignee's machine was lent to a maintenance, with machines free.
+const ADAPTER_DECLARED_WAIT_PREVIOUS_MEANINGS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  router_waiting_for_resources: Object.freeze([
+    "no worker machine is free; the router keeps the request and wakes the assignee when one is",
+  ]),
+});
+
+function declaredWaitNoteBodyWithMeaning(code: string, meaning: string): string {
   const hours = adapterDeclaredWaitMaxMs(code) / (60 * 60_000);
   return (
     `The worker router held this run (\`${code}\`): ${meaning}. ` +
     `Nothing is retried meanwhile; past ${hours} h without progress, normal recovery takes over.`
   );
+}
+
+export function adapterDeclaredWaitNoteBody(code: string): string {
+  return declaredWaitNoteBodyWithMeaning(code, ADAPTER_DECLARED_WAIT_MEANINGS[code] ?? "the worker router declared a wait");
+}
+
+// Every fixed body a note of this code has had, today's first.
+export function adapterDeclaredWaitFixedNoteBodies(code: string): string[] {
+  return [
+    adapterDeclaredWaitNoteBody(code),
+    ...(ADAPTER_DECLARED_WAIT_PREVIOUS_MEANINGS[code] ?? []).map(meaning => declaredWaitNoteBodyWithMeaning(code, meaning)),
+  ];
+}
+
+// STUDIO-0150: start of a note that carries the worker router's own sentence.
+export const ROUTER_WAIT_NOTE_PREFIX = "Router wait: ";
+export const ROUTER_WAIT_SENTENCE_MAX_LENGTH = 600;
+
+// STUDIO-0150: the worker router's sentence for a declared wait, read only from
+// `resultJson.routerWait` = {version: 1, code, kind, sentence} (router 0.30.41
+// and later), and only when its code is the run's own and its sentence a
+// non-empty string of at most 600 characters. Nothing else of the run (its
+// error message, its log, any other field) is ever read here.
+export function adapterDeclaredWaitRouterSentence(code: string, routerWait: unknown): string | null {
+  if (!routerWait || typeof routerWait !== "object" || Array.isArray(routerWait)) return null;
+  const wait = routerWait as Record<string, unknown>;
+  if (wait.version !== 1 || wait.code !== code) return null;
+  const sentence = wait.sentence;
+  if (typeof sentence !== "string" || sentence.length > ROUTER_WAIT_SENTENCE_MAX_LENGTH) return null;
+  const said = sentence.trim().replace(/[.\s]+$/, "");
+  return said || null;
+}
+
+// STUDIO-0150: the note of a declared wait for this run: the router's own
+// sentence when it gave a valid one, otherwise the fixed note of the code (a
+// router older than 0.30.41 gives none). Same principle as
+// routerRefusalHandoverNote, which already takes the router's message.
+export function adapterDeclaredWaitNoteBodyForRun(code: string, routerWait: unknown): string {
+  const sentence = adapterDeclaredWaitRouterSentence(code, routerWait);
+  return sentence ? `${ROUTER_WAIT_NOTE_PREFIX}${sentence}.` : adapterDeclaredWaitNoteBody(code);
 }
