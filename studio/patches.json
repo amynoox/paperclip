@@ -4621,6 +4621,40 @@
       ],
       "commits": [],
       "origin": "Owner's urgent request of 8 Dec 2026 on TR-5592 (\"waiting for free machine\" while machines were free). Worker router side: routerWait in its 0.30.41 adapter result. Branch studio/router-wait-sentence-tr5592, on 2a8904cb."
+    },
+    {
+      "id": "STUDIO-0151",
+      "title": "Callback bridge: give the host handler its own budget so a slow handler no longer 503s the queue",
+      "status": "implemented-not-deployed",
+      "problem": "In the file-queue callback bridge worker, the per-iteration channel timeout (10s) also covered the host handler that forwards a request to the local API. Under host load with many remote runs at once, handlers often took longer than 10s: the iteration was cut, the in-flight request was answered 504 indeterminate although its write was usually recorded, and the recovery pass answered every other queued request 503, which their clients then re-queued. The watchdog (20s without a successful iteration) also tripped while a handler was merely slow. The in-sandbox gateway waited only 30s for a response, less than a slow handler plus its response write.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Sandbox callback bridge (packages/adapter-utils).",
+      "paths": [
+        "packages/adapter-utils/src/sandbox-callback-bridge.ts",
+        "packages/adapter-utils/src/sandbox-callback-bridge.test.ts",
+        "skills/paperclip/scripts/paperclip-issue-update.sh"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-08",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs \"bridge timeout\"",
+          "gh search prs \"callback bridge handler\"",
+          "gh search prs handlerTimeoutMs",
+          "gh search code handlerTimeoutMs"
+        ],
+        "details": "No upstream change gives the bridge handler its own budget. The closest, #14979 (merged 2 Oct 2026), bounds bridge control commands and is already in the base; #9536 (closed) failed runs when the host drain wedged."
+      },
+      "validation": "vitest on Linux: sandbox-callback-bridge.test.ts 102/102 (three runs), and with the own-process, body and http2-bridge-server files 193/194; the one failure (http2 'relays diagnostic reads and controller denials without admitting execution writes') fails the same way on the untouched base, which gives 190/192 with one more flaky failure. New tests: a handler slower than the channel timeout and the watchdog window delivers its real 201 once, no 503/504, no watchdog trip, and the next queued request is served; an over-budget handler gets the 504 indeterminate backstop and the next request is then served normally; a mutating request whose host forward hit its own deadline gets the 504 indeterminate instead of a retryable 502. The existing hung-channel and watchdog recovery tests pass unchanged. pnpm --filter @paperclipai/adapter-utils typecheck passes.",
+      "migration": "None. New optional worker input handlerTimeoutMs (default 45000). The gateway response deadline default goes from 30000 to 90000 ms and can still be set with PAPERCLIP_BRIDGE_RESPONSE_TIMEOUT_MS. The bridge exec command timeout stays 30000 ms through a separate constant.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "Upstream gives the bridge handler a budget separate from the channel timeout, or replaces the file-queue bridge.",
+      "upgradeDecisions": [
+        "On an upstream merge that touches startSandboxCallbackBridgeWorker, keep the handler phase out of the iteration timeout and the watchdog, and keep the nesting forward timeout < handler budget < handler + grace + response writes < gateway response deadline.",
+        "If the host forward timeout in execution-target.ts (30s) or the handler budget changes, re-check that nesting and the per-attempt limit of paperclip-issue-update.sh."
+      ],
+      "commits": [],
+      "origin": "Ordered on 8 Dec 2026 after the read-only measures of the server saturation. Branch studio/bridge-handler-budget, on 2a8904cb72."
     }
   ]
 }
