@@ -12,7 +12,7 @@ import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-migration.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
-import { sshClientStopProvesPause, steeredPauseCutConcludesUnproven } from "./agent-execution-stop.js";
+import { pauseCutBeforeLaunchProvesStop, sshClientStopProvesPause, steeredPauseCutConcludesUnproven } from "./agent-execution-stop.js";
 import { ENGINE_STOP_UNPROVEN_KEY, hasEngineStopProof } from "./provider-stop-proof.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter } from "./native-runtime/native-failed-workspace-recovery.js";
@@ -522,6 +522,9 @@ export async function admitExplicitNativeContinuation(input: {
           // STUDIO-0097: or on the proof of the engine's verified stop, as the pause itself does.
           && !(isGovernancePauseStop(run) && agent.lifecycleState !== "pausing"
             && (await sshClientStopProvesPause(run, leases, new Date())
+              // STUDIO-0156: or, for a run the pause cut before any process was launched, on the absence of any launch:
+              // no ssh client was ever started, so the rule above can never conclude.
+              || pauseCutBeforeLaunchProvesStop(run, leases)
               || await hasEngineStopProof(db, companyId, run.id)
               // STUDIO-0130: or, for a steered run the pause marked without that proof, on what concluded the pause:
               // nothing of it still live. The run that starts opens a new conversation in a new folder.

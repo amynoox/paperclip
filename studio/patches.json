@@ -4805,6 +4805,43 @@
       ],
       "commits": ["4fa8796a0dbc6c2be9d18b99cb320a7591112e78"],
       "origin": "Ordered on 9 Dec 2026 after the router 0.30.41 adoption; cause read in run-completion.ts (keepIdleOnFailure of the normal completion path) and heartbeat-run-summary.ts (readUnfinishedRunStatus reads stopReason adapter_failed)."
+    },
+    {
+      "id": "STUDIO-0156",
+      "title": "Continuation gate: a run a pause cut over an ssh lease before any process was launched no longer keeps the Retry waiting for the environment",
+      "status": "implemented-not-deployed",
+      "problem": "A legacy run that a pause cut at its execution start, after its ssh lease was taken and before any process was launched, carries the pre-dispatch marker (stopped_before_process_launch), has no process identity, and its lease is released without a failed cleanup. The pause completes on that marker (agent-execution-stop.ts, cancelledBeforeDispatch), but the continuation gate of a person's request (explicit-native-continuation.ts, STUDIO-0073) only accepted the ssh client rule (sshClientStopProvesPause), which needs a recorded local ssh client proven gone: with none ever started, the Board's Retry and every message waited on remote_cleanup for ever. Seen on 9 Dec 2026 on TR-5803 (run c987c43f of the Infra Manager, cut by the pause of the maintenance window), released only by a Board reconciliation of its hold.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Explicit continuation admission (server): the remote lease stop proof of explicit-native-continuation.ts (STUDIO-0073, STUDIO-0097, STUDIO-0130) and the pause stop proofs of agent-execution-stop.ts.",
+      "paths": [
+        "server/src/services/agent-execution-stop.ts",
+        "server/src/services/explicit-native-continuation.ts",
+        "server/src/services/pause-stopped-continuation.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-09",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs \"remote_cleanup\"",
+          "gh search prs \"Waiting for the previous environment to stop\"",
+          "gh search prs \"preDispatchCancellation\"",
+          "gh search prs \"ssh termination receipt\""
+        ],
+        "details": "Upstream work on remote_cleanup (#19182, #19224, #18845, #21315, open #24228) concerns sandbox recovery receipts and the wording of the wait. None accepts a run stopped before launch over an ssh lease; the pre-dispatch marker and the ssh rules are studio patches (STUDIO-0043, STUDIO-0053, STUDIO-0073, STUDIO-0088)."
+      },
+      "validation": "vitest against PostgreSQL 18 on the lot 29 sources (e35869a9d; the three changed files are the same at the lot 30 tip): pause-stopped-continuation, pause-resume-continuation, explicit-native-continuation and engine-stop-proof, 538/538 with the change. On the base sources with the new tests, the 4 new continuing cases fail and the 7 new waiting cases pass (534/538). Server typecheck: the same 309 errors on the base and with the change, none in a changed file.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "Upstream gives the built-in ssh driver a termination receipt, or accepts a run stopped before any provider work as stopped in the continuation admission.",
+      "upgradeDecisions": [
+        "Accept, inside the pause group of the gate only (isGovernancePauseStop, the agent no longer pausing), a run that carries the pre-dispatch marker (isPreDispatchCancellation: cancelled, legacy, no pid or process group, version 1, providerWorkStarted false) when every lease is an ssh lease released, status released or expired, cleanup not failed.",
+        "No delay: no ssh client was ever started, so no remote command can outlive it; the marker written by the settled-stop sweep for an ssh lease already waits SETTLED_SSH_LEASE_STOP_MARK_DELAY_MS.",
+        "Any other remote provider, a lease still held, a failed cleanup, a run not cut by a pause, or a marker saying provider work started keeps the remote_cleanup wait."
+      ],
+      "commits": [
+        "553ea714b69ec636a9259a51909e0054f669ed6e"
+      ],
+      "origin": "Ordered on 9 Dec 2026 after the reconciliation of TR-5803; cause read in production (run c987c43f: marker stopped_before_process_launch, one ssh lease expired and released, cleanup null, no pid) and in explicit-native-continuation.ts against agent-execution-stop.ts."
     }
   ]
 }
