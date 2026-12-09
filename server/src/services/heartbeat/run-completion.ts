@@ -41,7 +41,7 @@ import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
-import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
+import { boundHeartbeatRunStoredOutput, CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
 import { normalizeMaxTurnStopReason } from "../heartbeat-stop-metadata.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import { logActivity } from "../activity-log.js";
@@ -734,7 +734,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       exitCode: adapterResult.exitCode,
       signal: adapterResult.signal,
       usageJson: { ...usageJson, ledgerScope },
-      resultJson: persistedResultJson,
+      // STUDIO-0153: the row keeps a bounded output; classification below reads the full text in memory.
+      resultJson: boundHeartbeatRunStoredOutput(persistedResultJson),
       sessionIdAfter:
         nextSessionState.displayId ?? nextSessionState.legacySessionId,
       stdoutExcerpt: output.stdoutExcerpt,

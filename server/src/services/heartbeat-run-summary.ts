@@ -7,6 +7,54 @@ export const HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS = 500;
 export const HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS = 4_096;
 export const HEARTBEAT_RUN_SAFE_RESULT_JSON_MAX_BYTES = 64 * 1024;
 
+// STUDIO-0153: adapter stdout/stderr kept in result_json is bounded to a head
+// and a tail. The complete, redacted output stays in the run log (log_ref).
+export const HEARTBEAT_RUN_STORED_OUTPUT_HEAD_CHARS = 16_384;
+export const HEARTBEAT_RUN_STORED_OUTPUT_TAIL_CHARS = 49_152;
+const STORED_OUTPUT_KEYS = ["stdout", "stderr"] as const;
+
+function isHighSurrogate(code: number) {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number) {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function boundStoredOutputText(text: string) {
+  const headLimit = HEARTBEAT_RUN_STORED_OUTPUT_HEAD_CHARS;
+  const tailLimit = HEARTBEAT_RUN_STORED_OUTPUT_TAIL_CHARS;
+  if (text.length <= headLimit + tailLimit) return null;
+  let head = text.slice(0, headLimit);
+  const headLineEnd = head.lastIndexOf("\n");
+  if (headLineEnd >= headLimit / 2) head = head.slice(0, headLineEnd + 1);
+  else if (isHighSurrogate(head.charCodeAt(head.length - 1))) head = head.slice(0, -1);
+  let tail = text.slice(text.length - tailLimit);
+  const tailLineStart = tail.indexOf("\n");
+  if (tailLineStart >= 0 && tailLineStart < tailLimit / 2) tail = tail.slice(tailLineStart + 1);
+  else if (isLowSurrogate(tail.charCodeAt(0))) tail = tail.slice(1);
+  const omitted = text.length - head.length - tail.length;
+  const separator = head.endsWith("\n") ? "" : "\n";
+  return `${head}${separator}…[${omitted} characters omitted; full output in the run log]\n${tail}`;
+}
+
+/** Bounds the adapter output kept in a run's result_json; other keys are untouched. */
+export function boundHeartbeatRunStoredOutput<T extends Record<string, unknown> | null | undefined>(resultJson: T): T {
+  if (!resultJson || typeof resultJson !== "object" || Array.isArray(resultJson)) return resultJson;
+  let bounded: Record<string, unknown> | null = null;
+  for (const key of STORED_OUTPUT_KEYS) {
+    const value = resultJson[key];
+    if (typeof value !== "string") continue;
+    const text = boundStoredOutputText(value);
+    if (text === null) continue;
+    bounded ??= { ...resultJson };
+    bounded[key] = text;
+    bounded[`${key}Truncated`] = true;
+    bounded[`${key}OriginalChars`] = value.length;
+  }
+  return (bounded ?? resultJson) as T;
+}
+
 /** Operator diagnostics are untrusted provider data, not model handoff prose. */
 export function summarizeRunErrorForModel(error: string | null, terminalFailureCategory?: unknown): string | null {
   if (terminalFailureCategory == null) return error;

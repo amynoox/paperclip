@@ -3000,6 +3000,51 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(mockAdapterExecute).not.toHaveBeenCalled();
   });
 
+  // STUDIO-0154: a legacy run over the ssh driver records its local ssh client, stamped remote.
+  it.each([
+    { name: "releases it once its ssh client is gone and it has been silent", clientAlive: false, quietMs: 11 * 60_000,
+      provider: "ssh", released: true },
+    { name: "holds it while its ssh client lives", clientAlive: true, quietMs: 11 * 60_000, provider: "ssh", released: false },
+    { name: "holds it while it wrote recently", clientAlive: false, quietMs: 60_000, provider: "ssh", released: false },
+    { name: "holds it when a lease is not an ssh lease", clientAlive: false, quietMs: 11 * 60_000, provider: "sandbox",
+      released: false },
+  ])("legacy ssh run after a restart: $name", async ({ clientAlive, quietMs, provider, released }) => {
+    const child = spawnAliveProcess();
+    childProcesses.add(child);
+    expect(child.pid).toBeTypeOf("number");
+    const { companyId, runId, issueId } = await seedRunFixture({ adapterType: "codex_local", runtimeMode: "legacy" });
+    await seedEnvironmentLeaseFixture({ companyId, runId, issueId, provider, driver: provider });
+    // The real start of the client is recorded (its identity is checked), and the clock is moved past the silence.
+    const startedAt = await readProcessStartedAt(child.pid!);
+    expect(startedAt).toBeTruthy();
+    await persistHeartbeatRunProcessMetadata(db, runId, { pid: child.pid!, processGroupId: null,
+      startedAt: new Date(startedAt!).toISOString(), targetKind: "remote" });
+    if (!clientAlive) {
+      child.kill("SIGKILL");
+      await waitForPidExit(child.pid!);
+    }
+    const heartbeat = heartbeatService(db);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + quietMs);
+    try {
+      await heartbeat.reapOrphanedRuns();
+    } finally {
+      vi.useRealTimers();
+    }
+    const run = await heartbeat.getRun(runId);
+    if (released) {
+      expect(run).toMatchObject({ status: "failed", errorCode: "process_lost" });
+    } else {
+      expect(run).toMatchObject({ status: "running", errorCode: "process_detached" });
+    }
+    expect(mockTerminateLocalService).not.toHaveBeenCalled();
+    if (clientAlive) {
+      expect(isPidAlive(child.pid!)).toBe(true);
+      child.kill("SIGTERM");
+      await waitForPidExit(child.pid!);
+    }
+  });
+
   it("keeps a native run active without granting legacy retry or signal authority", async () => {
     const child = spawnAliveProcess();
     childProcesses.add(child);
