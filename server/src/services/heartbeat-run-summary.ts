@@ -571,6 +571,9 @@ export function resolveHeartbeatRunResponse(input: {
   existingComment?: { id: string; body?: string | null } | null;
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
+  /** STUDIO-0155: the run ended on a wait its adapter declared (adapter-declared-wait.ts); it is not
+   * presented as a run that ended before it finished. */
+  adapterDeclaredWait?: boolean;
   externalChatResponseWakeSummaryAuthorized?: boolean;
   /** Server-only proof of the exact accepted response after durable status
    * finalization. Never read this capability from provider/context JSON. */
@@ -696,7 +699,10 @@ export function resolveHeartbeatRunResponse(input: {
       // STUDIO-0080: the summary of a run that did not succeed is posted under a line that says so.
       // Not on a response bound to an external chat: that text is what a person outside reads in their own chat
       // tool, and it is left as it was.
-      const unfinished = input.preferFinalResponseOverExistingComment === true ? null : readUnfinishedRunStatus(resultJson);
+      // STUDIO-0155: nor on a run that ended on a wait its adapter declared; the wait note says what it waits for.
+      const unfinished = input.preferFinalResponseOverExistingComment === true || input.adapterDeclaredWait === true
+        ? null
+        : readUnfinishedRunStatus(resultJson);
       return {
         text: unfinished ? `${unfinishedRunStatusLine(unfinished)}\n\n${legacyText}` : legacyText,
         decision: decision("adapter_final_response", {
