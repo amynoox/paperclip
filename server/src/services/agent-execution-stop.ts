@@ -79,9 +79,32 @@ export async function sshClientStopProvesPause(
 ) {
   if (run.runtimeMode !== "legacy" || !run.finishedAt ||
       at.getTime() - run.finishedAt.getTime() < SSH_CLIENT_STOP_PAUSE_PROOF_DELAY_MS) return false;
-  if (!runLeases.every(lease => lease.provider === "ssh" && lease.releasedAt &&
-      ["released", "expired"].includes(lease.status) && lease.cleanupStatus !== "failed")) return false;
+  if (!sshLeasesReleased(runLeases)) return false;
   return sshClientProvenGone(run);
+}
+
+type SshStopLease = Pick<typeof environmentLeases.$inferSelect, "provider" | "releasedAt" | "status" | "cleanupStatus">;
+
+/** Every lease is an ssh lease released without a failed cleanup. */
+function sshLeasesReleased(runLeases: SshStopLease[]) {
+  return runLeases.every(lease => lease.provider === "ssh" && lease.releasedAt &&
+    ["released", "expired"].includes(lease.status) && lease.cleanupStatus !== "failed");
+}
+
+/**
+ * STUDIO-0156: the stop proof a person's continuation accepts for a legacy run a pause cut BEFORE any process was
+ * launched over its ssh lease: the run carries the pre-dispatch marker (pre-dispatch-cancellation.ts: no process
+ * identity, no session, no execution-start event once its adapter settled), and every lease is an ssh lease released
+ * without a failed cleanup. No local ssh client was ever started, so the ssh client rule above, which needs a recorded
+ * client proven gone, can never conclude; and no remote command was ever sent on the lease. The pause itself already
+ * accepts such a run (cancelledBeforeDispatch below). No delay: there is no client whose remote command could outlive it.
+ * Production, 9 Dec 2026 (TR-5803): run c987c43f of the Infra Manager, cut at execution start by the pause of the
+ * maintenance window after its ssh lease was taken, kept the Board's Retry waiting on `remote_cleanup` for ever.
+ */
+export function pauseCutBeforeLaunchProvesStop(
+  run: Parameters<typeof isPreDispatchCancellation>[0], runLeases: SshStopLease[],
+) {
+  return isPreDispatchCancellation(run) && runLeases.length > 0 && sshLeasesReleased(runLeases);
 }
 
 /** The local ssh client must be recorded and proven gone (absent, or its pid now belongs to another program), with
