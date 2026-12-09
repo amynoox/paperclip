@@ -81,7 +81,7 @@ import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitrat
 import { conversationTurnPresentsAnswer } from "../native-runtime/native-governance.js";
 import { readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
 import { SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON } from "../recovery/stranded-notice.js";
-import { isServerTransientRetryCode, suppressesTransientRetry } from "../recovery/adapter-declared-wait.js";
+import { isAdapterDeclaredWaitErrorCode, isServerTransientRetryCode, suppressesTransientRetry } from "../recovery/adapter-declared-wait.js";
 import { MAX_TURN_CONTINUATION_RETRY_REASON, allowsIssueInteractionWake, isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
 import { redactCurrentUserText } from "../../log-redaction.js";
@@ -933,7 +933,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ((finalizedRun
           ? readHeartbeatRunErrorFamily(finalizedRun) === "provider_quota"
           : runErrorCode === "provider_quota") ||
-          isWorkspaceSyncConflictFailure(adapterResult.errorMessage)),
+          isWorkspaceSyncConflictFailure(adapterResult.errorMessage) ||
+          // STUDIO-0155: a run that ends on a wait its adapter declared (the worker router holds the
+          // request and wakes the assignee) is not a failure of the role; the role stays idle.
+          isAdapterDeclaredWaitErrorCode(runErrorCode)),
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
     });
     if (finalizedRun) {
@@ -1023,6 +1026,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
           existingComment: existingRunComment,
           finalAgentMessage,
+          adapterDeclaredWait: outcome === "failed" && isAdapterDeclaredWaitErrorCode(runErrorCode),
           preferFinalResponseOverExistingComment:
             externalChatPresentationContext,
           externalChatReviewResponseSummaryAuthorized:

@@ -113,6 +113,18 @@ describe("the summary of a run that did not succeed: the status line", () => {
     expect(resolveHeartbeatRunResponse({ resultJson: persisted("timed_out"), preferFinalResponseOverExistingComment: false }).text).toBe(under("timed_out"));
   });
 
+  // STUDIO-0155: a run that ended on a wait its adapter declared (the worker router lent the machine, or waits for a
+  // free one) did not stop before its end; the summary is posted as it came, the wait note says what it waits for.
+  it("a run that ended on a declared wait takes no line", () => {
+    const resultJson = persisted("failed", {}, { errorCode: "router_waiting_for_resources", errorMessage: "Waiting for a free machine" });
+    expect(readUnfinishedRunStatus(resultJson)).toBe("failed");
+    const resolved = resolveHeartbeatRunResponse({ resultJson, adapterDeclaredWait: true });
+    expect(resolved.text).toBe(SAID);
+    expect(resolved.decision).toMatchObject({ chosenSource: "adapter_final_response", commentAction: "create",
+      reasonCodes: ["legacy_adapter_summary_compatibility"] });
+    expect(resolveHeartbeatRunResponse({ resultJson, adapterDeclaredWait: false }).text).toBe(under("failed"));
+  });
+
   it("the other sources of a response take no line: a comment the run posted itself, a marked final answer", () => {
     const resultJson = persisted("timed_out");
     expect(resolveHeartbeatRunResponse({ resultJson, existingComment: { id: "c1", body: "Posted by the role during the run." } }))
@@ -129,7 +141,7 @@ describePostgres("the summary of a run that did not succeed, on the real run pat
   const oldHome = process.env.PAPERCLIP_HOME;
   let home: string;
 
-  type Step = { outcome: "timeout" | "failure" | "success" | "provider_cancelled" | "killed"; summary?: string; session?: string; waitFor?: Promise<void> };
+  type Step = { outcome: "timeout" | "failure" | "success" | "provider_cancelled" | "killed" | "declared_wait"; summary?: string; session?: string; waitFor?: Promise<void> };
   const scripts = new Map<string, Step[]>();
   const contexts = new Map<string, Array<Record<string, unknown>>>();
   const launched = new Map<string, number>();
@@ -163,6 +175,11 @@ describePostgres("the summary of a run that did not succeed, on the real run pat
           case "killed":
             return { exitCode: null, signal: "SIGTERM", timedOut: false, errorMessage: "Process terminated by SIGTERM",
               resultJson: { stdout: "", stderr: "" }, ...summary, ...session };
+          // The shape the worker router returns when the run lends its machine or waits for a free one (STUDIO-0155).
+          case "declared_wait":
+            return { exitCode: 1, signal: null, timedOut: false, errorCode: "router_waiting_for_resources", errorMessage: "Waiting for a free machine",
+              resultJson: { routerWait: { version: 1, code: "router_waiting_for_resources", kind: "group_ready", sentence: "Waiting for a free machine" } },
+              ...summary, ...session };
           // The shape codex_local returns on any other failure, at 19c312cf already: the last message with the output.
           default:
             return { exitCode: 1, signal: null, timedOut: false, errorCode: "adapter_failed", errorMessage: "engine failed",
@@ -271,6 +288,15 @@ describePostgres("the summary of a run that did not succeed, on the real run pat
     const run = await turn(f, { outcome: "failure", summary: SAID, session: "s1" });
     expect(run).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
     expect((await roleComments(f)).map((row) => [row.body, row.createdByRunId])).toEqual([[under("failed"), run.id]]);
+  }, 180_000);
+
+  it("a run that ends on a declared wait: no line on the comment of the role, and the role stays idle", async () => {
+    const f = await seed();
+    const run = await turn(f, { outcome: "declared_wait", summary: SAID, session: "s1" });
+    expect(run).toMatchObject({ status: "failed", errorCode: "router_waiting_for_resources" });
+    const bodies = (await roleComments(f)).filter((row) => row.createdByRunId === run.id).map((row) => row.body);
+    expect(bodies).toEqual([SAID]);
+    expect((await db.select().from(agents).where(eq(agents.id, f.devId)))[0]!.status).toBe("idle");
   }, 180_000);
 
   it("a run that succeeds with a summary: the comment is the summary, unchanged", async () => {
