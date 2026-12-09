@@ -4732,9 +4732,10 @@
       "upgradeDecisions": [
         "Keep the bound at finalRunPatch, after the classification: the classification and the run log read the whole output in memory, only the stored copy is bounded.",
         "Keep the first 16384 and the last 49152 characters cut at line ends, the omission marker and the stdoutTruncated/stdoutOriginalChars (and stderr) flags; readers that parse the tail of stdout (result lines, session ids) still find it.",
-        "Liveness (next action) is classified at completion on the whole output in memory; the restart recovery paths that reclassify from the stored row do so only for failed or interrupted runs, which never read stdout, and the activity backfill only for runs left without a classification. A test checks the same classification on the bounded and whole result for every engine whose result carries its raw output."
+        "Liveness (next action) is classified at completion on the whole output in memory; the restart recovery paths that reclassify from the stored row do so only for failed or interrupted runs, which never read stdout, and the activity backfill only for runs left without a classification. A test checks the same classification on the bounded and whole result for every engine whose result carries its raw output.",
+        "Known limit, accepted on 9 Dec 2026: the activity backfill (server/src/services/activity.ts, the classifyRunLiveness call near line 308) reclassifies a run left without a classification from the stored row, so it reads the bounded stdout. A blocker or next-action line that sits only in the omitted middle is not seen by that backfill. Runs finished after the pose are classified at completion on the whole output in memory, so the backfill only reaches runs whose completion classification was never written."
       ],
-      "commits": [],
+      "commits": ["bf65f33aec57f728f7a595c6727934d1e1fccc5a"],
       "origin": "Ordered on 9 Dec 2026 after the out-of-memory stop of the server at 06:55 UTC; readers of result_json.stdout listed before the bound was fixed."
     },
     {
@@ -4767,7 +4768,7 @@
         "Accept the release only for an unprovable verdict of a legacy run: every lease ssh (at least one), the latest launch event a remote identity recorded on this hostname with the same pid, group and start, the local ssh client absent or its pid reused, its group empty, and no output for SSH_CLIENT_LOSS_RECOVERY_SILENCE_MS (the STUDIO-0043 10 min).",
         "Never release on an alive verdict, a native run, a sandbox or mixed lease, or a run that wrote within the silence; the normal process_lost path then settles and resumes the run."
       ],
-      "commits": [],
+      "commits": ["bf65f33aec57f728f7a595c6727934d1e1fccc5a"],
       "origin": "Ordered on 9 Dec 2026 with STUDIO-0153 after the incident; cause read from the run's native.process_identity_recorded event (targetKind remote, the pid of the local ssh client)."
     }
   ]
