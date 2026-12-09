@@ -618,6 +618,23 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, expected, expect.any(String), expect.objectContaining({ keepIdleOnFailure: result.errorCode === "provider_quota" }));
   });
 
+  // STUDIO-0155: a run that ends on a wait its adapter declared (adapter-declared-wait.ts) is not a failure of the
+  // role: the run stays `failed` with its code (the wait is honoured on a failed run only), the role stays idle.
+  it.each(["router_waiting_for_resources", "router_provider_stop_unverified", "router_ticket_blocked"])("keeps the role idle when the run ends on the declared wait %s", async errorCode => {
+    const f = await fixture();
+    Object.assign(f.input.adapterResult, { exitCode: 1, errorCode, errorMessage: "Router wait" });
+    await f.completion.completeRun(f.input);
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode });
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "failed", expect.any(String), expect.objectContaining({ keepIdleOnFailure: true }));
+  });
+
+  it("still sets the role in error on a failure code that is not a declared wait", async () => {
+    const f = await fixture();
+    Object.assign(f.input.adapterResult, { exitCode: 1, errorCode: "router_group_participant_mismatch", errorMessage: "Refused" });
+    await f.completion.completeRun(f.input);
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "failed", expect.any(String), expect.objectContaining({ keepIdleOnFailure: false }));
+  });
+
   it.each(["completeRun", "failRun"] as const)("waits for an owned Stop before %s can write a competing outcome", async operation => {
     const f = await fixture();
     let settle!: () => void;

@@ -4770,6 +4770,41 @@
       ],
       "commits": ["bf65f33aec57f728f7a595c6727934d1e1fccc5a"],
       "origin": "Ordered on 9 Dec 2026 with STUDIO-0153 after the incident; cause read from the run's native.process_identity_recorded event (targetKind remote, the pid of the local ssh client)."
+    },
+    {
+      "id": "STUDIO-0155",
+      "title": "Run completion: a run that ends on a wait its adapter declared leaves the role idle and its comment without the failure line",
+      "status": "implemented-not-deployed",
+      "problem": "A run that ends on an adapter-declared wait (router_waiting_for_resources: the run lent its machine to a maintenance, or waits for a free one) must stay failed with its code, since the host honours a declared wait only on a failed run and a succeeded one would be relaunched at once. The normal completion path still counted it as a failure of the role: the role went to error, and the role's comment was posted under the line 'This run ended `failed` before it finished'. Seen on 9 Dec 2026 on TR-5737 (the run that lent WIN-05) and TR-5860 (two runs waiting for a machine), and on TR-5703.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Heartbeat run completion (server): run-completion.ts agent status settlement and the run presentation resolver of heartbeat-run-summary.ts (STUDIO-0080).",
+      "paths": [
+        "server/src/services/heartbeat/run-completion.ts",
+        "server/src/services/heartbeat-run-summary.ts",
+        "server/src/services/heartbeat/run-completion.test.ts",
+        "server/src/__tests__/failed-run-summary-status-line.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-09",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs \"declared wait agent error status\"",
+          "gh search prs \"keepIdleOnFailure\"",
+          "gh search prs \"run ended failed before it finished\""
+        ],
+        "details": "Open upstream #24256 makes scheduled computer and Runner update waits quiet waits for their own codes; #22557 keeps the agent idle after a post-result cleanup stop. Neither covers the closed list of adapter-declared wait codes (adapter-declared-wait.ts), and the status line is a studio patch (STUDIO-0080)."
+      },
+      "validation": "vitest against PostgreSQL 18 on the lot 29 sources (e35869a9d): run-completion, failed-run-summary-status-line, agent-status and recovery-adapter-declared-wait, 262/263 with the change; the 5 new cases fail on the base sources and pass with the change; a failure code outside the list still sets the role in error. The one failing case, TR-1318 (an in-review issue refused as router_group_participant_ended, not a declared wait), fails the same way on the base sources without the change. Server typecheck: the same 309 errors on the base and with the change, none in a changed file.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "Upstream settles an adapter-declared wait as a wait rather than a failure of the agent, or the router can end such a run in a non-failed state that the host does not relaunch.",
+      "upgradeDecisions": [
+        "Keep the role idle for every code of ADAPTER_DECLARED_WAIT_ERROR_CODES (each one names a request the worker router keeps and a wake it sends), on the normal completion path only; the run itself stays failed with its code, so wait recovery, retries and notes are unchanged.",
+        "Drop only the server's status line on the role's comment; the adapter's summary is still posted as it came, and the wait note (the router's sentence or the fixed note of the code) says what the run waits for.",
+        "A failure code outside the list (a router refusal such as router_group_participant_mismatch) still sets the role in error and keeps the line."
+      ],
+      "commits": ["4fa8796a0dbc6c2be9d18b99cb320a7591112e78"],
+      "origin": "Ordered on 9 Dec 2026 after the router 0.30.41 adoption; cause read in run-completion.ts (keepIdleOnFailure of the normal completion path) and heartbeat-run-summary.ts (readUnfinishedRunStatus reads stopReason adapter_failed)."
     }
   ]
 }
