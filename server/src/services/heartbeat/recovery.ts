@@ -101,6 +101,7 @@ import { performance } from "node:perf_hooks";
 import { buildProcessLossDiagnostic } from "../process-loss-diagnostics.js";
 import { logActivity, persistActivity } from "../activity-log.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
+import { sshClientLossProvesRecovery } from "../agent-execution-stop.js";
 import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
 import { releaseRuntimeServicesForRun } from "../workspace-runtime.js";
 import { isProcessGroupAlive } from "../local-service-supervisor.js";
@@ -2563,8 +2564,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // released while its child may still work.
       const legacyProcessProof = !nativeRun && (checksPersistedChildLiveness || run.processPid != null || run.processGroupId != null)
         ? await proveRunProcessGone(run, "legacy_run_process") : null;
+      // STUDIO-0154: an ssh run records its local ssh client, stamped remote, which the prover never judges. A
+      // client proven gone on this host, after a silence, releases the run like a proven-gone child.
+      const sshClientLost = legacyProcessProof?.verdict === "unprovable" && await sshClientLossProvesRecovery(db, run, now);
+      const legacyProcessGone = legacyProcessProof?.verdict === "gone" || sshClientLost;
       // Apply staleness threshold to avoid false positives
-      if (staleThresholdMs > 0 && !priorBootSetupExpired && !legacyControllerGone && legacyProcessProof?.verdict !== "gone") {
+      if (staleThresholdMs > 0 && !priorBootSetupExpired && !legacyControllerGone && !legacyProcessGone) {
         const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
         if (now.getTime() - refTime < staleThresholdMs) {
           scope.onDeferredDeadline?.(refTime + staleThresholdMs);
@@ -2574,7 +2579,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
       const processPidAlive = nativeRun
         ? checksPersistedChildLiveness && !!run.processPid && isProcessAlive(run.processPid)
-        : !!legacyProcessProof && legacyProcessProof.verdict !== "gone";
+        : !!legacyProcessProof && !legacyProcessGone;
       const processGroupAlive =
         nativeRun &&
         checksPersistedChildLiveness &&

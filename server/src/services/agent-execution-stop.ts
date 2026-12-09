@@ -1,8 +1,9 @@
 import { readProcessStartedAt } from "./hot-restart.js";
 import { runUsedConversationAdapter } from "./conversation-continuation.js";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agents, environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
+import os from "node:os";
+import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { agents, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { hasNativeLocalProcessStop, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
 import { isPreDispatchCancellation, markSettledStopsBeforeProcessLaunch, PRE_DISPATCH_CANCELLATION_KEY } from "./pre-dispatch-cancellation.js";
@@ -80,8 +81,12 @@ export async function sshClientStopProvesPause(
       at.getTime() - run.finishedAt.getTime() < SSH_CLIENT_STOP_PAUSE_PROOF_DELAY_MS) return false;
   if (!runLeases.every(lease => lease.provider === "ssh" && lease.releasedAt &&
       ["released", "expired"].includes(lease.status) && lease.cleanupStatus !== "failed")) return false;
-  // The local ssh client must be recorded and proven gone (absent, or its pid
-  // now belongs to another program).
+  return sshClientProvenGone(run);
+}
+
+/** The local ssh client must be recorded and proven gone (absent, or its pid now belongs to another program), with
+ * its own process group empty. */
+async function sshClientProvenGone(run: Pick<typeof heartbeatRuns.$inferSelect, "processPid" | "processStartedAt" | "processGroupId">) {
   if (!run.processPid) return false;
   let clientAlive = !absent(run.processPid);
   if (clientAlive && run.processStartedAt) {
@@ -91,6 +96,47 @@ export async function sshClientStopProvesPause(
   if (clientAlive) return false;
   if (run.processGroupId && run.processGroupId !== run.processPid && !absent(-run.processGroupId)) return false;
   return true;
+}
+
+/** STUDIO-0154: how long a running ssh run must have been silent before the loss of its local ssh client releases it. */
+export const SSH_CLIENT_LOSS_RECOVERY_SILENCE_MS = SSH_CLIENT_STOP_PAUSE_PROOF_DELAY_MS;
+
+/**
+ * STUDIO-0154: the process proof the restart recovery accepts for a RUNNING legacy run that executes over the built-in
+ * `ssh` environment driver. Such a run records the pid of the local ssh client, stamped `remote`, so the shared owner
+ * prover answers `unprovable` (different_process_space) for ever, and the run stayed `process_detached` until a person
+ * stopped it.
+ *
+ * Production, 9 Dec 2026: the server was killed (out of memory) at 06:55 and the stop of its service killed every ssh
+ * client of its control group. A Game Integrator run stayed `process_detached` from 06:56 until a manual stop at 08:07,
+ * and its task waited on it.
+ *
+ * Accepted only when: every lease of the run is an ssh lease (at least one), the launch event binds the recorded pid to
+ * THIS host (remote target, same hostname, pid, group and start), that local ssh client is proven gone, and the run has
+ * written nothing for SSH_CLIENT_LOSS_RECOVERY_SILENCE_MS. The remote engine lost its pipes with the client; the
+ * silence is the margin that it has stopped writing. The normal process loss path then settles and resumes the run.
+ */
+export async function sshClientLossProvesRecovery(db: Db,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runtimeMode" | "processPid" | "processGroupId"
+    | "processStartedAt" | "lastOutputAt">, at: Date) {
+  if (run.runtimeMode !== "legacy" || !run.processPid || !run.processStartedAt) return false;
+  const quietSince = run.lastOutputAt && run.lastOutputAt > run.processStartedAt ? run.lastOutputAt : run.processStartedAt;
+  if (at.getTime() - quietSince.getTime() < SSH_CLIENT_LOSS_RECOVERY_SILENCE_MS) return false;
+  const runLeases = await db.select({ provider: environmentLeases.provider }).from(environmentLeases)
+    .where(and(eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id)));
+  if (!runLeases.length || !runLeases.every(lease => lease.provider === "ssh")) return false;
+  const [identity] = await db.select({ eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload })
+    .from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+      inArray(heartbeatRunEvents.eventType, [PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED]),
+      isNull(heartbeatRunEvents.sourceEventId),
+    )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  const recorded = identity?.payload as Record<string, unknown> | null | undefined;
+  if (identity?.eventType !== PROCESS_IDENTITY_RECORDED || recorded?.targetKind !== "remote" ||
+      recorded.hostname !== os.hostname() || recorded.processPid !== run.processPid ||
+      (recorded.processGroupId ?? null) !== (run.processGroupId ?? null) ||
+      recorded.processStartedAt !== run.processStartedAt.toISOString()) return false;
+  return sshClientProvenGone(run);
 }
 
 /**

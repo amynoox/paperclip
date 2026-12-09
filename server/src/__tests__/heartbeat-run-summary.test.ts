@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  boundHeartbeatRunStoredOutput,
+  HEARTBEAT_RUN_STORED_OUTPUT_HEAD_CHARS,
+  HEARTBEAT_RUN_STORED_OUTPUT_TAIL_CHARS,
   summarizeHeartbeatRunResultJson,
   summarizeRunErrorForModel,
   buildHeartbeatRunIssueComment,
@@ -1189,5 +1192,48 @@ describe("mergeHeartbeatRunResultJson", () => {
       summary: "adapter result",
       stdout: "raw stdout",
     });
+  });
+});
+
+describe("stored adapter output bound (STUDIO-0153)", () => {
+  const head = HEARTBEAT_RUN_STORED_OUTPUT_HEAD_CHARS;
+  const tail = HEARTBEAT_RUN_STORED_OUTPUT_TAIL_CHARS;
+
+  it("keeps output within the bound unchanged, same object", () => {
+    const resultJson = { stdout: "a".repeat(head + tail), stderr: "e", summary: "done" };
+    expect(boundHeartbeatRunStoredOutput(resultJson)).toBe(resultJson);
+    expect(boundHeartbeatRunStoredOutput(null)).toBeNull();
+    expect(boundHeartbeatRunStoredOutput({ stdout: 42 })).toEqual({ stdout: 42 });
+  });
+
+  it("keeps the start and the end on line boundaries, with a marker and the original length", () => {
+    const lines = Array.from({ length: 20_000 }, (_, index) => `line ${index} ${"x".repeat(40)}`);
+    const stdout = `${lines.join("\n")}\nRESULT: final answer`;
+    const input = { stdout, stderr: "short", summary: "kept", usage: { inputTokens: 3 } };
+    const bounded = boundHeartbeatRunStoredOutput(input);
+    expect(input.stdout).toBe(stdout);
+    const text = bounded.stdout as string;
+    expect(text.length).toBeLessThan(head + tail + 100);
+    expect(text.startsWith("line 0 ")).toBe(true);
+    expect(text.endsWith("RESULT: final answer")).toBe(true);
+    const [kept, rest] = text.split(/\n…\[\d+ characters omitted; full output in the run log\]\n/);
+    expect(rest).toBeDefined();
+    expect(kept.endsWith("x")).toBe(true);
+    expect(rest.startsWith("line ")).toBe(true);
+    expect(stdout.startsWith(`${kept}\n`)).toBe(true);
+    expect(stdout.endsWith(rest)).toBe(true);
+    const omitted = Number(/(\d+) characters omitted/.exec(text)![1]);
+    expect(kept.length + 1 + omitted + rest.length).toBe(stdout.length);
+    expect(bounded).toMatchObject({ stdoutTruncated: true, stdoutOriginalChars: stdout.length,
+      stderr: "short", summary: "kept", usage: { inputTokens: 3 } });
+    expect(bounded).not.toHaveProperty("stderrTruncated");
+  });
+
+  it("bounds stderr too and never leaves a lone surrogate when there is no newline", () => {
+    const stderr = "\u{1F600}".repeat(head + tail);
+    const bounded = boundHeartbeatRunStoredOutput({ stderr });
+    const text = bounded.stderr as string;
+    expect(bounded).toMatchObject({ stderrTruncated: true, stderrOriginalChars: stderr.length });
+    expect(text).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
   });
 });

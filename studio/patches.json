@@ -4699,6 +4699,76 @@
       ],
       "commits": [],
       "origin": "Ordered on 8 Dec 2026 after the read-only measures of the server saturation, for writes whose bridge response was lost. Branch studio/agent-write-idempotency, on 2a8904cb72."
+    },
+    {
+      "id": "STUDIO-0153",
+      "title": "Heartbeat runs: store only a bounded head and tail of the adapter stdout and stderr in result_json",
+      "status": "implemented-not-deployed",
+      "problem": "Every finished run copied the whole adapter stdout into heartbeat_runs.result_json. On the studio server the TOAST of heartbeat_runs reached about 9 GB, almost all of it result_json.stdout; the autoanalyze of that table read it and the server was killed for lack of memory on 9 Dec 2026.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Run completion (server): the single write point finalRunPatch, and the stored output bound in heartbeat-run-summary.",
+      "paths": [
+        "server/src/services/heartbeat-run-summary.ts",
+        "server/src/services/heartbeat/run-completion.ts",
+        "server/src/__tests__/heartbeat-run-summary.test.ts",
+        "server/src/__tests__/run-stored-output-bound.test.ts",
+        "server/src/__tests__/run-liveness-stored-output-bound.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-09",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs \"result_json stdout truncate\"",
+          "gh search prs \"stdout excerpt heartbeat run\"",
+          "gh search prs \"result_json size\"",
+          "gh search code stdoutExcerpt"
+        ],
+        "details": "No upstream change bounds result_json.stdout at write time. stdoutExcerpt exists upstream for the run summary only; the full stdout is still stored."
+      },
+      "validation": "vitest against PostgreSQL 18: heartbeat-run-summary 89/89 (3 new: head and tail cut at line ends with the omission marker and flags, small output untouched, stderr bounded alike); run-stored-output-bound 3/3 (real process child of 4000 lines through the process adapter: stored stdout keeps the first and last lines, marks the cut and records the original length; a blocker and next-action line in the omitted middle still classify the run blocked with that next action, so liveness reads the whole output; a small output stays whole and unmarked); run-liveness-stored-output-bound 81/81 (9 engines x 9 scenarios: the same liveness state, reason and next action on the bounded and on the whole result); run-lifecycle 37/37. Server typecheck: 309 errors on the base and with the change, the same lines, none in a changed file.",
+      "migration": "None. Existing rows are not touched; only runs finished after the pose are bounded.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "Upstream stops storing the whole adapter output in result_json or bounds it.",
+      "upgradeDecisions": [
+        "Keep the bound at finalRunPatch, after the classification: the classification and the run log read the whole output in memory, only the stored copy is bounded.",
+        "Keep the first 16384 and the last 49152 characters cut at line ends, the omission marker and the stdoutTruncated/stdoutOriginalChars (and stderr) flags; readers that parse the tail of stdout (result lines, session ids) still find it.",
+        "Liveness (next action) is classified at completion on the whole output in memory; the restart recovery paths that reclassify from the stored row do so only for failed or interrupted runs, which never read stdout, and the activity backfill only for runs left without a classification. A test checks the same classification on the bounded and whole result for every engine whose result carries its raw output."
+      ],
+      "commits": [],
+      "origin": "Ordered on 9 Dec 2026 after the out-of-memory stop of the server at 06:55 UTC; readers of result_json.stdout listed before the bound was fixed."
+    },
+    {
+      "id": "STUDIO-0154",
+      "title": "Restart recovery: release a legacy ssh run whose local ssh client is proven gone",
+      "status": "implemented-not-deployed",
+      "problem": "A legacy run executing over the built-in ssh environment driver records the pid of the LOCAL ssh client, stamped remote. After a server restart the shared owner prover answers unprovable (different_process_space) for that pid for ever, so the run stayed process_detached and held its task until a person stopped it. On 9 Dec 2026 the service stop after the out-of-memory kill ended every ssh client of its control group; a Game Integrator run stayed detached from 06:56 to a manual stop at 08:07 UTC.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Heartbeat restart recovery (server): recovery.ts legacy process proof, and the ssh client stop rule of agent-execution-stop (STUDIO-0043).",
+      "paths": [
+        "server/src/services/agent-execution-stop.ts",
+        "server/src/services/heartbeat/recovery.ts",
+        "server/src/__tests__/heartbeat-process-recovery.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-09",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs \"process_detached ssh\"",
+          "gh search prs \"ssh client pid remote recovery\"",
+          "gh search prs \"different_process_space\""
+        ],
+        "details": "Open upstream #24122 (replaced container, opt-in) and #22192 (proven kernel restart) release other unprovable cases; neither covers a remote ssh run whose local ssh client died with the server on the same host."
+      },
+      "validation": "vitest against PostgreSQL 18: heartbeat-process-recovery 422 passed, 4 new (a legacy ssh run after a restart is released once its local ssh client is gone and silent; held while the client lives, while it wrote within the silence, and when a lease is not ssh). The 13 failures of the paused-maintenance cases fail identically on the unmodified base (13 failed, 418 passed). Server typecheck: same 309 errors on the base and with the change, none in a changed file.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "Upstream proves the end of a remote ssh run after its local ssh client is gone, or records the remote provider identity.",
+      "upgradeDecisions": [
+        "Accept the release only for an unprovable verdict of a legacy run: every lease ssh (at least one), the latest launch event a remote identity recorded on this hostname with the same pid, group and start, the local ssh client absent or its pid reused, its group empty, and no output for SSH_CLIENT_LOSS_RECOVERY_SILENCE_MS (the STUDIO-0043 10 min).",
+        "Never release on an alive verdict, a native run, a sandbox or mixed lease, or a run that wrote within the silence; the normal process_lost path then settles and resumes the run."
+      ],
+      "commits": [],
+      "origin": "Ordered on 9 Dec 2026 with STUDIO-0153 after the incident; cause read from the run's native.process_identity_recorded event (targetKind remote, the pid of the local ssh client)."
     }
   ]
 }
