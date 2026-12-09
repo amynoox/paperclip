@@ -4803,7 +4803,7 @@
         "Drop only the server's status line on the role's comment; the adapter's summary is still posted as it came, and the wait note (the router's sentence or the fixed note of the code) says what the run waits for.",
         "A failure code outside the list (a router refusal such as router_group_participant_mismatch) still sets the role in error and keeps the line."
       ],
-      "commits": [],
+      "commits": ["4fa8796a0dbc6c2be9d18b99cb320a7591112e78"],
       "origin": "Ordered on 9 Dec 2026 after the router 0.30.41 adoption; cause read in run-completion.ts (keepIdleOnFailure of the normal completion path) and heartbeat-run-summary.ts (readUnfinishedRunStatus reads stopReason adapter_failed)."
     }
   ]
