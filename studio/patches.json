@@ -4838,7 +4838,9 @@
         "No delay: no ssh client was ever started, so no remote command can outlive it; the marker written by the settled-stop sweep for an ssh lease already waits SETTLED_SSH_LEASE_STOP_MARK_DELAY_MS.",
         "Any other remote provider, a lease still held, a failed cleanup, a run not cut by a pause, or a marker saying provider work started keeps the remote_cleanup wait."
       ],
-      "commits": [],
+      "commits": [
+        "553ea714b69ec636a9259a51909e0054f669ed6e"
+      ],
       "origin": "Ordered on 9 Dec 2026 after the reconciliation of TR-5803; cause read in production (run c987c43f: marker stopped_before_process_launch, one ssh lease expired and released, cleanup null, no pid) and in explicit-native-continuation.ts against agent-execution-stop.ts."
     }
   ]
