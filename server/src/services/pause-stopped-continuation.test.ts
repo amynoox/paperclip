@@ -32,6 +32,10 @@ describe("a person's request after a run cut by a pause", () => {
     /** Replaces the pause's cancellation record. */
     resultJson?: Record<string, unknown>;
     errorCode?: string;
+    /** STUDIO-0156: the pre-dispatch marker the server writes on a run stopped before any process was launched. */
+    preDispatch?: Record<string, unknown>;
+    /** The ssh lease's cleanup status; the default is a successful cleanup. */
+    cleanupStatus?: string | null;
   };
   async function fixture(options: Options = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
@@ -50,7 +54,8 @@ describe("a person's request after a run cut by a pause", () => {
       resultJson: options.resultJson ?? { cancellation: { reason: "Cancelled due to agent pause", source: "control_plane",
         expected: true, initiator: { type: "system" }, recordedAt: finishedAt.toISOString() },
         pauseStop: { holds: ["manual"], companyPauseReason: null }, stopReason: "paused",
-        effectiveTimeoutSec: 0, timeoutConfigured: false, timeoutFired: false, timeoutSource: null } }).returning();
+        effectiveTimeoutSec: 0, timeoutConfigured: false, timeoutFired: false, timeoutSource: null,
+        ...(options.preDispatch ? { preDispatchCancellation: options.preDispatch } : {}) } }).returning();
     const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
       kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${cutRunId}`,
       status: "resolved", outcome: "blocked", ownerType: "board", nextAction: "Automatic recovery stopped.",
@@ -58,11 +63,12 @@ describe("a person's request after a run cut by a pause", () => {
     const environment = await environmentService(db).ensureLocalEnvironment(companyId);
     const provider = options.lease ?? "local";
     await db.insert(environmentLeases).values({ companyId, environmentId: environment.id, heartbeatRunId: cutRunId, issueId,
-      provider, ...(provider === "local" ? {} : { providerLeaseId: `${provider}://worker@mac-03:22/w/${cutRunId}`, cleanupStatus: "success" }),
+      provider, ...(provider === "local" ? {} : { providerLeaseId: `${provider}://worker@mac-03:22/w/${cutRunId}`,
+        cleanupStatus: options.cleanupStatus === undefined ? "success" : options.cleanupStatus }),
       status: options.leaseReleased === false ? "active" : "expired", leasePolicy: "ephemeral",
       releasedAt: options.leaseReleased === false ? null : new Date(finishedAt.getTime() + 70_000),
       metadata: { agentId, driver: provider } });
-    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: cutRunId, seq: 1,
+    if (!options.preDispatch) await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: cutRunId, seq: 1,
       eventType: "native.process_identity_recorded", stream: "system", level: "info", message: "identity" });
     await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: "board",
       body: "Resume: the fleet is ready.", createdAt: new Date(Date.now() - 60_000) });
@@ -186,6 +192,92 @@ describe("a person's request after a run cut by a pause", () => {
 
     it("still requires the receipt on another remote provider", async () => {
       const f = await fixture({ lease: "plugin" });
+      await commentWake(f);
+      await expectHeld(f, "remote_cleanup");
+    });
+  });
+
+  // STUDIO-0156: production, 9 Dec 2026 (TR-5803, run c987c43f of the Infra Manager): the pause of a maintenance window
+  // cut the run at its execution start, after its ssh lease was taken and before any process was launched. The server
+  // recorded the pre-dispatch marker (stopped_before_process_launch), the lease expired, released without a cleanup
+  // record, and the run has no process identity. The pause completed on that marker, but the Board's Retry waited on
+  // `remote_cleanup` for ever: the ssh client rule needs a recorded client, and none was ever started.
+  describe("the same run cut over an ssh lease before any process was launched", () => {
+    const marker = (at = new Date()) => ({ source: "stopped_before_process_launch", version: 1,
+      cancelledAt: at.toISOString(), providerWorkStarted: false });
+    const cutBeforeLaunch = (options: Options = {}) =>
+      fixture({ lease: "ssh", pid: null, cleanupStatus: null, preDispatch: marker(), ...options });
+
+    it("continues on the Board's Retry, as in production", async () => {
+      const f = await cutBeforeLaunch();
+      const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "board",
+        actorSource: "local_implicit", observedRunId: f.cut.id, idempotencyKey: randomUUID() });
+      expect(receipt).toMatchObject({ accepted: true, stale: false });
+      await heartbeatService(db).resumeTaskRetry(f.companyId, receipt.requestId!);
+      await expectContinued(f);
+    });
+
+    it("continues on a person's message", async () => {
+      const f = await cutBeforeLaunch();
+      await commentWake(f);
+      await expectContinued(f);
+    });
+
+    it("continues with no delay: no ssh client was ever started", async () => {
+      const f = await cutBeforeLaunch({ finishedMinutesAgo: 1 });
+      await commentWake(f);
+      await expectContinued(f);
+    });
+
+    it("continues after a successful cleanup of the lease", async () => {
+      const f = await cutBeforeLaunch({ cleanupStatus: "success" });
+      await commentWake(f);
+      await expectContinued(f);
+    });
+
+    it("still waits while the lease is not released", async () => {
+      const f = await cutBeforeLaunch({ leaseReleased: false });
+      await commentWake(f);
+      await expectHeld(f, "remote_cleanup");
+    });
+
+    it("still waits when the cleanup of the lease failed", async () => {
+      const f = await cutBeforeLaunch({ cleanupStatus: "failed" });
+      await commentWake(f);
+      await expectHeld(f, "remote_cleanup");
+    });
+
+    it("still waits when the marker says provider work started", async () => {
+      const f = await cutBeforeLaunch({ preDispatch: { ...marker(), providerWorkStarted: true } });
+      await commentWake(f);
+      await expectHeld(f, "remote_cleanup");
+    });
+
+    it("still waits when a process was recorded and its ssh client is alive", async () => {
+      const f = await cutBeforeLaunch({ pid: process.pid });
+      await commentWake(f);
+      await expectHeld(f, "remote_cleanup");
+    });
+
+    it("still waits while the agent's pause has not completed", async () => {
+      const f = await cutBeforeLaunch();
+      await db.update(agents).set({ lifecycleState: "pausing" }).where(eq(agents.id, f.agentId));
+      await commentWake(f);
+      await expectHeld(f, "remote_cleanup");
+    });
+
+    it("still requires the receipt for a run that was not cut by a pause", async () => {
+      const at = new Date(Date.now() - 13 * 3600_000);
+      const f = await cutBeforeLaunch({ errorCode: "issue_reassigned",
+        resultJson: { cancellation: { reason: "Cancelled because the task was reassigned", source: "control_plane",
+          expected: true, initiator: { type: "system" }, recordedAt: at.toISOString() }, stopReason: "cancelled",
+          preDispatchCancellation: marker(at) } });
+      await commentWake(f);
+      await expectHeld(f, "remote_cleanup");
+    });
+
+    it("still requires the receipt on another remote provider", async () => {
+      const f = await cutBeforeLaunch({ lease: "plugin" });
       await commentWake(f);
       await expectHeld(f, "remote_cleanup");
     });
