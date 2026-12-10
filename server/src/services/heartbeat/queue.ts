@@ -322,6 +322,12 @@ export const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = [
 ] as const;
 
 
+// STUDIO-0157: claim defers a queued automatic continuation whose source it
+// cannot verify, so a parent written just after enqueue can still be read. Past
+// this bound the entry is settled as an unverified continuation instead of
+// holding the task for ever with no error.
+export const CHAT_CONTROL_CLAIM_UNRESOLVED_GRACE_MS = 10 * 60_000;
+
 export class ChatControlRecoveryUnresolvedError extends Error {
   constructor() {
     super(
@@ -691,6 +697,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     stage: "claim" | "dispatch",
     onClear: (tx: Db) => Promise<typeof heartbeatRuns.$inferSelect | null>,
     nativeRecovery = false,
+    deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
   ) {
     const issueId = readNonEmptyString(
       parseObject(run.contextSnapshot).issueId,
@@ -733,9 +740,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
     }
     let terminal: typeof heartbeatRuns.$inferSelect | null = null;
+    // Holder object: assignments inside the transaction callback are
+    // invisible to control-flow narrowing.
+    const claimSettle = { settled: false };
     try {
       const attempt = () => db.transaction(async (tx) => {
         terminal = null;
+        claimSettle.settled = false;
         // Same queue-edit lock order, then the close committer's conversation
         // row. NOWAIT releases partial locks on contention. Claim defers to the
         // queue; dispatch retries this transaction before considering failure.
@@ -828,8 +839,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .where(eq(heartbeatRuns.id, current.id));
           return onClear(tx as unknown as Db);
         }
-        if (proof.kind === "unresolved" && stage === "claim") return null;
         const now = new Date();
+        if (proof.kind === "unresolved" && stage === "claim") {
+          // Never started and never dispatched: within the grace the queue
+          // retries; past it, settle with a visible error and release the task.
+          if (
+            now.getTime() - new Date(current.createdAt).getTime() <
+            CHAT_CONTROL_CLAIM_UNRESOLVED_GRACE_MS
+          )
+            return null;
+          claimSettle.settled = true;
+        }
         const stopped = proof.kind === "stopped";
         const code = stopped
           ? CHAT_CONTROL_RECOVERY_STOP_CODE
@@ -852,6 +872,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             finishedAt: now,
             resultJson: {
               ...parseObject(current.resultJson),
+              ...(claimSettle.settled
+                ? {
+                    executionRecovery: {
+                      kind: "bootstrap",
+                      providerWorkStarted: false,
+                    },
+                  }
+                : {}),
               automaticRecovery: {
                 code,
                 providerDispatched: false,
@@ -928,6 +956,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         publishRunLifecyclePluginEvent(settled);
         if (stage === "dispatch")
           await finalizeAgentStatus(settled.agentId, "cancelled");
+        if (claimSettle.settled) {
+          logger.warn(
+            { runId: settled.id, agentId: settled.agentId, issueId },
+            "queued automatic continuation settled: its source stayed unverifiable past the claim grace",
+          );
+          await appendRunEvent(settled, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "warn",
+            message:
+              "Automatic continuation never started: its source could not be verified. Work waiting on this task is released to its assignee.",
+            payload: { code: settled.errorCode },
+          });
+          // What waited behind this entry (an assignment, a comment) is
+          // promoted under the task lock, one run at a time, like behind
+          // any run that ended. This entry itself is never retried.
+          await releaseIssueExecutionAndPromote(settled, {
+            suppressImmediateRecovery: true,
+            deferredPostCommitEffects,
+          });
+        }
       }
       return result;
     } catch (error) {
@@ -2220,7 +2269,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (isExternalChatWaitAuthorizationContention(error)) return null;
             throw error;
           });
-        }).catch((error: unknown) => {
+        }, false, deferredPostCommitEffects).catch((error: unknown) => {
           if (error instanceof RunAdmissionClosedDuringClaim) return null;
           if (error instanceof AgentRunSlotsFull) {
             if (slots) slots.full = true;

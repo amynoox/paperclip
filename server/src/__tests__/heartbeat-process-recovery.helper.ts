@@ -152,6 +152,7 @@ import {
   readChatControlRecoveryStop,
 } from "../services/chat-control-recovery-stop.js";
 import { prepareNativeHeartbeatRun } from "../services/native-runtime/prepare-native-run.js";
+import { CHAT_CONTROL_CLAIM_UNRESOLVED_GRACE_MS } from "../services/heartbeat/queue.js";
 import {
   hasCommittedNativeBoardResponseWait,
   readNativeBoardResponseWaitOrigin,
@@ -14415,6 +14416,149 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         .continuationRequeued,
     ).toBe(0);
     expect(mockAdapterExecute).not.toHaveBeenCalled();
+  });
+
+  async function seedUnlinkedContinuation() {
+    const source = await seedCommittedChatControlStop();
+    const agentId = source.agentId;
+    const runId = randomUUID();
+    const wakeupRequestId = randomUUID();
+    // The continuation names its source only in the wake and the context.
+    await db.insert(agentWakeupRequests).values({
+      id: wakeupRequestId,
+      companyId: source.companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_continuation_needed",
+      requestedByActorType: "system",
+      requestedByActorId: null,
+      status: "queued",
+      runId,
+      payload: { issueId: source.issueId, retryOfRunId: source.runId },
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: source.companyId,
+      agentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "queued",
+      wakeupRequestId,
+      retryOfRunId: null,
+      contextSnapshot: {
+        issueId: source.issueId,
+        taskId: source.issueId,
+        retryOfRunId: source.runId,
+      },
+    });
+    await db
+      .update(issues)
+      .set({
+        assigneeAgentId: agentId,
+        status: "todo",
+        executionRunId: runId,
+        executionLockedAt: new Date(),
+      })
+      .where(eq(issues.id, source.issueId));
+    return { source, agentId, runId, wakeupRequestId };
+  }
+
+  it("settles an unverifiable queued continuation past the claim grace and hands the task to waiting work", async () => {
+    const stuck = await seedUnlinkedContinuation();
+    const { companyId, issueId } = stuck.source;
+    // A retry source that loops back on itself can never be verified.
+    await db
+      .update(heartbeatRuns)
+      .set({ retryOfRunId: stuck.runId })
+      .where(eq(heartbeatRuns.id, stuck.runId));
+    const [comment] = await db
+      .insert(issueComments)
+      .values({
+        companyId,
+        issueId,
+        authorUserId: "responsible-user",
+        body: "please take this",
+      })
+      .returning();
+    const [waiting] = await db
+      .insert(agentWakeupRequests)
+      .values({
+        companyId,
+        agentId: stuck.agentId,
+        source: "automation",
+        reason: "issue_commented",
+        status: "deferred_issue_execution",
+        requestedByActorType: "user",
+        requestedByActorId: "responsible-user",
+        payload: {
+          issueId,
+          commentId: comment!.id,
+          _paperclipWakeContext: {
+            issueId,
+            wakeReason: "issue_commented",
+            wakeCommentIds: [comment!.id],
+          },
+        },
+      })
+      .returning();
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedRuns();
+    expect(
+      (
+        await db
+          .select()
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, stuck.runId))
+      )[0],
+    ).toMatchObject({ status: "queued", startedAt: null });
+    await db
+      .update(heartbeatRuns)
+      .set({
+        createdAt: new Date(
+          Date.now() - CHAT_CONTROL_CLAIM_UNRESOLVED_GRACE_MS - 60_000,
+        ),
+      })
+      .where(eq(heartbeatRuns.id, stuck.runId));
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    const [settled] = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, stuck.runId));
+    expect(settled).toMatchObject({
+      status: "failed",
+      errorCode: CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+      startedAt: null,
+    });
+    expect((settled!.resultJson as Record<string, unknown>).executionRecovery).toEqual({
+      kind: "bootstrap",
+      providerWorkStarted: false,
+    });
+    const [promoted] = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, waiting!.id));
+    expect(promoted!.runId).toBeTruthy();
+    expect(promoted!.runId).not.toBe(stuck.runId);
+    const [issue] = await db
+      .select({ executionRunId: issues.executionRunId })
+      .from(issues)
+      .where(eq(issues.id, issueId));
+    expect(issue!.executionRunId).not.toBe(stuck.runId);
+    const live = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.agentId, stuck.agentId),
+          inArray(heartbeatRuns.status, ["queued", "running"]),
+        ),
+      );
+    expect(live.length).toBeLessThanOrEqual(1);
+    expect(
+      (await heartbeat.reconcileStrandedAssignedIssues()).continuationRequeued,
+    ).toBe(0);
   });
 
   it("does not confuse inherited warm-runner metadata with dispatch of the new child", async () => {
