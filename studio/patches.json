@@ -4842,6 +4842,41 @@
         "553ea714b69ec636a9259a51909e0054f669ed6e"
       ],
       "origin": "Ordered on 9 Dec 2026 after the reconciliation of TR-5803; cause read in production (run c987c43f: marker stopped_before_process_launch, one ssh lease expired and released, cleanup null, no pid) and in explicit-native-continuation.ts against agent-execution-stop.ts."
+    },
+    {
+      "id": "STUDIO-0157",
+      "title": "Queue claim: an automatic continuation that names no retry source is checked against the task's previous run, and an entry whose source stays unverifiable is settled and releases the task instead of holding it for ever",
+      "status": "implemented-not-deployed",
+      "problem": "An automatic continuation queued by the system (wake issue_continuation_needed, actor system, no actor id) with no retryOfRunId column was refused at every claim: readChatControlRecoveryStop returned unresolved for it, and the claim stage of withChatControlRecoveryGate returned null on unresolved without an error, a log at info level or a visible state. The run stayed queued, never started, and kept the issue's executionRunId, so later work on the task waited behind it. Seen on 10 Dec 2026 on TR-5986: run 030b2093 of the Quality Manager, queued at 13:52 UTC, still queued and never started hours later; the task's previous run (e9e997de) belonged to another agent.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Heartbeat queue claim (server): the chat-control recovery gate of heartbeat/queue.ts and its proof walk in chat-control-recovery-stop.ts.",
+      "paths": [
+        "server/src/services/chat-control-recovery-stop.ts",
+        "server/src/services/heartbeat/queue.ts",
+        "server/src/__tests__/heartbeat-process-recovery.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-10",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs \"chat_control_recovery_proof_unresolved\"",
+          "gh search prs \"withChatControlRecoveryGate\"",
+          "git log -S \"if (!previous) return { kind: \\\"clear\\\" };\" upstream/master -- server/src/services/chat-control-recovery-stop.ts"
+        ],
+        "details": "Upstream #21391 (merged 13 Nov 2026, 5c5a2fceb) fixed the proof walk: an automatic continuation without retryOfRunId is checked against the task's latest earlier run. Its gate hunk is taken here unchanged, with its test. Its other part (the recovery-share counter in queue.ts) is not taken. Upstream still returns null for any other unresolved proof at claim, with no bound; the grace settlement is a studio addition."
+      },
+      "validation": "vitest against PostgreSQL 18 on heartbeat-process-recovery, chat-run-milestone-work and run-authority-read-projections: the three new cases and the existing claim-deferral case pass with the change; 13 paused-maintenance cases of heartbeat-process-recovery fail identically on the bench tree with and without it. Control pass, base sources with the new tests: the three new cases fail, the claim-deferral case passes. Server typecheck: 309 errors on the base and with the change, none in a changed file.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "The pinned upstream includes #21391 (then drop the gate hunk) and bounds or settles an unresolved claim by itself (then drop the grace settlement).",
+      "upgradeDecisions": [
+        "Take the gate hunk of upstream #21391 as it is: the walk goes to the task's latest earlier run in the same company (issueId, nativeIssueId or context issueId); a run of another agent there clears, a chat close of the same agent's run still stops, a task with no earlier run clears.",
+        "Keep deferring an unresolved proof at claim, but only for CHAT_CONTROL_CLAIM_UNRESOLVED_GRACE_MS (10 minutes) after the run was created; past it the entry is settled failed with chat_control_recovery_proof_unresolved, startedAt null, and the bootstrap marker (executionRecovery kind bootstrap, providerWorkStarted false) so no legacy reconciliation hold is asked for a run that never started.",
+        "After the settlement, release the task through releaseIssueExecutionAndPromote with suppressImmediateRecovery: work deferred behind the entry (an assignment, a comment) is promoted under the task lock, one run at a time; the settled entry itself is never retried, and the stranded-work sweep does not queue a second continuation.",
+        "The settlement writes a warning to the server log and a lifecycle event on the run, so the case is visible on the board and in the journal."
+      ],
+      "commits": [],
+      "origin": "Ordered on 10 Dec 2026 after TR-5986 (run 030b2093 queued and never started, issue held). Cause read in production (wake 552b9f8b automation/system issue_continuation_needed, retry_of_run_id null, previous run on the task e9e997de of another agent) and in heartbeat/queue.ts against chat-control-recovery-stop.ts."
     }
   ]
 }
