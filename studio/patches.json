@@ -4875,7 +4875,9 @@
         "After the settlement, release the task through releaseIssueExecutionAndPromote with suppressImmediateRecovery: work deferred behind the entry (an assignment, a comment) is promoted under the task lock, one run at a time; the settled entry itself is never retried, and the stranded-work sweep does not queue a second continuation.",
         "The settlement writes a warning to the server log and a lifecycle event on the run, so the case is visible on the board and in the journal."
       ],
-      "commits": [],
+      "commits": [
+        "5c2a32baed85ff0958bd79ba004f0b578270fa3e"
+      ],
       "origin": "Ordered on 10 Dec 2026 after TR-5986 (run 030b2093 queued and never started, issue held). Cause read in production (wake 552b9f8b automation/system issue_continuation_needed, retry_of_run_id null, previous run on the task e9e997de of another agent) and in heartbeat/queue.ts against chat-control-recovery-stop.ts."
     }
   ]
