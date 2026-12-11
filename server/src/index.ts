@@ -98,6 +98,7 @@ import { deliverBudgetResumeContinuations, type BudgetResumeDelivery } from "./s
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./services/native-runtime/native-safe-replacement.js";
 import { reconcileAbandonedExecutionControl } from "./services/execution-control-reconciliation.js";
 import { acknowledgeNativeStartupCleanup } from "./services/native-runtime/native-startup-cleanup.js";
+import { settlePreDispatchCancellationHolds } from "./services/legacy-execution-recovery.js";
 import { executionControlSchedule, registerExecutionControlWork } from "./services/execution-control-work.js";
 import { connectionIntentDeliveryService } from "./services/connection-intent-delivery.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
@@ -1194,6 +1195,16 @@ async function startServerWithDatabaseTeardown(
     })
     .catch((err) => {
       logger.error({ err }, "startup reconciliation of built-in agents failed");
+    }));
+
+  // STUDIO-0158: legacy holds left on runs already marked as stopped before their process launch (made before this
+  // fix, or whose settlement at marking time failed) are settled once at start. Idempotent: nothing to do next time.
+  void trackIdleWork(settlePreDispatchCancellationHolds(db as any)
+    .then((settled) => {
+      if (settled > 0) logger.warn({ settled }, "settled legacy holds of runs stopped before process launch");
+    })
+    .catch((err) => {
+      logger.error({ err }, "startup settlement of holds of runs stopped before process launch failed");
     }));
 
   // Force the instance onto the Kubernetes sandbox provider when configured via

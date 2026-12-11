@@ -4879,6 +4879,44 @@
         "5c2a32baed85ff0958bd79ba004f0b578270fa3e"
       ],
       "origin": "Ordered on 10 Dec 2026 after TR-5986 (run 030b2093 queued and never started, issue held). Cause read in production (wake 552b9f8b automation/system issue_continuation_needed, retry_of_run_id null, previous run on the task e9e997de of another agent) and in heartbeat/queue.ts against chat-control-recovery-stop.ts."
+    },
+    {
+      "id": "STUDIO-0158",
+      "title": "A legacy run marked as stopped before its process launch needs no reconciliation, and the legacy hold made for it before the marker is settled when the marker is written, and once at server start",
+      "status": "implemented-not-deployed",
+      "problem": "A pause of the roles on 10 Dec 2026 at 22:25 UTC cancelled two legacy runs while they were still preparing, before their engine started: run 713c8e95 of * Dev Unity on TR-6138 and run 52823aa7 of * Game Tester on TR-6135. Their terminalization had already made a legacy hold each (active_run_watchdog, legacy_execution_requires_reconciliation). The pause then proved the stop and wrote the marker preDispatchCancellation (providerWorkStarted false, STUDIO-0053), but legacyExecutionNeedsReconciliation never read that marker, and no code settled a hold made before it. The continuations ran and succeeded; both holds stayed open until the Board reconciled each run by hand on 11 Dec 2026 at 00:15 UTC.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Legacy execution recovery (server): the classifier and the settlement of legacy-execution-recovery.ts, the stop paths that write the pre-dispatch marker (heartbeat/run-control.ts, agent-execution-stop.ts), and the server start (index.ts).",
+      "paths": [
+        "server/src/services/legacy-execution-recovery.ts",
+        "server/src/services/heartbeat/run-control.ts",
+        "server/src/services/agent-execution-stop.ts",
+        "server/src/index.ts",
+        "server/src/services/pre-dispatch-cancellation-hold.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-11",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"legacy_execution_requires_reconciliation\"",
+          "gh search prs --repo paperclipai/paperclip \"preDispatchCancellation\"",
+          "git log upstream/master -S \"providerWorkStarted\" -- server/src/services/legacy-execution-recovery.ts"
+        ],
+        "details": "The preDispatchCancellation marker is a studio addition (STUDIO-0043, STUDIO-0053); upstream has no code that reads it. Upstream #24178 (open) records its own undispatched proof (executionRecovery.dispatchOutcome) for runs a pre-dispatch gate cancels, and does not cover a run a stop or a pause cancels while preparing, nor a hold made before the proof. Nothing is taken from it."
+      },
+      "validation": "vitest against PostgreSQL 18 on eleven suites (the new pre-dispatch-cancellation-hold, pause-pre-dispatch-cancellation, legacy-execution-recovery, heartbeat/run-control, pause-cut-own-block, pause-cut-hold-settlement, pause-cut-resume-race, pause-resume-continuation, interrupted-preparation-hold-settle, issue-recovery-actions, resource-wait-stop): 428 of 428 pass, including the five new cases. Control pass, base sources with the new test: the five new cases fail on their assertions (the marked run still needs reconciliation, no hold is settled). Server typecheck: the same 309 errors on the base and with the change, none in a changed file.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "The studio drops the preDispatchCancellation marker for an upstream proof that the adapter never started which upstream's classifier reads and which settles a hold made before it.",
+      "upgradeDecisions": [
+        "legacyExecutionNeedsReconciliation returns false for a run that carries the marker (isPreDispatchCancellation: cancelled, legacy, no process id or group), right after the workspace check: files left to recover (restore_unsafe_archive, a required workspace recovery) keep the Board's path, marker or not. Terminalization and the pause-cut hold therefore make no new hold for a marked run.",
+        "settlePreDispatchCancellationHolds settles a hold made before the marker: the run carries the marker, has no process start, session or native ids, no workspace failure or required recovery, no native finalization, no execution-start event, and each of its leases is settled (local released without pending or failed cleanup, ssh released or expired without failed cleanup, any other provider with its termination receipt). The hold is open, or closed by the automatic disposition with replay blocked, is not reconciled and keeps no workspace repair or system recovery. Each run in its own transaction with the task and the run locked.",
+        "The hold is resolved as a false positive, replay allowed, as settleCancelledLegacyPreparation does for a run stopped before its adapter: the marker proves no process ran, so there is nothing for the Board to reconcile. The task's own block (receipt legacyCancellationBlock, status version unchanged, task assigned to the run's agent, no execution or checkout run) gives back its previous status. The trace issue.recovery_action_resolved carries reason legacy_stopped_before_process_launch. The resolution block is shared with settleCancelledLegacyPreparation, which now also settles a marked run's hold.",
+        "Called after each marker write: the two stop paths of heartbeat/run-control.ts (scoped to the run) and the pause proof of agent-execution-stop.ts (scoped to the paused agents). A failure there is logged and never stops the stop path.",
+        "The one-time sweep runs at server start, unscoped, tracked as idle work: it settles the holds made before this fix and any whose settlement at marking time failed; it finds nothing at the next start."
+      ],
+      "commits": ["5e9040cfb624e3a280d4c56888ecb86740d010d9"],
+      "origin": "Production 10 Dec 2026 (TR-6138, TR-6135); holds resolved by the Board on 11 Dec 2026; blocking ticket TR-6162."
     }
   ]
 }

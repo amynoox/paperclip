@@ -56,7 +56,7 @@ import {
   undeliveredLegacyUserCommentIds,
 } from "../explicit-native-continuation.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
-import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
+import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation, settlePreDispatchCancellationHolds } from "../legacy-execution-recovery.js";
 import {
   executionBlockerPredicate,
   getExecutionBlocker,
@@ -373,6 +373,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     startNextQueuedRunForAgent,
     setRunStatus,
   } = dependencies;
+  // STUDIO-0158: once a run is marked as stopped before its process launch, the legacy hold made for it before the
+  // marker is settled at once. A failure is logged and never stops the stop path; the sweep at start settles it later.
+  const settleMarkedRunHolds = async (runId: string) => {
+    await settlePreDispatchCancellationHolds(db, { runIds: [runId] }).catch((error: unknown) => {
+      logger.warn({ err: error, runId }, "Could not settle the hold of a run stopped before process launch");
+    });
+  };
 
   async function releaseEnvironmentLeasesForRun(input: {
     runId: string;
@@ -1580,6 +1587,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   return false;
                 });
                 if (markedBeforeProcess) {
+                  // STUDIO-0158: a hold made before the marker no longer outlives it.
+                  await settleMarkedRunHolds(run.id);
                   return { run: (await getRun(run.id)) ?? stopped, updated: false };
                 }
                 throw conflict(
@@ -1694,7 +1703,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // never skip the end-of-run effects below (ticket release, agent status, next queued run).
       if (cancelled && control && !running && cancelled.status === "cancelled" && cancelled.runtimeMode === "legacy") {
         try {
-          if (await markCancelledBeforeProcessLaunch(db, run.id)) cancelled = (await getRun(run.id)) ?? cancelled;
+          if (await markCancelledBeforeProcessLaunch(db, run.id)) {
+            cancelled = (await getRun(run.id)) ?? cancelled;
+            // STUDIO-0158: a hold made before the marker no longer outlives it.
+            await settleMarkedRunHolds(run.id);
+          }
         } catch (error) {
           logger.warn({ err: error, runId: run.id }, "Could not record a stop before process launch");
         }
