@@ -23,6 +23,7 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, getTableColumns, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { executionStartedEventPredicate, isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
+import { isPreDispatchCancellation, PRE_DISPATCH_CANCELLATION_KEY } from "./pre-dispatch-cancellation.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -82,6 +83,9 @@ export function legacyExecutionNeedsReconciliation(
     return false;
   // A fresh model turn cannot repair or verify unrestored files.
   if (run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" || hasRequiredWorkspaceRecovery(run.resultJson)) return true;
+  // STUDIO-0158: a stop proven to precede any process launch (pre-dispatch-cancellation.ts) left no provider action.
+  if (isPreDispatchCancellation({ status: run.status, runtimeMode: run.runtimeMode, processPid: run.processPid ?? null,
+    processGroupId: run.processGroupId ?? null, resultJson: run.resultJson })) return false;
   if (isSuppressedLegacyDispositionDispatch(run)) return false;
   // A fresh conversation turn lets the agent decide what remains. The retry
   // scheduler, not an action-outcome hold, owns the automatic attempt limit.
@@ -474,7 +478,9 @@ export async function settleCancelledLegacyPreparation(
     // an unknown outcome: existing wait or bootstrap receipts already decide it.
     if (!task || !run || run.runtimeMode !== "legacy" || run.status !== "cancelled" || !run.finishedAt
         || readRunCancellation(run.resultJson)?.expected !== true || recovery !== undefined
-        || !legacyExecutionNeedsReconciliation(run)
+        // A run already marked as stopped before its process launch needs no reconciliation (STUDIO-0158), but a
+        // hold made before the marker still falls to this settlement.
+        || (!legacyExecutionNeedsReconciliation(run) && !isPreDispatchCancellation(run))
         || run.processPid || run.processGroupId || run.processStartedAt || run.sessionIdAfter
         || run.nativeIssueId || run.nativeSessionId
         || hasWorkspaceRestoreFailure(run.resultJson) || hasRequiredWorkspaceRecovery(run.resultJson)
@@ -493,43 +499,127 @@ export async function settleCancelledLegacyPreparation(
     const [settled] = await tx.update(heartbeatRuns).set({ resultJson: { ...run.resultJson,
       executionRecovery: { kind: "bootstrap", providerWorkStarted: false, preparationSettledAt: now.toISOString() },
     }, updatedAt: now }).where(eq(heartbeatRuns.id, run.id)).returning();
-    // The automatic disposition may already have closed the incident with
-    // replay blocked, and moved the task to blocked. Correct both verdicts.
-    const holds = await tx.select().from(issueRecoveryActions).where(and(
-      eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
-      eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE), eq(issueRecoveryActions.fingerprint, `legacy-execution:${run.id}`),
-      sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
-      sql`not (${issueRecoveryActions.evidence} ? 'executionReconciliation')`,
-      or(inArray(issueRecoveryActions.status, ["active", "escalated"]), and(
-        eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
-        sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'policy' = 'preserve_without_replay_v1'`,
-        sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
-      )),
-    )).for("update");
-    const ownedBlock = holds.map(hold => hold.evidence.legacyCancellationBlock as Record<string, unknown> | undefined)
-      .find(receipt => receipt?.runId === run.id && receipt.statusVersion === task.statusVersion &&
-        ["todo", "in_progress", "in_review"].includes(String(receipt.previousStatus)));
-    if (task.status === "blocked" && ownedBlock && task.assigneeAgentId === run.agentId &&
-        !isSupersededConversationRun(task, run) && !task.executionRunId && !task.checkoutRunId) {
-      // Restore only the unchanged projection made by this exact incident.
-      await issueService(tx as unknown as Db).update(task.id, { status: String(ownedBlock.previousStatus) }, tx);
-    }
-    const resolved = holds.length ? await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive",
+    await resolveHoldsOfRunStoppedBeforeLaunch(tx as unknown as Db, run, task, now, {
       resolutionNote: "The run was stopped before its adapter started; there are no provider actions to reconcile.",
-      resolvedAt: now, updatedAt: now,
-      evidence: sql`case when ${issueRecoveryActions.evidence} ? 'automaticRecovery'
-        then jsonb_set(${issueRecoveryActions.evidence}, '{automaticRecovery,replay}', '"allowed"'::jsonb, false)
-        else ${issueRecoveryActions.evidence} end`,
-    }).where(inArray(issueRecoveryActions.id, holds.map(hold => hold.id))).returning({ id: issueRecoveryActions.id }) : [];
-    if (resolved.length) {
-      await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId: task.id });
-      await logActivity(tx as unknown as Db, { companyId: run.companyId, actorType: "system", actorId: "system",
-        action: "issue.recovery_action_resolved", entityType: "issue", entityId: task.id, agentId: run.agentId, runId: run.id,
-        details: { reason: "legacy_cancelled_before_adapter", recoveryActionIds: resolved.map(r => r.id) },
-      });
-    }
+      reason: "legacy_cancelled_before_adapter" });
     return settled;
   });
+}
+
+/**
+ * The legacy holds of a run stopped before any provider work, not reconciled, still open or closed by the automatic
+ * disposition with replay blocked, resolved as false positives. The automatic disposition may also have moved the
+ * task to blocked: its own receipt, unchanged since, gives the task its previous status back. In the caller's
+ * transaction, with the task and the run locked. Returns the ids of the holds resolved.
+ */
+async function resolveHoldsOfRunStoppedBeforeLaunch(tx: Db, run: Run, task: typeof issues.$inferSelect, now: Date,
+  input: { resolutionNote: string; reason: string; holdConditions?: SQL[] }) {
+  const holds = await tx.select().from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
+    eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE), eq(issueRecoveryActions.fingerprint, `legacy-execution:${run.id}`),
+    sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
+    sql`not (${issueRecoveryActions.evidence} ? 'executionReconciliation')`,
+    ...(input.holdConditions ?? []),
+    or(inArray(issueRecoveryActions.status, ["active", "escalated"]), and(
+      eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
+      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'policy' = 'preserve_without_replay_v1'`,
+      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
+    )),
+  )).for("update");
+  const ownedBlock = holds.map(hold => hold.evidence.legacyCancellationBlock as Record<string, unknown> | undefined)
+    .find(receipt => receipt?.runId === run.id && receipt.statusVersion === task.statusVersion &&
+      ["todo", "in_progress", "in_review"].includes(String(receipt.previousStatus)));
+  if (task.status === "blocked" && ownedBlock && task.assigneeAgentId === run.agentId &&
+      !isSupersededConversationRun(task, run) && !task.executionRunId && !task.checkoutRunId) {
+    // Restore only the unchanged projection made by this exact incident.
+    await issueService(tx).update(task.id, { status: String(ownedBlock.previousStatus) }, tx);
+  }
+  const resolved = holds.length ? await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive",
+    resolutionNote: input.resolutionNote, resolvedAt: now, updatedAt: now,
+    evidence: sql`case when ${issueRecoveryActions.evidence} ? 'automaticRecovery'
+      then jsonb_set(${issueRecoveryActions.evidence}, '{automaticRecovery,replay}', '"allowed"'::jsonb, false)
+      else ${issueRecoveryActions.evidence} end`,
+  }).where(inArray(issueRecoveryActions.id, holds.map(hold => hold.id))).returning({ id: issueRecoveryActions.id }) : [];
+  if (resolved.length) {
+    await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId: task.id });
+    await logActivity(tx, { companyId: run.companyId, actorType: "system", actorId: "system",
+      action: "issue.recovery_action_resolved", entityType: "issue", entityId: task.id, agentId: run.agentId, runId: run.id,
+      details: { reason: input.reason, recoveryActionIds: resolved.map(r => r.id) },
+    });
+  }
+  return resolved.map(r => r.id);
+}
+
+/** The reason STUDIO-0158 records on the task when it settles a hold. */
+export const PRE_DISPATCH_CANCELLATION_HOLD_SETTLED_REASON = "legacy_stopped_before_process_launch";
+
+/**
+ * STUDIO-0158. Production, 10 Dec 2026: a pause of the role cancelled two legacy runs before their engine started.
+ * Their stop was proven and recorded (`preDispatchCancellation`, pre-dispatch-cancellation.ts), yet each kept the
+ * legacy hold its terminalization had made: the classifier never read that marker. The continuations ran and
+ * succeeded; the holds stayed until the Board reconciled each run by hand.
+ *
+ * Settles those holds: the run carries the marker (no process, no session, no execution-start event), keeps no files
+ * to recover, has no native finalization, and every environment lease taken for it is settled (a local lease released
+ * without a failed cleanup, an ssh lease released or expired without a failed cleanup as the marker itself requires,
+ * any other remote lease with its termination receipt). The hold is resolved as a false positive with the task's own
+ * block undone, as for a run stopped before its adapter (settleCancelledLegacyPreparation). Left alone: a hold already
+ * reconciled, one kept for workspace repair or system recovery. Each run in its own transaction; a failure on one run
+ * never stops the others. Scoped by runs or agents when the marker is written, unscoped for the sweep at server start
+ * that settles holds made before this fix. Returns the number of holds resolved.
+ */
+export async function settlePreDispatchCancellationHolds(db: Db,
+  scope: { runIds?: string[]; agentIds?: string[] } = {}): Promise<number> {
+  if ((scope.runIds && !scope.runIds.length) || (scope.agentIds && !scope.agentIds.length)) return 0;
+  const candidates = await db.selectDistinct({ runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+    issueId: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+      sql`${issueRecoveryActions.fingerprint} = 'legacy-execution:' || ${heartbeatRuns.id}::text`))
+    .where(and(
+      eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
+      sql`not (${issueRecoveryActions.evidence} ? 'executionReconciliation')`,
+      or(inArray(issueRecoveryActions.status, ["active", "escalated"]), and(
+        eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"))),
+      eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.runtimeMode, "legacy"),
+      sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? ${PRE_DISPATCH_CANCELLATION_KEY}::text`,
+      ...(scope.runIds ? [inArray(heartbeatRuns.id, scope.runIds)] : []),
+      ...(scope.agentIds ? [inArray(heartbeatRuns.agentId, scope.agentIds)] : []),
+    ));
+  let settled = 0;
+  for (const candidate of candidates) {
+    settled += await db.transaction(async tx => {
+      const [task] = await tx.select().from(issues)
+        .where(and(eq(issues.id, candidate.issueId), eq(issues.companyId, candidate.companyId))).for("update");
+      const [run] = await tx.select().from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, candidate.runId), eq(heartbeatRuns.companyId, candidate.companyId))).for("update");
+      if (!task || !run || !isPreDispatchCancellation(run) || run.processStartedAt || run.sessionIdAfter
+          || run.nativeIssueId || run.nativeSessionId
+          || hasWorkspaceRestoreFailure(run.resultJson) || hasRequiredWorkspaceRecovery(run.resultJson)) return 0;
+      const [native] = await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+        .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
+      const [execution] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id), executionStartedEventPredicate(),
+      )).limit(1);
+      const leases = await tx.select().from(environmentLeases)
+        .where(and(eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id)));
+      if (native || execution || !leases.every(preDispatchLeaseSettled)) return 0;
+      return (await resolveHoldsOfRunStoppedBeforeLaunch(tx as unknown as Db, run, task, new Date(), {
+        resolutionNote: "The run was stopped before its process was launched; there are no provider actions to reconcile.",
+        reason: PRE_DISPATCH_CANCELLATION_HOLD_SETTLED_REASON,
+        holdConditions: [sql`not (${issueRecoveryActions.evidence} ?| array['workspaceRestoreFailure', 'workspaceRestoreRecovery', 'systemRecovery'])`],
+      })).length;
+    });
+  }
+  return settled;
+}
+
+function preDispatchLeaseSettled(lease: typeof environmentLeases.$inferSelect) {
+  const cleanupFailed = lease.cleanupStatus === "failed";
+  if (!lease.provider || lease.provider === "local")
+    return Boolean(lease.releasedAt) && lease.status !== "pending_cleanup" && !cleanupFailed;
+  if (lease.provider === "ssh")
+    return Boolean(lease.releasedAt) && ["released", "expired"].includes(lease.status) && !cleanupFailed;
+  return hasRemoteTerminationReceipt(lease);
 }
 
 /** Capture the required-file obligation before unrelated host writes. Keeps

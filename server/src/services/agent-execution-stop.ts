@@ -9,6 +9,8 @@ import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
 import { isPreDispatchCancellation, markSettledStopsBeforeProcessLaunch, PRE_DISPATCH_CANCELLATION_KEY } from "./pre-dispatch-cancellation.js";
 import { engineObservedAlive, engineStopProvenNowOrSoon, pauseCutEngineStopUnproven } from "./provider-stop-proof.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
+import { settlePreDispatchCancellationHolds } from "./legacy-execution-recovery.js";
+import { logger } from "../middleware/logger.js";
 
 // STUDIO-0068: the stop proof reads every run the agents ever had. Production, 18 Nov 2026: with whole rows
 // (result_json, usage_json, context_snapshot...) the runs of one long-lived role were 864 MB compressed in the
@@ -195,7 +197,12 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[], opt
   if (!agentIds.length) return true;
   // STUDIO-0053: a pause also records the stop of runs that settled without any process after the stop wait
   // timed out, or across a server restart.
-  if (options.pauseStop) await markSettledStopsBeforeProcessLaunch(db, agentIds, options.now ?? new Date());
+  if (options.pauseStop && await markSettledStopsBeforeProcessLaunch(db, agentIds, options.now ?? new Date())) {
+    // STUDIO-0158: the legacy holds made for those runs before the marker are settled with it.
+    await settlePreDispatchCancellationHolds(db, { agentIds }).catch((error: unknown) => {
+      logger.warn({ err: error, agentIds }, "Could not settle the holds of runs stopped before process launch");
+    });
+  }
   const runs: StopProofRun[] = await db.select(stopProofRunColumns).from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
   // One whole row at a time, for the helpers that read more of a run than the proof itself does.
   const readWholeRun = async (runId: string) =>
