@@ -298,6 +298,7 @@ import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
 import { readObject } from "../lib/objects.js";
 import { listInvalidOrgChainDescendantIds } from "../services/agent-invokability.js";
 import { logger } from "../middleware/logger.js";
+import { awaitPauseStopWithin, pauseRouteStopWaitMs } from "../services/pause-route-stop-wait.js";
 import {
   AGENT_PROFILE_CHANGE_CONSENT_FIELDS,
   agentInstructionsChangeTargetKey,
@@ -5977,7 +5978,9 @@ export function agentRoutes(
       return;
     }
 
-    await heartbeat.cancelActiveForAgent(id);
+    // STUDIO-0159: answer within a bound; a stop still settling goes on in the background.
+    const { stopPending } = await awaitPauseStopWithin(
+      Promise.resolve().then(() => heartbeat.cancelActiveForAgent(id)), pauseRouteStopWaitMs(), { agentId: id });
 
     await logActivity(db, {
       companyId: agent.companyId,
@@ -5988,7 +5991,7 @@ export function agentRoutes(
       entityId: agent.id,
     });
 
-    res.json(redactAgentRowForResponse(agent));
+    res.json({ ...redactAgentRowForResponse(agent), ...(stopPending ? { pauseStopPending: true } : {}) });
   });
 
   router.post("/agents/:id/resume", async (req, res) => {

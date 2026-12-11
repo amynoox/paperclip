@@ -6,7 +6,7 @@ import { agents, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRun
 import { hasNativeLocalProcessStop, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
-import { isPreDispatchCancellation, markSettledStopsBeforeProcessLaunch, PRE_DISPATCH_CANCELLATION_KEY } from "./pre-dispatch-cancellation.js";
+import { isPreDispatchCancellation, markSettledStopsBeforeProcessLaunch, markStopsBeforeDispatchGate, PRE_DISPATCH_CANCELLATION_KEY } from "./pre-dispatch-cancellation.js";
 import { engineObservedAlive, engineStopProvenNowOrSoon, pauseCutEngineStopUnproven } from "./provider-stop-proof.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { settlePreDispatchCancellationHolds } from "./legacy-execution-recovery.js";
@@ -197,7 +197,9 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[], opt
   if (!agentIds.length) return true;
   // STUDIO-0053: a pause also records the stop of runs that settled without any process after the stop wait
   // timed out, or across a server restart.
-  if (options.pauseStop && await markSettledStopsBeforeProcessLaunch(db, agentIds, options.now ?? new Date())) {
+  // STUDIO-0159: and, at once, of the runs it cut before the dispatch gate (still preparing, never handed off).
+  if (options.pauseStop && (await markStopsBeforeDispatchGate(db, { agentIds }, options.now ?? new Date())
+      + await markSettledStopsBeforeProcessLaunch(db, agentIds, options.now ?? new Date()))) {
     // STUDIO-0158: the legacy holds made for those runs before the marker are settled with it.
     await settlePreDispatchCancellationHolds(db, { agentIds }).catch((error: unknown) => {
       logger.warn({ err: error, agentIds }, "Could not settle the holds of runs stopped before process launch");

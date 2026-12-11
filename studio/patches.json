@@ -4917,6 +4917,48 @@
       ],
       "commits": ["5e9040cfb624e3a280d4c56888ecb86740d010d9"],
       "origin": "Production 10 Dec 2026 (TR-6138, TR-6135); holds resolved by the Board on 11 Dec 2026; blocking ticket TR-6162."
+    },
+    {
+      "id": "STUDIO-0159",
+      "title": "A pause proves a legacy run cancelled before the dispatch gate, the pause route answers within a bound, and the controller lease renewal fails fast on a lock and logs what blocks it",
+      "status": "implemented-not-deployed",
+      "problem": "During the grouped window of 11 Dec 2026 the CTO stayed in pausing. Its run 0bf34cf2, a legacy run cancelled in stage preparing before it reached the adapter (no process, group, session or execution-start event), never received the pre-dispatch marker: no stop path wrote it for a run cancelled in that state, so the pause proof stayed false and the role was released only by a guarded repair of the cancelled runs. A bench study of 14 pauses during preparing reproduced the false proof each time. The pause route also awaited the stop of every run with no bound (process grace and adapter stop waits), so a caller pausing the roles one after another could hang on one role. The same study showed the controller lease renewal waiting on a transaction lock on the shared pool, behind a commit of the main pool, with nothing in the log naming the blocking statement.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Agent pause (server): the pause proof (agent-execution-stop.ts, pre-dispatch-cancellation.ts, heartbeat/run-control.ts), the pause route (routes/agents.ts), and the controller instance lease (controller-instance-lease.ts).",
+      "paths": [
+        "server/src/services/pre-dispatch-cancellation.ts",
+        "server/src/services/agent-execution-stop.ts",
+        "server/src/services/heartbeat/run-control.ts",
+        "server/src/services/pause-route-stop-wait.ts",
+        "server/src/routes/agents.ts",
+        "server/src/services/controller-instance-lease.ts",
+        "server/src/__tests__/pause-before-dispatch-gate.test.ts",
+        "server/src/__tests__/pause-route-stop-wait.test.ts",
+        "server/src/__tests__/controller-instance-lease.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-11",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"stopped_before_process_launch\"",
+          "gh search prs --repo paperclipai/paperclip \"pause route timeout\"",
+          "gh search prs --repo paperclipai/paperclip \"controller_instances lock_timeout\"",
+          "git show upstream/master:server/src/services/controller-instance-lease.ts",
+          "git show upstream/master:server/src/routes/agents.ts"
+        ],
+        "details": "The pre-dispatch marker is a studio addition (STUDIO-0043, STUDIO-0053); upstream has no code that writes or reads it. Upstream's pause route still awaits cancelActiveForAgent with no bound. Upstream #21238 (merged) renews the controller lease on its own connection with a statement_timeout startup parameter, one statement per renewal; it sets no lock_timeout and logs no blocker. Nothing is taken from it; at an upgrade that brings #21238, the studio keeps its lock_timeout and blocker log on top of upstream's connection."
+      },
+      "validation": "vitest against PostgreSQL 18 on nineteen suites (the eleven of STUDIO-0158, the new pause-before-dispatch-gate and pause-route-stop-wait, controller-instance-lease, legacy-controller-lease, and the route suites agent-cross-tenant-authz-routes, agent-permissions-routes, board-access-denial, pause-cut-card-wake): 676 of 676 pass, including the ten new cases. Control passes, base sources with the new tests: three of the five pause-before-dispatch-gate cases fail (the run cancelled before the dispatch gate gets no marker, the proof stays false); the lease case fails on its bound (the renewal waits the full 10 s client bound behind the held row instead of failing on lock_timeout). Server typecheck: the same 309 errors on the base and with the change, none in a changed file.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "Upstream proves a legacy run stopped before its adapter started without the studio marker, bounds its pause route, and bounds the lease renewal's lock wait with the blocker logged.",
+      "upgradeDecisions": [
+        "markStopsBeforeDispatchGate writes the marker stopped_before_process_launch for a cancelled legacy run in stage preparing with no process id, group, process start or session, not handed off, no remote work, not paperclip_runner, no native finalization, no execution-start event, and no lease other than local or a cleanly released ssh lease. The pause proof (agentExecutionsHaveStopped with pauseStop) calls it for the paused agents next to markSettledStopsBeforeProcessLaunch; the stop path of heartbeat/run-control.ts calls it for the run when it has no control and no running process, then settles the marked run's hold (STUDIO-0158).",
+        "The pause route commits the pause first (pauseAgent), then awaits the stop of the agent's runs at most PAPERCLIP_PAUSE_ROUTE_STOP_WAIT_MS (default 10 000 ms). No transaction stays open during the stop: cancelRun commits its supersession and fence transactions before it stops the process or waits for the adapter. A stop failure within the bound is returned as before; a stop still running at the bound goes on as tracked server work, its failure logged, and the answer carries pauseStopPending true. The lifecycle worker concludes the pause once the proof holds, as before.",
+        "The controller lease renewal runs on the private liveness pool (livenessDb, application paperclip-controller-lease) in one transaction with lock_timeout 2 000 ms and statement_timeout 8 000 ms, both below the 10 000 ms client bound. A renewal still waiting after 1 000 ms reads, on another liveness connection with its own short statement_timeout, its own pg_stat_activity row and those of pg_blocking_pids, and logs them (state, wait event, transaction age, first 300 characters of the statement text, which carries placeholders, not values). A lock wait past the bound fails with 55P03; the existing failure path (retry, dispatch quiesced, lease lost only after the outage bound) is unchanged."
+      ],
+      "commits": [],
+      "origin": "Production 11 Dec 2026 (CTO left pausing during the grouped window, released by a guarded repair); bench study of the pause during preparing on 11 Dec 2026."
     }
   ]
 }

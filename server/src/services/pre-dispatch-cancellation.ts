@@ -13,7 +13,7 @@
 // turn, provider or tool event). adapter.invoke alone proves nothing: ACP adapters write it after launching
 // their engine; the proof rests on the absence of a recorded process.
 import { and, eq, inArray, isNull, lt, notExists, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 
 export const PRE_DISPATCH_CANCELLATION_KEY = "preDispatchCancellation";
@@ -93,6 +93,58 @@ export async function markSettledStopsBeforeProcessLaunch(db: Db, agentIds: stri
   })
     .where(and(inArray(heartbeatRuns.agentId, agentIds), lt(heartbeatRuns.finishedAt, new Date(at.getTime() - SETTLED_STOP_MARK_DELAY_MS)),
       stoppedBeforeProcessLaunchCondition(db, { settledWithoutStopRequest: true, at })))
+    .returning({ id: heartbeatRuns.id });
+  return rows.length;
+}
+
+// STUDIO-0159: a legacy run that a stop (a pause, the Board) cut while it was still preparing, before the dispatch
+// gate, never reached its adapter, and never can: the gate (dispatchResolvedInteractionIfCurrent) writes
+// `usageJson.budgetDispatch.handedOffAt` under the run lock before it calls the adapter and refuses a run that is no
+// longer `running`; every legacy dispatch first renews its stage to `dispatching`, a renewal that also needs `running`
+// (the clauses of legacyShutdownBeforeDispatchCondition). A cancelled run still in stage `preparing` without
+// `handedOffAt` is therefore proven never handed off, at once: no settled stage and no two-minute delay are needed.
+// Production 11 Dec 2026: the CTO stayed `pausing` on run 0bf34cf2 (codex_local, cut in `preparing`, a startup
+// cancellation without an execution cancellation, no adapter control yet): neither marker above could ever accept it,
+// and a Board gesture (tools/repair-pausing-agents.py) concluded the pause.
+// A remote lease keeps the refusal, except an ssh lease released without a failed cleanup (the lease rule of
+// STUDIO-0088): what the preparation did on another provider stays with that provider's own proof.
+function cancelledBeforeDispatchGateCondition(db: Db) {
+  const cancellation = sql`${heartbeatRuns.resultJson}->'executionCancellation'->>'state'`;
+  return and(
+    eq(heartbeatRuns.status, "cancelled"),
+    eq(heartbeatRuns.runtimeMode, "legacy"),
+    eq(heartbeatRuns.executionStage, "preparing"),
+    isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId), isNull(heartbeatRuns.processStartedAt),
+    isNull(heartbeatRuns.nativeIssueId), isNull(heartbeatRuns.nativeSessionId), isNull(heartbeatRuns.sessionIdAfter),
+    sql`(${cancellation} is null or ${cancellation} = 'requested')`,
+    sql`${heartbeatRuns.usageJson}#>'{budgetDispatch,handedOffAt}' is null`,
+    sql`coalesce(${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}', 'false'::jsonb) = 'false'::jsonb`,
+    sql`not (coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) ?| array[
+      'nativeExecutionInput', 'nativeWorkspaceSync', 'remoteWorkspace', 'nativeWorkspaceFinalizationOwner', 'sessionCheckpoint'])`,
+    sql`coalesce(${heartbeatRuns.runnerProfileJson}#>>'{adapterDispatch,adapterType}', '') <> 'paperclip_runner'`,
+    sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? ${PRE_DISPATCH_CANCELLATION_KEY}::text)`,
+    sql`not exists (select 1 from ${nativeRunFinalizations}
+      where ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.runId} = ${heartbeatRuns.id})`,
+    sql`not exists (select 1 from ${environmentLeases} where ${environmentLeases.companyId} = ${heartbeatRuns.companyId}
+      and ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id} and coalesce(${environmentLeases.provider}, 'local') <> 'local'
+      and not (${environmentLeases.provider} = 'ssh' and ${environmentLeases.releasedAt} is not null
+        and ${environmentLeases.status} in ('released', 'expired')
+        and coalesce(${environmentLeases.cleanupStatus}, '') <> 'failed'))`,
+    notExists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId), eq(heartbeatRunEvents.runId, heartbeatRuns.id),
+      executionStartedEventPredicate()))),
+  );
+}
+
+/**
+ * STUDIO-0159: record the stop before process launch of the cancelled runs (of these agents, or this one run) that a
+ * stop cut before the dispatch gate. No delay: the gate proves they were never handed off. Returns how many were marked.
+ */
+export async function markStopsBeforeDispatchGate(db: Db, scope: { agentIds?: string[]; runId?: string }, at = new Date()): Promise<number> {
+  if (!scope.runId && !scope.agentIds?.length) return 0;
+  const rows = await db.update(heartbeatRuns).set({ resultJson: markerSql(at), updatedAt: at })
+    .where(and(scope.runId ? eq(heartbeatRuns.id, scope.runId) : inArray(heartbeatRuns.agentId, scope.agentIds!),
+      cancelledBeforeDispatchGateCondition(db)))
     .returning({ id: heartbeatRuns.id });
   return rows.length;
 }
