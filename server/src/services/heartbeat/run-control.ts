@@ -96,7 +96,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { markCancelledBeforeProcessLaunch } from "../pre-dispatch-cancellation.js";
+import { markCancelledBeforeProcessLaunch, markStopsBeforeDispatchGate } from "../pre-dispatch-cancellation.js";
 import {
   type EnvironmentLeaseStatus,
 } from "@paperclipai/shared";
@@ -1710,6 +1710,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           }
         } catch (error) {
           logger.warn({ err: error, runId: run.id }, "Could not record a stop before process launch");
+        }
+      }
+      // STUDIO-0159: the same record for a legacy run stopped before the dispatch gate without any adapter control yet.
+      if (cancelled && !control && !running && cancelled.status === "cancelled" && cancelled.runtimeMode === "legacy" &&
+          cancelled.executionStage === "preparing") {
+        try {
+          if (await markStopsBeforeDispatchGate(db, { runId: run.id })) {
+            cancelled = (await getRun(run.id)) ?? cancelled;
+            await settleMarkedRunHolds(run.id);
+          }
+        } catch (error) {
+          logger.warn({ err: error, runId: run.id }, "Could not record a stop before the dispatch gate");
         }
       }
 

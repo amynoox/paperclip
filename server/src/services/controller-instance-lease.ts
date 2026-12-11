@@ -1,5 +1,5 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { controllerInstances, type Db } from "@paperclipai/db";
+import { controllerInstances, livenessDb, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import {
   currentControllerBootId, currentProcessSpaceHash, onControllerStamp,
@@ -21,6 +21,13 @@ const SETTLE_RECHECK_MIN_MS = 5_000;
 /** A renewal that has not answered within this bound counts as failed. */
 const RENEW_TIMEOUT_MS = 10_000;
 const RETRY_MS = 5_000;
+// STUDIO-0159: the renewal runs on the private liveness pool with short local bounds, so it cannot
+// queue behind the main pool, and a wait on a lock fails fast instead of holding the lease hostage.
+const RENEW_LOCK_TIMEOUT_MS = 2_000;
+const RENEW_STATEMENT_TIMEOUT_MS = 8_000;
+/** A renewal still running after this long records what its session waits on, and who blocks it. */
+const RENEW_BLOCKER_PROBE_AFTER_MS = 1_000;
+const RENEW_BLOCKER_PROBE_TIMEOUT_MS = 2_000;
 
 export type ControllerInstanceState = "live" | "grace" | "expired" | "fenced" | "stopped";
 /** "holding" saw an in-progress record held by this boot; "holding_stamp" held only for a recent stamp. */
@@ -95,7 +102,16 @@ function renewInDatabase(db: Db): (stampedRecently: boolean) => Promise<RenewRes
     const records = holdsStampedWorkSql(bootId);
     const holds = sql`(${stampedRecently} or ${records})`;
     const expires = sql`now() + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval`;
-    const rows = await db.execute(sql`
+    const pool = livenessDb(db);
+    const rows = await pool.transaction(async tx => {
+      const [session] = await tx.execute(sql`select pg_backend_pid() as pid,
+        set_config('lock_timeout', ${`${RENEW_LOCK_TIMEOUT_MS}ms`}, true) as lock_timeout,
+        set_config('statement_timeout', ${`${RENEW_STATEMENT_TIMEOUT_MS}ms`}, true) as statement_timeout`) as unknown as Array<{ pid: number }>;
+      const pid = Number(session?.pid);
+      const probe = Number.isSafeInteger(pid) && pid > 0
+        ? setTimeout(() => { void logRenewalWait(pool, pid); }, RENEW_BLOCKER_PROBE_AFTER_MS) : undefined;
+      try {
+        return await tx.execute(sql`
       insert into controller_instances (boot_id, process_space, pid, lease_expires_at)
       values (${bootId}, ${currentProcessSpaceHash()}, ${process.pid}, ${expires})
       on conflict (boot_id) do update set
@@ -103,11 +119,37 @@ function renewInDatabase(db: Db): (stampedRecently: boolean) => Promise<RenewRes
         renewed_at = case when ${holds} then now() else controller_instances.renewed_at end
       where controller_instances.fenced_at is null and controller_instances.stopped_at is null
       returning epoch, ${holds} as holds, ${records} as records`) as unknown as Array<{ epoch: string | number; holds: boolean; records: boolean }>;
+      } finally {
+        clearTimeout(probe);
+      }
+    });
     const row = rows[0];
     if (!row) return "fenced";
     if (state) state.epoch = Number(row.epoch);
     return row.records ? "holding" : row.holds ? "holding_stamp" : "idle";
   };
+}
+
+/** Logs the renewal's own wait and the sessions blocking it (pg_blocking_pids), read on another
+ * connection while the renewal is still waiting. Query texts carry placeholders, not values. */
+async function logRenewalWait(db: Db, pid: number): Promise<void> {
+  try {
+    const sessions = await db.transaction(async tx => {
+      await tx.execute(sql`select set_config('statement_timeout', ${`${RENEW_BLOCKER_PROBE_TIMEOUT_MS}ms`}, true)`);
+      return tx.execute(sql`select a.pid, a.pid = ${pid} as renewal, a.application_name, a.state,
+          a.wait_event_type, a.wait_event, round(extract(epoch from now() - a.xact_start)::numeric, 3)::float8 as xact_seconds,
+          left(coalesce(a.query, ''), 300) as query
+        from pg_stat_activity a
+        where a.pid = ${pid} or a.pid = any(pg_blocking_pids(${pid}))`);
+    }) as unknown as Array<{ renewal: boolean }>;
+    const renewal = sessions.find(row => row.renewal) ?? null;
+    const blockers = sessions.filter(row => !row.renewal);
+    logger.warn({ renewal, blockers }, blockers.length
+      ? "controller instance lease renewal is waiting on a lock held by another session"
+      : "controller instance lease renewal is slow");
+  } catch (error) {
+    logger.warn({ err: error }, "controller instance lease renewal wait could not be read");
+  }
 }
 
 function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {

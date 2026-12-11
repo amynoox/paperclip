@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { agents, closeLivenessDb, companies, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
   controllerInstanceLeaseEnabled, proveControllerInstance, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
@@ -37,7 +38,7 @@ suite("controller instance lease: a replaced container's records are provable", 
     await db.delete(controllerInstances);
   });
 
-  afterAll(async () => { await temporary?.cleanup(); });
+  afterAll(async () => { await closeLivenessDb(db, 1); await temporary?.cleanup(); });
 
   const coordinator = { register: () => ({ ready: Promise.resolve(), wake: vi.fn(), stop: async () => {} }) } as unknown as
     ReturnType<typeof createDeliveryWorkCoordinator>;
@@ -368,6 +369,49 @@ suite("controller instance lease: a replaced container's records are provable", 
       await tickControllerInstanceLease();
       expect(await proveControllerInstance(db, currentControllerBootId(), null)).toBe("expired");
     } finally { vi.useRealTimers(); }
+  });
+
+  it("fails a renewal fast when another session holds its row, and logs the blocking statement", async () => {
+    await startHere();
+    const warn = vi.spyOn(logger, "warn");
+    let release!: () => void;
+    let locked!: () => void;
+    const holding = new Promise<void>(resolve => { locked = resolve; });
+    const holder = db.transaction(async tx => {
+      await tx.execute(sql`select boot_id from controller_instances where boot_id = ${currentControllerBootId()} for update`);
+      locked();
+      await new Promise<void>(resolve => { release = resolve; });
+    });
+    try {
+      await holding;
+      currentControllerProcessStamp();
+      const startedAt = Date.now();
+      await tickControllerInstanceLease();
+      // lock_timeout (2 s) ends the wait well before the 10 s client bound.
+      expect(Date.now() - startedAt).toBeLessThan(6_000);
+      expect(readTaskDrain(new Date())).not.toBeNull();
+      const failed = warn.mock.calls.find(([, message]) => message === "controller instance lease renewal failed");
+      const codes: unknown[] = [];
+      for (let error = (failed?.[0] as { err?: unknown } | undefined)?.err; error; error = (error as { cause?: unknown }).cause) {
+        codes.push((error as { code?: unknown }).code);
+      }
+      expect(codes).toContain("55P03");
+      await vi.waitFor(() => expect(warn.mock.calls.some(([, message]) =>
+        message === "controller instance lease renewal is waiting on a lock held by another session")).toBe(true));
+      const waiting = warn.mock.calls.find(([, message]) => message === "controller instance lease renewal is waiting on a lock held by another session");
+      const fields = waiting?.[0] as { renewal: { application_name: string } | null; blockers: Array<{ query: string; state: string }> };
+      expect(fields.renewal?.application_name).toBe("paperclip-controller-lease");
+      expect(fields.blockers).toHaveLength(1);
+      expect(fields.blockers[0]?.query).toMatch(/for update/);
+      expect(fields.blockers[0]?.state).toBe("idle in transaction");
+    } finally {
+      release?.();
+      await holder;
+      warn.mockRestore();
+    }
+    await tickControllerInstanceLease();
+    expect(readTaskDrain(new Date())).toBeNull();
+    expect(await proveControllerInstance(db, currentControllerBootId(), null)).toBe("live");
   });
 
   it("rides out a 45 s database outage: quiesces dispatch, never exits, and resumes", async () => {
