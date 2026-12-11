@@ -4915,7 +4915,7 @@
         "Called after each marker write: the two stop paths of heartbeat/run-control.ts (scoped to the run) and the pause proof of agent-execution-stop.ts (scoped to the paused agents). A failure there is logged and never stops the stop path.",
         "The one-time sweep runs at server start, unscoped, tracked as idle work: it settles the holds made before this fix and any whose settlement at marking time failed; it finds nothing at the next start."
       ],
-      "commits": [],
+      "commits": ["5e9040cfb624e3a280d4c56888ecb86740d010d9"],
       "origin": "Production 10 Dec 2026 (TR-6138, TR-6135); holds resolved by the Board on 11 Dec 2026; blocking ticket TR-6162."
     }
   ]
