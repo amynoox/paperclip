@@ -4957,7 +4957,9 @@
         "The pause route commits the pause first (pauseAgent), then awaits the stop of the agent's runs at most PAPERCLIP_PAUSE_ROUTE_STOP_WAIT_MS (default 10 000 ms). No transaction stays open during the stop: cancelRun commits its supersession and fence transactions before it stops the process or waits for the adapter. A stop failure within the bound is returned as before; a stop still running at the bound goes on as tracked server work, its failure logged, and the answer carries pauseStopPending true. The lifecycle worker concludes the pause once the proof holds, as before.",
         "The controller lease renewal runs on the private liveness pool (livenessDb, application paperclip-controller-lease) in one transaction with lock_timeout 2 000 ms and statement_timeout 8 000 ms, both below the 10 000 ms client bound. A renewal still waiting after 1 000 ms reads, on another liveness connection with its own short statement_timeout, its own pg_stat_activity row and those of pg_blocking_pids, and logs them (state, wait event, transaction age, first 300 characters of the statement text, which carries placeholders, not values). A lock wait past the bound fails with 55P03; the existing failure path (retry, dispatch quiesced, lease lost only after the outage bound) is unchanged."
       ],
-      "commits": [],
+      "commits": [
+        "8da26049e7a74ffe45b61be6d09313a64e2eb063"
+      ],
       "origin": "Production 11 Dec 2026 (CTO left pausing during the grouped window, released by a guarded repair); bench study of the pause during preparing on 11 Dec 2026."
     }
   ]
