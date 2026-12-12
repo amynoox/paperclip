@@ -1,8 +1,35 @@
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
+import { projectWorkspaces, type Db } from "@paperclipai/db";
 import type { ExecutionWorkspace } from "@paperclipai/shared";
+import { and, eq } from "drizzle-orm";
 import { parseObject } from "../adapters/utils.js";
-import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { resolveManagedProjectWorkspaceDir, resolvePaperclipInstanceRoot } from "../home-paths.js";
+
+/**
+ * STUDIO-0161: a project whose every workspace is a remote-managed placeholder
+ * (no local path, no repository) has no local files to offer. Its managed base
+ * is an empty directory, never a Git checkout, so an isolated task there cannot
+ * get a worktree. Any configured path or repository, or a Git checkout placed
+ * in the managed base, keeps the regular preparation and its failures.
+ */
+export async function isSourcelessRemoteManagedProject(db: Db, input: {
+  companyId: string;
+  projectWorkspaceId: string;
+}): Promise<boolean> {
+  const [selected] = await db.select({ projectId: projectWorkspaces.projectId }).from(projectWorkspaces)
+    .where(and(eq(projectWorkspaces.id, input.projectWorkspaceId), eq(projectWorkspaces.companyId, input.companyId)));
+  if (!selected?.projectId) return false;
+  const rows = await db.select({ sourceType: projectWorkspaces.sourceType, cwd: projectWorkspaces.cwd, repoUrl: projectWorkspaces.repoUrl })
+    .from(projectWorkspaces)
+    .where(and(eq(projectWorkspaces.companyId, input.companyId), eq(projectWorkspaces.projectId, selected.projectId)));
+  if (rows.length === 0 || rows.some((row) => row.sourceType !== "remote_managed" || Boolean(row.cwd?.trim()) || Boolean(row.repoUrl?.trim()))) {
+    return false;
+  }
+  const base = resolveManagedProjectWorkspaceDir({ companyId: input.companyId, projectId: selected.projectId });
+  // Only a confirmed absence counts; an unreadable base keeps the regular path.
+  return lstat(path.join(base, ".git")).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+}
 
 /** A repository-free sandbox task needs isolation, but has no Git base. */
 export function shouldUseIsolatedTaskDirectory(input: {

@@ -2912,6 +2912,7 @@ export function heartbeatService(
         materializeNativeChatWorktree,
         explicitTaskDirectory,
         useIsolatedTaskDirectory,
+        sourcelessRemoteTaskDirectory,
       } = await timePreparation("environment_selection", () => selectHeartbeatEnvironment(db, {
         run, agent,
         // STUDIO-0126: a responder's run selects no workspace of the task (no binding to reuse, no task directory).
@@ -3006,6 +3007,7 @@ export function heartbeatService(
           effectiveExecutionWorkspaceMode,
           requestedExecutionWorkspaceMode,
           useIsolatedTaskDirectory,
+          sourcelessRemoteTaskDirectory,
           nativeChatWorkspaceScope,
           projectExecutionWorkspacePolicy,
           issueExecutionWorkspaceSettings,
