@@ -5033,7 +5033,9 @@
         "The launch check for Git-sensitive local adapters (assertGitSensitiveAdapterWorkspaceValid) asked the task directory for Git metadata because the task names a project workspace. Only the task directory chosen in this bounded case carries remoteManagedWorkspace: true, the flag that check already honours for remote-managed workspaces; every other task directory and workspace is unchanged.",
         "Known limit: a task already bound, before this change, to a workspace record of another shape (as the 13 closed tasks of that project whose binding came from the seed) keeps that binding when reopened; the change acts on new isolated tasks and on tasks a Retry has bound to their attempt directory."
       ],
-      "commits": [],
+      "commits": [
+        "d384173737c8792138ae40c8059ac875fe9da62d"
+      ],
       "origin": "Production 11-12 Dec 2026 (TR-5869, TR-6213, TR-6250: an isolated task on a remote-managed project without local files failed every run after the one a Retry opened)."
     }
   ]
