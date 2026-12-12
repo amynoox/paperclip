@@ -4961,6 +4961,39 @@
         "8da26049e7a74ffe45b61be6d09313a64e2eb063"
       ],
       "origin": "Production 11 Dec 2026 (CTO left pausing during the grouped window, released by a guarded repair); bench study of the pause during preparing on 11 Dec 2026."
+    },
+    {
+      "id": "STUDIO-0160",
+      "title": "The settlement of a legacy run tries again when its task row is held past the lock timeout, instead of failing the run",
+      "status": "implemented-not-deployed",
+      "problem": "On 12 Dec 2026 the CTO's run on TR-6222 had done its work, but its final write (terminalizeLegacyExecution, called by the run status write) waited on the task row, locked by the checkout of a Dev Unity run on the same task. The settlement's lock_timeout of 1 s refused the lock with SQLSTATE 55P03; the error left the settlement, the run was recorded failed and the role went to error, although nothing was wrong with its work.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Legacy run settlement (server): terminalizeLegacyExecution in legacy-execution-recovery.ts, used by the run status write and the recovery paths.",
+      "paths": [
+        "server/src/services/legacy-execution-recovery.ts",
+        "server/src/__tests__/legacy-settlement-lock-retry.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-12",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"55P03\"",
+          "gh search prs --repo paperclipai/paperclip \"terminalizeLegacyExecution\"",
+          "gh search prs --repo paperclipai/paperclip \"lock_timeout terminalize\"",
+          "git show upstream/master:server/src/services/legacy-execution-recovery.ts"
+        ],
+        "details": "Upstream master (9cde398cc, 10 Dec 2026) has the same settlement transaction with lock_timeout 1 000 ms and no retry. Open #17846 takes FOR NO KEY UPDATE instead of FOR UPDATE in the settlement; that lock still conflicts with the FOR UPDATE of a checkout, so it does not cover this case. Open #24582 retries a comment write that loses a deadlock, another path. Nothing is taken from them."
+      },
+      "validation": "vitest against PostgreSQL 18: the new legacy-settlement-lock-retry (3 of 3; each wait is logged) and the six neighbouring suites that call the settlement (heartbeat-run-terminalize-before-release 17, heartbeat-run-lease-release-terminalization 7, execution-control-work 27, legacy-explicit-continuation-recovery 4, pause-resume-continuation 54, workspace-recovery-preparation-gates 48): 160 of 160 pass. Control pass, base sources with the new tests: 3 of 3 fail (the first two with 55P03 after the single 1 s lock wait, the third on its bound since the base gives up after one attempt). The holder is another database connection taking FOR UPDATE on the task row, as a checkout does. Server typecheck: the same 309 errors on the base and with the change, none in a changed file.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "Upstream retries, or waits long enough for, the settlement of a legacy run whose task row is held by another run's checkout, instead of failing the run on the lock timeout.",
+      "upgradeDecisions": [
+        "retryOnLockNotAvailable runs the whole settlement transaction again when it fails with SQLSTATE 55P03 (code or cause code), at most LEGACY_SETTLEMENT_LOCK_ATTEMPTS (5) attempts, waiting 200 ms times the attempt number between attempts and logging each wait with the run and task ids. Each attempt keeps lock_timeout 1 000 ms and statement_timeout 15 000 ms, so no attempt queues long behind a holder; the worst case is about 7 s, after which the last 55P03 is thrown as before.",
+        "A retry is exact: the transaction body uses only its own transaction, re-reads the run under lock and writes it only while its status is the one it read; the patch, which the body can change, is now copied inside each attempt. Inside the caller's transaction (the run status write passes its own), the settlement's transaction is a savepoint, so a refused lock rolls back to it and the caller's transaction stays usable for the next attempt."
+      ],
+      "commits": [],
+      "origin": "Production 12 Dec 2026 (TR-6222: the CTO's run lost its final write behind a Dev Unity checkout and the role went to error)."
     }
   ]
 }
