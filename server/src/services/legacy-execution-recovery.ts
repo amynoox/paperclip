@@ -35,10 +35,37 @@ import { issueService } from "./issues.js";
 import { isInterruptedNativePreparation, isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { recordLegacyShutdownBeforeDispatch, SERVER_SHUTDOWN_INTERRUPTED_CODE } from "./legacy-shutdown-before-dispatch.js";
+import { logger } from "../middleware/logger.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 export const LEGACY_RECOVERY_CAUSE = "legacy_execution_requires_reconciliation";
 export const LEGACY_DISPOSITION_SUPPRESSION_KEY = "legacyDispositionDispatchSuppression";
+
+/** STUDIO-0160: attempts of the settlement of a legacy run when a row it locks is held past its lock_timeout. */
+export const LEGACY_SETTLEMENT_LOCK_ATTEMPTS = 5;
+const LEGACY_SETTLEMENT_LOCK_BACKOFF_MS = 200;
+
+function isLockNotAvailable(error: unknown) {
+  const failure = error as { code?: string; cause?: { code?: string } } | null;
+  return (failure?.cause?.code ?? failure?.code) === "55P03";
+}
+
+/** Runs a whole transaction again when PostgreSQL refuses a row lock at the lock_timeout (SQLSTATE 55P03).
+ * Production, 12 Dec 2026: a run that had finished its work lost its final write to a 1 s wait on its task row,
+ * held by another run's checkout, and was recorded failed with its role in error. The wait stays short per attempt,
+ * so no transaction queues long behind a holder; the last refusal is thrown as before. */
+export async function retryOnLockNotAvailable<T>(operation: () => Promise<T>,
+  context: Record<string, unknown> = {}, attempts = LEGACY_SETTLEMENT_LOCK_ATTEMPTS): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isLockNotAvailable(error) || attempt >= attempts) throw error;
+      logger.warn({ ...context, attempt, attempts }, "legacy run settlement waited past its lock timeout; trying again");
+      await new Promise(resolve => setTimeout(resolve, LEGACY_SETTLEMENT_LOCK_BACKOFF_MS * attempt));
+    }
+  }
+}
 type SuppressionRun = Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson"> &
   Partial<Pick<Run, "id" | "controllerBootId" | "processPid" | "processGroupId" | "executionStage" | "runnerProfileJson">>;
 
@@ -147,13 +174,15 @@ export async function terminalizeLegacyExecution(input: {
   workspaceRestoreSource?: LegacyWorkspaceRestoreSource;
 }) {
   const { db, run, status } = input;
-  let patch = input.patch;
   const issueId =
     run.nativeIssueId ?? run.issueId ??
     (typeof run.contextSnapshot?.issueId === "string"
       ? run.contextSnapshot.issueId
       : null);
-  return db.transaction(async (tx) => {
+  // STUDIO-0160: a lock still held at the bound fails the whole transaction, and nothing of it is kept, so it is
+  // tried again whole after a short wait. The status re-read under lock and the status guard keep a retry exact.
+  return retryOnLockNotAvailable(() => db.transaction(async (tx) => {
+    let patch = input.patch;
     await tx.execute(
       sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
     );
@@ -358,7 +387,7 @@ export async function terminalizeLegacyExecution(input: {
       });
     }
     return updated;
-  });
+  }), { runId: run.id, issueId });
 }
 
 export async function settleInterruptedNativeBootstrap(

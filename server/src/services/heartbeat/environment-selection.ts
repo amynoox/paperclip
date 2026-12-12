@@ -18,7 +18,7 @@ import {
   type ParsedExecutionWorkspaceMode,
 } from "../execution-workspace-policy.js";
 import { assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAccess } from "../task-workspace-access.js";
-import { isBoundIsolatedTaskDirectory, shouldUseIsolatedTaskDirectory } from "../isolated-task-directory.js";
+import { isBoundIsolatedTaskDirectory, isSourcelessRemoteManagedProject, shouldUseIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readTaskDirectoryRetention } from "../isolated-task-directory-retention.js";
 import { isBoundFreshPluginTaskDirectory } from "../provider-fresh-workspace.js";
 import {
@@ -494,13 +494,26 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     ...(reusableExistingExecutionWorkspace?.providerType === "adapter_managed" ? [config.workspaceStrategy] : []),
     issueAssigneeOverrides?.adapterConfig?.workspaceStrategy,
     projectExecutionWorkspacePolicy?.workspaceStrategy, issueExecutionWorkspaceSettings?.workspaceStrategy];
+  // STUDIO-0161: an isolated task without a named strategy, on a project whose
+  // workspaces are all remote-managed placeholders, has no Git base to branch
+  // from. It gets its own task directory, created once and reused by every
+  // later run of the task, instead of a worktree of an empty managed base.
+  const sourcelessRemoteProject = !controllerOnly && issueId !== null && Boolean(issueRef?.projectWorkspaceId) &&
+    requestedExecutionWorkspaceMode === "isolated_workspace" && !workspaceProjectContext?.hasWorkspace &&
+    !nativeChatWorkspaceScope && selectedEnvironmentForConfig?.driver !== "plugin" &&
+    !projectExecutionWorkspacePolicy?.storageProviderPluginId &&
+    taskWorkspaceIntent?.selection.kind !== "configured_source" &&
+    [config.workspaceStrategy, issueAssigneeOverrides?.adapterConfig?.workspaceStrategy,
+      projectExecutionWorkspacePolicy?.workspaceStrategy, issueExecutionWorkspaceSettings?.workspaceStrategy]
+      .every(value => Object.keys(parseObject(value)).length === 0) &&
+    await isSourcelessRemoteManagedProject(db, { companyId: agent.companyId, projectWorkspaceId: issueRef!.projectWorkspaceId! });
   // RC-58: a native restart re-prepares its admitted workspace. When that is
   // the task's own bound directory (for example a fresh Retry attempt), it keeps
   // its directory strategy; it never becomes the base of a new git worktree.
   const boundTaskDirectory = !controllerOnly && !fresh && issueId !== null && issueRef !== null &&
     (!nativeRecoveryExecutionWorkspaceId || nativeRecoveryExecutionWorkspaceId === issueRef.executionWorkspaceId) &&
     requestedShouldReuseExisting && requestedExecutionWorkspaceMode === "isolated_workspace" &&
-    !workspaceProjectContext?.hasWorkspace && !issueRef.projectWorkspaceId &&
+    !workspaceProjectContext?.hasWorkspace && (!issueRef.projectWorkspaceId || sourcelessRemoteProject) &&
     taskWorkspaceIntent?.selection.kind !== "configured_source" &&
     (taskWorkspaceIntent?.selection.kind !== "existing" || taskWorkspaceIntent.selection.workspaceId === issueRef.executionWorkspaceId) &&
     (await isBoundIsolatedTaskDirectory({ companyId: agent.companyId, issueId,
@@ -518,7 +531,10 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   if (retainedDirectory && !boundTaskDirectory) throw new WorkspaceValidationFailure("The saved Retry task directory is unavailable.", {
     workspaceValidation: { reason: "isolated_task_directory_binding_mismatch", issueId },
   });
-  const useIsolatedTaskDirectory = !controllerOnly && issueRef !== null && (reuseTaskDirectory || (fresh && !workspaceProjectContext?.hasWorkspace && !issueRef.projectWorkspaceId) || shouldUseIsolatedTaskDirectory({
+  const useIsolatedTaskDirectory = !controllerOnly && issueRef !== null && (reuseTaskDirectory ||
+    (fresh && !workspaceProjectContext?.hasWorkspace && (!issueRef.projectWorkspaceId || sourcelessRemoteProject)) ||
+    // First run: no binding yet, so the stable task directory is created.
+    (sourcelessRemoteProject && !fresh && !reusableExistingExecutionWorkspace) || shouldUseIsolatedTaskDirectory({
     trustPreset: trustPreset.kind,
     environmentDriver: selectedEnvironmentForConfig?.driver ?? null,
     mode: requestedExecutionWorkspaceMode,
@@ -554,5 +570,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     materializeNativeChatWorktree,
     explicitTaskDirectory,
     useIsolatedTaskDirectory,
+    // STUDIO-0161: the task directory stands in for a remote-managed placeholder.
+    sourcelessRemoteTaskDirectory: useIsolatedTaskDirectory && sourcelessRemoteProject,
   };
 }

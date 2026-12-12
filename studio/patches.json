@@ -4961,6 +4961,82 @@
         "8da26049e7a74ffe45b61be6d09313a64e2eb063"
       ],
       "origin": "Production 11 Dec 2026 (CTO left pausing during the grouped window, released by a guarded repair); bench study of the pause during preparing on 11 Dec 2026."
+    },
+    {
+      "id": "STUDIO-0160",
+      "title": "The settlement of a legacy run tries again when its task row is held past the lock timeout, instead of failing the run",
+      "status": "implemented-not-deployed",
+      "problem": "On 12 Dec 2026 the CTO's run on TR-6222 had done its work, but its final write (terminalizeLegacyExecution, called by the run status write) waited on the task row, locked by the checkout of a Dev Unity run on the same task. The settlement's lock_timeout of 1 s refused the lock with SQLSTATE 55P03; the error left the settlement, the run was recorded failed and the role went to error, although nothing was wrong with its work.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Legacy run settlement (server): terminalizeLegacyExecution in legacy-execution-recovery.ts, used by the run status write and the recovery paths.",
+      "paths": [
+        "server/src/services/legacy-execution-recovery.ts",
+        "server/src/__tests__/legacy-settlement-lock-retry.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-12",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"55P03\"",
+          "gh search prs --repo paperclipai/paperclip \"terminalizeLegacyExecution\"",
+          "gh search prs --repo paperclipai/paperclip \"lock_timeout terminalize\"",
+          "git show upstream/master:server/src/services/legacy-execution-recovery.ts"
+        ],
+        "details": "Upstream master (9cde398cc, 10 Dec 2026) has the same settlement transaction with lock_timeout 1 000 ms and no retry. Open #17846 takes FOR NO KEY UPDATE instead of FOR UPDATE in the settlement; that lock still conflicts with the FOR UPDATE of a checkout, so it does not cover this case. Open #24582 retries a comment write that loses a deadlock, another path. Nothing is taken from them."
+      },
+      "validation": "vitest against PostgreSQL 18: the new legacy-settlement-lock-retry (3 of 3; each wait is logged) and the six neighbouring suites that call the settlement (heartbeat-run-terminalize-before-release 17, heartbeat-run-lease-release-terminalization 7, execution-control-work 27, legacy-explicit-continuation-recovery 4, pause-resume-continuation 54, workspace-recovery-preparation-gates 48): 160 of 160 pass. Control pass, base sources with the new tests: 3 of 3 fail (the first two with 55P03 after the single 1 s lock wait, the third on its bound since the base gives up after one attempt). The holder is another database connection taking FOR UPDATE on the task row, as a checkout does. Server typecheck: the same 309 errors on the base and with the change, none in a changed file.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "Upstream retries, or waits long enough for, the settlement of a legacy run whose task row is held by another run's checkout, instead of failing the run on the lock timeout.",
+      "upgradeDecisions": [
+        "retryOnLockNotAvailable runs the whole settlement transaction again when it fails with SQLSTATE 55P03 (code or cause code), at most LEGACY_SETTLEMENT_LOCK_ATTEMPTS (5) attempts, waiting 200 ms times the attempt number between attempts and logging each wait with the run and task ids. Each attempt keeps lock_timeout 1 000 ms and statement_timeout 15 000 ms, so no attempt queues long behind a holder; the worst case is about 7 s, after which the last 55P03 is thrown as before.",
+        "A retry is exact: the transaction body uses only its own transaction, re-reads the run under lock and writes it only while its status is the one it read; the patch, which the body can change, is now copied inside each attempt. Inside the caller's transaction (the run status write passes its own), the settlement's transaction is a savepoint, so a refused lock rolls back to it and the caller's transaction stays usable for the next attempt."
+      ],
+      "commits": [
+        "8efa0b1ba865d173c9e01f957d7d5cff1438e696"
+      ],
+      "origin": "Production 12 Dec 2026 (TR-6222: the CTO's run lost its final write behind a Dev Unity checkout and the role went to error)."
+    },
+    {
+      "id": "STUDIO-0161",
+      "title": "An isolated task on a project without local files keeps its own task directory, created once and reused, instead of a Git worktree of an empty base",
+      "status": "implemented-not-deployed",
+      "problem": "On 11 and 12 Dec 2026 three tasks (TR-5869, TR-6213, TR-6250) asked for an isolated workspace on a project whose only workspace is a remote-managed placeholder: no local path, no repository. With no named strategy, every run asked for a Git worktree of the project's managed base, an empty folder that is not a Git checkout, and failed workspace_validation_failed (git_worktree_base_not_git_checkout) before the engine started. The run a Retry opened in a fresh task directory worked; the next run of the task failed again. The tasks were unblocked by hand with a project_primary strategy written on each.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Run environment selection (server): selectHeartbeatEnvironment in heartbeat/environment-selection.ts, with isSourcelessRemoteManagedProject in isolated-task-directory.ts.",
+      "paths": [
+        "server/src/services/isolated-task-directory.ts",
+        "server/src/services/heartbeat/environment-selection.ts",
+        "server/src/services/heartbeat/workspace-preparation.ts",
+        "server/src/services/heartbeat.ts",
+        "server/src/__tests__/remote-managed-task-directory.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-12",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"git_worktree_base_not_git_checkout\"",
+          "gh search prs --repo paperclipai/paperclip \"remote_managed isolated\"",
+          "gh search prs --repo paperclipai/paperclip \"missing_git_metadata\"",
+          "gh pr view 22972 --repo paperclipai/paperclip",
+          "git show upstream/master:server/src/services/heartbeat/environment-selection.ts"
+        ],
+        "details": "Upstream paperclipai/paperclip#22972 (merged 9 Dec 2026, after our base) gives repository-free tasks a persistent task directory, but its shouldUseIsolatedTaskDirectory still requires that the task has no project workspace (!projectWorkspaceId). The three tasks here name a remote-managed placeholder workspace, so upstream master still sends them to a Git worktree of the empty base. No open or merged upstream change covers a project whose only workspaces are remote-managed placeholders. Nothing is taken from upstream; when #22972 is taken in, this piece narrows to the projectWorkspaceId clause."
+      },
+      "validation": "12 Dec 2026, vitest against PostgreSQL 18 on the base sources plus STUDIO-0160 and this change: remote-managed-task-directory 7 of 7 pass (the three tasks' case, with a Retry then the next run finding the attempt directory and its file; without a Retry, the task's own directory created once and found by two later runs, one of them scheduled by the server; controls: a configured repository that cannot be cloned, a configured local path without Git and a named git_worktree strategy still fail with their reason; a shared task unchanged; unit test). Control pass with the base sources: the two tests of the three tasks' case fail with git_worktree_base_not_git_checkout, the other five pass. Neighbouring suites: environment-selection 23, workspace-preparation 142, workspace-recovery-admission 147, workspace-recovery-preparation 81, native-chat-workspace 7, heartbeat-workspace-session 185, heartbeat-execution-configuration 40, isolated-task-directory-retention 41, responder-task-workspace 3, engine-stop-proof 45, plugin-fresh-workspaces 6, remote-workspace-file-resources 67, workspace-preparation-history 16: all pass. late-result-session-kept (2 of 70) and heartbeat-process-recovery (252 of 438) fail on the same tests with and without the change on this bench. Server typecheck: the same 309 errors as the base, none in a changed file.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "Upstream gives an isolated task on a project without local files a working directory of its own that later runs of the task reuse, instead of a worktree of the empty managed base.",
+      "upgradeDecisions": [
+        "The case is bounded: the task asks for isolated_workspace; no strategy is named by the agent, its task override, the project policy or the task; the project has no storage plugin and the environment is not a plugin; the run is not an external chat's; the task has no configured source selection; every workspace of the project is remote_managed with neither path nor repository; and the managed base holds no .git (only a confirmed absence counts). A configured repository, a local path without Git, a named strategy or a Git checkout placed in the base keep the regular preparation and its failures.",
+        "The directory is the task's own. A first run with no binding creates isolated-workspaces/<company>/<task>; the run a Retry opens keeps its attempt directory, as before. Every later run reuses the bound directory through the same binding check as a repository-free task (isBoundIsolatedTaskDirectory), never a new folder per run.",
+        "The launch check for Git-sensitive local adapters (assertGitSensitiveAdapterWorkspaceValid) asked the task directory for Git metadata because the task names a project workspace. Only the task directory chosen in this bounded case carries remoteManagedWorkspace: true, the flag that check already honours for remote-managed workspaces; every other task directory and workspace is unchanged.",
+        "Known limit: a task already bound, before this change, to a workspace record of another shape (as the 13 closed tasks of that project whose binding came from the seed) keeps that binding when reopened; the change acts on new isolated tasks and on tasks a Retry has bound to their attempt directory."
+      ],
+      "commits": [
+        "d384173737c8792138ae40c8059ac875fe9da62d"
+      ],
+      "origin": "Production 11-12 Dec 2026 (TR-5869, TR-6213, TR-6250: an isolated task on a remote-managed project without local files failed every run after the one a Retry opened)."
     }
   ]
 }
