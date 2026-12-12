@@ -143,6 +143,7 @@ export interface HeartbeatWorkspacePreparationInput {
     effectiveExecutionWorkspaceMode: ParsedExecutionWorkspaceMode;
     requestedExecutionWorkspaceMode: ParsedExecutionWorkspaceMode;
     useIsolatedTaskDirectory: boolean;
+    sourcelessRemoteTaskDirectory?: boolean;
     nativeChatWorkspaceScope: NativeChatWorkspaceScope | null;
     projectExecutionWorkspacePolicy: ProjectExecutionWorkspacePolicy | null;
     issueExecutionWorkspaceSettings: IssueExecutionWorkspaceSettings | null;
@@ -240,6 +241,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     effectiveExecutionWorkspaceMode,
     requestedExecutionWorkspaceMode,
     useIsolatedTaskDirectory,
+    sourcelessRemoteTaskDirectory,
     nativeChatWorkspaceScope,
     projectExecutionWorkspacePolicy,
     issueExecutionWorkspaceSettings,
@@ -585,6 +587,9 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
             warnings: [],
             baseCwdFallback: false,
             materializationFailures: [],
+            // STUDIO-0161: this directory replaces a remote-managed placeholder that has no
+            // repository on this host, so the launch check does not ask it for Git metadata.
+            ...(sourcelessRemoteTaskDirectory ? { remoteManagedWorkspace: true } : {}),
           },
         });
       }

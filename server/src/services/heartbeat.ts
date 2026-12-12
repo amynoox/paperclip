@@ -3196,6 +3196,7 @@ export function heartbeatService(
           effectiveExecutionWorkspaceMode: workspaceSelection.effectiveExecutionWorkspaceMode,
           requestedExecutionWorkspaceMode,
           useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
+          sourcelessRemoteTaskDirectory: workspaceSelection.sourcelessRemoteTaskDirectory,
           nativeChatWorkspaceScope: workspaceSelection.nativeChatWorkspaceScope,
           projectExecutionWorkspacePolicy,
           issueExecutionWorkspaceSettings,
