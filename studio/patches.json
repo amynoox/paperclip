@@ -4992,7 +4992,9 @@
         "retryOnLockNotAvailable runs the whole settlement transaction again when it fails with SQLSTATE 55P03 (code or cause code), at most LEGACY_SETTLEMENT_LOCK_ATTEMPTS (5) attempts, waiting 200 ms times the attempt number between attempts and logging each wait with the run and task ids. Each attempt keeps lock_timeout 1 000 ms and statement_timeout 15 000 ms, so no attempt queues long behind a holder; the worst case is about 7 s, after which the last 55P03 is thrown as before.",
         "A retry is exact: the transaction body uses only its own transaction, re-reads the run under lock and writes it only while its status is the one it read; the patch, which the body can change, is now copied inside each attempt. Inside the caller's transaction (the run status write passes its own), the settlement's transaction is a savepoint, so a refused lock rolls back to it and the caller's transaction stays usable for the next attempt."
       ],
-      "commits": [],
+      "commits": [
+        "8efa0b1ba865d173c9e01f957d7d5cff1438e696"
+      ],
       "origin": "Production 12 Dec 2026 (TR-6222: the CTO's run lost its final write behind a Dev Unity checkout and the role went to error)."
     }
   ]
