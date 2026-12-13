@@ -880,6 +880,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       : adapterExecutionTargetRemoteCwd(executionTarget, cwd);
     const preparedExecutionTargetRuntime = executionTargetIsRemote
       ? await (async () => {
+          // STUDIO-0162: a run stopped before its remote preparation never starts it.
+          ctx.signal?.throwIfAborted();
           await onLog(
             "stdout",
             `[paperclip] Syncing ${targetWorkspaceRealization?.mode === "in_place" ? "CODEX_HOME" : "workspace and CODEX_HOME"} to ${describeAdapterExecutionTarget(executionTarget)}.\n`,
@@ -898,6 +900,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             runId,
             target: executionTarget,
             adapterKey: "codex",
+            signal: ctx.signal,
             timeoutSec,
             workspaceLocalDir: cwd,
             workspaceRemoteDir:

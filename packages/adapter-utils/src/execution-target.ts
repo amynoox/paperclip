@@ -1565,6 +1565,11 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
    * temp workspace and pass `[]` so a failed restore does not stall the Test.
    */
   workspaceRestoreRetryDelaysMs?: readonly number[];
+  /**
+   * STUDIO-0162: the run's host signal. The SSH lane checks it between its
+   * preparation steps, so a run stopped while it prepares never goes on.
+   */
+  signal?: AbortSignal;
 }): Promise<PreparedAdapterExecutionTargetRuntime> {
   const target = input.target ?? { kind: "local" as const };
   if (target.kind === "local") {
@@ -1585,6 +1590,7 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
     const prepared = await prepareRemoteManagedRuntime({
       spec: target.spec,
       runId: input.runId,
+      signal: input.signal,
       adapterKey: input.adapterKey,
       workspaceLocalDir: input.workspaceLocalDir,
       workspaceRemoteDir: input.workspaceRemoteDir,

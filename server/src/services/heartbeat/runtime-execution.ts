@@ -57,7 +57,9 @@ import { isConversation } from "../agent-conversations.js";
 import { withAdapterExecutionPhase } from "@paperclipai/adapter-utils/execution-phase";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { recordLiveProviderStopProof, recordProviderIdentityAnnouncement } from "../provider-stop-proof.js";
-import { registerAdapterExecutionControl } from "../adapter-execution-control.js";
+import { adapterExecutionControls, registerAdapterExecutionControl } from "../adapter-execution-control.js";
+import { guardProviderStartAnnouncement } from "../provider-start-guard.js";
+import { runningProcesses } from "../../adapters/index.js";
 import { withAdapterInteractiveControl, selectsAdapterInteractiveControl, ADAPTER_STEERING_EVENT } from "../adapter-interactive-control.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { resolveManagedOpenAiBilling } from "@paperclipai/adapter-utils";
@@ -964,7 +966,14 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runtimeMcp,
               runtimeTools,
               onLog,
-              onMeta: onAdapterMeta,
+              // STUDIO-0162: a run cancelled while its adapter prepared never starts its provider.
+              onMeta: guardProviderStartAnnouncement({
+                runId: run.id,
+                controller: executionControl.controller,
+                onMeta: onAdapterMeta,
+                readRunStatus: async () => (await getRun(run.id))?.status ?? null,
+                providerOwned: () => runningProcesses.has(run.id) || adapterExecutionControls.has(run.id),
+              }),
               onEvent: onAdapterEvent,
               onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,
               onExecutionPhase: executionControl.phases.enter,
