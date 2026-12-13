@@ -5082,7 +5082,9 @@
         "Rejected: registering a cancellation control for codex_local. It would change its stop from a signal sequence to the control path, with the proof requirements of that path; the onMeta guard covers every adapter without a control.",
         "Known limit: a preparation step already in flight (one transfer) finishes before the refusal; the pause waits for that step and the workspace restore, never for an engine run. For an adapter without a control, a cancellation does not abort the run's signal (only a lost controller lease does); the onMeta guard reads the run's status directly and does not depend on it."
       ],
-      "commits": [],
+      "commits": [
+        "f34dff3cf8b8309e5ab16d7d364c07bd928b84be"
+      ],
       "origin": "Production 13 Dec 2026 (run 6921079d: cancelled by a pause at 17:40:09 while preparing, adapter.invoke at 17:41:44, pause closed at 17:45:39)."
     }
   ]
