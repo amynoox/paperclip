@@ -157,7 +157,14 @@ export async function prepareRemoteManagedRuntime(input: {
   // Upload progress sink. Threaded for the byte-counting transport rewrite; the
   // child task wires it into the workspace/asset transfers.
   onProgress?: RuntimeProgressSink;
+  /**
+   * STUDIO-0162: the run's host signal. Checked before each preparation step;
+   * a step already in flight is never cut. Once the workspace is synced, an
+   * abort restores it exactly like a failed asset sync.
+   */
+  signal?: AbortSignal;
 }): Promise<PreparedRemoteManagedRuntime> {
+  input.signal?.throwIfAborted();
   const baseWorkspaceRemoteDir = input.workspaceRemoteDir ?? input.spec.remoteCwd;
   const syncWorkspace = input.syncWorkspace !== false;
   const workspaceRemoteDir = syncWorkspace
@@ -204,9 +211,24 @@ export async function prepareRemoteManagedRuntime(input: {
     });
   }
 
+  const restorePreparedWorkspace = async () => {
+    if (preparedWorkspace && baselineSnapshot) {
+      await restoreWorkspaceFromSshExecution({
+        spec: input.spec,
+        localDir: input.workspaceLocalDir,
+        remoteDir: workspaceRemoteDir,
+        baselineSnapshot,
+        restoreGitHistory: preparedWorkspace.gitBacked,
+        onProgress: input.onProgress,
+        repositories: repositoryBaselines,
+      });
+    }
+  };
   const assetDirs: Record<string, string> = {};
   try {
+    input.signal?.throwIfAborted();
     for (const asset of input.assets ?? []) {
+      input.signal?.throwIfAborted();
       const remoteDir = path.posix.join(runtimeRootDir, asset.key);
       assetDirs[asset.key] = remoteDir;
       await syncDirectoryToSsh({
@@ -219,18 +241,9 @@ export async function prepareRemoteManagedRuntime(input: {
         progressLabel: asset.key,
       });
     }
+    input.signal?.throwIfAborted();
   } catch (error) {
-    if (preparedWorkspace && baselineSnapshot) {
-      await restoreWorkspaceFromSshExecution({
-        spec: input.spec,
-        localDir: input.workspaceLocalDir,
-        remoteDir: workspaceRemoteDir,
-        baselineSnapshot,
-        restoreGitHistory: preparedWorkspace.gitBacked,
-        onProgress: input.onProgress,
-        repositories: repositoryBaselines,
-      });
-    }
+    await restorePreparedWorkspace();
     throw error;
   }
 
@@ -241,6 +254,10 @@ export async function prepareRemoteManagedRuntime(input: {
   // the other projects continue (no workspace restore, unlike an asset failure).
   const additionalSourceDirs: Record<string, string> = {};
   for (const source of input.additionalSources ?? []) {
+    if (input.signal?.aborted) {
+      await restorePreparedWorkspace();
+      input.signal.throwIfAborted();
+    }
     const { localPath, projectId, ignoreResolution } = source;
     try {
       if (!path.posix.isAbsolute(localPath)) {
@@ -278,6 +295,10 @@ export async function prepareRemoteManagedRuntime(input: {
         `[paperclip] Failed to stage referenced project ${projectId}; skipping it. ${String(error)}`,
       );
     }
+  }
+  if (input.signal?.aborted) {
+    await restorePreparedWorkspace();
+    input.signal.throwIfAborted();
   }
 
   return {
