@@ -5037,6 +5037,55 @@
         "d384173737c8792138ae40c8059ac875fe9da62d"
       ],
       "origin": "Production 11-12 Dec 2026 (TR-5869, TR-6213, TR-6250: an isolated task on a remote-managed project without local files failed every run after the one a Retry opened)."
+    },
+    {
+      "id": "STUDIO-0162",
+      "title": "A run cancelled while its adapter prepares never starts its provider, and the pause closes without waiting for an engine run",
+      "status": "implemented-not-deployed",
+      "problem": "On 13 Dec 2026 run 6921079d (codex_local over SSH) was handed to its adapter at 17:39:57, then cancelled by a pause at 17:40:09 (agent_paused) while the adapter was still syncing the workspace and CODEX_HOME to the remote machine. codex_local registers no cancellation control and does not read the run's signal, so the cancellation had nothing to stop: the preparation went on, the adapter announced its invocation (adapter.invoke) at 17:41:44 and started the engine. The run stayed in the server's memory, which holds the pause, until the lost controller lease aborted it at 17:45:26; the pause closed at 17:45:39.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Adapter dispatch (server): the onMeta hook given to the adapter in heartbeat/runtime-execution.ts; SSH preparation in packages/adapter-utils (prepareRemoteManagedRuntime, prepareAdapterExecutionTargetRuntime) and its codex_local caller.",
+      "paths": [
+        "server/src/services/provider-start-guard.ts",
+        "server/src/services/heartbeat/runtime-execution.ts",
+        "server/src/services/heartbeat/run-completion.ts",
+        "packages/adapter-utils/src/remote-managed-runtime.ts",
+        "packages/adapter-utils/src/execution-target.ts",
+        "packages/adapters/codex-local/src/server/execute.ts",
+        "server/src/__tests__/provider-start-refused-after-pause.test.ts",
+        "packages/adapter-utils/src/remote-managed-runtime-signal.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-13",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "onMeta cancelled",
+          "cancelled before provider",
+          "agent_paused adapter",
+          "prepareRemoteManagedRuntime signal",
+          "codex_local cancel ssh",
+          "provider start cancelled run",
+          "adapter onMeta guard",
+          "pause waits running adapter"
+        ],
+        "details": "No pull request or issue refuses the provider start of a run cancelled while its adapter prepares, or threads the run signal into the SSH preparation. Open #17204 (pause check loads full run rows and stale pids) addresses memory use and stale process ids during a pause, not a start that a cancellation cannot reach."
+      },
+      "validation": "13 Dec 2026, vitest against PostgreSQL 18 on the base sources (studio.59) plus this change: provider-start-refused-after-pause 11 of 11 pass (the replay of 6921079d: paused while the adapter prepares, no adapter.invoke, no engine, the run keeps agent_paused and the pause's stop sweep concludes at once; negative controls: a run that is not cancelled still announces its invocation and starts its engine, an adapter with its own cancellation control keeps its announcement path; unit tests of the guard: each terminal status and a missing run refused with the controller aborted, a running run announces, an earlier abort keeps its reason, a run owned by a live process or a control is left alone); remote-managed-runtime-signal 7 of 7 pass (no signal or a signal never aborted: every step runs; an already stopped run starts nothing; an abort during an asset, between referenced projects or after the last step stops and restores the synced workspace; an in-place lane still stops; the execution-target entry point hands the signal to the SSH lane). Control pass with the base sources: the replay fails (the announcement goes through, the adapter announces its invocation and starts its engine, as in production), the two negative controls and the eight unit tests pass; remote-managed-runtime-signal fails 6 of 7 (the preparation ignores the signal), only the no-signal test passes. Neighbouring suites: run-completion 130, run-completion-reviewed-chat-report 6, run-control 93, runtime-execution 50, pre-dispatch-cancellation-hold 5, pause-resume-continuation 54, pause-cut-resume-race 10, resource-wait-stop 41, codex-local-execute 25, claude-local-execute 34, engine-stop-proof 45, heartbeat-execution-configuration 40, heartbeat-run-output 5, heartbeat-workspace-session 185, the codex-local package 657: all pass. late-result-session-kept (2 of 70) fails on the same tests with and without the change on this bench. heartbeat-process-recovery fails 254 of 438 with the change: the 252 that fail on the base, plus two tests that time out waiting for the run to drain (about 8.5 s each). Replayed alone three times each way, those two are unstable on this bench, not changed by the patch: with the change, \"does not queue immediate recovery when the failed run's issue is hidden\" failed once and \"allows conversation continuation after a transient remote-compaction failure\" never; on the base sources, they failed three times and once. The adapter-utils package: 2168 pass, 7 fail in directory-merge-lock, http2-bridge-server, sandbox-callback-context-routes and server-utils, whose imports reach neither changed module; the same lock and bridge tests fail on the base sources. Server typecheck: the same 309 errors as the base, none in a changed file; adapter-utils and codex-local typecheck clean.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "Upstream refuses the provider start of a run cancelled while its adapter prepared, for adapters that register no cancellation control, and stops the SSH preparation at the run's signal.",
+      "upgradeDecisions": [
+        "Every local adapter awaits onMeta before it spawns its engine, inside the cleanup of its attempt. The host's onMeta now reads the run first when no live process and no adapter control owns it: a missing or terminal run (cancelled, failed, succeeded, timed out) aborts the run's controller with ProviderStartRefusedError and throws it, so adapter.invoke is not recorded and nothing is spawned; the adapter's own cleanup (workspace restore, staged CODEX_HOME) runs as for any failure. A signal already aborted, such as by a lost controller lease, throws its own reason, so that classification is unchanged.",
+        "An adapter that registered its own cancellation control (onCancellationReady) or a run with a live process keeps its announcement path untouched: the control or the process stop already owns the cancellation.",
+        "The SSH preparation (prepareRemoteManagedRuntime) checks the run's signal before it starts, before each asset, after the assets, before each referenced project and at the end. A step already in flight is never cut. After the workspace sync, an abort restores the workspace exactly like a failed asset sync. prepareAdapterExecutionTargetRuntime passes the signal to the SSH lane; codex_local hands it ctx.signal and checks it before staging CODEX_HOME.",
+        "The refusal is logged at info level (heartbeat execution stopped before provider startup) instead of the error heartbeat execution failed; the run keeps the pause's cancellation (agent_paused).",
+        "Rejected: registering a cancellation control for codex_local. It would change its stop from a signal sequence to the control path, with the proof requirements of that path; the onMeta guard covers every adapter without a control.",
+        "Known limit: a preparation step already in flight (one transfer) finishes before the refusal; the pause waits for that step and the workspace restore, never for an engine run. For an adapter without a control, a cancellation does not abort the run's signal (only a lost controller lease does); the onMeta guard reads the run's status directly and does not depend on it."
+      ],
+      "commits": [
+        "f34dff3cf8b8309e5ab16d7d364c07bd928b84be"
+      ],
+      "origin": "Production 13 Dec 2026 (run 6921079d: cancelled by a pause at 17:40:09 while preparing, adapter.invoke at 17:41:44, pause closed at 17:45:39)."
     }
   ]
 }
