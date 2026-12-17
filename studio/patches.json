@@ -5124,7 +5124,9 @@
         "The default model stays gpt-6.1-sol and no stored model is rewritten.",
         "The runner pin stays at 0.160.0, below the three floors: on a remote target whose Codex is that version, the Paperclip Runner falls back to gpt-6.1-sol or gpt-6-astra."
       ],
-      "commits": [],
+      "commits": [
+        "4354282c07b9d808f797f9b6bb1103332de1cd41"
+      ],
       "origin": "Request of 17 Dec 2026: choose the newer Codex models from the agent page once the Codex CLI of the agents is updated."
     }
   ]
