@@ -50,6 +50,9 @@ describe("adapter model listing", () => {
     expect(models).toEqual(codexFallbackModels);
     // The bare gpt-5.6 alias is intentionally not advertised (Codex has no metadata for it).
     expect(models.some((model) => model.id === "gpt-5.6")).toBe(false);
+    expect(models.some((model) => model.id === "gpt-6.3-astra")).toBe(true);
+    expect(models.some((model) => model.id === "gpt-6.2-sol")).toBe(true);
+    expect(models.some((model) => model.id === "gpt-6.2-astra")).toBe(true);
     expect(models.some((model) => model.id === "gpt-6.1-sol")).toBe(true);
     expect(models.some((model) => model.id === "gpt-5.6-sol")).toBe(true);
     expect(models.some((model) => model.id === "gpt-5.6-terra")).toBe(true);

@@ -12,6 +12,8 @@ describe("bounded Codex model fallback", () => {
     expect(codexModelFallbackCandidates("gpt-6.1-sol")).toEqual(["gpt-6-sol", "gpt-5.6-sol"]);
     expect(codexModelFallbackCandidates("gpt-6-luna")).toEqual(["gpt-5.6-luna", "gpt-5.6-sol"]);
     expect(codexModelFallbackCandidates("gpt-6-astra")).toEqual(["gpt-5.6-sol"]);
+    expect(codexModelFallbackCandidates("gpt-6.2-sol")).toEqual(["gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"]);
+    expect(codexModelFallbackCandidates("gpt-6.3-astra")).toEqual(["gpt-6.2-astra", "gpt-6-astra", "gpt-5.6-sol"]);
     expect(codexModelFallbackCandidates("gpt-5.6-sol")).toEqual([]);
   });
 
@@ -22,6 +24,12 @@ describe("bounded Codex model fallback", () => {
     const unavailable = vi.fn(() => false);
     expect(selectCodexModelFallback("gpt-6.1-sol", unavailable)).toBeNull();
     expect(unavailable.mock.calls).toEqual([["gpt-6-sol"], ["gpt-5.6-sol"]]);
+  });
+
+  it.each([
+    ["gpt-6.2-sol", "gpt-6.1-sol"], ["gpt-6.2-astra", "gpt-6-astra"], ["gpt-6.3-astra", "gpt-6-astra"],
+  ])("replaces %s with %s on the qualified 0.160.0", (model, expected) => {
+    expect(compatibleCodexModel(model, "0.160.0")).toBe(expected);
   });
 
   it.each([

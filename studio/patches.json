@@ -5086,6 +5086,46 @@
         "f34dff3cf8b8309e5ab16d7d364c07bd928b84be"
       ],
       "origin": "Production 13 Dec 2026 (run 6921079d: cancelled by a pause at 17:40:09 while preparing, adapter.invoke at 17:41:44, pause closed at 17:45:39)."
+    },
+    {
+      "id": "STUDIO-0163",
+      "title": "The Codex model list offers gpt-6.3-astra, gpt-6.2-sol and gpt-6.2-astra, with the oldest Codex CLI that runs each",
+      "status": "implemented-not-deployed",
+      "problem": "The model list of a codex_local agent is written in the adapter and stopped at gpt-6.1-sol. Without an OpenAI API key the server returns that list as it is, so Refresh models cannot add a newer model. The three models could only be typed by hand, without their ultra and max reasoning efforts and without a minimum CLI version.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Codex adapter metadata: packages/adapters/codex-local/src/index.ts.",
+      "paths": [
+        "packages/adapters/codex-local/src/index.ts",
+        "packages/adapters/codex-local/src/index.test.ts",
+        "packages/adapters/codex-local/src/server/acp.test.ts",
+        "packages/adapters/codex-local/src/server/codex-args.test.ts",
+        "packages/adapters/codex-local/src/ui/build-config.test.ts",
+        "server/src/__tests__/adapter-models.test.ts",
+        "server/src/services/native-runtime/codex-model-fallback.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-17",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"gpt-6.2-sol\"",
+          "gh search prs --repo paperclipai/paperclip \"gpt-6.3-astra\"",
+          "gh search prs --repo paperclipai/paperclip \"codex models cache\"",
+          "git show eaac8ed0f7",
+          "git show dcfcf1b621",
+          "git show cfb3158d52"
+        ],
+        "details": "Upstream added GPT-6.2 in paperclipai/paperclip#22222 (eaac8ed0f7) and GPT-6.3 Astra in paperclipai/paperclip#25024 (dcfcf1b621). Their codex_local model entries, reasoning efforts, fast mode and CLI floors are taken as they are. Not taken: the moves of the runner, Daytona and observability pins to 0.177.4, the models added to other adapters. paperclipai/paperclip#13134 (cfb3158d52) makes Refresh models read models_cache.json in the CODEX_HOME of the server; it is not taken, because agents that run over SSH keep that file on their own machine and the server has none."
+      },
+      "validation": "17 Dec 2026, Linux, vitest on the lot 36 sources plus this change: all of codex-local 669 of 669; on the server, adapter-models, codex-model-fallback, heartbeat-runner-provider-config and acpx-qualification 140 of 140. Typecheck: codex-local clean; server 309 errors with and without the change, none in a changed file (the runner package is not built there). No run was made with the new models.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. An agent saved with one of the three models keeps it as a manually entered model.",
+      "retireWhen": "The base includes paperclipai/paperclip#22222 and paperclipai/paperclip#25024.",
+      "upgradeDecisions": [
+        "The default model stays gpt-6.1-sol and no stored model is rewritten.",
+        "The runner pin stays at 0.160.0, below the three floors: on a remote target whose Codex is that version, the Paperclip Runner falls back to gpt-6.1-sol or gpt-6-astra."
+      ],
+      "commits": [],
+      "origin": "Request of 17 Dec 2026: choose the newer Codex models from the agent page once the Codex CLI of the agents is updated."
     }
   ]
 }
