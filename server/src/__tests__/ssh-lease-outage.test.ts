@@ -354,7 +354,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
   }, 180_000);
 
   // One waiter per environment probes; the others are parked behind it until its ceiling. For an ssh environment
-  // that ceiling is the saved 12 h.
+  // that ceiling is the saved 12 h. The dispatcher parks inside its claim transaction (run-dispatch/adapters/postgres.ts).
   it("parks the later waiter of an ssh environment past 30 minutes, and not that of another provider", async () => {
     const f = await seed();
     const now = new Date();
@@ -369,10 +369,10 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     }
     await waiter(50, 12 * HOUR);
     const later = await waiter(40, 12 * HOUR);
-    expect(await parkEnvironmentProviderWaitInTx(db as never, later, now)).toBe(true);
+    expect(await db.transaction(async (tx) => parkEnvironmentProviderWaitInTx(tx as never, later, now))).toBe(true);
     await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.companyId, f.companyId));
     await waiter(50);
     const official = await waiter(40);
-    expect(await parkEnvironmentProviderWaitInTx(db as never, official, now)).toBe(false);
+    expect(await db.transaction(async (tx) => parkEnvironmentProviderWaitInTx(tx as never, official, now))).toBe(false);
   }, 180_000);
 });
