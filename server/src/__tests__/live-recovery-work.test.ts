@@ -799,7 +799,7 @@ describe("residual recovery production matrix", () => {
       await start(); await vi.waitFor(async () => expect(await status(f.agent.id)).toBe("idle"));
       expect(await status(busy.id)).toBe("running");
       runningProcesses.delete(busyRun.id);
-      await notifyStrandedAgentStatus(db, { companyId: f.companyId, agentId: busy.id });
+      await db.transaction(tx => notifyStrandedAgentStatus(tx, { companyId: f.companyId, agentId: busy.id }));
       await vi.waitFor(async () => expect(await status(busy.id)).toBe("idle"));
     } finally {
       for (const key of keys) runningProcesses.delete(key);
