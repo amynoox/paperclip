@@ -141,8 +141,17 @@ const CODEX_LOCAL_MODEL_MINIMUM_CLI_VERSIONS: Readonly<Record<string, string>> =
   "gpt-6-luna": "0.157.0",
 };
 
+// STUDIO-0168: floors the public Codex catalogue declares for models this build does not ship
+// yet, set when "Refresh models" brings them back. A verified floor above always wins.
+let catalogMinimumCliVersions: Readonly<Record<string, string>> = {};
+
+export function setCodexCatalogMinimumCliVersions(floors: Readonly<Record<string, string>>): void {
+  catalogMinimumCliVersions = { ...floors };
+}
+
 export function minimumCodexCliVersionForModel(model: string | null | undefined): string | null {
-  return CODEX_LOCAL_MODEL_MINIMUM_CLI_VERSIONS[normalizeCodexModel(model)] ?? null;
+  const id = normalizeCodexModel(model);
+  return CODEX_LOCAL_MODEL_MINIMUM_CLI_VERSIONS[id] ?? catalogMinimumCliVersions[id] ?? null;
 }
 
 export interface CodexChatGptRetirement {
