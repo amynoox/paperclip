@@ -196,5 +196,10 @@ describe("TaskChatCompactInteractionCard at phone widths", () => {
     phoneSafeButton(next);
     stackedRow(next?.parentElement);
     expect(next?.parentElement?.classList.contains("sm:justify-end")).toBe(true);
+    // No footer slot here: below sm the upstream footer's content-sized actions row, and ours inside it, take the
+    // card's full width, so the stacked buttons are full width as before upstream wrapped them.
+    expect(next?.parentElement?.classList.contains("w-full")).toBe(true);
+    expect(next?.parentElement?.parentElement?.hasAttribute("data-decision-actions")).toBe(true);
+    expect(container.querySelector("[data-decision-footer]")?.classList.contains("max-sm:[&>[data-decision-actions]]:w-full")).toBe(true);
   });
 });

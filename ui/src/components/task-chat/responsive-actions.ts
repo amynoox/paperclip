@@ -14,3 +14,9 @@ export const RESPONSIVE_ACTION_ROW_CLASS =
  */
 export const RESPONSIVE_ACTION_BUTTON_CLASS =
   "h-auto min-h-9 max-w-full whitespace-normal py-2 text-center [overflow-wrap:anywhere]";
+
+/**
+ * Upstream's decision footer (DecisionCardFooter) puts its actions in a row sized to its content. Given to that
+ * footer, below `sm` this lets that row take the card's full width, so a stacked action row inside it can too.
+ */
+export const FULL_WIDTH_ACTIONS_BELOW_SM_CLASS = "max-sm:[&>[data-decision-actions]]:w-full";

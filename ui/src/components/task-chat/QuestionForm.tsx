@@ -29,6 +29,7 @@ import {
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { matchSafeQuestionValidationPattern } from "./question-validation-pattern";
 import {
+  FULL_WIDTH_ACTIONS_BELOW_SM_CLASS,
   RESPONSIVE_ACTION_BUTTON_CLASS,
   RESPONSIVE_ACTION_ROW_CLASS,
 } from "./responsive-actions";
@@ -712,8 +713,10 @@ function QuestionFormForRequest({
           </div>
         ) : null}
       </div>
-      <DecisionCardFooter leading={footerSlot} className="mt-3">
-        <div className={cn(!footerSlot && "mt-3", RESPONSIVE_ACTION_ROW_CLASS, "sm:justify-end")}>
+      {/* STUDIO-0113: upstream always wraps the actions in a content-sized row (DecisionCardFooter). Without a footer
+          slot, below sm that row and ours take the card's full width, so the stacked buttons stay full width as before. */}
+      <DecisionCardFooter leading={footerSlot} className={cn("mt-3", !footerSlot && FULL_WIDTH_ACTIONS_BELOW_SM_CLASS)}>
+        <div className={cn(!footerSlot && "mt-3 w-full sm:w-auto", RESPONSIVE_ACTION_ROW_CLASS, "sm:justify-end")}>
           {cancelAction ? (
             <Button
               type="button"
