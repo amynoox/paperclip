@@ -5249,6 +5249,44 @@
         "efc4d64da116704d9af1ec6c9f1060f213d21002"
       ],
       "origin": "Report of 17 Dec 2026: tasks in review waiting on a blocking task raised a decision card for the owner."
+    },
+    {
+      "id": "STUDIO-0167",
+      "title": "A pending question expires when its task closes, and no longer shows in the attention queue",
+      "status": "implemented-not-deployed",
+      "problem": "A question asked on a task stayed pending after the task was done: the base kept ordinary questions answerable on done tasks. They stayed in the attention queue as « Pending on a closed task » with no way to act on them. Four such questions of the infrastructure role were still pending on done tasks.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Interaction expiry: server/src/services/issue-thread-interactions.ts. Attention feed: server/src/services/attention.ts. Start sweep: server/src/index.ts.",
+      "paths": [
+        "server/src/__tests__/attention-service.test.ts",
+        "server/src/index.ts",
+        "server/src/services/attention.ts",
+        "server/src/services/issue-thread-interactions.ts",
+        "server/src/services/native-runtime/historical-task-questions.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-18",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"issue_closed interaction\"",
+          "gh search prs --repo paperclipai/paperclip \"pending interaction closed issue expire\"",
+          "gh search prs --repo paperclipai/paperclip \"historical question done\""
+        ],
+        "details": "paperclipai/paperclip#10251 (merged) added terminal-issue expiry; the base later kept ordinary historical questions pending on done tasks. This change reverses that exception on purpose. Nothing open does the same."
+      },
+      "validation": "18 Dec 2026, Linux, vitest on the lot 36 sources plus STUDIO-0164 to 0167: eleven server files around review attention, the Inbox, questions, tasks and stalled-review decisions, 609 of 609, including the start sweep run twice. Typecheck: no new error on the server. The sweep was not run on a copy of the production data.",
+      "migration": "None in the schema. At start the server expires the questions still pending on closed tasks, through the same path as a closing task; the count is logged.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. Questions expired meanwhile stay expired.",
+      "retireWhen": "The base expires every pending question of a closed task and hides it from the attention queue.",
+      "upgradeDecisions": [
+        "This reverses the base's choice to keep ordinary historical questions answerable after done. A question on a closed task is answered by reopening the task or by a new question.",
+        "The start sweep uses the expiry path of the application, not a direct database write.",
+        "Expired questions keep their row with the outcome issue_closed."
+      ],
+      "commits": [
+        "ec859f4760be8a1dbb41d4af9f965efcaa993a10"
+      ],
+      "origin": "Request of 17 Dec 2026: questions left pending on done tasks no longer reach the owner."
     }
   ]
 }
