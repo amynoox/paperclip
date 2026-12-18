@@ -6,6 +6,7 @@ import { measureRunPhase } from "../execution-preparation-timing.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubBotConnectionIdsForRun } from "../chat-github-tools.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
+import { legacyPluginConnectionIdsWithheldForRun } from "../plugin-connector-runtime.js";
 import { isBrowserUseConnection } from "../browser-use-client.js";
 import { restConnectorFor } from "../connectors/rest-registry.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -371,8 +372,13 @@ export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pi
   // do not stop unrelated work because an assigned app needs attention.
   const githubBotConnectionIds = await githubBotConnectionIdsForRun(input.db, input.agent.companyId, input.agent.id, input.runId);
   const spekoConnectionIds = hasVoiceConnection ? new Set((await spekoToolsForSession(input.db, { companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId, issueId: runIdentity?.issueId ?? null, identityContextId: runIdentity?.activeIdentityContextId })).map(tool => tool.connectionId)) : new Set<string>();
+  // STUDIO-0012: a task outside standard work mode gets no legacy plugin connection (its plugin tools are withheld).
+  const withheldLegacyPluginConnectionIds = await legacyPluginConnectionIdsWithheldForRun(input.db, {
+    companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId,
+  }, resolvedInstalledConnections);
   const availableConnectionIds = new Set(resolvedInstalledConnections.filter((connection) =>
     permitted.has(connection.id)
+    && !withheldLegacyPluginConnectionIds.has(connection.id)
     && connection.status === "active"
     && connection.enabled
     && (Boolean(runIdentity?.activeIdentityContextId) && (connection.config?.sourceTemplateKey === "github" || connection.transportConfig?.sourceTemplateKey === "github")

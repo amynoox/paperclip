@@ -92,7 +92,7 @@ import {
 } from "../secrets.js";
 import { createToolGatewayService } from "../tool-gateway.js";
 import { toolAccessService } from "../tool-access.js";
-import { pluginConnectionIdentity } from "../plugin-connector-runtime.js";
+import { legacyPluginConnectionIdsWithheldForRun, pluginConnectionIdentity } from "../plugin-connector-runtime.js";
 import {
   buildDocumentReviewContext,
   buildPlanReviewContext,
@@ -988,9 +988,14 @@ export async function buildPaperclipRuntimeMcpServers(input: {
         identityContextId: runIdentity?.activeIdentityContextId,
       })).map(tool => tool.connectionId))
     : new Set<string>();
+  // STUDIO-0012: a task outside standard work mode gets no legacy plugin connection (its plugin tools are withheld).
+  const withheldLegacyPluginConnectionIds = await legacyPluginConnectionIdsWithheldForRun(input.db, {
+    companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId,
+  }, resolvedInstalledConnections);
   const assignedConnections = resolvedInstalledConnections.filter(
     (connection) =>
       permittedConnectionIds.has(connection.id) &&
+      !withheldLegacyPluginConnectionIds.has(connection.id) &&
       connection.status === "active" &&
       connection.enabled &&
       ((Boolean(runIdentity?.activeIdentityContextId) &&

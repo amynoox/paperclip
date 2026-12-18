@@ -9,7 +9,7 @@
  * may use, so an agent without an unscoped tools:use grant keeps calling it
  * through the run's gateway.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,11 +19,13 @@ import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, plugins,
-  principalPermissionGrants, toolMcpGateways, toolProfileEntries,
+  principalPermissionGrants, toolApplications, toolConnectionInstalls, toolConnections, toolMcpGateways, toolProfileBindings,
+  toolProfileEntries, toolProfiles,
 } from "@paperclipai/db";
 import { pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { mcpGatewayProtocolRoutes } from "../routes/tool-gateway.js";
 import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat.js";
+import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { setPluginConnectorWorkers } from "../services/plugin-connector-runtime.js";
@@ -116,7 +118,7 @@ const support = await getEmbeddedPostgresTestSupport();
         invocationSource: "on_demand", status: "running", responsibleUserId: actor.actorId, contextSnapshot: { issueId: issue.id } }).returning();
       const [server] = await buildPaperclipRuntimeMcpServers({ db, agent, runId: run.id });
       expect(server).toBeDefined();
-      return { gatewayPublicId: server!.url.split("/").at(-1)!, token: server!.token, url: server!.url, issueId: issue.id };
+      return { gatewayPublicId: server!.url.split("/").at(-1)!, token: server!.token, url: server!.url, issueId: issue.id, runId: run.id };
     };
     return { company, agent, gateway, startRun, calls: () => calls.length };
   }
@@ -157,6 +159,9 @@ const support = await getEmbeddedPostgresTestSupport();
     const locator = { gatewayPublicId: run.gatewayPublicId, bearerToken: run.token };
     expect((await f.gateway.listToolsForNamedGateway(locator)).map((tool) => tool.name)).toEqual(expect.arrayContaining([TOOL, OTHER_TOOL]));
     await db.update(issues).set({ workMode }).where(eq(issues.id, run.issueId));
+    // Its only tools are plugin tools, so the task gets no runtime MCP binding and no server.
+    expect((await resolveNativeRuntimeMcpSnapshot({ db, agent: f.agent, runId: run.runId })).bindingId).toBeNull();
+    expect(await buildPaperclipRuntimeMcpServers({ db, agent: f.agent, runId: run.runId })).toEqual([]);
     expect(await f.gateway.listToolsForNamedGateway(locator)).toEqual([]);
     await expect(f.gateway.executeTool({ gatewayPublicId: run.gatewayPublicId, sessionToken: run.token, tool: OTHER_TOOL, parameters: {} }))
       .rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
@@ -170,6 +175,47 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, run.issueId));
     await invoke().expect(200);
     expect(f.calls()).toBe(1);
+  });
+
+  // STUDIO-0012: only the legacy plugin connection is left out for a task outside standard work mode. Another
+  // assigned connection keeps its server, and both builders pin the same assignment.
+  it.each(["planning", "ask", "skill_test"] as const)("keeps the server of another assigned connection for a task in %s", async (workMode) => {
+    const f = await legacyInstallation();
+    const [legacy] = await db.select().from(pluginConnectorLegacyAccess).where(eq(pluginConnectorLegacyAccess.companyId, f.company.id));
+    const [application] = await db.insert(toolApplications).values({
+      companyId: f.company.id, applicationKey: `remote-${randomUUID().slice(0, 8)}`, name: "Remote MCP", type: "mcp_http", status: "active",
+    }).returning();
+    const [remote] = await db.insert(toolConnections).values({
+      companyId: f.company.id, applicationId: application!.id, name: "Remote MCP", uid: `test/${randomUUID()}`,
+      transport: "mcp_remote", status: "active", enabled: true, config: { url: "https://remote.example.test/mcp" },
+    }).returning();
+    const [profile] = await db.insert(toolProfiles).values({
+      companyId: f.company.id, profileKey: `app:${remote!.id}`, name: "Remote MCP", defaultAction: "deny",
+    }).returning();
+    await db.insert(toolProfileEntries).values({
+      companyId: f.company.id, profileId: profile!.id, selectorType: "connection", effect: "include", applicationId: application!.id, connectionId: remote!.id,
+    });
+    await db.insert(toolProfileBindings).values({ companyId: f.company.id, profileId: profile!.id, targetType: "agent", targetId: f.agent.id });
+    await db.insert(toolConnectionInstalls).values({ companyId: f.company.id, connectionId: remote!.id, targetType: "agent", targetId: f.agent.id });
+    const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Plan", status: "in_progress", workMode, assigneeAgentId: f.agent.id }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, issueId: issue.id, scopeKind: "issue",
+      invocationSource: "on_demand", status: "running", responsibleUserId: actor.actorId, contextSnapshot: { issueId: issue.id } }).returning();
+    const digest = (connections: string[], tools: string[]) => createHash("sha256")
+      .update(JSON.stringify({ version: 1, agentId: f.agent.id, connections: [...connections].sort(), tools: [...tools].sort() })).digest("hex");
+
+    const restricted = await resolveNativeRuntimeMcpSnapshot({ db, agent: f.agent, runId: run.id });
+    expect(restricted).toMatchObject({ bindingId: `native-mcp:${run.id}`, digest: digest([remote!.id], []) });
+    const servers = await buildPaperclipRuntimeMcpServers({ db, agent: f.agent, runId: run.id, expectedAssignmentDigest: restricted.digest });
+    expect(servers).toHaveLength(1);
+    expect(servers[0]).toMatchObject({ name: "paperclip-assigned", connectionId: `assignment:${restricted.digest}` });
+
+    // The same run in standard work mode pins the legacy plugin connection and its tools as well.
+    await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, issue.id));
+    const catalog = await toolAccessService(db).listCatalog(legacy!.connectionId!);
+    const standard = await resolveNativeRuntimeMcpSnapshot({ db, agent: f.agent, runId: run.id });
+    expect(standard.digest).toBe(digest([legacy!.connectionId!, remote!.id], catalog.map((entry) => entry.id)));
+    const [server] = await buildPaperclipRuntimeMcpServers({ db, agent: f.agent, runId: run.id, expectedAssignmentDigest: standard.digest });
+    expect(server?.connectionId).toBe(`assignment:${standard.digest}`);
   });
 
   it("keeps a legacy plugin tool turned off on its connector refused through the run gateway", async () => {
