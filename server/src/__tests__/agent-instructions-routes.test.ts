@@ -603,6 +603,27 @@ describe("agent instructions bundle routes", () => {
     expect(mockRenameAgentFile).not.toHaveBeenCalled();
   });
 
+  // STUDIO-0055: as for the write and the delete, an agent renames the files of its own managed folder without a
+  // right over other agents; the file store's own check governs (and refuses its entry file).
+  it.each([
+    ["the agent itself", "11111111-1111-4111-8111-111111111111", 200],
+    ["a peer", "coach-agent", 403],
+  ] as const)("asks a protected-change grant for a rename in a managed folder only from %s", async (_who, actorId, status) => {
+    mockRenameAgentFile.mockResolvedValue(undefined);
+    mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterConfig: { instructionsBundleMode: "managed" } });
+    mockAccessService.decide.mockImplementation(async (input: { action: string }) => input.action === "agent_config:update"
+      ? { allowed: false, reason: "deny_no_grant", explanation: "Missing protected-change grant" }
+      : { allowed: true, reason: "allow_explicit_grant", explanation: "Allowed by test grant" });
+    const res = await requestApp(await createApp({ type: "agent", agentId: actorId, companyId: "company-1", source: "agent_key" }), baseUrl => request(baseUrl)
+      .put("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .send({ path: "notes.md", renameTo: "notes-2.md", content: "a note", baseHash: "a".repeat(64) }));
+    expect(res.status, JSON.stringify(res.body)).toBe(status);
+    if (status === 200) {
+      expect(mockRenameAgentFile).toHaveBeenCalledWith(expect.objectContaining({ path: "notes.md", renameTo: "notes-2.md" }), expect.objectContaining({ type: "agent", agentId: actorId }));
+      expect(mockAccessService.decide).not.toHaveBeenCalledWith(expect.objectContaining({ action: "agent_config:update" }));
+    } else expect(mockRenameAgentFile).not.toHaveBeenCalled();
+  });
+
   it("commits entry bytes through the canonical service with the authenticated actor", async () => {
     const res = await requestApp(await createApp(), (baseUrl) => request(baseUrl)
       .put("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file?companyId=company-1")

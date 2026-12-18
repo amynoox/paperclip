@@ -5512,7 +5512,11 @@ export function agentRoutes(
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
     if (req.body.renameTo !== undefined) {
-      await assertCanManageInstructionsPath(req, existing);
+      // STUDIO-0055: as for the write and the delete below, an agent renames the files of its own managed folder
+      // without any right over other agents; the file store's own check governs, and it refuses its entry file.
+      const ownManagedRename = req.actor.type === "agent" && req.actor.agentId === existing.id
+        && agentInstructionsBundleMode(existing) === "managed" && req.body.path !== "promptTemplate.legacy.md";
+      if (!ownManagedRename) await assertCanManageInstructionsPath(req, existing);
       assertExternalInstructionsAdmin(req, existing);
       if (req.body.baseHash === undefined) throw unprocessable("Read the file and supply baseHash before renaming it");
       await agentFiles.rename({ companyId: existing.companyId, agentId: existing.id,

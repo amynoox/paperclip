@@ -1,12 +1,13 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, principalPermissionGrants } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { MAX_AGENT_FILE_BYTES } from "../services/agent-file-store.js";
+import { MAX_AGENT_FILE_BYTES, agentFileStore } from "../services/agent-file-store.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
@@ -115,6 +116,25 @@ describe("an agent's own entry file in the end-of-run folder save", () => {
     expect(await copies.collectStopped({ companyId, runId: copy.runId })).toMatchObject({ state: "saved", receipt: { entryEditDiscarded: true } });
     expect(await fs.readFile(path.join(root, "evidence.md"), "utf8")).toBe("kept evidence");
     await expect(fs.stat(path.join(root, entryFile))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("refuses the agent's rename of its own entry file, or of another file onto it, and lets it rename its other files", async () => {
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "on_demand", responsibleUserId: userId });
+    const self = { type: "agent" as const, companyId, agentId, runId, onBehalfOfUserId: userId };
+    const store = agentFileStore(db);
+    const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+    await fs.writeFile(path.join(root, "notes.md"), "a note");
+    await expect(store.rename({ ...target(), path: entryFile, renameTo: "policy/OTHER.txt", bytes: Buffer.from("rewritten"), baseHash: hash(initial) }, self))
+      .rejects.toMatchObject({ status: 403, details: { code: "AGENT_ENTRY_SELF_EDIT_REFUSED" } });
+    await expect(store.rename({ ...target(), path: "notes.md", renameTo: entryFile, bytes: Buffer.from("a note"), baseHash: hash("a note") }, self))
+      .rejects.toMatchObject({ status: 403, details: { code: "AGENT_ENTRY_SELF_EDIT_REFUSED" } });
+    expect(await fs.readFile(path.join(root, entryFile), "utf8")).toBe(initial);
+    await store.rename({ ...target(), path: "notes.md", renameTo: "notes-2.md", bytes: Buffer.from("a note"), baseHash: hash("a note") }, self);
+    expect(await fs.readFile(path.join(root, "notes-2.md"), "utf8")).toBe("a note");
+    await expect(fs.stat(path.join(root, "notes.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+    expect((agent.adapterConfig as Record<string, unknown>).instructionsEntryFile).toBe(entryFile);
   });
 
   it("does not mark a Board publication made during the run", async () => {

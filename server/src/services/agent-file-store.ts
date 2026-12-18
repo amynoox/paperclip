@@ -348,6 +348,9 @@ export function agentFileStore(db: Db) {
       locked(input.companyId, input.agentId, actor, true, async (tx, agent, root, bound, onRollback) => {
         const source = agentFilePath(input.path);
         const target = agentFilePath(input.renameTo);
+        // STUDIO-0055: renaming its own entry file, or onto it, would rewrite it: refused to the agent itself.
+        const ownEntry = deriveBundleState(agent).entryFile;
+        if (source === ownEntry || target === ownEntry) assertNotOwnEntryEdit(bound, agent.id);
         if (source === target) throw unprocessable("Choose a different file name");
         instructionBytes(input.bytes);
         const previous = await inspectAgentFile(root, source);
@@ -462,7 +465,11 @@ export function agentFileStore(db: Db) {
       // the same write authorization. The commit below runs that authorization,
       // validates the tree and records only objects with matching digests.
       if (input.checkpoint) await authorizeSave(input.companyId, input.agentId, actor);
+      // STUDIO-0055: the agent's own run never saves its entry file (set aside under the lock below): its bytes are
+      // not uploaded ahead either.
+      const ownRunEntry = actor.type === "agent" && actor.agentId === input.agentId ? requestedEntry : null;
       const prepared = input.checkpoint ? await uploadAgentFilesBeforeCommit(db, target, input.sourceDir, input.checkpoint.entries
+        .filter(([name]) => ownRunEntry === null || (name !== ownRunEntry && !name.startsWith(`${ownRunEntry}/`)))
         .filter(([name, entry]) => entry.kind === "file" && JSON.stringify(incoming.entries.get(name)) !== JSON.stringify(input.baseline.entries.get(name)))
         .map(([name, entry]) => ({ path: name, size: entry.size!, sha256: entry.hash! }))) : undefined;
       return locked(input.companyId, input.agentId, actor, true, async (tx, agent, root, bound) => {
