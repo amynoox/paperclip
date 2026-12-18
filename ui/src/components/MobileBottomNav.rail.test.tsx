@@ -82,8 +82,10 @@ describe("MobileBottomNav as a section rail (STUDIO-0115)", () => {
       const nav = view.host.querySelector("nav")!;
       expect(nav.className).toContain("section-rail");
       expect(nav.getAttribute("aria-label")).toBe("Mobile navigation");
-      expect([...nav.querySelectorAll(".section-rail-list a")].map(a => a.getAttribute("href"))).toEqual(["/chats", "/issues", "/decisions"]);
-      expect(nav.querySelector('.section-rail-list [role="separator"]')).toBeNull();
+      // The official version pins Plugins (/apps) for a user with no stored list; it follows the original
+      // sections after the divider, as in the left menu.
+      expect([...nav.querySelectorAll(".section-rail-list a")].map(a => a.getAttribute("href"))).toEqual(["/chats", "/issues", "/decisions", "/apps"]);
+      expect(nav.querySelector('.section-rail-list [role="separator"]')).not.toBeNull();
       expect(nav.querySelector('.section-rail-footer button[aria-label="More workspace pages"]')).not.toBeNull();
       expect(document.documentElement.dataset.sectionRail).toBe("true");
     } finally { await view.unmount(); }
@@ -103,13 +105,14 @@ describe("MobileBottomNav as a section rail (STUDIO-0115)", () => {
   });
 
   it("opens the desktop's More menu from the rail, where a page is pinned and unpinned", async () => {
+    localStorage.setItem(PINS, JSON.stringify([]));
     const view = await render(<MobileBottomNav visible rail />, machinesPlugin);
     try {
       await act(async () => view.host.querySelector<HTMLButtonElement>('.section-rail-footer button[aria-label="More workspace pages"]')!.click());
       const menu = document.querySelector('[aria-label="More workspace pages"][data-slot="popover-content"]')!;
       expect(menu).not.toBeNull();
       const pages = [...menu.querySelectorAll("a")].map(a => a.textContent);
-      expect(pages).toEqual(["Search", "Dashboard", "Projects", "Routines", "Artifacts", "Agents", "Skills", "Connectors", "Audit", "Settings", "Machines"]);
+      expect(pages).toEqual(["Search", "Dashboard", "Projects", "Routines", "Artifacts", "Agents", "Skills", "Plugins", "Audit", "Settings", "Machines"]);
       await act(async () => menu.querySelector<HTMLButtonElement>('button[aria-label="Pin Machines"]')!.click());
       expect(JSON.parse(localStorage.getItem(PINS)!)).toEqual(["/machines"]);
       expect(view.host.querySelector('.section-rail-list a[href="/PAP/machines"]')).not.toBeNull();
