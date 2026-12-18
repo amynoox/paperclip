@@ -213,7 +213,9 @@ describe("AuthPage", () => {
       expect(art?.className).toContain("hidden md:flex");
       expect(art?.querySelectorAll("svg")).toHaveLength(1);
       expect(art?.querySelector("svg path")?.getAttribute("d")).toBe(BLACKBIRD_MARK_PATH);
-      expect(container.textContent).not.toMatch(/paperclip/i);
+      // The Paperclip lockup is gone. The page's own texts are named by the build's brand pass,
+      // so in source they keep the official name the other cases of this file expect.
+      expect(container.querySelector('svg[aria-label="Paperclip"]')).toBeNull();
     };
 
     expectBlackBirdHeader();
