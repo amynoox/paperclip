@@ -1,6 +1,7 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
+import { ADAPTER_DECLARED_WAIT_ERROR_CODES } from "./recovery/adapter-declared-wait.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -89,9 +90,21 @@ export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_C
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
+/**
+ * Studio (STUDIO-0042): an adapter-declared resource wait
+ * (recovery/adapter-declared-wait.ts) is neither the person's nor the
+ * system's to continue: the adapter keeps the request and wakes the assignee
+ * itself, and stranded-work recovery bounds the wait. A continuation (or a
+ * fresh continuation in a new workspace) would only repeat the request, or
+ * start a second engine while an unproven stop is still being proven.
+ */
+function isAdapterDeclaredWaitCode(code: string): boolean {
+  return ADAPTER_DECLARED_WAIT_ERROR_CODES.includes(code);
+}
+
 export function isSystemOwnedFailureCode(code: string | null | undefined): boolean {
   return typeof code === "string" && code.length > 0 && !isPersonOwnedFailureCode(code)
-    && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code);
+    && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code) && !isAdapterDeclaredWaitCode(code);
 }
 
 export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson">): boolean {
@@ -148,7 +161,7 @@ export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
   const code = column("error_code");
   return sql`(${column("status")} in (${list(UNFINISHED_RUN_STATUSES)}) and ${code} is not null and ${code} <> ''
-    and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES])})
+    and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES, ...ADAPTER_DECLARED_WAIT_ERROR_CODES])})
     and coalesce(${column("runner_profile_json")}#>>'{nativeExecutionInput,provider,kind}', '') not in (${list(EXTERNAL_STOP_UNCONFIRMED_PROVIDERS)})
     and (${code} <> ${REUSABLE_SANDBOX_RESUME_FAILED}
       or substring(coalesce(${column("error")}, '') from '\\(cause=([a-z_]+)') in (${list(TRANSIENT_SANDBOX_CAUSES)})))`;

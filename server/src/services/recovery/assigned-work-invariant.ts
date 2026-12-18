@@ -27,6 +27,9 @@ export const PENDING_INTENTS = [
   "session_goal",
   "system_recovery_working",
   "saved_work_recovery",
+  // Studio (STUDIO-0042): the assignee's adapter declared a resource wait and
+  // wakes the assignee itself; stranded-work recovery bounds it.
+  "adapter_declared_wait",
 ] as const;
 export type PendingIntent = (typeof PENDING_INTENTS)[number];
 
@@ -180,6 +183,11 @@ export type AssignedWorkFacts = {
    * task's saved files must be recovered before any run can start. */
   savedWorkRecovery?: SavedWorkRecoveryFact | null;
   workspaceWriterRefused?: boolean;
+  /** Studio (STUDIO-0042): the assignee's latest run on a `todo` or
+   * `in_progress` task ended in an adapter-declared resource wait
+   * (adapter-declared-wait.ts); the adapter wakes the assignee itself until
+   * this time, the end of the wait's bound. */
+  adapterDeclaredWaitUntil?: Date | null;
   agent: { status: string; invokable: boolean; updatedAt?: Date } | null;
   companyPaused: boolean;
   pauseHold: boolean;
@@ -292,6 +300,7 @@ function pendingIntent(facts: AssignedWorkFacts, now: Date, queuedRunStalled = f
   if (facts.sessionGoal === "active") return "session_goal";
   if (facts.issue.monitorNextCheckAt && facts.issue.monitorNextCheckAt.getTime() > now.getTime()) return "scheduled_monitor";
   if (facts.savedWorkRecovery && savedWorkRecoveryPending(facts.savedWorkRecovery, now)) return "saved_work_recovery";
+  if (facts.adapterDeclaredWaitUntil && facts.adapterDeclaredWaitUntil.getTime() > now.getTime()) return "adapter_declared_wait";
   const interruption = facts.interruption;
   if (interruption?.responsibility === "system") {
     if (interruption.state === "working" && !queuedRunStalled && !(facts.latestRun?.finishedAt

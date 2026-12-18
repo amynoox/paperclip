@@ -1345,6 +1345,16 @@ export function recoveryService(
       .reduce((latest, at) => (at > latest ? at : latest));
   }
 
+  // STUDIO-0042: the end of the bound of the adapter-declared wait the
+  // assignee's latest run on the issue ended in, or null. Same bound as the
+  // stranded-work gate; the assigned-work sweep reads it as a pending intent.
+  async function readAdapterDeclaredWaitUntil(scope: { companyId: string; issueId: string; agentId: string }): Promise<Date | null> {
+    const latest = await getLatestIssueRunForAgent(scope.companyId, scope.issueId, scope.agentId);
+    if (!latest || !isAdapterDeclaredWaitRun(latest)) return null;
+    const waitStart = await readAdapterDeclaredWaitBoundStart(scope.companyId, scope.issueId, scope.agentId);
+    return waitStart ? new Date(waitStart.getTime() + adapterDeclaredWaitMaxMs(latest.errorCode)) : null;
+  }
+
   // Creation time of the oldest run in the latest consecutive series of this
   // agent's runs on the issue that all failed under an adapter-declared wait
   // code; null when the agent's latest run is not such a wait.
@@ -7332,6 +7342,7 @@ export function recoveryService(
     settleLostRunProcess: deps.settleLostRunProcess,
     startSavedWorkRecovery: deps.startSavedWorkRecovery,
     cancelStalledQueuedRun: deps.cancelStalledQueuedRun,
+    adapterDeclaredWaitUntil: readAdapterDeclaredWaitUntil,
   });
 
   return {

@@ -26,6 +26,13 @@ import {
   ADAPTER_DECLARED_WAIT_NO_TRANSIENT_RETRY_CODES,
   adapterDeclaredWaitMaxMs,
 } from "../services/recovery/adapter-declared-wait.js";
+import {
+  canContinueRecoveryRunAutomatically,
+  continuationCauseIsSystemOwned,
+  continuationCauseIsSystemOwnedSql,
+  continuesAutomatically,
+  isSystemOwnedFailureCode,
+} from "../services/continuation-cause.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -411,4 +418,72 @@ describePostgres("stranded-work recovery and adapter-declared waits", () => {
     expect(result.dispatchRequeued + result.escalated).toBe(1);
     await heartbeat.drainActiveRunExecutions();
   }, 180_000);
+
+  // The official assigned-work sweep (todo or in_progress, nothing running or
+  // pending) continues a task by itself. A declared wait is a pending path for
+  // the same bound as the stranded-work gate above.
+  it("the assigned-work sweep leaves a declared wait to the adapter within the bound, and judges it as before past the bound", async () => {
+    const waiting = await seed("todo", [{ minutesAgo: 40, errorCode: WAIT }, { minutesAgo: 10, errorCode: WAIT, retry: true }]);
+    const cut = await seed("in_progress", [{ minutesAgo: 20, errorCode: STOP }]);
+    // Another agent's later run on the issue: the assignee's own latest run decides.
+    const coordinated = await seed("todo", [{ minutesAgo: 30, errorCode: WAIT }]);
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({ id: otherAgentId, companyId: coordinated.companyId, name: "Responsible", adapterType, status: "idle", adapterConfig: {} });
+    const otherAt = new Date(Date.now() - 5 * 60_000);
+    await db.insert(heartbeatRuns).values({
+      companyId: coordinated.companyId, agentId: otherAgentId, invocationSource: "on_demand", triggerDetail: "system", status: "succeeded",
+      livenessState: "advanced", createdAt: otherAt, startedAt: otherAt, updatedAt: otherAt, finishedAt: otherAt,
+      contextSnapshot: { issueId: coordinated.issueId, taskId: coordinated.issueId, wakeReason: "issue_commented" },
+    });
+    for (const [f, bound] of [[waiting, ADAPTER_DECLARED_WAIT_MAX_MS], [cut, ADAPTER_DECLARED_STOP_WAIT_MAX_MS],
+      [coordinated, ADAPTER_DECLARED_WAIT_MAX_MS]] as const) {
+      const check = await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId: f.issueId });
+      // The bound counts from the first waiting run of the series.
+      const start = (await runsOf(f)).find(run => run.id === f.runIds[0])!.createdAt.getTime();
+      expect(check).toMatchObject({ outcome: "ok", verdict: { kind: "ok", clause: "pending_intent", intent: "adapter_declared_wait" } });
+      expect(check!.retryAt?.getTime()).toBe(start + bound + 1_000);
+    }
+    await heartbeat.drainActiveRunExecutions();
+    for (const f of [waiting, cut, coordinated]) {
+      expect((await runsOf(f)).map(run => run.id).sort()).toEqual([...f.runIds].sort());
+      expect(await commentsOf(f.issueId)).toHaveLength(0);
+    }
+
+    // Past the bound the declared wait is no pending path any more.
+    const spent = await seed("todo", [{ minutesAgo: ADAPTER_DECLARED_WAIT_MAX_MS / 60_000 + 5, errorCode: WAIT }]);
+    const spentCheck = await heartbeat.checkAssignedWorkInvariant({ companyId: spent.companyId, issueId: spent.issueId });
+    expect(spentCheck?.verdict).not.toMatchObject({ intent: "adapter_declared_wait" });
+    await heartbeat.drainActiveRunExecutions();
+  }, 180_000);
+
+  it("reads a declared wait as no system-owned continuation cause in SQL too", async () => {
+    const f = await seed("todo", [{ minutesAgo: 10, errorCode: WAIT }, { minutesAgo: 8, errorCode: STOP },
+      { minutesAgo: 6, errorCode: UNSETTLED }, { minutesAgo: 4, errorCode: "codex_transient_upstream" }]);
+    const rows = await db.select({ id: heartbeatRuns.id, owned: continuationCauseIsSystemOwnedSql("heartbeat_runs") })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId));
+    const owned = new Map(rows.map(row => [row.id, Boolean(row.owned)]));
+    expect(f.runIds.map(id => owned.get(id))).toEqual([false, false, false, true]);
+  }, 180_000);
+});
+
+// The official fresh-continuation fallback, the assigned-work sweep and the
+// stranded lanes continue every unfinished run whose code is neither a
+// person's nor permanent. The adapter keeps a declared wait and wakes the
+// assignee itself: no automatic continuation.
+describe("continuation causes and adapter-declared waits", () => {
+  const recoveryRun = (errorCode: string) => ({
+    status: "failed", errorCode, error: null, retryOfRunId: randomUUID(), scheduledRetryReason: "transient_failure",
+    contextSnapshot: { retryReason: "assignment_recovery" },
+  });
+
+  it("never continues a run that ended in a declared wait, and still continues another system failure", () => {
+    for (const code of ADAPTER_DECLARED_WAIT_ERROR_CODES) {
+      expect(isSystemOwnedFailureCode(code)).toBe(false);
+      expect(continuationCauseIsSystemOwned(recoveryRun(code))).toBe(false);
+      expect(canContinueRecoveryRunAutomatically(recoveryRun(code))).toBe(false);
+      expect(continuesAutomatically(recoveryRun(code))).toBe(false);
+    }
+    expect(isSystemOwnedFailureCode("codex_transient_upstream")).toBe(true);
+    expect(canContinueRecoveryRunAutomatically(recoveryRun("codex_transient_upstream"))).toBe(true);
+  });
 });

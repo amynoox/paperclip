@@ -45,6 +45,7 @@ import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
 import { continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
+import { ADAPTER_DECLARED_WAIT_ERROR_CODES } from "./adapter-declared-wait.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
   type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
@@ -119,6 +120,9 @@ export type AssignedWorkDeps = {
   startSavedWorkRecovery?: (source: { companyId: string; issueId: string; runId: string; actionId: string }) =>
     Promise<"started" | "in_flight" | "busy" | "not_eligible">;
   cancelStalledQueuedRun?: (scope: { companyId: string; runId: string; version: string; attachedWakes: number }) => Promise<boolean>;
+  /** Studio (STUDIO-0042): the end of the bound of an adapter-declared wait
+   * the assignee's latest run on the task ended in, or null. */
+  adapterDeclaredWaitUntil?: (scope: { companyId: string; issueId: string; agentId: string }) => Promise<Date | null>;
   /** Shared owner proof, injectable for tests. */
   proveOwner?: (stamp: LocalOwnerStamp) => Promise<OwnerProof>;
   now?: () => Date;
@@ -447,6 +451,26 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const pauseCheckIds = issueRows.filter(issue => !ownedRunsByIssue.get(issue.id)!.some(run => run.owner !== "gone")
       && !(wakeCounts.get(issue.id) ?? 0)).map(issue => issue.id);
     const pauseHeldIds = await treeControl.listActivePauseHeldIssueIds(companyId, pauseCheckIds);
+    // Studio (STUDIO-0042): tasks whose assignee's latest run ended in an
+    // adapter-declared wait; the bound is read for those only.
+    const waitCandidates = deps.adapterDeclaredWaitUntil ? issueRows.filter(issue => (issue.status === "todo" || issue.status === "in_progress")
+      && issue.assigneeAgentId && !issue.assigneeUserId && !issue.hiddenAt) : [];
+    const declaredWaits = waitCandidates.length ? rowsOf<{ issueId: string }>(await database.execute(sql`
+      select requested.id as "issueId"
+      from jsonb_to_recordset(${JSON.stringify(waitCandidates.map(issue => ({ id: issue.id, agent_id: issue.assigneeAgentId })))}::jsonb)
+        as requested(id text, agent_id uuid)
+      cross join lateral (
+        select r.status, r.error_code from heartbeat_runs r
+        where r.company_id = ${companyId} and r.agent_id = requested.agent_id and (r.context_snapshot->>'issueId') = requested.id
+        order by r.created_at desc limit 1
+      ) latest
+      where latest.status = 'failed' and latest.error_code = any(${sql.param([...ADAPTER_DECLARED_WAIT_ERROR_CODES])}::text[])`)) : [];
+    const declaredWaitUntil = new Map<string, Date>();
+    for (const { issueId } of declaredWaits) {
+      const issue = waitCandidates.find(row => row.id === issueId)!;
+      const until = await deps.adapterDeclaredWaitUntil!({ companyId, issueId, agentId: issue.assigneeAgentId! });
+      if (until) declaredWaitUntil.set(issueId, until);
+    }
 
     for (const issue of issueRows) {
       const agent = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) ?? null : null;
@@ -505,6 +529,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         blockedBy: issue.status !== "blocked" ? null : attributeBlock(blockedEntry, issue.assigneeAgentId),
         savedWorkRecovery: savedWorkByIssue.get(issue.id) ?? null,
         workspaceWriterRefused: writerRefusedIssueIds.has(issue.id),
+        adapterDeclaredWaitUntil: declaredWaitUntil.get(issue.id) ?? null,
       });
     }
     return result;
@@ -660,6 +685,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // else wakes this task.
     if (verdict.kind === "ok" && verdict.clause === "pending_intent" && verdict.intent === "saved_work_recovery" && facts.savedWorkRecovery)
       return { verdict, outcome: "ok", retryAt: new Date(savedWorkRecoveryDueSince(facts.savedWorkRecovery) + SAVED_WORK_RECOVERY_START_BOUND_MS + 1_000) };
+    // Studio (STUDIO-0042): likewise, look again when a declared wait's bound ends.
+    if (verdict.kind === "ok" && verdict.clause === "pending_intent" && verdict.intent === "adapter_declared_wait" && facts.adapterDeclaredWaitUntil)
+      return { verdict, outcome: "ok", retryAt: new Date(facts.adapterDeclaredWaitUntil.getTime() + 1_000) };
     if (verdict.kind === "not_applicable" || verdict.kind === "ok") return { verdict, outcome: "ok", retryAt: null };
     if (verdict.kind === "settling") return { verdict, outcome: "settling", retryAt: verdict.recheckAt };
     if (verdict.stale) return { verdict, outcome: "stale_reported", retryAt: null };
