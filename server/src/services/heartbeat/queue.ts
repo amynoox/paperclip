@@ -197,6 +197,7 @@ import {
   WORKSPACE_WORKTREE_REQUIRES_PROJECT_REMEDIATION,
 } from "../execution-workspace-policy.js";
 import { readContinuationAttempt } from "../recovery/index.js";
+import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "../recovery/review-path-recovery.js";
 import { addresseeWakePassesRecoveryHold, allowsDependencyBlockedWake, carriesPluginBlockedWake, verifyAddresseeInteractionWake, verifyNonAssigneeAddresseeInteractionWake, requeueAdoptedCommentsForAssignee, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { withAgentStartLock } from "../agent-start-lock.js";
 import {
@@ -4469,7 +4470,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 idempotencyKey: opts.idempotencyKey ?? null,
               });
             } else if (isPreviousOwnerHold(executionBlocker) && issue.assigneeAgentId === agentId
-                && !OWNERSHIP_HOLD_UNSWEPT_KEY_RE.test(opts.idempotencyKey ?? "")) {
+                && !OWNERSHIP_HOLD_UNSWEPT_KEY_RE.test(opts.idempotencyKey ?? "")
+                // STUDIO-0066: the review-path recovery wake is queued by the holding run's own completion, about
+                // itself: it is not a hand-over. Kept and replayed once the lease is released, it became a second run
+                // that spent the one-shot review-path recovery and blocked the issue (TR-1318). It stays a skipped
+                // receipt, as before STUDIO-0066.
+                && reason !== ISSUE_REVIEW_PATH_LOST_WAKE_REASON) {
               // STUDIO-0066 (the idea of paperclipai/paperclip#18510, adapted): the previous run's process is still
               // stopping, or its environment lease is not released yet, and this wake is for the current assignee. A
               // skipped receipt is read by nobody: a hand-over made by a change of assignee alone was lost (TR-1526,
