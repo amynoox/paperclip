@@ -1193,11 +1193,12 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       const recovery = recoveryService(db, { enqueueWakeup });
       expect(await recovery.reconcileStrandedAssignedIssues({ issueId: sourceIssueId }))
         .toMatchObject({ escalated: 1, issueIds: [sourceIssueId] });
-      expect(enqueueWakeup).not.toHaveBeenCalled();
+      expect(wakesOtherThanTheManagerNotice(enqueueWakeup)).toEqual([]);
       const getTask = async () => (await issueService(db).getById(sourceIssueId))!;
       const task = await getTask();
       expect(task).toMatchObject({ status: "blocked", monitorNextCheckAt: null });
-      const [notice] = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId));
+      const [notice] = (await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId)))
+        .filter(isNotTheManagerNotice);
       expect(notice?.presentation?.title).toBe("Claude Code version is incompatible");
       for (const detail of ["2.1.257", "2.1.284", "CLAUDE_CODE_EXECUTABLE", "engine: cli"]) {
         expect(notice?.body).toContain(detail);
@@ -1215,7 +1216,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         .send({ comment: "continue", resume: true }).expect(200);
       expect((await getTask()).status).toBe("blocked");
       expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, coderId))).toHaveLength(0);
-      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId))).toHaveLength(3);
+      expect((await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId)))
+        .filter(isNotTheManagerNotice)).toHaveLength(3);
 
       await db.update(agents).set({ adapterConfig: { engine: "cli", model: "claude-sonnet-5-5" } })
         .where(eq(agents.id, coderId));
