@@ -1331,8 +1331,9 @@ function CheckboxConfirmationCard({
               <span className="block text-sm leading-5 text-foreground">
                 {option.label}
               </span>
+              {/* STUDIO-0134: the line breaks written in a choice's description are kept. */}
               {option.description ? (
-                <span className="block text-xs leading-4 text-muted-foreground">
+                <span className="block whitespace-pre-line text-xs leading-4 text-muted-foreground">
                   {option.description}
                 </span>
               ) : null}

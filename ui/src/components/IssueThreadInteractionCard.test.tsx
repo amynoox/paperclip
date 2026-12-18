@@ -2155,4 +2155,19 @@ describe("question text details and safety", () => {
     expect(description).toBeTruthy();
     expect(description!.className).toContain("whitespace-pre-line");
   });
+  it.each(["default", "coordinator-decision"] as const)("keeps the line breaks of a checkbox choice description (%s, STUDIO-0134)", (presentationVariant) => {
+    const base = pendingRequestCheckboxConfirmationInteraction;
+    const text = "Ship the Windows build first.\nThe Mac build follows tomorrow.";
+    const interaction = {
+      ...base,
+      payload: {
+        ...base.payload,
+        options: base.payload.options.map((option, index) => index === 0 ? { ...option, description: text } : option),
+      },
+    };
+    const node = renderCard({ interaction: interaction as never, presentationVariant, onAcceptInteraction: vi.fn(), onRejectInteraction: vi.fn() });
+    const description = [...node.querySelectorAll("span, p")].find((element) => element.childElementCount === 0 && element.textContent === text);
+    expect(description).toBeTruthy();
+    expect(description!.className).toContain("whitespace-pre-line");
+  });
 });

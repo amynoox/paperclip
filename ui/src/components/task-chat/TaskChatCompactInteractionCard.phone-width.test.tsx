@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { RequestConfirmationInteraction } from "@/lib/issue-thread-interactions";
-import { pendingAskUserQuestionsInteraction } from "@/fixtures/issueThreadInteractionFixtures";
+import { pendingAskUserQuestionsInteraction, pendingRequestCheckboxConfirmationInteraction } from "@/fixtures/issueThreadInteractionFixtures";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { TaskChatCompactInteractionCard } from "./TaskChatCompactInteractionCard";
@@ -201,5 +201,24 @@ describe("TaskChatCompactInteractionCard at phone widths", () => {
     expect(next?.parentElement?.classList.contains("w-full")).toBe(true);
     expect(next?.parentElement?.parentElement?.hasAttribute("data-decision-actions")).toBe(true);
     expect(container.querySelector("[data-decision-footer]")?.classList.contains("max-sm:[&>[data-decision-actions]]:w-full")).toBe(true);
+  });
+
+  it("keeps the line breaks of a checkbox choice description docked above the input (STUDIO-0134)", () => {
+    const text = "Ship the Windows build first.\nThe Mac build follows tomorrow.";
+    const base = pendingRequestCheckboxConfirmationInteraction;
+    render(
+      <TaskChatCompactInteractionCard
+        interaction={{
+          ...base,
+          payload: { ...base.payload, options: base.payload.options.map((option, index) => index === 0 ? { ...option, description: text } : option) },
+        }}
+        presentation="takeover"
+        onAcceptInteraction={vi.fn()}
+        onRejectInteraction={vi.fn()}
+      />,
+    );
+    const description = Array.from(container.querySelectorAll("span")).find((node) => node.childElementCount === 0 && node.textContent === text);
+    expect(description).toBeTruthy();
+    expect(description!.classList.contains("whitespace-pre-line")).toBe(true);
   });
 });

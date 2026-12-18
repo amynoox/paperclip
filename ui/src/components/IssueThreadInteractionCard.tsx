@@ -3448,8 +3448,9 @@ function CheckboxOptionRow({
       />
       <div className="min-w-0 flex-1">
         <div className="text-sm font-medium leading-5 text-foreground">{label}</div>
+        {/* STUDIO-0134: the line breaks written in a choice's description are kept. */}
         {description ? (
-          <p className="mt-0.5 text-sm leading-5 text-muted-foreground">{description}</p>
+          <p className="mt-0.5 whitespace-pre-line text-sm leading-5 text-muted-foreground">{description}</p>
         ) : null}
       </div>
     </label>
@@ -3625,7 +3626,8 @@ function RequestCheckboxConfirmationCard({
                   />
                   <span className="flex min-w-0 flex-col gap-0.5">
                     <span className="text-(length:--text-compact) font-medium leading-5 text-foreground">{option.label}</span>
-                    {option.description ? <span className="text-xs leading-4.5 text-muted-foreground">{option.description}</span> : null}
+                    {/* STUDIO-0134: the line breaks written in a choice's description are kept. */}
+                    {option.description ? <span className="whitespace-pre-line text-xs leading-4.5 text-muted-foreground">{option.description}</span> : null}
                   </span>
                 </label>
               );
