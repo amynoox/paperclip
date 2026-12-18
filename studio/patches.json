@@ -5212,6 +5212,43 @@
         "f9a3ad22dcb14dc98de8a5b24bee95d2f315b08e"
       ],
       "origin": "Request of 17 Dec 2026: choose Claude Fable 5.2 from the agent page."
+    },
+    {
+      "id": "STUDIO-0166",
+      "title": "A task in review that waits on an open blocker has its continuation: no decision card, no Inbox entry, no badge",
+      "status": "implemented-not-deployed",
+      "problem": "A task in review waits for a blocking task that is still open. When the blocker is resolved the assignee is woken, so the task has a native continuation. The review attention did not count open blockers: it read the task as stalled, raised the « Choose how this task continues » card in the Inbox, its badge, and the escalation to the board.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Review attention: server/src/services/recovery/issue-graph-liveness.ts (classifyIssueReviewPaths) and server/src/services/issues.ts (listIssueReviewAttentionMap).",
+      "paths": [
+        "packages/shared/src/types/issue.ts",
+        "server/src/__tests__/attention-service.test.ts",
+        "server/src/services/issues.ts",
+        "server/src/services/recovery/issue-graph-liveness.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-18",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"review attention blocker\"",
+          "gh search prs --repo paperclipai/paperclip \"in_review blocked by\"",
+          "gh search prs --repo paperclipai/paperclip \"stalled review\""
+        ],
+        "details": "Nothing merged or open counts an open blocker as a continuation of a task in review. paperclipai/paperclip#11686 (closed) recovered direct stalled reviews in place; paperclipai/paperclip#23192 only marks the decision route board-only."
+      },
+      "validation": "18 Dec 2026, Linux, vitest on the lot 36 sources plus STUDIO-0164 to 0167: eleven server files around review attention, the Inbox, questions, tasks and stalled-review decisions, 609 of 609. The new test fails without the change. Typecheck: no new error on the server.",
+      "migration": "None. The attention is computed on read; tasks already in review with an open blocker stop showing the card at once.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "The base counts an open blocker (not done, not cancelled) as a continuation of a task in review.",
+      "upgradeDecisions": [
+        "A blocker counts while it is neither done nor cancelled: only done resolves a blocker, and a cancelled blocker wakes nobody.",
+        "The card comes back as before once no continuation is left: no open blocker, no pending question, no scheduled check.",
+        "Sending that card to the assignee's manager first, rather than the board, is not part of this change: it needs a new wake policy and new rights."
+      ],
+      "commits": [
+        "efc4d64da116704d9af1ec6c9f1060f213d21002"
+      ],
+      "origin": "Report of 17 Dec 2026: tasks in review waiting on a blocking task raised a decision card for the owner."
     }
   ]
 }
