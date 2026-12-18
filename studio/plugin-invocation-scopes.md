@@ -15,7 +15,7 @@ Reviewed on 2026-11-10 against upstream
 | Source | Reviewed head | Attribution | Disposition |
 | --- | --- | --- | --- |
 | [PR #15925](https://github.com/paperclipai/paperclip/pull/15925) | `59cf44a3ac2a479ef6e9795acd16b8e85954e974` | Josh Cox (`joshuacox`) | Reuse SDK settlement and host retirement, with the separately approved guard below. |
-| [PR #9368](https://github.com/paperclipai/paperclip/pull/9368) | `4558c6fc38cd08b2d977b740ce61aea1d03e7dbb` | `adamteale/paperclip`; commits attributed to `paperclip-agent`, with Claude Sonnet 4.6 co-authorship in the source commit | Reuse native invocation for global jobs and configured-company resolution. |
+| [PR #9368](https://github.com/paperclipai/paperclip/pull/9368) | `4558c6fc38cd08b2d977b740ce61aea1d03e7dbb` | `adamteale/paperclip`; commits attributed to `paperclip-agent` | Reuse native invocation for global jobs and configured-company resolution. |
 
 These are focused patch applications, not merges of the contributors' older
 branches. The rebase retains the current `providerSpanBudget` in the job context
