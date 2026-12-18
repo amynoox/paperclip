@@ -66,8 +66,10 @@ describe("the hold of a run a pause cut, when the role resumes and nothing conti
     expect((await state(agentId)).lifecycleState).toBe("paused");
     await db.update(agents).set({ pausedAt: new Date(Date.now() - 14 * HOUR) }).where(eq(agents.id, agentId));
     const finishedAt = new Date(Date.now() - 13 * HOUR);
+    // v2026.1214.0 admits a run only with a responsible user; the task carries the person it works for, as a task a
+    // person creates does.
     await db.insert(issues).values({ id: issueId, companyId, title: "Cut by a pause", status: options.taskStatus ?? "in_progress",
-      assigneeAgentId: agentId });
+      assigneeAgentId: agentId, responsibleUserId: PERSON.userId });
     await db.insert(heartbeatRuns).values({ id: cutRunId, companyId, agentId, invocationSource: "automation", triggerDetail: "system",
       status: "cancelled", runtimeMode: "legacy", executionStage: "settled", errorCode: "agent_paused",
       error: "Cancelled due to agent pause", contextSnapshot: { issueId }, startedAt: new Date(finishedAt.getTime() - 356_000),
