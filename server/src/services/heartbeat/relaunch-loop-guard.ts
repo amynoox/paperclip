@@ -135,12 +135,15 @@ export const ROUTER_PRE_LAUNCH_FAILURE_CODES: readonly string[] = Object.freeze(
 // Paperclip's own diagnostics. They are not the engine's output.
 // Passing failures of the provider or of the host, by their code (the codes the server itself reads as a quota or
 // an upstream failure, heartbeat/retries.ts readHeartbeatRunErrorFamily, and a process lost at a restart). They say
-// nothing about the session.
+// nothing about the session. A prompt a UserPromptSubmit hook of the machine blocked is out of the series too:
+// the Claude adapter fails such a run by its own code since the official version 2026.1214.0 (before, the run
+// ended as a success and was never in a series), and it says nothing about the session either.
 export const RELAUNCH_LOOP_PASSING_FAILURE_CODES: readonly string[] = Object.freeze([
   "provider_quota",
   "codex_transient_upstream",
   "claude_transient_upstream",
   "process_lost",
+  "claude_prompt_blocked_by_hook",
 ]);
 
 export const RUN_LOG_HOST_LINE_PREFIXES: readonly string[] = Object.freeze([

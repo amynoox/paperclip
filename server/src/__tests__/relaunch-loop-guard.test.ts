@@ -233,7 +233,7 @@ describe("relaunch loop guard: the decision", () => {
 // Step three: the run on a fresh session failed the same way.
 describe("relaunch loop guard: passing failures of the provider or of the host", () => {
   it("by its code, such a failure neither counts nor ends the series", () => {
-    expect([...RELAUNCH_LOOP_PASSING_FAILURE_CODES]).toEqual(["provider_quota", "codex_transient_upstream", "claude_transient_upstream", "process_lost"]);
+    expect([...RELAUNCH_LOOP_PASSING_FAILURE_CODES]).toEqual(["provider_quota", "codex_transient_upstream", "claude_transient_upstream", "process_lost", "claude_prompt_blocked_by_hook"]);
     for (const code of RELAUNCH_LOOP_PASSING_FAILURE_CODES) {
       expect(classifyRelaunchLoopRun(sample(1, { errorCode: code }), false)).toBe("skipped");
       // Three of them in a row, during an outage: the session is kept.
