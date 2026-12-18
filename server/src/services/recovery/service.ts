@@ -1470,7 +1470,8 @@ export function recoveryService(
   async function readAdapterDeclaredWaitUntil(scope: { companyId: string; issueId: string; agentId: string }): Promise<Date | null> {
     const latest = await getLatestStartedIssueRunForAgent(scope.companyId, scope.issueId, scope.agentId);
     if (!latest || !isAdapterDeclaredWaitRun(latest)) return null;
-    const waitStart = await readAdapterDeclaredWaitBoundStart(scope.companyId, scope.issueId, scope.agentId);
+    // STUDIO-0059: the bound is counted on the series of the latest run's kind of wait.
+    const waitStart = await readAdapterDeclaredWaitBoundStart(scope.companyId, scope.issueId, scope.agentId, latest.errorCode);
     return waitStart ? new Date(waitStart.getTime() + adapterDeclaredWaitMaxMs(latest.errorCode)) : null;
   }
 
