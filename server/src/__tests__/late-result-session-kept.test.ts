@@ -18,6 +18,8 @@ import { pauseCutSourceLeftItsWorkspace, readFreshWorkspaceReadiness } from "../
 import { markExecutionReconciliation } from "../services/execution-recovery-resolution.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { TASK_SESSION_REMOVED } from "../services/task-session-removal.js";
+import { forgetSessionsOfDeletedRun, RUN_CONTENT_DELETED_MARKER } from "../services/tool-access/connections/run-session-reset.js";
+import { resetMigratedAgentTaskSessions } from "../services/cloud-trial-migration.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async (_context: AdapterExecutionContext): Promise<AdapterExecutionResult> => ({
@@ -594,6 +596,16 @@ const support = await getEmbeddedPostgresTestSupport();
         status: "active", ownerType: "board", nextAction: "Review the cut run.", evidence: { runId: cutRunId } }).returning())[0]!;
       await markExecutionReconciliation(db, action, { runId: cutRunId } as never, "responsible-user", undefined, { dependencyBlockedOnly: true });
     }],
+    // The content of the run that opened the session is deleted: its sessions go with it (run-session-reset.ts).
+    ["the content of the run that opened the session is deleted", async f => {
+      const [{ id: opener }] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.sessionIdAfter, first))).orderBy(asc(heartbeatRuns.createdAt)).limit(1) as [{ id: string }];
+      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+        || jsonb_build_object(${RUN_CONTENT_DELETED_MARKER}::text, now()::text)` as never }).where(eq(heartbeatRuns.id, opener));
+      expect(await forgetSessionsOfDeletedRun(db, { id: opener, companyId: f.companyId })).toBe(true);
+    }],
+    // The role is moved to a new harness: its task sessions are reset (cloud-trial-migration.ts).
+    ["the role is moved to a new harness", f => resetMigratedAgentTaskSessions(db, f.companyId, [f.agentId])],
   ];
   it.each(REMOVALS)("%s, then the cut run's late result arrives: the session is not put back", async (_what, remove) => {
     const f = await seed();
