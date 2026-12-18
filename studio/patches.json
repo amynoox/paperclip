@@ -5287,6 +5287,49 @@
         "ec859f4760be8a1dbb41d4af9f965efcaa993a10"
       ],
       "origin": "Request of 17 Dec 2026: questions left pending on done tasks no longer reach the owner."
+    },
+    {
+      "id": "STUDIO-0168",
+      "title": "Refresh models brings back the current Codex and Claude lists from public sources, with no key, and keeps the last good list",
+      "status": "implemented-not-deployed",
+      "problem": "Refresh models did nothing for codex_local: the server returned the list shipped with the build. For claude_local it called the Anthropic API with the server's key, and without a key returned the shipped list. A model released after the build could only be typed by hand, and the Claude list depended on a key that is not the subscription the agents run on.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Model listing: server/src/adapters/codex-models.ts, server/src/adapters/claude-models.ts, server/src/adapters/model-catalog-cache.ts, server/src/adapters/registry.ts. Codex CLI floors: packages/adapters/codex-local/src/index.ts.",
+      "paths": [
+        "packages/adapters/claude-local/src/server/index.ts",
+        "packages/adapters/codex-local/src/index.ts",
+        "server/src/__tests__/adapter-models.test.ts",
+        "server/src/adapters/codex-models.ts",
+        "server/src/adapters/claude-models.ts",
+        "server/src/adapters/model-catalog-cache.ts",
+        "server/src/adapters/registry.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-18",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"codex model catalog\"",
+          "gh search prs --repo paperclipai/paperclip \"model discovery\"",
+          "gh search prs --repo paperclipai/paperclip \"refresh models codex models.json\""
+        ],
+        "details": "Open: paperclipai/paperclip#15534 lists the ChatGPT subscription's Codex catalogue through the account; this change reads the public catalogue instead and touches no account. paperclipai/paperclip#13086 and #23935 discover models through the agent's own gateway. None reads a public Claude source."
+      },
+      "validation": "18 Dec 2026, Linux, vitest on the lot 36 sources plus STUDIO-0164 to 0168: server model lists, refresh routes, adapter registry, agent adapter validation and Codex fallback, 192 passed and 1 skipped; codex-local index and CLI version, 34 of 34; claude-local model order, 7 of 7. The sources are mocked in the tests; the two real sources were read once by hand on 18 Dec 2026 and parsed as expected. Typecheck: codex-local and claude-local clean, no new error on the server. No refresh was made on the production server.",
+      "migration": "None. The last list a refresh returns is kept in the instance cache folder (cache/adapter-models).",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. The cache files are then ignored.",
+      "retireWhen": "The base refreshes the Codex and Claude lists from a source that needs no key and keeps the last good list.",
+      "upgradeDecisions": [
+        "Codex source: codex-rs/models-manager/models.json of the latest openai/codex release, models with visibility list, in the catalogue's priority order.",
+        "Claude source: Anthropic's public models overview (platform.claude.com/docs/en/models/overview.md): the API IDs of the latest models and every model with its own page; retired models have none.",
+        "No OpenAI or Anthropic key is read or sent; listing never calls the network, only Refresh does.",
+        "A Codex model the build does not ship carries the CLI version the catalogue names, in its label and in the check before a run; shipped models keep their verified versions. Anthropic publishes no Claude Code version per model, so Claude models carry none.",
+        "Choosing a model changes neither the account, nor the connection, nor the fallback chain.",
+        "Bedrock keeps its own list."
+      ],
+      "commits": [
+        "2ca0bb70d6ee010267eef2f347b292004359aef1"
+      ],
+      "origin": "Request of 17 Dec 2026: Refresh models brings back the current list for Codex and Claude roles, without a key."
     }
   ]
 }
