@@ -149,6 +149,38 @@ describe("an agent's own entry file in the end-of-run folder save", () => {
     expect(await fs.readFile(path.join(root, "evidence.md"), "utf8")).toBe("kept evidence");
   });
 
+  // The run started with no entry in its baseline: the copy is compared with the published entry under the lock and
+  // that entry is put back into it, so the save keeps the run's notes and evidence instead of failing on a missing
+  // entry ("The configured instruction entry cannot be deleted").
+  it("saves the run's evidence when the Board publishes the first entry during the run", async () => {
+    await fs.rm(path.join(root, entryFile));
+    const copy = await run();
+    expect(await revisions.readCurrent(target(), board())).toBeNull();
+    await revisions.commit({ ...target(), entryFile, baseRevisionId: null, content: "# Published during the run\n", source: "api" }, board());
+    await fs.writeFile(path.join(copy.localRoot, "evidence.md"), "kept evidence");
+    const saved = await copies.collectStopped({ companyId, runId: copy.runId });
+    expect(saved?.state).toBe("saved");
+    expect(saved?.errorMessage ?? null).toBeNull();
+    expect(await fs.readFile(path.join(root, "evidence.md"), "utf8")).toBe("kept evidence");
+    expect(await fs.readFile(path.join(root, entryFile), "utf8")).toBe("# Published during the run\n");
+  });
+
+  it("saves the run's note when the Board renames the entry during the run", async () => {
+    const copy = await run();
+    const renamed = "policy/RENAMED.txt";
+    const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+    await agentFileStore(db).rename({ ...target(), path: entryFile, renameTo: renamed, bytes: Buffer.from(initial), baseHash: hash(initial) }, board());
+    await fs.writeFile(path.join(copy.localRoot, "notes.md"), "kept note");
+    const saved = await copies.collectStopped({ companyId, runId: copy.runId });
+    expect(saved?.state).toBe("saved");
+    expect(saved?.errorMessage ?? null).toBeNull();
+    expect(await fs.readFile(path.join(root, "notes.md"), "utf8")).toBe("kept note");
+    expect(await fs.readFile(path.join(root, renamed), "utf8")).toBe(initial);
+    await expect(fs.stat(path.join(root, entryFile))).rejects.toMatchObject({ code: "ENOENT" });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+    expect((agent.adapterConfig as Record<string, unknown>).instructionsEntryFile).toBe(renamed);
+  });
+
   it("keeps a local warm copy reusable after the run edited its own entry", async () => {
     const copy = await run({ warm: true });
     await fs.writeFile(path.join(copy.localRoot, entryFile), "rewritten by the agent");

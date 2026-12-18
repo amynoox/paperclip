@@ -426,13 +426,16 @@ export function agentFileStore(db: Db) {
      * own run; the scan and the save of the rest of the folder then proceed as usual.
      */
     setOwnEntryAside: async (input: { companyId: string; agentId: string; dir: string; baseline: DirectorySnapshot }, actor: AuthorizationActor) => {
-      // A save that changes nothing skips the agent row lock (upstream #21457): take it only once the run's copy no
-      // longer holds the entry it started from.
+      // A save that changes nothing skips the agent row lock (upstream #21457): skip it only when the run started
+      // with this entry and its copy still holds it. With no entry in the baseline (none published when the run
+      // started, or the Board renamed the entry during the run) the locked check below compares the copy with the
+      // published entry too, and puts that entry back into the copy.
       if (actor.type !== "agent" || actor.agentId !== input.agentId) return false;
       const [owner] = await db.select().from(agents).where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId)));
       if (!owner) throw notFound("Agent not found");
       const startEntryPath = deriveBundleState(owner).entryFile;
-      if (!await ownEntryLeftChanged(input.dir, startEntryPath, [input.baseline.entries.get(startEntryPath)])) return false;
+      const startBaseline = input.baseline.entries.get(startEntryPath);
+      if (startBaseline && !await ownEntryLeftChanged(input.dir, startEntryPath, [startBaseline])) return false;
       return locked(input.companyId, input.agentId, actor, false, async (_tx, agent, root, bound) => {
         if (bound.type !== "agent" || bound.agentId !== agent.id) return false;
         const entryPath = deriveBundleState(agent).entryFile;
