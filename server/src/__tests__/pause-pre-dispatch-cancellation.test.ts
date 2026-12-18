@@ -166,7 +166,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.update(agents).set({ status: "paused", lifecycleState: "pausing" }).where(eq(agents.id, f.agentId));
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     const driver = createLifecycleDriver(db, {} as never);
-    expect(await driver.runHost(agent as never)).toBe("pending");
+    expect(await driver.runHost(agent as never)).toEqual({ pending: "environment_lease_unreleased" });
     await heartbeatService(db).sweepPendingCleanupLeases({ backoffMs: 0 });
     const [released] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
     expect(released).toMatchObject({ status: "expired", cleanupStatus: "success" });
