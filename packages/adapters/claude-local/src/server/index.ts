@@ -5,6 +5,7 @@ export * from "./acp.js";
 export { getConfigSchema } from "./config-schema.js";
 export { listClaudeSkills, syncClaudeSkills } from "./skills.js";
 export { canDiscoverClaudeModels, listClaudeModels, refreshClaudeModels, resetClaudeModelsCacheForTests } from "./models.js";
+export { sortClaudeModels } from "./model-order.js";
 export { testEnvironment } from "./test.js";
 export {
   claudeCliVersionAtLeast,
