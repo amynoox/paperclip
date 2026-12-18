@@ -1,4 +1,4 @@
-import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import os from "node:os";
@@ -85,6 +85,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
 import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
 import { execute } from "./execute.js";
 import { sessionCodec } from "./index.js";
+import { resolveManagedCodexHomeDir } from "./codex-home.js";
 
 describe("codex remote execution", () => {
   const cleanupDirs: string[] = [];
@@ -297,6 +298,50 @@ describe("codex remote execution", () => {
       expect(await readFile(path.join(home, "auth.json"), "utf8")).toBe(refreshed);
       expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/paperclip-ssh-runtime.selected'", expect.anything());
     } finally {
+      runSshCommand.mockReset().mockResolvedValue({ stdout: Buffer.from("{}").toString("base64"), stderr: "" });
+    }
+  });
+
+  // STUDIO-0091: a run that carries its runtime skills (as the server sends every run) uses a GENERATED Codex home,
+  // whose `auth.json` is a LINK to the file the server issued for the selected account (CODEX_HOME). The engine
+  // refreshes its login in the private ssh runtime home; the copy-back must bring that refresh into the issued file,
+  // which the server saves into the account's secret when the run ends, and leave the link a link. Every credential
+  // here is FABRICATED (made-up tokens and account).
+  it("brings an SSH refresh back into the issued credential through the generated home's link", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-codex-generated-ssh-"));
+    cleanupDirs.push(root);
+    const workspace = path.join(root, "workspace"), issued = path.join(root, "issued-home");
+    await mkdir(workspace); await mkdir(issued);
+    const auth = (marker: string, last_refresh: string) => JSON.stringify({
+      tokens: { account_id: "selected-account", access_token: `fixture-access-${marker}`, refresh_token: `fixture-refresh-${marker}`, id_token: `fixture-id-${marker}` }, last_refresh,
+    });
+    await writeFile(path.join(issued, "auth.json"), auth("before", "2000-01-01T00:00:00Z"), { mode: 0o600 });
+    const refreshed = auth("after", new Date().toISOString());
+    runSshCommand.mockImplementation(async (_spec, command) => ({ stdout: command?.includes("mktemp -d")
+      ? "/tmp/paperclip-ssh-runtime.generated\n" : Buffer.from(refreshed).toString("base64"), stderr: "" }));
+    const previousHome = process.env.PAPERCLIP_HOME;
+    process.env.PAPERCLIP_HOME = path.join(root, "paperclip-home");
+    try {
+      await execute({ runId: "generated", agent: { id: "agent-1", companyId: "company-1", name: "Selected agent", adapterType: "codex_local", adapterConfig: {} },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: { engine: "cli", command: "codex", paperclipRuntimeSkills: [],
+          managedAiConnection: { identity: "selected-account", provider: "openai", method: "subscription" }, env: { CODEX_HOME: issued, OPENAI_API_KEY: "" } },
+        context: { paperclipWorkspace: { cwd: workspace, source: "project_primary" } },
+        executionTransport: { remoteExecution: { useHostAuth: false, host: "127.0.0.1", port: 2222, username: "fixture", remoteCwd: "/workspace", remoteWorkspacePath: "/workspace", privateKey: null, knownHosts: null, strictHostKeyChecking: true } }, onLog: async () => {},
+      });
+      const invocation = runChildProcess.mock.calls[0] as unknown as [string, string, string[], { env: Record<string, string> }];
+      expect(invocation[3].env).toMatchObject({ CODEX_HOME: "/tmp/paperclip-ssh-runtime.generated/home" });
+      const generatedRoot = path.join(resolveManagedCodexHomeDir(process.env, "company-1"), "skill-runtimes", "agent-1");
+      const generatedHomes = await readdir(generatedRoot);
+      expect(generatedHomes).toHaveLength(1);
+      const generatedAuth = path.join(generatedRoot, generatedHomes[0]!, "auth.json");
+      expect((await lstat(generatedAuth)).isSymbolicLink()).toBe(true);
+      expect(await realpath(generatedAuth)).toBe(await realpath(path.join(issued, "auth.json")));
+      expect(await readFile(path.join(issued, "auth.json"), "utf8")).toBe(refreshed);
+      expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/paperclip-ssh-runtime.generated'", expect.anything());
+    } finally {
+      if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = previousHome;
       runSshCommand.mockReset().mockResolvedValue({ stdout: Buffer.from("{}").toString("base64"), stderr: "" });
     }
   });
