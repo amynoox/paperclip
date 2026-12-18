@@ -40,6 +40,7 @@ import { issueThreadInteractionService } from "../services/issue-thread-interact
 import { decisionHistoryService } from "../services/decision-history.js";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
 import { agentService } from "../services/agents.js";
+import { issueService } from "../services/issues.js";
 import { ROUTABLE_BLOCKED_ROLLOUT_AT } from "../services/routable-blocked.js";
 
 import {
@@ -832,6 +833,37 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     // Non-interaction rows carry no resolver policy at all.
     expect(feed.items.find((item) => item.sourceKind !== "issue_thread_interaction")?.resolverAudience)
       .toBeNull();
+  });
+
+  // STUDIO-0166 (18 Dec 2026): a task in review that waits on an open blocker has a continuation:
+  // resolving the blocker wakes its assignee. It gave a "Choose review path" card, an Inbox row and
+  // a badge. An open blocker is now a maintained path; a done or cancelled one is not.
+  it("treats an open blocker of a task in review as its continuation, with no review card", async () => {
+    const { companyId, workerId, reviewerId } = await seedCompany("ABK");
+    const reviewId = await insertIssue({ companyId, identifier: "ABK-1", title: "Review waiting on a blocker", status: "in_review", assigneeAgentId: reviewerId });
+    const blockerId = await insertIssue({ companyId, identifier: "ABK-2", title: "Open blocker", status: "in_progress", assigneeAgentId: workerId });
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: reviewId, type: "blocks" });
+
+    const reviewRow = { id: reviewId, companyId, status: "in_review" };
+    const readAttention = async () =>
+      (await issueService(db).listReviewAttention(companyId, [reviewRow])).get(reviewId);
+    const reviewCards = async () => (await attentionService(db).list(companyId, { userId: "board-user" })).items
+      .filter((item) => item.sourceKind === "review" && item.subject.id === reviewId);
+
+    const covered = await readAttention();
+    expect(covered?.state).toBe("covered");
+    expect(covered?.paths).toEqual([
+      expect.objectContaining({ kind: "blocker", ref: blockerId, label: "Waiting on blocker ABK-2" }),
+    ]);
+    expect(await reviewCards()).toHaveLength(0);
+
+    // A cancelled blocker never wakes the assignee: the review has no continuation left.
+    await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, blockerId));
+    expect((await readAttention())?.state).toBe("stalled");
+    expect(await reviewCards()).toHaveLength(1);
+
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, blockerId));
+    expect((await readAttention())?.state).toBe("stalled");
   });
 
   it("reads one compact row per exhausted run despite thousands of historical receipts", async () => {
