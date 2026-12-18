@@ -323,7 +323,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
       providerFailure: { provider: "ssh", phase: "startup", retryability: "transient" } });
   }, 180_000);
 
-  it("the Board's Retry during the outage fails on the lease too, and its run keeps being retried, in the wait too", async () => {
+  it("the Board's Retry during the outage fails on the lease too, and its run keeps being retried", async () => {
     const f = await seed();
     // A first run failed for a reason that is not the network (a refused key): nothing is retried.
     probe.failure = sshExit255("infra-role@203.0.113.20: Permission denied (publickey).");
@@ -341,9 +341,10 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     const retried = (await runsOf(f)).filter((run) => run.status === "failed" && run.id !== first.id);
     expect(retried).toHaveLength(1);
     expect(retried[0]).toMatchObject({ errorCode: "environment_provider_unavailable" });
-    // The person's run is waited out like any other: the two fast retries, then the provider wait.
-    expect((await scheduledOf(f))[0]).toMatchObject({ retryOfRunId: retried[0]!.id });
-    await spendFastRetries(f);
+    // The person's run is retried like any other: one retry is scheduled behind it.
+    const scheduled = await scheduledOf(f);
+    expect(scheduled).toHaveLength(1);
+    expect(scheduled[0]).toMatchObject({ retryOfRunId: retried[0]!.id, scheduledRetryReason: "transient_failure" });
     expect((await issueOf(f)).status).toBe("in_progress");
     // What such a run needs once it has its lease is the same as for any retried run; the link's return is
     // proven on the first case above.
