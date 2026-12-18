@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns,
   issueRecoveryActions, issues } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -96,7 +96,11 @@ describe("a task the hold of a run cut by a pause blocked, when the role resumes
   const task = async (f: Fixture) => (await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!;
   const traces = (f: Fixture) => db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
     eq(activityLog.entityType, "issue"), eq(activityLog.entityId, f.issueId), inArray(activityLog.action, TRACES)))
-    .orderBy(asc(activityLog.createdAt));
+    // The unblock and the filed Retry commit in one transaction and share its timestamp, so their read order is not
+    // defined (the partial index on (company_id, created_at desc) added in v2026.1214.0 returns such ties reversed).
+    // Entries of one timestamp are listed in the order that transaction writes them.
+    .orderBy(asc(activityLog.createdAt), sql`case ${activityLog.action} when ${PAUSE_CUT_WORK_UNBLOCKED} then 0
+      when ${PAUSE_CUT_WORK_REQUEST_FILED} then 1 else 2 end`);
   const traceList = async (f: Fixture) => (await traces(f)).map(entry => entry.details?.reason ? `${entry.action}:${entry.details.reason}` : entry.action);
   const continuations = async (f: Fixture) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
     .filter(run => run.contextSnapshot?.previousRunId === f.cut.id);
