@@ -5364,6 +5364,42 @@
         "723faa15965cefeeda2a4fc8b25b9475b547211f"
       ],
       "origin": "Finding of 18 Dec 2026 while preparing studio.61: a second pause could swallow a folded refusal."
+    },
+    {
+      "id": "STUDIO-0170",
+      "title": "A policy argument condition can allow only the named top-level fields",
+      "status": "implemented-not-deployed",
+      "problem": "The argument conditions of a tool policy (fieldEquals, fieldIn, fieldAbsent and the rest) only test the fields they name; a call carrying any other field still matches. A per-character voice policy for creative_generate_speech could pin voice_id and model_id but not refuse an extra parameter outside the tool schema (a seed, a text, voice settings), which then reached the provider under an allow policy.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Tool policy conditions: packages/shared/src/validators/tool-access.ts (schema), server/src/services/tool-access-policy.ts (matching).",
+      "paths": [
+        "packages/shared/src/types/tool-access.ts",
+        "packages/shared/src/validators/tool-access.ts",
+        "server/src/__tests__/tool-access-policy-service.test.ts",
+        "server/src/services/tool-access-policy.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-18",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"onlyFields tool policy\"",
+          "gh search prs --repo paperclipai/paperclip \"argument allowlist tool policy\"",
+          "gh search prs --repo paperclipai/paperclip \"unknown argument tool access policy\""
+        ],
+        "details": "No result."
+      },
+      "validation": "18 Dec 2026, Linux, vitest on the lot 38 sources: the new case fails without the change (the schema refuses onlyFields) and passes with it; tool access policy service 58 of 58, tool access service 509 of 509, tool gateway 118 of 118, tool gateway service 191 of 191 and the other tool access and gateway suites green; a bench of the fifteen per-character voice policies on a fake connection (11 of 11) refuses a field outside the tool schema and still allows estimate_only and flow_id. Typecheck: no new error on the server, none on shared.",
+      "migration": "None. Existing policies have no onlyFields and match as before.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. A policy written with onlyFields must be rewritten without it before going back, or the older schema refuses its next update.",
+      "retireWhen": "The base can restrict a tool call to a named set of argument fields.",
+      "upgradeDecisions": [
+        "Top-level field names only (no dotted path); arguments that are not an object fail the condition.",
+        "Trust rules accept the same filter, through the shared argument filter."
+      ],
+      "commits": [
+        "182da5de4937d5dccd4a4be10ef88cb8dc803c59"
+      ],
+      "origin": "Need of 18 Dec 2026 for the per-character voice rules: refuse a parameter outside the tool schema."
     }
   ]
 }
