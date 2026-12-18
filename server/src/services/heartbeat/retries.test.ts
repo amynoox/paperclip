@@ -429,6 +429,19 @@ describePostgres("heartbeat retry module database wiring", () => {
       .toMatchObject({ outcome: "retry_exhausted", maxAttempts: 10 });
   });
 
+  // STUDIO-0190
+  it("retries a run whose copy-back found the restore lock busy only through the issue gate", async () => {
+    const { run, agent } = await fixture();
+    const [failed] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "workspace_restore_lock_busy" })
+      .where(eq(heartbeatRuns.id, run.id)).returning();
+    const bound = boundRetries();
+    const gate = vi.spyOn(bound.deps.runDispatch, "evaluateScheduledRetryGate");
+    expect(await bound.retries.scheduleBoundedRetryForRun(failed!, agent, { now })).toMatchObject({ outcome: "scheduled" });
+    expect(gate).toHaveBeenCalledWith(expect.objectContaining({ runId: run.id }));
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+    expect(successor).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "transient_failure", scheduledRetryAttempt: 1 });
+  });
+
   it("keeps an answered interaction through a storage outage wait", async () => {
     const { run, agent } = await fixture();
     const snapshot = { ...run.contextSnapshot, interactionId: "interaction-1", interactionStatus: "answered", interactionKind: "ask_user_questions",

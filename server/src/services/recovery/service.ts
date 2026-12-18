@@ -203,6 +203,7 @@ import { keyValueRow, runLinkRow, systemNoticePresentation } from "./notice-form
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import { rehomeStrandedLegacyWorkspaceTasks } from "./legacy-workspace-rehome.js";
+import { WORKSPACE_RESTORE_LOCK_BUSY_CODE } from "../workspace-restore-lock-busy.js";
 import {
   collectDispositionRepairSourceState,
   readDispositionRepairDurableWaitingState,
@@ -566,6 +567,8 @@ const TRANSIENT_INFRA_CONTINUATION_ERROR_CODES = new Set<string>([
   "timeout",
   // The host lost run ownership before dispatch; no provider work began.
   CONTROLLER_LEASE_LOST_FAILURE_CODE,
+  // STUDIO-0190: another run held the shared workspace merge lock at the end of this one.
+  WORKSPACE_RESTORE_LOCK_BUSY_CODE,
 ]);
 
 const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([

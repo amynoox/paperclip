@@ -19,6 +19,7 @@ import {
   serializeDirectorySnapshot,
   withDirectoryMergeLock,
   withDirectoryPublicationLock,
+  END_OF_RUN_MERGE_LOCK_WAIT_MS,
   WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE,
 } from "./workspace-restore-merge.js";
 
@@ -159,6 +160,42 @@ describe("workspace restore merge", () => {
       expect(await readFile(path.join(targetDir, "replaced"), "utf8")).toBe("host change");
       expect(await readFile(path.join(targetDir, "other.txt"), "utf8")).toBe("sandbox change");
     } finally { await disposeDirectorySnapshot(baseline); }
+  });
+
+  // STUDIO-0190: an end-of-run copy-back waits for the holder instead of failing at the default budget.
+  it("waits for a held merge lock up to the caller's lockWaitMs and names itself to later contenders", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-wait-"));
+    cleanupDirs.push(rootDir);
+    vi.stubEnv("PAPERCLIP_HOME", path.join(rootDir, "home"));
+    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "restore-wait");
+    const targetDir = path.join(rootDir, "target");
+    const sourceDir = path.join(rootDir, "source");
+    await mkdir(targetDir);
+    await mkdir(sourceDir);
+    const baseline = await captureDirectorySnapshot(targetDir, { exclude: [], diskBacked: true });
+    try {
+      await writeFile(path.join(sourceDir, "result.txt"), "remote work");
+      expect(END_OF_RUN_MERGE_LOCK_WAIT_MS).toBeGreaterThan(30_000);
+      let releaseHolder!: () => void;
+      const holderReleased = new Promise<void>((resolve) => { releaseHolder = resolve; });
+      let holderEntered!: () => void;
+      const holderReady = new Promise<void>((resolve) => { holderEntered = resolve; });
+      const holder = withDirectoryMergeLock(targetDir, async () => { holderEntered(); await holderReleased; }, process.env, "agent_directory_collect");
+      await holderReady;
+      // A zero wait fails at once and reports the holder's own operation.
+      const refused = await mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir, lockWaitMs: 0 }).catch((error: unknown) => error);
+      expect(refused).toMatchObject({ code: WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE,
+        workspaceRestoreLock: { operation: "workspace_merge", holderOperation: "agent_directory_collect" } });
+      // A longer wait outlasts the holder and applies the copy-back.
+      const merged = mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir, lockWaitMs: 10_000 });
+      setTimeout(releaseHolder, 300);
+      await merged;
+      await holder;
+      expect(await readFile(path.join(targetDir, "result.txt"), "utf8")).toBe("remote work");
+    } finally {
+      await disposeDirectorySnapshot(baseline);
+      vi.unstubAllEnvs();
+    }
   });
 
   it("ignores non-file entries when capturing snapshots", async () => {
