@@ -4749,6 +4749,8 @@ function reviewPathLabel(
         : "Queued review wake";
     case "recovery":
       return "Open review recovery";
+    case "blocker":
+      return detail ? `Waiting on blocker ${detail}` : "Waiting on an open blocker";
   }
 }
 
@@ -4794,6 +4796,7 @@ async function listIssueReviewAttentionMap(
     approvalRows,
     recoveryActionRows,
     recoveryIssueRows,
+    openBlockerRows,
   ] = await Promise.all([
     dbOrTx
       .select({
@@ -4943,6 +4946,27 @@ async function listIssueReviewAttentionMap(
           notInArray(issues.status, ["done", "cancelled"]),
         ),
       ),
+    // An open blocker is a maintained path: resolving it wakes the assignee
+    // (issue_blockers_resolved). Cancelled blockers never wake, so they do not count.
+    dbOrTx
+      .select({
+        id: issueRelations.issueId,
+        companyId: issueRelations.companyId,
+        issueId: issueRelations.relatedIssueId,
+        status: issues.status,
+        identifier: issues.identifier,
+        createdAt: issueRelations.createdAt,
+      })
+      .from(issueRelations)
+      .innerJoin(issues, eq(issueRelations.issueId, issues.id))
+      .where(
+        and(
+          eq(issueRelations.companyId, companyId),
+          eq(issueRelations.type, "blocks"),
+          inArray(issueRelations.relatedIssueId, reviewIds),
+          notInArray(issues.status, ["done", "cancelled"]),
+        ),
+      ),
   ]);
 
   const recoveryPaths = [
@@ -5006,6 +5030,7 @@ async function listIssueReviewAttentionMap(
     pendingApprovals: approvalRows,
     externalResponseWaits: await readExternalReviewWaits(reviewIds),
     openRecoveryIssues: recoveryPaths,
+    openBlockers: openBlockerRows,
     now: new Date(),
   };
   const findingsByIssueId = new Map(
@@ -5064,6 +5089,11 @@ async function listIssueReviewAttentionMap(
       }>
     ).map((row) => [row.id, row]),
   );
+  const blockerIdentifierById = new Map(
+    (openBlockerRows as Array<{ id: string; identifier: string | null }>).map(
+      (row) => [row.id, row.identifier],
+    ),
+  );
   const wakeReasonById = new Map(
     (wakeRows as Array<{ id: string; reason: string | null }>).map((row) => [
       row.id,
@@ -5100,7 +5130,9 @@ async function listIssueReviewAttentionMap(
             ? (interactionKindById.get(path.ref) ?? null)
             : path.kind === "queued_wake" && path.ref
               ? (wakeReasonById.get(path.ref) ?? null)
-              : null,
+              : path.kind === "blocker" && path.ref
+                ? (blockerIdentifierById.get(path.ref) ?? null)
+                : null,
         ),
         responder: path.agentId
           ? (agentNameById.get(path.agentId) ?? path.agentId)
