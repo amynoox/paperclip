@@ -269,6 +269,13 @@ function argumentFiltersMatch(filters: ToolTrustRuleArgumentFilters | null | und
   }
   if (filters.fieldExists?.some((path) => readPath(ctx.arguments, path) === undefined)) return false;
   if (filters.fieldAbsent?.some((path) => readPath(ctx.arguments, path) !== undefined)) return false;
+  if (filters.onlyFields?.length) {
+    // Studio: STUDIO-0170. Every top-level argument field must be named; a field outside the list fails.
+    const allowed = new Set(filters.onlyFields);
+    const args = ctx.arguments;
+    if (args !== undefined && args !== null && !isRecord(args)) return false;
+    if (isRecord(args) && Object.keys(args).some((key) => !allowed.has(key))) return false;
+  }
   return Boolean(
     filters.exactHash
     || filters.allowedHashes?.length
@@ -277,7 +284,8 @@ function argumentFiltersMatch(filters: ToolTrustRuleArgumentFilters | null | und
     || filters.fieldIn
     || filters.fieldMatches
     || filters.fieldExists?.length
-    || filters.fieldAbsent?.length,
+    || filters.fieldAbsent?.length
+    || filters.onlyFields?.length,
   );
 }
 
@@ -465,6 +473,7 @@ function argumentConditionMatches(condition: Record<string, unknown>, ctx: ToolA
     fieldMatches: conditionRecord(condition.fieldMatches) as Record<string, string> | undefined,
     fieldExists: listValues(condition.fieldExists),
     fieldAbsent: listValues(condition.fieldAbsent),
+    onlyFields: listValues(condition.onlyFields),
   };
   return argumentFiltersMatch(filters, ctx);
 }
@@ -2106,6 +2115,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       || filters.fieldMatches
       || filters.fieldExists?.length
       || filters.fieldAbsent?.length
+      || filters.onlyFields?.length
     ) {
       throw unprocessable("Trust rule promotion only supports the exact reviewed argument hash.");
     }

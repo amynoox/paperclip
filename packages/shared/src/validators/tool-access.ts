@@ -791,6 +791,7 @@ const argumentConditionSchema = z.object({
   fieldMatches: z.record(z.string().trim().min(1).max(120), z.string().trim().min(1).max(500)).optional(),
   fieldExists: z.array(z.string().trim().min(1).max(120)).max(100).optional(),
   fieldAbsent: z.array(z.string().trim().min(1).max(120)).max(100).optional(),
+  onlyFields: z.array(z.string().trim().min(1).max(120).regex(/^[^.]+$/, "onlyFields names top-level fields only")).min(1).max(100).optional(),
 }).strict().refine(
   (value) => Object.values(value).some((nested) => Array.isArray(nested) ? nested.length > 0 : Boolean(nested && Object.keys(nested).length > 0)),
   { message: "Argument conditions must include at least one field predicate" },
