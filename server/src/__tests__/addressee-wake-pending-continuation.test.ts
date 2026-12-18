@@ -158,8 +158,8 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await continuationRecord(f))!.evidence).toMatchObject({ continuationDelivery: "delivered", continuationRunId: continued[0]!.id });
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     await deliverReconciledExecutions(db, heartbeat.wakeup);
-    expect(await runsOf(f, f.assignee)).toHaveLength(1);
-    expect(await runsOf(f, f.responder)).toHaveLength(1);
+    expect(await runsOf(f, f.assignee), await trace(f)).toHaveLength(1);
+    expect(await runsOf(f, f.responder), await trace(f)).toHaveLength(1);
   }
 
   it("the router's card to another role: that role answers it once, and the task's continuation runs once", async () => {
