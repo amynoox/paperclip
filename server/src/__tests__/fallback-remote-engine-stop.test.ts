@@ -147,7 +147,9 @@ const support = await getEmbeddedPostgresTestSupport();
       .map(hold => [hold.status, hold.outcome, hold.evidence.freshContinuation, hold.evidence.continuationDelivery]),
     wakes: (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
       .map(wake => [wake.status, wake.reason, wake.error]),
-    runs: (await runsAfter(f)).map(run => [run.status, run.contextSnapshot?.wakeReason, run.contextSnapshot?.forceFreshSession]),
+    runs: (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+      .map(run => [run.id === f.sourceRunId ? "cut" : run.createdAt.getTime() - f.since.getTime(), run.status, run.errorCode,
+        run.issueId === f.issueId, run.contextSnapshot?.wakeReason, run.contextSnapshot?.forceFreshSession]),
   });
 
   /** Every way the fallback is asked to continue the task: the disposition, the held sweep, a system wake, the delivery. */
@@ -171,7 +173,8 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("a routed run cut without the proof of its engine's stop: no second engine is launched, whatever asks", async () => {
     const f = await seed("routed");
-    expect(await askTheFallbackEveryWay(f)).toEqual({ kind: "person_owned", reason: REMOTE_ENGINE_STOP_UNPROVEN });
+    const before = await trace(f);
+    expect(await askTheFallbackEveryWay(f), before).toEqual({ kind: "person_owned", reason: REMOTE_ENGINE_STOP_UNPROVEN });
     expect(await runsAfter(f), await trace(f)).toHaveLength(0);
     expect(executions(f)).toHaveLength(0);
     expect(await continuationRecords(f)).toHaveLength(0);
