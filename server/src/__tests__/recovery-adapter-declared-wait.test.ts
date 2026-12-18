@@ -289,7 +289,8 @@ describePostgres("stranded-work recovery and adapter-declared waits", () => {
     expect((await issueOf(spent.issueId)).status).toBe("blocked");
     const [action] = await actionsOf(spent.issueId);
     expect(action).toMatchObject({ kind: "stranded_assigned_issue", status: "active" });
-    expect((await commentsOf(spent.issueId))[0]?.body).toContain("no live execution path");
+    // Official wording of the escalation since v2026.1214.0 (recovery/stranded-notice.ts).
+    expect((await commentsOf(spent.issueId))[0]?.body).toContain("Paperclip tried to start this task again, but it still could not start");
 
     // No retry yet, wait older than the bound: one recovery run as before.
     const first = await seed("todo", [{ minutesAgo: bound + 1, errorCode: WAIT }]);
@@ -300,15 +301,26 @@ describePostgres("stranded-work recovery and adapter-declared waits", () => {
   }, 180_000);
 
   it("keeps the current behaviour for a run that failed under another code", async () => {
+    // Official since v2026.1214.0: the stranded sweep leaves a retried system
+    // failure to the assigned-work sweep, which continues it (recovery/service.ts
+    // assignedWorkSweepOwnsFailedRun). The declared-wait gate stays out of it.
     const other = await seed("todo", [{ minutesAgo: 40, errorCode: "process_lost" }, { minutesAgo: 10, errorCode: "process_lost", retry: true }]);
     await heartbeat.reconcileStrandedAssignedIssues({ companyId: other.companyId });
-    expect((await issueOf(other.issueId)).status).toBe("blocked");
-    expect(await actionsOf(other.issueId)).toHaveLength(1);
+    expect((await issueOf(other.issueId)).status).toBe("todo");
+    expect(await actionsOf(other.issueId)).toHaveLength(0);
+    expect((await heartbeat.checkAssignedWorkInvariant({ companyId: other.companyId, issueId: other.issueId }))?.verdict)
+      .toMatchObject({ kind: "violation" });
 
     // An earlier wait does not cover a latest run that failed otherwise.
     const after = await seed("todo", [{ minutesAgo: 40, errorCode: WAIT }, { minutesAgo: 10, errorCode: "process_lost", retry: true }]);
-    await heartbeat.reconcileStrandedAssignedIssues({ companyId: after.companyId });
-    expect((await issueOf(after.issueId)).status).toBe("blocked");
+    const deadlines: number[] = [];
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId: after.companyId, onDeferredDeadline: at => deadlines.push(at) });
+    const waitStart = (await runsOf(after)).find(run => run.id === after.runIds[0])!.createdAt.getTime();
+    expect(deadlines).not.toContain(waitStart + ADAPTER_DECLARED_WAIT_MAX_MS);
+    expect(await actionsOf(after.issueId)).toHaveLength(0);
+    expect((await heartbeat.checkAssignedWorkInvariant({ companyId: after.companyId, issueId: after.issueId }))?.verdict)
+      .toMatchObject({ kind: "violation" });
+    await heartbeat.drainActiveRunExecutions();
 
     const firstOther = await seed("todo", [{ minutesAgo: 8, errorCode: "process_lost" }]);
     const result = await heartbeat.reconcileStrandedAssignedIssues({ companyId: firstOther.companyId });
