@@ -296,6 +296,19 @@ describe("the runs a pause cut, when the role resumes", () => {
       expect(await continuations(f)).toHaveLength(1);
       expect(await traceList(f)).toEqual([PAUSE_CUT_WORK_REQUEST_FILED, PAUSE_CUT_WORK_CONTINUED]);
     });
+
+    // The Retry reads the agent's latest attempt on the task (task-retry.ts, taskAttemptCondition): a run retired
+    // before it started is not an attempt. The resume reads the task the same way, so such a run, created after the
+    // cut run, does not make it pass the task over.
+    it("a run created after the cut and retired before it started does not hide the run the pause cut", async () => {
+      const f = await fixture();
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation",
+        triggerDetail: "system", status: "cancelled", errorCode: "issue_disposition_repair_superseded",
+        error: "Superseded before it started", contextSnapshot: { issueId: f.issueId },
+        createdAt: new Date(f.cut.createdAt.getTime() + 1_000), finishedAt: new Date(f.cut.finishedAt!.getTime() + 60_000) });
+      await roleResumes(f);
+      await expectContinued(f);
+    });
   });
 
   describe("files the request and keeps it, and says when it starts", () => {
@@ -443,6 +456,25 @@ describe("the runs a pause cut, when the role resumes", () => {
       const f = await fixture({ noProcess: true });
       await roleResumes(f);
       await expectKept(f, "stop_not_proven", "process_identity_missing");
+    });
+
+    // The gate cannot confirm that the previous attempt stopped before it started work: here a legacy run whose
+    // recorded adapter is not a conversation adapter (explicit-native-continuation.ts, `previous_execution_unverified`).
+    // The request is kept as for any stop not proven, and after thirty minutes the task says what it waits for.
+    it("a legacy cut run whose recorded adapter is not a conversation adapter: the request is kept, and the task says so after thirty minutes", async () => {
+      const f = await fixture();
+      await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId, runId: f.cut.id, seq: 2,
+        eventType: "adapter.invoke", stream: "system", level: "info", message: "invoke", payload: { adapterType: "process" } });
+      await roleResumes(f);
+      await expectKept(f, "stop_not_proven", "previous_execution_unverified");
+      await db.update(agentWakeupRequests).set({ createdAt: new Date(Date.now() - 31 * 60_000) })
+        .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      for (let look = 0; look < 2; look += 1) await keptRequestsAreLookedAtAgain(f);
+      const notes = await systemNotes(f);
+      expect(notes).toHaveLength(1);
+      expect(notes[0]!.body).toContain(f.cut.id);
+      expect(notes[0]!.body).toContain("previous_execution_unverified");
+      expect(await continuations(f)).toHaveLength(0);
     });
 
     it("a run whose stop is not proven: nothing starts until the proof comes", async () => {

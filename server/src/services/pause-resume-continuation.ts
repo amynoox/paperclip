@@ -5,6 +5,7 @@ import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON, BUDGET_PAUSE_STOP_REASON, isGovernancePauseStop } from "./governance-pause-stop.js";
+import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import type { PauseResumeOperation, ResumeRequester } from "../modules/agent-lifecycle/index.js";
 
 /**
@@ -65,9 +66,14 @@ const cancelledByPauseSince = (pausedAt: Date) => and(eq(agentWakeupRequests.rea
  * other source is refused here: it must never be filed as an ordinary session.
  */
 const RETRY_ACTOR_SOURCES = ["local_implicit", "session", "board_key", "cloud_tenant"];
-/** The waits of the continuation gate that mean: the previous run is not proven stopped yet. */
+/**
+ * The waits of the continuation gate that mean: the previous run is not proven stopped yet.
+ * `previous_execution_unverified`: the gate cannot confirm that the previous attempt stopped before it started work
+ * (for example a legacy run whose recorded adapter is not a conversation adapter). The request is kept as for any
+ * stop not proven, and gets the same note after thirty minutes.
+ */
 const STOP_NOT_PROVEN_WAITS = new Set(["remote_cleanup", "local_cleanup", "process_identity_missing", "process_running",
-  "execution_settling", "cleanup_pending", "controller_settling"]);
+  "execution_settling", "cleanup_pending", "controller_settling", "previous_execution_unverified"]);
 
 type RequestTaskRetry = typeof import("./task-retry.js").requestTaskRetry;
 type Record_ = (db: Db, input: LogActivityInput, publications?: ActivityPublication[]) => Promise<unknown>;
@@ -165,9 +171,11 @@ async function continueOne(db: Db, input: PauseResumeContinuation, issueId: stri
     inArray(issues.status, OPEN_TASK_STATUSES)));
   // Closed, or no longer this agent's task: not its work any more.
   if (!task) return null;
+  // The agent's latest attempt, as the Retry reads it (task-retry.ts): a run retired before it started (superseded,
+  // or a suppressed repair) is not an attempt and does not hide the run the pause cut.
   const onTask = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
     or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`), taskAttemptCondition());
   const [cut] = await db.select(cutRunFields).from(heartbeatRuns).where(onTask)
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   // The agent already ran on the task after the cut, or its latest run ended another way: nothing to continue.
