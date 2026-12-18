@@ -4734,8 +4734,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // saved input) consumes it, and a task that moved to review gets none.
             const freshRecordedAt = readNonEmptyString(parseObject(action.evidence.freshContinuation).recordedAt);
             if (freshRecordedAt) {
+              // STUDIO-0075 (for STUDIO-0040): only a run of the role the continuation returns to continues the task.
+              // The run of another role that answered a card on the task (a verified responder) does not.
               const [intervening] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
                 eq(heartbeatRuns.companyId, issue.companyId), sql`${heartbeatRuns.id}::text <> ${sourceRunId}`,
+                eq(heartbeatRuns.agentId, agentId),
                 or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
                   sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}::text`),
                 sql`${heartbeatRuns.createdAt} >= ${freshRecordedAt}::timestamptz`)).limit(1);
