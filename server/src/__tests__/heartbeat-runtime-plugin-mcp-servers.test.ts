@@ -14,12 +14,15 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, plugins,
   principalPermissionGrants, toolMcpGateways, toolProfileEntries,
 } from "@paperclipai/db";
 import { pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { mcpGatewayProtocolRoutes } from "../routes/tool-gateway.js";
 import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
@@ -113,7 +116,7 @@ const support = await getEmbeddedPostgresTestSupport();
         invocationSource: "on_demand", status: "running", responsibleUserId: actor.actorId, contextSnapshot: { issueId: issue.id } }).returning();
       const [server] = await buildPaperclipRuntimeMcpServers({ db, agent, runId: run.id });
       expect(server).toBeDefined();
-      return { gatewayPublicId: server!.url.split("/").at(-1)!, token: server!.token };
+      return { gatewayPublicId: server!.url.split("/").at(-1)!, token: server!.token, url: server!.url, issueId: issue.id };
     };
     return { company, agent, gateway, startRun, calls: () => calls.length };
   }
@@ -143,6 +146,29 @@ const support = await getEmbeddedPostgresTestSupport();
     ));
     await expect(f.gateway.executeTool({ gatewayPublicId: run.gatewayPublicId, sessionToken: run.token, tool: TOOL, parameters: {} }))
       .rejects.toMatchObject({ reasonCode: "deny_default" });
+    expect(f.calls()).toBe(1);
+  });
+
+  // STUDIO-0012: plugin tools serve only tasks in standard work mode. A plugin tool's read risk is inferred from its
+  // name (read-status reads as a read tool), so the rule withholds every plugin tool, not only the write ones.
+  it.each(["planning", "ask", "skill_test"] as const)("withholds plugin tools and rejects HTTP calls when the task changes to %s", async (workMode) => {
+    const f = await legacyInstallation();
+    const run = await f.startRun();
+    const locator = { gatewayPublicId: run.gatewayPublicId, bearerToken: run.token };
+    expect((await f.gateway.listToolsForNamedGateway(locator)).map((tool) => tool.name)).toEqual(expect.arrayContaining([TOOL, OTHER_TOOL]));
+    await db.update(issues).set({ workMode }).where(eq(issues.id, run.issueId));
+    expect(await f.gateway.listToolsForNamedGateway(locator)).toEqual([]);
+    await expect(f.gateway.executeTool({ gatewayPublicId: run.gatewayPublicId, sessionToken: run.token, tool: OTHER_TOOL, parameters: {} }))
+      .rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+    const app = express().use(express.json()).use(mcpGatewayProtocolRoutes(f.gateway));
+    const invoke = () => request(app).post(new URL(run.url).pathname)
+      .set("Authorization", `Bearer ${run.token}`)
+      .send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: TOOL, arguments: {} } });
+    const denied = await invoke().expect(403);
+    expect(denied.body.error.data.reasonCode).toBe("deny_policy_block");
+    expect(f.calls()).toBe(0);
+    await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, run.issueId));
+    await invoke().expect(200);
     expect(f.calls()).toBe(1);
   });
 
