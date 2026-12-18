@@ -366,12 +366,15 @@ describe("classifyCodexAuthRefreshFailure", () => {
     expect(classifyCodexAuthRefreshFailure({ stdout, stderr: "Process terminated unexpectedly" })).toBeNull();
   });
 
-  it("retains a real stderr auth failure after protocol output", () => {
+  // STUDIO-0065: once the protocol started, stderr also carries the words of MCP servers, hooks and the ssh client
+  // of a routed run, so only the protocol's last error counts there. Before the protocol, stderr is the CLI's own.
+  it("reads a stderr auth failure only while the protocol has not started", () => {
     const stdout = JSON.stringify({
       type: "item.completed",
       item: { type: "agent_message", text: "Application error: refresh_token_reused" },
     });
-    expect(classifyCodexAuthRefreshFailure({ stdout, stderr: "OAuth failed: refresh token has expired" })).toBe(
+    expect(classifyCodexAuthRefreshFailure({ stdout, stderr: "OAuth failed: refresh token has expired" })).toBeNull();
+    expect(classifyCodexAuthRefreshFailure({ stdout: "", stderr: "OAuth failed: refresh token has expired" })).toBe(
       "refresh_token_expired",
     );
   });
