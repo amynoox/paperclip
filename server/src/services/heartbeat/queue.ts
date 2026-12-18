@@ -2565,11 +2565,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
         sql`${agentWakeupRequests.payload}->'adapterInteractionWait' is null`,
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
-        sql`${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'`,
         // STUDIO-0051: also a wake held behind a hold that the Board reconciled
         // without a continuation (STUDIO-0048/0051 paths): no continuation run
         // will adopt it, so it is re-admitted here once the blocker is gone.
-        sql`(jsonb_typeof(${agentWakeupRequests.payload}->'executionWait'->'recoveryActionId') = 'null'
+        // Such a wake keeps the wait reason the explicit-continuation gate gave
+        // it (a person's answer behind a cut legacy run waits as
+        // `process_identity_missing`), so only the first leg needs
+        // `execution_recovery`.
+        sql`((${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'
+            and jsonb_typeof(${agentWakeupRequests.payload}->'executionWait'->'recoveryActionId') = 'null')
           or exists (select 1 from issue_recovery_actions reconciled_hold
             where reconciled_hold.company_id = ${agentWakeupRequests.companyId}
               and reconciled_hold.id::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId'

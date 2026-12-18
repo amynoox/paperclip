@@ -2573,6 +2573,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(released!.status).not.toBe("deferred_issue_execution");
     const issueRuns = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, coderId)));
     expect(issueRuns.filter(run => run.id !== cutRunId && (run.contextSnapshot as Record<string, unknown> | null)?.issueId === sourceIssueId)).toHaveLength(1);
+    // The released run executes on this version and writes rows (skills,
+    // workspace, run events) that the shared cleanup does not list.
+    await heartbeatService(db).drainActiveRunExecutions();
+    await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
   });
 
   it("reconciles without a continuation while an approval requested by the assignee is pending", async () => {
