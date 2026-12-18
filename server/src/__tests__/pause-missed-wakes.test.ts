@@ -165,6 +165,73 @@ describe("wakes missed during an agent pause", () => {
     expect(other).not.toHaveBeenCalled();
   });
 
+  // STUDIO-0169: production, 18 Dec 2026. A second refusal of the same wait is folded into the skipped row of the
+  // first pause: its count and updatedAt move, its finishedAt stays. Dated by finishedAt, the refusal of the second
+  // pause looked older than the run the first resume started, and the second resume replayed nothing.
+  async function pauseAgain(f: { agentId: string }) {
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
+  }
+
+  it("replays a refusal of a second pause folded into the skipped row of the first", async () => {
+    const f = await seed();
+    const [first] = await refuseDuringPause(f);
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+    const firstResume = vi.fn().mockResolvedValue(null);
+    expect(await replayWakesMissedDuringPause(db, { companyId: f.companyId, agentId: f.agentId, wakeup: firstResume })).toEqual({ issues: 1, woken: 1 });
+    // The agent ran on the task after the first resume.
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "succeeded", finishedAt: new Date(),
+      createdAt: new Date(), contextSnapshot: { issueId: f.issueId } });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await pauseAgain(f);
+    const folded = await refuseDuringPause(f);
+    expect(folded).toEqual([expect.objectContaining({ id: first.id, status: "skipped", coalescedCount: 1 })]);
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+    const secondResume = vi.fn().mockResolvedValue(null);
+    expect(await replayWakesMissedDuringPause(db, { companyId: f.companyId, agentId: f.agentId, wakeup: secondResume })).toEqual({ issues: 1, woken: 1 });
+    expect(secondResume).toHaveBeenCalledWith(f.agentId, expect.objectContaining({
+      reason: PAUSE_MISSED_WAKE_REASON, payload: expect.objectContaining({ issueId: f.issueId, missedWakeRequestId: first.id }),
+    }));
+  });
+
+  it("delivers the folded refusal through the real queue after a first replay", async () => {
+    const f = await seed();
+    await refuseDuringPause(f);
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+    const heartbeat = heartbeatService(db);
+    const wakeup = (agentId: string, opts: Parameters<typeof heartbeat.wakeup>[1]) => heartbeat.wakeup(agentId, opts).catch(() => null);
+    await replayWakesMissedDuringPause(db, { companyId: f.companyId, agentId: f.agentId, wakeup: wakeup as never });
+    await heartbeat.drainActiveRunExecutions?.();
+    const replays = async () => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.agentId, f.agentId)))).filter(w => w.reason === PAUSE_MISSED_WAKE_REASON);
+    const before = await replays();
+    expect(before).toHaveLength(1);
+    // Settle the first replay as done work on the task, as a finished run would.
+    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, before[0].id));
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "succeeded", finishedAt: new Date(),
+      createdAt: new Date(), contextSnapshot: { issueId: f.issueId } });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await pauseAgain(f);
+    await refuseDuringPause(f);
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+    await replayWakesMissedDuringPause(db, { companyId: f.companyId, agentId: f.agentId, wakeup: wakeup as never });
+    const after = await replays();
+    expect(after).toHaveLength(2);
+    expect(after.find(w => w.id !== before[0].id)?.status).not.toBe("skipped");
+    await heartbeat.drainActiveRunExecutions?.();
+  });
+
+  it("replays a refusal folded into a skipped row older than the lookback", async () => {
+    const f = await seed();
+    const [first] = await refuseDuringPause(f);
+    const old = new Date(Date.now() - 30 * 60 * 60 * 1000);
+    await db.update(agentWakeupRequests).set({ finishedAt: old, createdAt: old, requestedAt: old, updatedAt: old })
+      .where(eq(agentWakeupRequests.id, first.id));
+    await refuseDuringPause(f);
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+    const wakeup = vi.fn().mockResolvedValue(null);
+    expect(await replayWakesMissedDuringPause(db, { companyId: f.companyId, agentId: f.agentId, wakeup })).toEqual({ issues: 1, woken: 1 });
+  });
+
   it.each([
     { label: "a finished task", prepare: (f: { issueId: string }) => db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId)) },
     { label: "a task given to someone else", prepare: (f: { issueId: string }) => db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, f.issueId)) },
