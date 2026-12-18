@@ -90,12 +90,13 @@ const support = await getEmbeddedPostgresTestSupport();
       openerId = run!.id;
     }, { timeout: 20_000, interval: 100 });
     await heartbeat.waitForRunExecutionDrain(openerId);
-    // Whatever that turn's end asked of the role is set aside: the cut run below is the task's latest.
+    // Whatever that turn's end asked of the role (its disposition repair) is set aside once quiet: the cut run below is
+    // the task's latest.
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
     await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(and(eq(heartbeatRuns.agentId, agentId),
-      inArray(heartbeatRuns.status, ["queued", "scheduled_retry"])));
+      inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"])));
     await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(and(
       eq(agentWakeupRequests.agentId, agentId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"])));
-    await drainHeartbeatRunsToQuiescence(db, heartbeat);
     await db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: new Date() })
       .where(and(eq(issueRecoveryActions.sourceIssueId, issueId), inArray(issueRecoveryActions.status, ["active", "escalated"])));
     const [opener] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, openerId));
