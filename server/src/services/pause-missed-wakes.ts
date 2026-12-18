@@ -44,6 +44,13 @@ import { pauseCutRunLeftToResume } from "./pause-resume-continuation.js";
  * continued by STUDIO-0074, so it is not replayed here. A run cancelled as
  * `issue_assignee_changed` did no work and does not count as a later run.
  *
+ * STUDIO-0169: a refusal of the same wait is folded into the earlier skipped
+ * row (execution-wait.ts): its count and `updatedAt` move, its `finishedAt`
+ * keeps the first refusal. Read by `finishedAt` alone, a refusal in a second
+ * pause looked older than the run the first resume started, or older than the
+ * lookback, and was never replayed. A skipped row is dated by its latest
+ * refusal, the later of `finishedAt` and `updatedAt`.
+ *
  * Not covered: a wake that was never requested (no row), for example a task
  * whose recovery settled as blocked; there is nothing to replay.
  */
@@ -90,11 +97,15 @@ export async function replayWakesMissedDuringPause(db: Db, input: {
   now?: Date;
 }): Promise<{ issues: number; woken: number }> {
   const since = new Date((input.now ?? new Date()).getTime() - LOOKBACK_MS);
+  // STUDIO-0169: a skipped row is dated by its latest refusal, folded refusals included.
+  const lostAt = sql<Date>`greatest(${agentWakeupRequests.finishedAt}, case when ${agentWakeupRequests.status} = 'skipped' then ${agentWakeupRequests.updatedAt} end)`;
   const lost = await db.select({
     id: agentWakeupRequests.id,
     issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
     interactionId: sql<string | null>`${agentWakeupRequests.payload}->>'interactionId'`,
     finishedAt: agentWakeupRequests.finishedAt,
+    updatedAt: agentWakeupRequests.updatedAt,
+    status: agentWakeupRequests.status,
     runId: agentWakeupRequests.runId,
   }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId),
@@ -109,8 +120,8 @@ export async function replayWakesMissedDuringPause(db: Db, input: {
         isNotNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'interactionId' is not null`),
     ),
     isNotNull(agentWakeupRequests.finishedAt),
-    gt(agentWakeupRequests.finishedAt, since),
-  )).orderBy(desc(agentWakeupRequests.finishedAt));
+    sql`${lostAt} > ${since.toISOString()}::timestamptz`,
+  )).orderBy(desc(lostAt));
 
   // Per task: the latest lost wake, and the latest one that was for a card.
   const latest = new Map<string, Missed>();
@@ -119,7 +130,8 @@ export async function replayWakesMissedDuringPause(db: Db, input: {
   const latestCut = new Map<string, Missed>();
   for (const row of lost) {
     if (!row.issueId || !UUID.test(row.issueId)) continue;
-    const missed = { id: row.id, finishedAt: row.finishedAt!, interactionId: row.interactionId && UUID.test(row.interactionId) ? row.interactionId : null };
+    const finishedAt = row.status === "skipped" && row.updatedAt > row.finishedAt! ? row.updatedAt : row.finishedAt!;
+    const missed = { id: row.id, finishedAt, interactionId: row.interactionId && UUID.test(row.interactionId) ? row.interactionId : null };
     if (row.runId) {
       if (missed.interactionId && !latestCut.has(row.issueId)) latestCut.set(row.issueId, { ...missed, cut: true });
       continue;
