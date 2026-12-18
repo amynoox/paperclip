@@ -245,10 +245,11 @@ describe("short-command launcher", () => {
       strictHostKeyChecking: false,
     };
     try {
-      // Stands in for ssh: prints the pid of the process that started it, then its stdin when asked.
+      // Stands in for ssh: prints the pid of the process that started it, reads the remote
+      // command line that runSshCommand sends first on stdin, then prints the rest when asked.
       await fs.writeFile(
         path.join(directory, "ssh"),
-        '#!/bin/sh\nprintf "%s " "$PPID"\nif [ "$FAKE_SSH_READ_STDIN" = "1" ]; then cat; fi\n',
+        '#!/bin/sh\nprintf "%s " "$PPID"\nIFS= read -r remote_command\nif [ "$FAKE_SSH_READ_STDIN" = "1" ]; then cat; fi\n',
         { mode: 0o755 },
       );
       process.env.PATH = `${directory}${path.delimiter}${originalPath ?? ""}`;
