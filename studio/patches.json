@@ -5400,6 +5400,52 @@
         "182da5de4937d5dccd4a4be10ef88cb8dc803c59"
       ],
       "origin": "Need of 18 Dec 2026 for the per-character voice rules: refuse a parameter outside the tool schema."
+    },
+    {
+      "id": "STUDIO-0190",
+      "title": "A run whose file copy-back finds the restore lock busy is retried, not failed",
+      "status": "implemented-not-deployed",
+      "problem": "At the end of a run, the copy-back of a remote run's workspace and the collection of an agent's files take the per-target directory merge lock, which every contender waits for 30 seconds only. When another writer held it longer, the finished run failed with adapter_failed: its work was thrown away, no retry was scheduled for that code, and the issue could stay blocked with no next run. Production lost eleven runs this way in eighteen days, and the lock holder was only visible in Sentry.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Directory merge lock: packages/adapter-utils/src/workspace-restore-merge.ts (wait, owner record) and directory-merge-lock-diagnostics.ts (holder record); run failure handling: server/src/services/heartbeat/run-completion.ts, retries.ts and recovery/service.ts.",
+      "paths": [
+        "doc/workspace-restore-locks.md",
+        "packages/adapter-utils/src/directory-merge-lock-diagnostics.test.ts",
+        "packages/adapter-utils/src/directory-merge-lock-diagnostics.ts",
+        "packages/adapter-utils/src/remote-managed-runtime.ts",
+        "packages/adapter-utils/src/ssh.ts",
+        "packages/adapter-utils/src/workspace-restore-merge.test.ts",
+        "packages/adapter-utils/src/workspace-restore-merge.ts",
+        "server/src/services/agent-directory-working-copies.ts",
+        "server/src/services/heartbeat/retries.test.ts",
+        "server/src/services/heartbeat/retries.ts",
+        "server/src/services/heartbeat/run-completion.test.ts",
+        "server/src/services/heartbeat/run-completion.ts",
+        "server/src/services/recovery/service.pause-durability.test.ts",
+        "server/src/services/recovery/service.ts",
+        "server/src/services/workspace-restore-lock-busy.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-18",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"workspace restore lock timeout\"",
+          "gh search prs --repo paperclipai/paperclip \"directory merge lock wait\"",
+          "gh search prs --repo paperclipai/paperclip \"restore lock busy retry\""
+        ],
+        "details": "Open PR 22375 (fix(agent-directory): report merge-lock wait timeout as busy) maps a lock timeout before entry in the agent-directory serial() to AgentDirectoryOperationBusyError so the heartbeat defers the run; it does not cover the remote workspace copy-back and records no holder. PR 17755 (holder diagnostics, merged) is already in the base. Nothing found for a longer end-of-run wait or a retry of the failed run."
+      },
+      "validation": "18 Dec 2026, Linux, vitest on the lot 38 sources with this change. adapter-utils: 132/135 across the six merge-lock, restore-diagnostics, ssh and remote-runtime files; the 3 reds are the process-lifetime cases of directory-merge-lock.test.ts, which need the cli tsx loader absent from the bench and are red in the control pass too. server: 246/246 across run-completion, retries, recovery pause-durability and heartbeat retry scheduling. Control pass (same tests, base sources): the 3 new adapter-utils cases, the 2 new server cases and the run-completion suite (new module missing) are red. Typecheck: adapter-utils clean; server 309 errors against 310 on the base, none in a changed file. No production run.",
+      "migration": "None. No schema change: the holder record is a run event of type workspace_restore_lock_busy and a server log line. Owner sidecars written before the change have no operation and read as before.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. Runs already failed with workspace_restore_lock_busy keep that code; the older server treats it as an unknown failure code.",
+      "retireWhen": "The base retries or defers a run whose end-of-run copy-back or agent-file collection found the directory merge lock busy, and records the holder outside Sentry.",
+      "upgradeDecisions": [
+        "Only the two end-of-run writers wait ten minutes; the abort-path restore and every other contender keep the 30-second wait.",
+        "The failed run gets the bounded transient retry only through the issue gate; when that retry is spent or refused, issue recovery treats workspace_restore_lock_busy as transient infrastructure.",
+        "The holder record keeps the closed operation labels, owner state and ages only; never a PID or a path."
+      ],
+      "commits": ["ee672eef86fc404696a9a130160b99a05409cbcf"],
+      "origin": "Order of 18 Dec 2026 after eleven runs lost in eighteen days to the 30-second wait on the restore lock (runs failed with adapter_failed, issues left blocked)."
     }
   ]
 }
