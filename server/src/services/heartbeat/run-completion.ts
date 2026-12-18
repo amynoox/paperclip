@@ -31,6 +31,7 @@ import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancell
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
 import { reportRunFailure } from "../run-failure-report.js";
+import { findWorkspaceRestoreLockBusy, WORKSPACE_RESTORE_LOCK_BUSY_CODE, WORKSPACE_RESTORE_LOCK_BUSY_EVENT } from "../workspace-restore-lock-busy.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
@@ -1243,6 +1244,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const message = interruptedExactResume
       ? describeRefusedExactResume(interruptedExactResume, thrownMessage)
       : isStorageUnavailableError(err) ? storageUnavailableMessage(err) : thrownMessage;
+    // STUDIO-0190: the end-of-run copy-back could not take the shared merge lock.
+    const restoreLockBusy = findWorkspaceRestoreLockBusy(err);
     const failureErrorCode =
       workspaceValidationFailure?.code ??
       configurationIncompleteFailure?.code ??
@@ -1250,6 +1253,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       recordedResponsibleUserDenialCode ??
       nativeTerminalFailureCode ??
       (isStorageUnavailableError(err) ? STORAGE_UNAVAILABLE_CODE : null) ??
+      (restoreLockBusy ? WORKSPACE_RESTORE_LOCK_BUSY_CODE : null) ??
       "adapter_failed";
     // STUDIO-0162: a refused provider start is the expected end of a run stopped while it prepared.
     if (isProviderStartRefusedError(err)) logger.info({ runId, runStatus: err.runStatus }, "heartbeat execution stopped before provider startup");
@@ -1360,6 +1364,19 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         level: "error",
         message,
       });
+      if (restoreLockBusy) {
+        // Keep the holder evidence in the run's events and in the server log,
+        // not only in error reporting. Closed labels and durations only.
+        logger.warn({ runId: failedRun.id, agentId: agent.id, issueId, restoreLock: restoreLockBusy },
+          "workspace restore lock busy at the end of the run");
+        await appendRunEvent(failedRun, {
+          eventType: WORKSPACE_RESTORE_LOCK_BUSY_EVENT,
+          stream: "system",
+          level: "warn",
+          message: "The run's file copy-back waited for the shared workspace lock and gave up; the run will be retried.",
+          payload: { restoreLock: { ...restoreLockBusy } },
+        }).catch((eventError) => logger.warn({ err: eventError, runId: failedRun.id }, "failed to record the workspace restore lock holder"));
+      }
       const livenessRun =
         (await measureRunPhase("completion.liveness", () => classifyAndPersistRunLiveness(failedRun))) ?? failedRun;
       try {
@@ -1395,7 +1412,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         })
         : null;
       if (storageWait?.outcome === "retry_exhausted") await markStorageWaitExhausted(livenessRun);
-      if (storageWait?.outcome !== "scheduled" && storageWait?.outcome !== "retry_exhausted") {
+      // STUDIO-0190: a busy restore lock gets a bounded retry of the run. Once
+      // that is spent (or refused), generic issue recovery still treats the code
+      // as transient infrastructure, so the issue always gets a next run.
+      const lockBusyRetry = livenessRun.errorCode === WORKSPACE_RESTORE_LOCK_BUSY_CODE && nativeTerminalFailureCode === null
+        ? await scheduleBoundedRetryForRun(livenessRun, agent).catch((retryError) => {
+          logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a retry after a busy workspace restore lock");
+          return null;
+        })
+        : null;
+      if (storageWait?.outcome !== "scheduled" && storageWait?.outcome !== "retry_exhausted" && lockBusyRetry?.outcome !== "scheduled") {
         await scheduleInteractionContinuationInfrastructureRetryIfEligible(
           livenessRun,
           agent,
@@ -1407,7 +1433,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // terminal failure, generic issue recovery must not create a
         // replacement retryOfRunId chain for the same provider work.
         suppressImmediateRecovery: nativeTerminalFailureCode !== null || storageWait?.outcome === "scheduled"
-          || storageWait?.outcome === "retry_exhausted",
+          || storageWait?.outcome === "retry_exhausted" || lockBusyRetry?.outcome === "scheduled",
       });
       await handleIssueReviewPathDisposition(livenessRun);
 

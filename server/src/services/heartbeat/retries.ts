@@ -38,6 +38,7 @@ import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "../repository-catalog-unava
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "../reviewed-chat-binding-diagnostics.js";
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_REVISION_WAIT_RETRY_REASON } from "../runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
+import { WORKSPACE_RESTORE_LOCK_BUSY_CODE } from "../workspace-restore-lock-busy.js";
 import { SSH_LEASE_OUTAGE_RETRY_REASON, isSshLeaseOutageRun } from "../ssh-lease-outage.js";
 import { sshLeaseOutageRetry } from "./ssh-lease-outage-retry.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
@@ -378,7 +379,8 @@ function isRetryableInteractionContinuationInfrastructureFailure(
     run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE ||
     run.errorCode === REVIEWED_CHAT_BINDING_NOT_READY ||
     run.errorCode === RUNNER_REVISION_MISMATCH_CODE ||
-    run.errorCode === STORAGE_UNAVAILABLE_CODE
+    run.errorCode === STORAGE_UNAVAILABLE_CODE ||
+    run.errorCode === WORKSPACE_RESTORE_LOCK_BUSY_CODE
   ) {
     return true;
   }
@@ -709,6 +711,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       interruptedPreparation || retryReason === "interrupted_preparation" ||
       (run.status === "interrupted" && run.errorCode === "server_shutdown_interrupted") ||
       isTransientWorkspacePreparationCode(run.errorCode) ||
+      // STUDIO-0190: retry only while the issue still admits this run's successor.
+      run.errorCode === WORKSPACE_RESTORE_LOCK_BUSY_CODE ||
       hasConversationContinuationPolicy(run.resultJson) ||
       (retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) ||
       retryReason === MAX_TURN_CONTINUATION_RETRY_REASON ||

@@ -6,7 +6,7 @@ import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { syncDirectoryToSsh, restoreWorkspaceFromSshExecution } from "@paperclipai/adapter-utils/ssh";
 import { prepareAdapterExecutionTargetRuntime, runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget, type PreparedAdapterExecutionTargetRuntime } from "@paperclipai/adapter-utils/execution-target";
-import { withDirectoryMergeLock, directorySnapshotSha256, parseDirectorySnapshot, serializeDirectorySnapshot, type DirectoryMergeLockOperation } from "@paperclipai/adapter-utils/workspace-restore-merge";
+import { withDirectoryMergeLock, directorySnapshotSha256, parseDirectorySnapshot, serializeDirectorySnapshot, END_OF_RUN_MERGE_LOCK_WAIT_MS, type DirectoryMergeLockOperation } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { AGENT_FILES_CONTRACT, AgentFileLimitError, agentFileStore, agentStorageWarning, inspectAgentDirectory } from "./agent-file-store.js";
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import { instructionGitExcludeProgram } from "./agent-instruction-files.js";
@@ -672,7 +672,9 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
           transports.delete(key(current));
         }
         return fn(current);
-      }, process.env, operation);
+        // STUDIO-0190: collection runs at the end of a run, after the provider
+        // work is done; waiting longer beats discarding that work.
+      }, process.env, operation, operation === "agent_directory_collect" ? END_OF_RUN_MERGE_LOCK_WAIT_MS : undefined);
     };
     if (!disposableRemoteCopy(row)) return run();
     // Different controllers have different cache roots. Serialize their active
