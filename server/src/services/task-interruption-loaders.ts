@@ -135,6 +135,7 @@ export async function loadLatestInterruptionRuns(
     "stopReason" jsonb,
     "timeoutSource" jsonb,
     "timeoutFired" jsonb,
+    "scheduledRetrySuppression" jsonb,
     "projectAccessDenied" jsonb,
     "cancelledByActorType" jsonb,
     "cancelledByUserId" jsonb,
@@ -230,6 +231,8 @@ export async function loadLatestInterruptionRuns(
         'stopReason', ${boundedJsonString(rjCol("stopReason"), 80)},
         'timeoutSource', ${boundedJsonString(rjCol("timeoutSource"), 80)},
         'timeoutFired', coalesce(${rjCol("timeoutFired")} = 'true'::jsonb, false),
+        -- STUDIO-0164: the receipt of the retry gate, so a retry it refused for open blockers reads as the same wait.
+        'scheduledRetrySuppression', jsonb_build_object('errorCode', ${boundedJsonString(sql`${rjCol("scheduledRetrySuppression")}->'errorCode'`, 80)}),
         'projectAccessDenied', ${rjCol("projectAccessDenied")},
         'cancelledByActorType', ${boundedJsonString(rjCol("cancelledByActorType"), 32)},
         'cancelledByUserId', ${boundedJsonString(rjCol("cancelledByUserId"), 160)},

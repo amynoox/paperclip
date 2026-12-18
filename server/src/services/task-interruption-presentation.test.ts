@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { projectTaskInterruption } from "./task-interruption-presentation.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
+import { scheduledRetrySuppressionReceipt } from "./suppressed-scheduled-retry.js";
 
 const issue = { id: "task", companyId: "11111111-1111-4111-8111-111111111111", status: "blocked", assigneeAgentId: "agent", projectId: "22222222-2222-4222-8222-222222222222" };
 const run = { id: "run", agentId: "agent", status: "failed", scheduledRetryAt: null,
@@ -82,6 +83,15 @@ describe("queued dependency wait presentation", () => {
     expect(projectTaskInterruption(issue, { run: dispatchedWait, agent, paused: false, approval: false }))
       .toMatchObject({ state: "resolved", canRetry: false });
     expect(projectTaskInterruption(issue, { run: { ...dispatchedWait, startedAt: new Date() }, agent, paused: false, approval: false }))
+      .toMatchObject({ state: "failed", canRetry: true });
+  });
+
+  it("keeps a scheduled retry refused for open blockers out of the failed-attempt UI", () => {
+    const refusedRetry = { ...waitingRun, resultJson: { ...scheduledRetrySuppressionReceipt("issue_dependencies_blocked"),
+      cancellation: { source: "unknown", expected: false } } };
+    expect(projectTaskInterruption(issue, { run: refusedRetry, agent, paused: false, approval: false }))
+      .toMatchObject({ state: "resolved", canRetry: false });
+    expect(projectTaskInterruption(issue, { run: { ...refusedRetry, startedAt: new Date() }, agent, paused: false, approval: false }))
       .toMatchObject({ state: "failed", canRetry: true });
   });
 

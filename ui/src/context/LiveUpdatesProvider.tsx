@@ -1396,6 +1396,8 @@ function buildRunStatusToast(
   if (status === "cancelled" && errorCode === "provider_limit_wait") return null;
   // Workspace contention is ordinary scheduling, not a failed user action.
   if (errorCode === "workspace_busy" || errorCode === "agent_directory_busy") return null;
+  // STUDIO-0164: so is a wake refused while the task waits for its blockers.
+  if (errorCode === "issue_dependencies_blocked") return null;
   const contextSource = readString(payload.contextSource);
   const triggerDetail = readString(payload.triggerDetail);
   const name = nameOf(agentId) ?? "Agent";
