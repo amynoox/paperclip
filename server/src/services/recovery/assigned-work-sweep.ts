@@ -46,6 +46,8 @@ import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js
 import { continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { ADAPTER_DECLARED_WAIT_ERROR_CODES } from "./adapter-declared-wait.js";
+import { EXHAUSTED_MONITOR_RETRY_MS, exhaustedIssueMonitorCondition, exhaustedIssueMonitorIdleCondition }
+  from "../heartbeat/issue-monitor-conditions.js";
 // adapter-task-admission.ts ADAPTER_INTERACTION_WAIT (not imported: that module loads the adapter registry).
 const ADAPTER_INTERACTION_WAIT_CODE = "adapter_interaction_pending";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -490,6 +492,15 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         .filter((id): id is string => typeof id === "string" && UUID_PATTERN.test(id));
       if (interactionIds.length) interactionWaitBlockers.set(issue.id, interactionIds);
     }
+    // Studio (STUDIO-0049): in-progress tasks whose monitor ran out and that
+    // the scheduler's settle would wake on its next try (the same selection as
+    // its tick). The settle wakes the assignee with the monitor's context; a
+    // continuation wake as well would start a second run.
+    const exhaustedCandidates = issueRows.filter(issue => issue.status === "in_progress" && !issue.monitorNextCheckAt
+      && json(json(issue.executionState).monitor).status === "triggered").map(issue => issue.id);
+    const exhaustedMonitorIds = new Set(exhaustedCandidates.length && company?.status === "active" ? (await database
+      .select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, exhaustedCandidates),
+        exhaustedIssueMonitorCondition(at), exhaustedIssueMonitorIdleCondition()))).map(row => row.id) : []);
     const waitedInteractionIds = [...new Set([...interactionWaitBlockers.values()].flat())];
     const pendingWaitedInteractions = new Set(waitedInteractionIds.length ? (await database
       .select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
@@ -554,6 +565,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         savedWorkRecovery: savedWorkByIssue.get(issue.id) ?? null,
         workspaceWriterRefused: writerRefusedIssueIds.has(issue.id),
         adapterDeclaredWaitUntil: declaredWaitUntil.get(issue.id) ?? null,
+        exhaustedMonitorSettleDue: exhaustedMonitorIds.has(issue.id),
         adapterInteractionWaitPending: (interactionWaitBlockers.get(issue.id) ?? []).some(id => pendingWaitedInteractions.has(id)),
       });
     }
@@ -713,6 +725,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // Studio (STUDIO-0042): likewise, look again when a declared wait's bound ends.
     if (verdict.kind === "ok" && verdict.clause === "pending_intent" && verdict.intent === "adapter_declared_wait" && facts.adapterDeclaredWaitUntil)
       return { verdict, outcome: "ok", retryAt: new Date(facts.adapterDeclaredWaitUntil.getTime() + 1_000) };
+    // Studio (STUDIO-0049): look again after the settle's next try.
+    if (verdict.kind === "ok" && verdict.clause === "pending_intent" && verdict.intent === "exhausted_monitor_settle")
+      return { verdict, outcome: "ok", retryAt: new Date(at.getTime() + EXHAUSTED_MONITOR_RETRY_MS + 1_000) };
     if (verdict.kind === "not_applicable" || verdict.kind === "ok") return { verdict, outcome: "ok", retryAt: null };
     if (verdict.kind === "settling") return { verdict, outcome: "settling", retryAt: verdict.recheckAt };
     if (verdict.stale) return { verdict, outcome: "stale_reported", retryAt: null };

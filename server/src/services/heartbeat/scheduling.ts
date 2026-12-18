@@ -5,9 +5,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import {
   issues,
   issueComments,
-  issueThreadInteractions,
   heartbeatRuns,
-  nativeRunFinalizations,
   companies,
   agentTaskSessions,
   agentWakeupRequests,
@@ -72,6 +70,12 @@ import {
   nextIssueMonitorWhereCondition,
   resolveScheduledMonitorDeferralUpdate,
 } from "./issue-monitor-deferral.js";
+import {
+  EXHAUSTED_MONITOR_RETRY_MS,
+  exhaustedIssueMonitorCondition,
+  exhaustedIssueMonitorIdleCondition,
+  noActiveNativeMonitorRun,
+} from "./issue-monitor-conditions.js";
 
 type HeartbeatQueue = ReturnType<typeof createHeartbeatQueue>;
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
@@ -977,18 +981,6 @@ export function createHeartbeatScheduling(
     }
   }
 
-  function noActiveNativeMonitorRun() {
-    return sql`not exists (select 1 from ${heartbeatRuns} monitor_run
-      where monitor_run.company_id = ${issues.companyId}
-        and monitor_run.native_issue_id = ${issues.id}
-        and monitor_run.runtime_mode = 'native'
-        and (monitor_run.status in ('queued', 'running', 'scheduled_retry')
-          or exists (select 1 from ${nativeRunFinalizations} monitor_finalization
-            where monitor_finalization.company_id = monitor_run.company_id
-              and monitor_finalization.run_id = monitor_run.id
-              and monitor_finalization.phase not in ('committed', 'terminal_failure'))))`;
-  }
-
   async function triggerIssueMonitor(
     issueId: string,
     input?: {
@@ -1180,82 +1172,10 @@ export function createHeartbeatScheduling(
   // its recovery policy (production, 14 Nov 2026, TR-915). The owner is woken
   // first; the monitor is cleared only once a run is admitted for it, so a wake
   // that cannot be admitted now (paused agent, blocked budget, execution hold)
-  // is tried again on a later tick instead of being lost.
-  const EXHAUSTED_MONITOR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-  // Past 24 h without an admitted wake, the monitor is ended once with a note
-  // that its owner could not be woken; older states (reopened tasks) are left.
-  const EXPIRED_MONITOR_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-  const EXHAUSTED_MONITOR_RETRY_MS = 15 * 60 * 1000;
+  // is tried again on a later tick instead of being lost. The conditions that
+  // select such a monitor live in issue-monitor-conditions.ts, shared with the
+  // assigned-work sweep, which leaves the task to this settle.
   const exhaustedMonitorAttemptAt = new Map<string, number>();
-
-  function exhaustedIssueMonitorCondition(now: Date, window: "fresh" | "expired" = "fresh") {
-    const freshFrom = new Date(now.getTime() - EXHAUSTED_MONITOR_MAX_AGE_MS).toISOString();
-    const oldest = window === "fresh" ? freshFrom : new Date(now.getTime() - EXPIRED_MONITOR_MAX_AGE_MS).toISOString();
-    const newest = window === "fresh" ? now.toISOString() : freshFrom;
-    const timeoutAt = sql`(${issues.executionState} -> 'monitor' ->> 'timeoutAt')::timestamptz`;
-    return and(
-      sql`${issues.monitorNextCheckAt} is null`,
-      sql`${issues.monitorLastTriggeredAt} is not null`,
-      sql`(${issues.executionPolicy} -> 'monitor') is null`,
-      sql`${issues.executionState} -> 'monitor' ->> 'status' = 'triggered'`,
-      // A fresh exhaustion only: an old triggered state survives closing,
-      // reopening and reassignment, and must not wake anyone later.
-      sql`(
-        (jsonb_typeof(${issues.executionState} -> 'monitor' -> 'maxAttempts') = 'number'
-          and ${issues.monitorAttemptCount} >= (${issues.executionState} -> 'monitor' ->> 'maxAttempts')::int
-          and ${issues.monitorLastTriggeredAt} > ${oldest}::timestamptz
-          and ${issues.monitorLastTriggeredAt} <= ${newest}::timestamptz)
-        or (jsonb_typeof(${issues.executionState} -> 'monitor' -> 'timeoutAt') = 'string'
-          and ${timeoutAt} <= ${newest}::timestamptz and ${timeoutAt} > ${oldest}::timestamptz))`,
-      // The current assignee received the last check of this monitor: the
-      // latest check wake of the task (inserted during the tick that set
-      // lastTriggeredAt, possibly late in a slow tick) went to that agent.
-      sql`(select last_check.agent_id from ${agentWakeupRequests} last_check
-        where last_check.company_id = ${issues.companyId}
-          and last_check.payload ->> 'issueId' = ${issues.id}::text
-          and last_check.idempotency_key like 'issue-monitor:' || ${issues.id}::text || ':%'
-          and last_check.requested_at <= ${issues.monitorLastTriggeredAt} + interval '15 minutes'
-        order by last_check.requested_at desc limit 1) = ${issues.assigneeAgentId}`,
-      isNull(issues.assigneeUserId),
-      sql`${issues.assigneeAgentId} is not null`,
-      inArray(issues.status, ["in_progress", "in_review"]),
-      visibleIssueCondition(),
-    );
-  }
-
-  /** Nothing is running or waiting on the task: no live run, hold or open question. */
-  function exhaustedIssueMonitorIdleCondition() {
-    return and(
-      noActiveNativeMonitorRun(),
-      sql`${issues.executionRunId} is null`,
-      sql`${issues.checkoutRunId} is null`,
-      sql`not exists (select 1 from ${heartbeatRuns} live_run
-        where live_run.company_id = ${issues.companyId}
-          and (live_run.issue_id = ${issues.id} or live_run.native_issue_id = ${issues.id}
-            or live_run.context_snapshot ->> 'issueId' = ${issues.id}::text
-            or live_run.context_snapshot ->> 'taskId' = ${issues.id}::text)
-          and live_run.status in ('queued', 'running', 'scheduled_retry'))`,
-      sql`not exists (select 1 from ${agentWakeupRequests} deferred_wake
-        where deferred_wake.company_id = ${issues.companyId}
-          and deferred_wake.payload ->> 'issueId' = ${issues.id}::text
-          and deferred_wake.status = 'deferred_issue_execution')`,
-      sql`not exists (select 1 from issue_recovery_actions open_recovery
-        where open_recovery.company_id = ${issues.companyId}
-          and open_recovery.source_issue_id = ${issues.id}
-          and open_recovery.status in ('active', 'escalated'))`,
-      sql`not exists (select 1 from ${issueThreadInteractions} pending_question
-        where pending_question.company_id = ${issues.companyId}
-          and pending_question.issue_id = ${issues.id}
-          and pending_question.status = 'pending')`,
-      sql`not exists (select 1 from issue_approvals linked join approvals pending_approval
-          on pending_approval.id = linked.approval_id and pending_approval.company_id = linked.company_id
-        where linked.company_id = ${issues.companyId} and linked.issue_id = ${issues.id}
-          and pending_approval.status in ('pending', 'revision_requested'))`,
-      // A review stage waiting on a person.
-      sql`not (${issues.status} = 'in_review' and ${issues.executionState} ->> 'status' = 'pending'
-        and ${issues.executionState} -> 'currentParticipant' ->> 'type' = 'user')`,
-    );
-  }
 
   function exhaustedMonitorComment(input: {
     issue: IssueMonitorDispatchRow;

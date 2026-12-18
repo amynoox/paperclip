@@ -903,6 +903,40 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(await monitorComments(issueId)).toHaveLength(1);
   });
 
+  // An in_progress task whose monitor ran out is the settle's to wake. When the settle's wake was refused once and
+  // is retried 15 minutes later, the assigned-work sweep (about 90 s after the last run) used to continue the task
+  // itself, and the settle's retry then followed that run: two runs. The sweep now leaves the task to the settle.
+  it("leaves an exhausted monitor's task to its settle: the assigned-work sweep wakes nobody, the retry starts one run", async () => {
+    const now = Date.now();
+    const { issueId, agentId, companyId } = await seedExhaustedWithoutNextCheck({ recoveryPolicy: "wake_owner",
+      triggeredAt: new Date(now - 20 * 60_000) });
+    // The task is past its own settling grace, as when the last check's run has ended.
+    await db.update(issues).set({ createdAt: new Date(now - 60 * 60_000) }).where(eq(issues.id, issueId));
+    const ownerRuns = () => db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.agentId} = ${agentId}
+      and ${agentWakeupRequests.payload} ->> 'issueId' = ${issueId} and ${agentWakeupRequests.runId} is not null
+      and ${agentWakeupRequests.reason} in ('issue_monitor_recovery', 'issue_assigned', 'issue_continuation_needed')`)
+      .orderBy(agentWakeupRequests.requestedAt);
+    const heartbeat = heartbeatService(db);
+    // The settle's wake is refused once (its owner is paused), then the owner is resumed.
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+    expect(await heartbeat.tickIssueMonitors(new Date(now))).toMatchObject({ exhausted: 0 });
+    await db.update(agents).set({ status: "active" }).where(eq(agents.id, agentId));
+    // The assigned-work sweep comes before the settle's retry.
+    const check = await heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
+    // A continuation run would end with the task still in progress (this no-op fixture leaves no disposition):
+    // the fixture puts the task back in that state, as in the catch-up case above.
+    await settleRuns(heartbeat);
+    await db.update(issueRecoveryActions).set({ status: "cancelled", resolvedAt: new Date() }).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    await db.execute(sql`update agent_wakeup_requests set status = 'cancelled' where payload ->> 'issueId' = ${issueId} and status = 'deferred_issue_execution'`);
+    await db.update(issues).set({ status: "in_progress", executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
+    // The settle's retry starts the one run, with the monitor's context.
+    expect(await heartbeat.tickIssueMonitors(new Date(now + 16 * 60_000))).toMatchObject({ exhausted: 1 });
+    const woken = await ownerRuns();
+    expect(woken.map(row => row.reason)).toEqual(["issue_monitor_recovery"]);
+    expect(woken[0]!.payload).toMatchObject({ issueId, monitorExhaustedWithoutNextCheck: true });
+    expect(check?.verdict).toEqual({ kind: "ok", clause: "pending_intent", intent: "exhausted_monitor_settle" });
+  });
+
   it("settles a timed-out monitor without a next check", async () => {
     const { issueId, agentId } = await seedExhaustedWithoutNextCheck({ recoveryPolicy: "escalate_to_board", timeoutOnly: true });
     expect(await heartbeatService(db).tickIssueMonitors(new Date("2026-04-11T12:31:00.000Z"))).toMatchObject({ exhausted: 1 });
