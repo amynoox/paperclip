@@ -249,9 +249,9 @@ describePostgres("the summary of a run that did not succeed, on the real run pat
     expect(activity.map((row) => [row.action, row.actorType, (row.details as Record<string, unknown>).source]))
       .toEqual([["issue.comment_added", "agent", "run_presentation_resolver"]]);
 
-    // The continuation summary of the issue said the status already, and still does.
+    // The continuation summary of the issue said the status already, and still does (in the official wording).
     const [summary] = await continuationSummary(f);
-    expect(summary!.body).toContain(`- Run \`${run.id}\` finished with status \`timed_out\``);
+    expect(summary!.body).toContain("- The latest run finished with status `timed_out`");
     expect(summary!.body).toContain(`- ${SAID}`);
     expect(summary!.body).toContain("- Latest run ended with `timed_out`; inspect the error before continuing.");
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).toBe("in_progress");
