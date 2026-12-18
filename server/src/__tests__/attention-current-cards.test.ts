@@ -439,7 +439,9 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     return items.find((item) => item.subject.id === sourceId) ?? null;
   }
 
-  it("lists only current interactions, with the same active-request predicate as Mine", async () => {
+  // STUDIO-0136 (owner rule): on an open task the Inbox keeps listing a deferred request and a question
+  // a later human comment made historical, as before the upgrade; Mine keeps the official active set.
+  it("lists every pending interaction of an open task, while Mine keeps the active-request predicate", async () => {
     const { companyId, workerId } = await seedCompany();
     const task = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
 
@@ -467,17 +469,39 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       .filter((item) => item.sourceKind === "issue_thread_interaction")
       .map((item) => item.subject.id)
       .sort();
-    expect(listed).toEqual([current, governed].sort());
-    expect(listed).not.toContain(deferred);
-    expect(listed).not.toContain(historical);
+    expect(listed).toEqual([current, deferred, governed, historical].sort());
 
-    // Mine (`pendingUserRequestRowCondition`) selects exactly the same cards.
+    // Mine (`pendingUserRequestRowCondition`) selects the active requests only.
     const mine = await db
       .select({ id: issueThreadInteractions.id })
       .from(issueThreadInteractions)
       .innerJoin(issues, eq(issues.id, issueThreadInteractions.issueId))
       .where(pendingUserRequestRowCondition(companyId, SCOTT));
-    expect(mine.map((row) => row.id).sort()).toEqual(listed);
+    expect(mine.map((row) => row.id).sort()).toEqual([current, governed].sort());
+  });
+
+  it("counts a historical or deferred question of an open task as a decision, and drops one of a closed task (STUDIO-0136)", async () => {
+    const { companyId, workerId } = await seedCompany();
+    const openTask = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const doneTask = await insertIssue({ companyId, status: "done", createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const question = (issueId: string, extra: { dismissedAt?: Date } = {}) => insertInteraction({
+      companyId, issueId, workerId, addresseeUserId: SCOTT, kind: "ask_user_questions", ageDays: 1, ...extra,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Which one?", selectionMode: "single", options: [{ id: "a", label: "A" }] }] },
+    });
+    const historicalOpen = await question(openTask);
+    const deferredOpen = await question(openTask, { dismissedAt: new Date() });
+    const historicalDone = await question(doneTask);
+    await db.insert(issueComments).values([
+      { companyId, issueId: openTask, authorUserId: SCOTT, body: "Use the first one." },
+      { companyId, issueId: doneTask, authorUserId: SCOTT, body: "Answered here." },
+    ]);
+
+    const feed = await attentionService(db).list(companyId, { userId: SCOTT, view: "mine" });
+    const listed = feed.items.filter((item) => item.sourceKind === "issue_thread_interaction").map((item) => item.subject.id);
+    expect(listed.sort()).toEqual([historicalOpen, deferredOpen].sort());
+    expect(listed).not.toContain(historicalDone);
+    expect(feed.decisionCount).toBe(2);
+    expect((await attentionService(db).summary(companyId, { userId: SCOTT })).decisionCount).toBe(2);
   });
 
   it("labels 30-day-old cards stale and escalates a stale approval without withdrawing it", async () => {
