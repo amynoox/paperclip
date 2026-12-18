@@ -4618,18 +4618,19 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     return { db: wrap(db) as typeof db, seen };
   }
 
-  it("confirms the holds of a list together, with no more queries than for one task, each task keeping its own hold", async () => {
+  it("confirms the holds of a list together, with no more queries for twelve tasks than for two, each task keeping its own hold", async () => {
     const seeded = await seedSettledHoldOfCutRun();
     const holdByIssue = new Map([[seeded.sourceIssueId, seeded.hold.id], ...await seedMoreHeldTasks(seeded, 11)]);
     const issueIds = [...holdByIssue.keys(), seeded.freeIssueId];
-    let oneTaskQueries = 0;
+    let twoTaskQueries = 0;
     let listQueries = 0;
-    await listExecutionHolds(observedDb(() => { oneTaskQueries += 1; }).db, seeded.companyId, [seeded.sourceIssueId], () => null);
+    // Two held tasks already take the batched path (one task takes single-task shortcuts).
+    await listExecutionHolds(observedDb(() => { twoTaskQueries += 1; }).db, seeded.companyId, [...holdByIssue.keys()].slice(0, 2), () => null);
     const observed = observedDb(() => { listQueries += 1; });
     const holds = await listExecutionHolds(observed.db, seeded.companyId, issueIds, () => null);
     // One batched confirmation (listExecutionBlockersForIssues): the read does not grow with the list, so a list
     // never takes the database pool from the rest of the server.
-    expect(listQueries).toBe(oneTaskQueries);
+    expect(listQueries).toBe(twoTaskQueries);
     expect(observed.seen.inFlight).toBe(0);
     expect(holds.size).toBe(12);
     for (const [issueId, holdId] of holdByIssue) expect(holds.get(issueId)?.recoveryActionId, issueId).toBe(holdId);
