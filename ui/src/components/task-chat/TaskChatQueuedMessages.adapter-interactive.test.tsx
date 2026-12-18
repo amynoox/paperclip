@@ -15,8 +15,9 @@ import { TaskChatQueuedMessages } from "./TaskChatQueuedMessages";
 
 function deferred() {
   let resolve!: () => void;
-  const promise = new Promise<void>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 const queue: IssueQueuedCommentQueue = {
@@ -80,13 +81,44 @@ describe("TaskChatQueuedMessages with a host-owned interactive adapter", () => {
 
   it("steers the exact message and revision without offering Interrupt", async () => {
     const pending = deferred();
-    const props = render({ onSteer: vi.fn(() => pending.promise) });
+    const snapshot = { ...queue, entries: [...queue.entries] };
+    const props = render({ queue: snapshot, onSteer: vi.fn(() => pending.promise) });
     expect(button("task-chat-queued-interrupt-comment-1")).toBeNull();
     const steer = button("task-chat-queued-steer-comment-1")!;
     expect(steer.disabled).toBe(false);
     await act(async () => { steer.click(); });
     expect(props.onSteer).toHaveBeenCalledWith("comment-1", "rev-1");
+    expect(props.onInterrupt).not.toHaveBeenCalled();
+    // While the steer is in flight: the row is hidden at once, the queue snapshot is not mutated, the status says
+    // it is being steered, and the other row cannot be steered meanwhile.
+    expect(button("task-chat-queued-message-comment-1")).toBeNull();
+    expect(snapshot.entries).toHaveLength(2);
+    expect(container.textContent).toContain("Steering queued message.");
+    expect(container.textContent).not.toContain("Message steered into the active turn.");
+    expect(button("task-chat-queued-steer-comment-2")?.disabled).toBe(true);
     await act(async () => { pending.resolve(); });
+    expect(container.textContent).toContain("Message steered into the active turn.");
+    expect(button("task-chat-queued-steer-comment-2")?.disabled).toBe(false);
+    expect(props.onInterrupt).not.toHaveBeenCalled();
+  });
+
+  it("restores the latest polled queue when steering is rejected, shows the error, and never falls back to Interrupt", async () => {
+    const pending = deferred();
+    const props = render({ queue: { ...queue, entries: [queue.entries[0]!] }, onSteer: vi.fn(() => pending.promise) });
+    await act(async () => { button("task-chat-queued-steer-comment-1")!.click(); });
+    // A poll during the steer brings a newer revision with a saved edit; the row stays hidden meanwhile.
+    const [first] = queue.entries;
+    const polled = { ...queue, revision: "rev-2", entries: [{ ...first!, comment: { ...first!.comment, body: "Latest saved edit" } }] };
+    await act(async () => { render({ ...props, queue: polled }); });
+    expect(button("task-chat-queued-message-comment-1")).toBeNull();
+    await act(async () => {
+      pending.reject(Object.assign(new Error("No provider acknowledgement"), { body: { code: "adapter_interactive_delivery_uncertain" } }));
+    });
+    expect(button("task-chat-queued-message-comment-1")).not.toBeNull();
+    expect(container.textContent).toContain("Latest saved edit");
+    expect(container.textContent).toContain("Couldn’t steer. Message is still queued.");
+    expect(button("task-chat-queued-interrupt-comment-1")).toBeNull();
+    expect(props.onSteer).toHaveBeenCalledTimes(1);
     expect(props.onInterrupt).not.toHaveBeenCalled();
   });
 
@@ -104,15 +136,35 @@ describe("TaskChatQueuedMessages with a host-owned interactive adapter", () => {
     expect(props.onInterrupt).not.toHaveBeenCalled();
   });
 
-  it("keeps the explicit Interrupt button for the legacy protocol", () => {
-    render({ queue: { ...queue, protocol: "legacy", steeringDisposition: "unsupported" } });
-    expect(button("task-chat-queued-steer-comment-1")).toBeNull();
-    expect(button("task-chat-queued-interrupt-comment-1")?.disabled).toBe(false);
+  it("disables steering on a capability loss at rerender, without sending or interrupting", async () => {
+    const props = render();
+    expect(button("task-chat-queued-steer-comment-1")?.disabled).toBe(false);
+    await act(async () => { render({ ...props, queue: { ...queue, revision: "rev-2", steeringDisposition: "temporarily_unavailable" } }); });
+    expect(button("task-chat-queued-steer-comment-1")?.disabled).toBe(true);
+    await act(async () => { render({ ...props, queue: { ...queue, revision: "rev-3" } }); });
+    expect(button("task-chat-queued-steer-comment-1")?.disabled).toBe(false);
+    expect(props.onSteer).not.toHaveBeenCalled();
+    expect(props.onInterrupt).not.toHaveBeenCalled();
   });
 
-  it("disables adapter steering without a durable queue and leaves the message visible", () => {
-    render({ queue: { ...queue, queueId: null } });
-    expect(button("task-chat-queued-steer-comment-1")?.disabled).toBe(true);
+  it("keeps the explicit Interrupt button for the legacy protocol and calls only that action", async () => {
+    const props = render({ queue: { ...queue, protocol: "legacy", steeringDisposition: "unsupported" } });
+    expect(button("task-chat-queued-steer-comment-1")).toBeNull();
+    const interrupt = button("task-chat-queued-interrupt-comment-1")!;
+    expect(interrupt.disabled).toBe(false);
+    expect(interrupt.textContent?.trim()).toBe("Interrupt");
+    expect(props.onInterrupt).not.toHaveBeenCalled();
+    await act(async () => { interrupt.click(); });
+    expect(props.onInterrupt).toHaveBeenCalledTimes(1);
+    expect(props.onSteer).not.toHaveBeenCalled();
+  });
+
+  it("disables adapter steering without a durable queue and leaves the message visible", async () => {
+    const props = render({ queue: { ...queue, queueId: null } });
+    const steer = button("task-chat-queued-steer-comment-1")!;
+    expect(steer.disabled).toBe(true);
+    await act(async () => { steer.click(); });
+    expect(props.onSteer).not.toHaveBeenCalled();
     expect(button("task-chat-queued-message-comment-1")).not.toBeNull();
   });
 });
