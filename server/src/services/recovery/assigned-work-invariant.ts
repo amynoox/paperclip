@@ -188,6 +188,11 @@ export type AssignedWorkFacts = {
    * (adapter-declared-wait.ts); the adapter wakes the assignee itself until
    * this time, the end of the wait's bound. */
   adapterDeclaredWaitUntil?: Date | null;
+  /** Studio (STUDIO-0007, settled with STUDIO-0059): the task's latest run is
+   * the assignee's, cancelled before any provider work because its adapter
+   * requires task interactions that are still pending (possibly on another
+   * task); answering them wakes the assignee with the saved input. */
+  adapterInteractionWaitPending?: boolean;
   agent: { status: string; invokable: boolean; updatedAt?: Date } | null;
   companyPaused: boolean;
   pauseHold: boolean;
@@ -340,6 +345,7 @@ function waitingReason(facts: AssignedWorkFacts, now: Date): WaitingReason | nul
     if (mapped) return mapped;
   }
   if (facts.pendingInteractions > 0) return "question";
+  if (facts.adapterInteractionWaitPending) return "question";
   if (facts.pendingApprovals > 0) return "approval";
   if (facts.openBlockers > 0 || facts.openChildren > 0) return "dependency";
   if (facts.reviewPending) return "review";

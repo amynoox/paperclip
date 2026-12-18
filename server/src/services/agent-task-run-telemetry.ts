@@ -117,6 +117,8 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   issue_continuation_waiting_on_review: "waiting_for_person",
   approval_required: "waiting_for_person",
   formal_approval_unavailable: "waiting_for_person",
+  // Studio (STUDIO-0007): a task interaction the adapter requires is still pending.
+  adapter_interaction_pending: "waiting_for_person",
   budget_blocked: "waiting_for_person",
   budget_hard_stop: "waiting_for_person",
   budget_exceeded: "waiting_for_person",

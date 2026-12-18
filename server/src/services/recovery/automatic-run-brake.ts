@@ -4,6 +4,7 @@ import { logger } from "../../middleware/logger.js";
 import { PERSON_WAKE_REASONS } from "../heartbeat/queued-run-dispatch-order.js";
 import { isPersonOwnedFailureCode, isRecoveryRun, isRestartClassFailureCode } from "../continuation-cause.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { ROUTER_REFUSAL_ERROR_CODES, isAdapterDeclaredWaitErrorCode } from "./adapter-declared-wait.js";
 
 export const AUTOMATIC_RUN_BRAKE = {
   windowMs: 10 * 60_000,
@@ -57,7 +58,30 @@ export type AutomaticRunOutcomeFacts = {
   hasOutput: boolean;
   providerWorkStarted: string | null;
   nativePreDispatchFailure?: unknown;
+  /** `resultJson.providerFailure.provider` and `.providerCode` (environment-provider-unavailable-error.ts). */
+  providerFailureProvider?: string | null;
+  providerFailureCode?: string | null;
 };
+
+// Studio (STUDIO-0052, settled with STUDIO-0059): the network codes an ssh
+// lease probe that could not connect carries (packages/adapter-utils/src/ssh.ts
+// sshConnectFailureCode). One role's worker machine that cannot be reached for
+// a few minutes says nothing about the company's capacity to start work.
+const SSH_CONNECT_FAILURE_CODES: readonly string[] = ["ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH"];
+
+/**
+ * Studio (STUDIO-0059): outcomes that are neither a start nor a failure to
+ * start for the company: a resource wait the worker router declared (it keeps
+ * the request and wakes the assignee), a refusal of the router before any
+ * reservation (a gesture on one ticket lifts it), and one ssh machine that
+ * cannot be reached (STUDIO-0052).
+ */
+function isNeutralWorkerOutcome(run: AutomaticRunOutcomeFacts): boolean {
+  if (isAdapterDeclaredWaitErrorCode(run.errorCode)) return true;
+  if (run.errorCode && ROUTER_REFUSAL_ERROR_CODES.includes(run.errorCode)) return true;
+  return run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE && run.providerFailureProvider === "ssh"
+    && typeof run.providerFailureCode === "string" && SSH_CONNECT_FAILURE_CODES.includes(run.providerFailureCode);
+}
 
 export type AutomaticRunOutcomeRules = {
   isTransientSetupCode: (code: string | null) => boolean;
@@ -84,6 +108,7 @@ export function classifyAutomaticRunOutcome(run: AutomaticRunOutcomeFacts, rules
   if (!run.startedAt || run.status === "cancelled" || !["succeeded", "failed", "timed_out", "interrupted"].includes(run.status)) return "neutral";
   if (run.status === "succeeded" || isPersonOwnedFailureCode(run.errorCode)) return "healthy";
   if (isRestartClassFailureCode(run.errorCode)) return "neutral";
+  if (isNeutralWorkerOutcome(run)) return "neutral";
   const startPhase = run.providerWorkStarted === "false" || rules.isTransientSetupCode(run.errorCode)
     || rules.hasNativePreDispatchFailureRecord({ nativePreDispatchFailure: run.nativePreDispatchFailure })
     || (run.runtimeMode === "legacy" && run.executionStage === "preparing");
@@ -105,6 +130,8 @@ type SignalRow = {
   has_output: boolean;
   provider_work_started: string | null;
   native_pre_dispatch: unknown;
+  provider_failure_provider?: string | null;
+  provider_failure_code?: string | null;
   retry_of_run_id: string | null;
   scheduled_retry_reason: string | null;
   context: Record<string, unknown> | null;
@@ -162,7 +189,8 @@ function rampStep(stateChangedAt: Date, now: Date) {
 
 const outcomeFacts = (row: SignalRow): AutomaticRunOutcomeFacts => ({ status: row.status, errorCode: row.error_code,
   runtimeMode: row.runtime_mode, executionStage: row.execution_stage, startedAt: toDate(row.started_at), hasOutput: row.has_output,
-  providerWorkStarted: row.provider_work_started, nativePreDispatchFailure: row.native_pre_dispatch });
+  providerWorkStarted: row.provider_work_started, nativePreDispatchFailure: row.native_pre_dispatch,
+  providerFailureProvider: row.provider_failure_provider ?? null, providerFailureCode: row.provider_failure_code ?? null });
 
 const latest = (values: Array<number | null | undefined>) => {
   const known = values.filter((value): value is number => typeof value === "number");
@@ -250,6 +278,8 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
     const columns = sql`r.id, r.status, r.error_code, r.runtime_mode, r.execution_stage, r.started_at, r.finished_at, r.created_at,
       r.last_output_at is not null as has_output, r.result_json #>> '{executionRecovery,providerWorkStarted}' as provider_work_started,
       r.result_json -> 'nativePreDispatchFailure' as native_pre_dispatch, r.retry_of_run_id, r.scheduled_retry_reason,
+      r.result_json #>> '{providerFailure,provider}' as provider_failure_provider,
+      r.result_json #>> '{providerFailure,providerCode}' as provider_failure_code,
       jsonb_build_object('wakeReason', r.context_snapshot->'wakeReason', 'previousRunId', r.context_snapshot->'previousRunId',
         'retryReason', r.context_snapshot->'retryReason', 'freshContinuationIsolation', r.context_snapshot->'freshContinuationIsolation',
         'explicitUserContinuation', r.context_snapshot->'explicitUserContinuation',
@@ -306,7 +336,9 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
     const [probe] = known ? [known] : [...await db.execute<SignalRow>(sql`
       select r.id, r.status, r.error_code, r.runtime_mode, r.execution_stage, r.started_at, r.finished_at, r.created_at,
         r.last_output_at is not null as has_output, r.result_json #>> '{executionRecovery,providerWorkStarted}' as provider_work_started,
-        r.result_json -> 'nativePreDispatchFailure' as native_pre_dispatch
+        r.result_json -> 'nativePreDispatchFailure' as native_pre_dispatch,
+        r.result_json #>> '{providerFailure,provider}' as provider_failure_provider,
+        r.result_json #>> '{providerFailure,providerCode}' as provider_failure_code
       from heartbeat_runs r where r.company_id = ${row.companyId} and r.id = ${row.probeRunId}`)];
     if (probe && (probe.status === "queued" || probe.status === "scheduled_retry")) return row;
     const outcome = probe ? classifyAutomaticRunOutcome(outcomeFacts(probe), rules) : "neutral";

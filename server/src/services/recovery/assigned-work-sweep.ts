@@ -46,6 +46,9 @@ import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js
 import { continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { ADAPTER_DECLARED_WAIT_ERROR_CODES } from "./adapter-declared-wait.js";
+// adapter-task-admission.ts ADAPTER_INTERACTION_WAIT (not imported: that module loads the adapter registry).
+const ADAPTER_INTERACTION_WAIT_CODE = "adapter_interaction_pending";
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
   type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
@@ -244,7 +247,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType',
-              'executionRecovery', r.result_json->'executionRecovery') as "resultJson"
+              'executionRecovery', r.result_json->'executionRecovery',
+              'adapterInteractionWait', r.result_json->'adapterInteractionWait') as "resultJson"
           from heartbeat_runs r
           where r.company_id = ${companyId} and (r.context_snapshot->>'issueId') = requested.id
           order by r.created_at desc limit 1
@@ -471,6 +475,26 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const until = await deps.adapterDeclaredWaitUntil!({ companyId, issueId, agentId: issue.assigneeAgentId! });
       if (until) declaredWaitUntil.set(issueId, until);
     }
+    // Studio (STUDIO-0007, settled with STUDIO-0059): the assignee's latest run
+    // was cancelled before any provider work because its adapter requires task
+    // interactions (possibly on another task) that are still pending
+    // (adapter-task-admission.ts). Its input is saved and answering wakes the
+    // assignee; a continuation would only be saved behind the same wait.
+    const interactionWaitBlockers = new Map<string, string[]>();
+    for (const issue of issueRows) {
+      const latest = latestByIssue.get(issue.id);
+      if (!latest || latest.status !== "cancelled" || latest.errorCode !== ADAPTER_INTERACTION_WAIT_CODE
+        || !issue.assigneeAgentId || latest.agentId !== issue.assigneeAgentId) continue;
+      const blockers = json(json(latest.resultJson).adapterInteractionWait).blockers;
+      const interactionIds = (Array.isArray(blockers) ? blockers : []).map(blocker => json(blocker).interactionId)
+        .filter((id): id is string => typeof id === "string" && UUID_PATTERN.test(id));
+      if (interactionIds.length) interactionWaitBlockers.set(issue.id, interactionIds);
+    }
+    const waitedInteractionIds = [...new Set([...interactionWaitBlockers.values()].flat())];
+    const pendingWaitedInteractions = new Set(waitedInteractionIds.length ? (await database
+      .select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+      .where(and(eq(issueThreadInteractions.companyId, companyId), inArray(issueThreadInteractions.id, waitedInteractionIds),
+        eq(issueThreadInteractions.status, "pending")))).map(row => row.id) : []);
 
     for (const issue of issueRows) {
       const agent = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) ?? null : null;
@@ -530,6 +554,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         savedWorkRecovery: savedWorkByIssue.get(issue.id) ?? null,
         workspaceWriterRefused: writerRefusedIssueIds.has(issue.id),
         adapterDeclaredWaitUntil: declaredWaitUntil.get(issue.id) ?? null,
+        adapterInteractionWaitPending: (interactionWaitBlockers.get(issue.id) ?? []).some(id => pendingWaitedInteractions.has(id)),
       });
     }
     return result;

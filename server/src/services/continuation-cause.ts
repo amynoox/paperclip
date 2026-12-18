@@ -1,7 +1,7 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
-import { ADAPTER_DECLARED_WAIT_ERROR_CODES } from "./recovery/adapter-declared-wait.js";
+import { ADAPTER_DECLARED_WAIT_ERROR_CODES, ROUTER_REFUSAL_ERROR_CODES } from "./recovery/adapter-declared-wait.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -29,6 +29,12 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "provider_quota", "provider_limit_wait", "native_provider_usage_limit",
   // An approval the person must give.
   "approval_required", "formal_approval_unavailable",
+  // Studio (STUDIO-0007, settled with STUDIO-0059): the assignee's adapter
+  // admits no run while task interactions it requires are pending; the run
+  // was cancelled before any provider work and its input is saved. Answering
+  // the interaction wakes the assignee; continuing it automatically would only
+  // be cancelled the same way.
+  "adapter_interaction_pending",
 ] as const;
 
 export function isPersonOwnedFailureCode(code: string | null | undefined): boolean {
@@ -43,6 +49,11 @@ export const PERMANENT_FAILURE_CODES = [
   "agent_interaction_delivery_denied", "adapter_engine_unavailable", "agent_not_invokable", "agent_not_found",
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
+  // Studio (STUDIO-0059): the worker router refused the run before any
+  // reservation; asking again cannot pass. Stranded-work recovery blocks the
+  // issue with the router's gesture, or leaves a finished participant's
+  // review as it is; no lane continues it automatically.
+  ...ROUTER_REFUSAL_ERROR_CODES,
 ] as const;
 
 export const RESTART_CLASS_FAILURE_CODES = [

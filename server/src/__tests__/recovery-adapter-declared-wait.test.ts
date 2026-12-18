@@ -6,6 +6,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   authUsers,
   companies,
@@ -37,7 +38,16 @@ import {
   continuationCauseIsSystemOwnedSql,
   continuesAutomatically,
   isSystemOwnedFailureCode,
+  PERMANENT_FAILURE_CODES,
+  PERSON_OWNED_FAILURE_CODES,
 } from "../services/continuation-cause.js";
+import {
+  automaticRunOutcomeRules,
+  classifyAutomaticRunOutcome,
+  createAutomaticRunBrake,
+  type AutomaticRunOutcomeFacts,
+} from "../services/recovery/automatic-run-brake.js";
+import { STRANDED_KIND, strandedHoldContinuesAutomatically } from "../services/recovery/stranded-hold-continuation.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -995,6 +1005,114 @@ describePostgres("stranded-work recovery and adapter-declared waits", () => {
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, live.id));
     await heartbeat.drainActiveRunExecutions();
   }, 180_000);
+
+  // STUDIO-0007, settled with STUDIO-0059: the adapter's admission cancelled a recovery run before any provider
+  // work because a task interaction it requires (here on the coordinating task) is still pending; the wake is
+  // saved and answering wakes the assignee. Neither the assigned-work sweep nor stranded-work recovery starts the
+  // task again meanwhile.
+  it("does not relaunch a recovery run cancelled for a pending adapter interaction", async () => {
+    const f = await seed("todo", []);
+    const coordinatingId = randomUUID();
+    await db.insert(issues).values({ id: coordinatingId, companyId: f.companyId, title: "Coordinating task", status: "in_progress", issueNumber: 2 });
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: coordinatingId, status: "pending",
+      kind: "request_confirmation", continuationPolicy: "none", addresseeUserId: `wait-user-${f.companyId}`,
+      idempotencyKey: `adapter-wait/${randomUUID()}`, payload: { version: 1, prompt: "Confirm the machine reservation?" } } as never).returning();
+    const at = new Date(Date.now() - 20 * 60_000);
+    const [cancelled] = await db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", triggerDetail: "system", status: "cancelled",
+      runtimeMode: "legacy", errorCode: "adapter_interaction_pending", error: "Waiting for required task interactions; input is saved.",
+      createdAt: at, startedAt: at, updatedAt: at, finishedAt: at,
+      resultJson: { stopReason: "adapter_interaction_pending",
+        adapterInteractionWait: { version: 1, kind: "pending_interaction", blockers: [{ issueId: coordinatingId, interactionId: card.id }] },
+        cancellation: { source: "control_plane", expected: true, initiator: { type: "system" },
+          reason: "Required task interactions are pending", recordedAt: at.toISOString() },
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_assignment_recovery", retryReason: "assignment_recovery" },
+    }).returning();
+    // The admission saved the wake behind the interaction (adapter-task-admission.ts deferAdapterRunInTransaction).
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+      triggerDetail: "system", reason: "issue_assignment_recovery", status: "deferred_issue_execution", requestedByActorType: "system",
+      requestedAt: at, createdAt: at, updatedAt: at,
+      payload: { issueId: f.issueId, _paperclipWakeContext: cancelled.contextSnapshot,
+        adapterInteractionWait: { version: 1, kind: "pending_interaction", blockers: [{ issueId: coordinatingId, interactionId: card.id }],
+          preparationRunId: cancelled.id },
+        executionWait: { reason: "adapter_interaction_pending", interactionIds: [card.id],
+          message: "Waiting for the required task interactions. Saved input has not been delivered." } } });
+    for (let sweep = 0; sweep < 2; sweep += 1) {
+      const check = await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId: f.issueId });
+      expect(check).toMatchObject({ outcome: "ok", verdict: { kind: "ok", clause: "waiting", reason: "question" } });
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    }
+    await heartbeat.drainActiveRunExecutions();
+    expect((await runsOf(f)).map(run => run.id)).toEqual([cancelled.id]);
+    expect((await issueOf(f.issueId)).status).toBe("todo");
+    expect(await actionsOf(f.issueId)).toHaveLength(0);
+
+    // Once the interaction is answered, the wait is no reason any more: the task is judged as before.
+    await db.update(issueThreadInteractions).set({ status: "accepted", resolvedAt: new Date() } as never)
+      .where(eq(issueThreadInteractions.id, card.id));
+    const answered = await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId: f.issueId });
+    expect(answered?.verdict).not.toMatchObject({ clause: "waiting" });
+    await heartbeat.drainActiveRunExecutions();
+  }, 180_000);
+
+  // STUDIO-0059 with STUDIO-0052 (finding G, office network cut): one role's worker machine cannot be reached
+  // for a few minutes and its ssh lease probes fail as transient provider refusals. Five in a row must not pause
+  // the other roles' automatic work; nor do the router's declared waits and refusals, nor runs cancelled for a
+  // pending adapter interaction. Control: five sandbox refusals (HTTP 502) still pause it.
+  it("does not pause other roles' automatic work for one unreachable ssh machine, router waits or interaction waits", async () => {
+    const providerRefusal = (provider: "ssh" | "sandbox") => ({ status: "failed", errorCode: "environment_provider_unavailable",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        providerFailure: { schema: "paperclip.provider-failure.v1", provider, phase: "startup", retryability: "transient",
+          message: "The provider was temporarily unavailable while Paperclip was starting it.",
+          ...(provider === "ssh" ? { category: "timeout", providerCode: "ETIMEDOUT" } : { category: "overloaded", httpStatus: 502 }) } } });
+    const routerRun = (errorCode: string) => ({ status: "failed", errorCode,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    const interactionWait = { status: "cancelled", errorCode: "adapter_interaction_pending",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } };
+    async function companyWith(outcomes: Array<Record<string, unknown>>) {
+      const f = await seed("todo", []);
+      for (const [index, outcome] of outcomes.entries()) {
+        const at = Date.now() - 30_000 + index * 500;
+        await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation",
+          triggerDetail: "system", runtimeMode: "legacy", scheduledRetryReason: "transient_failure",
+          createdAt: new Date(at), startedAt: new Date(at), updatedAt: new Date(at + 1_000), finishedAt: new Date(at + 1_000),
+          contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "transient_failure_retry", retryReason: "transient_failure" },
+          ...outcome } as never);
+      }
+      // Another role's task, continued automatically from its own failed run.
+      const otherAgentId = randomUUID(), otherIssueId = randomUUID();
+      await db.insert(agents).values({ id: otherAgentId, companyId: f.companyId, name: "Other role", adapterType, status: "idle", adapterConfig: {} });
+      await db.insert(issues).values({ id: otherIssueId, companyId: f.companyId, title: "Other role's task", status: "todo",
+        assigneeAgentId: otherAgentId, issueNumber: 2 });
+      const sourceAt = new Date(Date.now() - 30 * 60_000);
+      const [source] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: otherAgentId, invocationSource: "automation",
+        triggerDetail: "system", runtimeMode: "legacy", status: "failed", errorCode: "codex_transient_upstream",
+        createdAt: sourceAt, startedAt: sourceAt, updatedAt: sourceAt, finishedAt: sourceAt,
+        contextSnapshot: { issueId: otherIssueId, taskId: otherIssueId, wakeReason: "issue_continuation_needed" } }).returning();
+      return { companyId: f.companyId, work: { issueId: otherIssueId, sourceRunId: source.id } };
+    }
+
+    const brake = createAutomaticRunBrake();
+    const unreachable = await companyWith([
+      ...Array.from({ length: 5 }, () => providerRefusal("ssh")),
+      ...[...ADAPTER_DECLARED_WAIT_ERROR_CODES, ...ROUTER_REFUSAL_ERROR_CODES].map(routerRun),
+      ...Array.from({ length: 5 }, () => interactionWait),
+    ]);
+    const kept = await brake.refresh(db, unreachable.companyId);
+    expect(kept).toMatchObject({ state: "closed", evidence: { counted: 0, failedBeforeStarting: 0, providerRefusalStreak: false } });
+    // Automatic creations for another role are not spaced.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect((await brake.reserveCreation(db, unreachable.companyId, unreachable.work)).heldUntil).toBeNull();
+    }
+
+    const sandbox = await companyWith(Array.from({ length: 5 }, () => providerRefusal("sandbox")));
+    const paused = await brake.refresh(db, sandbox.companyId);
+    expect(paused).toMatchObject({ state: "open", reason: { trigger: "sandbox_refusals" } });
+    // Paused: one automatic creation a minute for the other role.
+    expect((await brake.reserveCreation(db, sandbox.companyId, sandbox.work)).heldUntil).toBeNull();
+    expect((await brake.reserveCreation(db, sandbox.companyId, sandbox.work)).heldUntil).toBeInstanceOf(Date);
+  }, 180_000);
 });
 
 // The official fresh-continuation fallback, the assigned-work sweep and the
@@ -1016,5 +1134,61 @@ describe("continuation causes and adapter-declared waits", () => {
     }
     expect(isSystemOwnedFailureCode("codex_transient_upstream")).toBe(true);
     expect(canContinueRecoveryRunAutomatically(recoveryRun("codex_transient_upstream"))).toBe(true);
+  });
+
+  const now = new Date();
+  const assigneeId = randomUUID();
+  const strandedRun = (errorCode: string, status = "failed") => ({
+    agentId: assigneeId, status, errorCode, error: null, finishedAt: new Date(now.getTime() - 60_000),
+    executionRecovery: { kind: "bootstrap", providerWorkStarted: false }, retryOfRunId: randomUUID(),
+    scheduledRetryReason: "transient_failure", contextSnapshot: { retryReason: "assignment_recovery" },
+  });
+  const boardHold = { kind: STRANDED_KIND, ownerType: "board" };
+
+  // STUDIO-0059: a run the worker router refused before any reservation is permanent for every automatic lane
+  // (fresh-continuation fallback, the assigned-work sweep's continuation of a board hold, the stranded lanes).
+  it("never continues a run the worker router refused", () => {
+    for (const code of ROUTER_REFUSAL_ERROR_CODES) {
+      expect(PERMANENT_FAILURE_CODES).toContain(code);
+      expect(isSystemOwnedFailureCode(code)).toBe(false);
+      expect(continuesAutomatically(recoveryRun(code))).toBe(false);
+      expect(strandedHoldContinuesAutomatically(boardHold, strandedRun(code), assigneeId, now)).toBe(false);
+    }
+    expect(strandedHoldContinuesAutomatically(boardHold, strandedRun("codex_transient_upstream"), assigneeId, now)).toBe(true);
+  });
+
+  // STUDIO-0007, settled with STUDIO-0059: the adapter's admission cancelled a recovery run before any provider
+  // work because a task interaction it requires is pending. Answering wakes the assignee: no lane continues it.
+  it("never continues a recovery run cancelled for a pending adapter interaction", () => {
+    const code = "adapter_interaction_pending";
+    const cancelled = { ...recoveryRun(code), status: "cancelled" };
+    expect(PERSON_OWNED_FAILURE_CODES).toContain(code);
+    expect(isSystemOwnedFailureCode(code)).toBe(false);
+    expect(continuationCauseIsSystemOwned(cancelled)).toBe(false);
+    expect(continuesAutomatically(cancelled)).toBe(false);
+    expect(strandedHoldContinuesAutomatically(boardHold, strandedRun(code, "cancelled"), assigneeId, now)).toBe(false);
+    // Another cancelled recovery run under a system code still continues.
+    expect(continuesAutomatically({ ...recoveryRun("process_lost"), status: "cancelled" })).toBe(true);
+  });
+
+  // STUDIO-0059 (and STUDIO-0052, finding G): the company-wide automatic-run brake counts neither the worker
+  // router's declared waits and refusals, nor one ssh machine that cannot be reached, nor a run cancelled for a
+  // pending adapter interaction. A sandbox provider's refusal still counts as a failure to start.
+  it("leaves the worker router's waits and refusals, unreachable ssh machines and interaction waits out of the brake", async () => {
+    const rules = await automaticRunOutcomeRules();
+    const facts = (overrides: Partial<AutomaticRunOutcomeFacts>): AutomaticRunOutcomeFacts => ({ status: "failed", errorCode: null,
+      runtimeMode: "legacy", executionStage: null, startedAt: new Date(), hasOutput: false, providerWorkStarted: "false", ...overrides });
+    for (const errorCode of [...ADAPTER_DECLARED_WAIT_ERROR_CODES, ...ROUTER_REFUSAL_ERROR_CODES]) {
+      expect(classifyAutomaticRunOutcome(facts({ errorCode }), rules)).toBe("neutral");
+    }
+    for (const providerFailureCode of ["ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH"]) {
+      expect(classifyAutomaticRunOutcome(facts({ errorCode: "environment_provider_unavailable", providerFailureProvider: "ssh",
+        providerFailureCode }), rules)).toBe("neutral");
+    }
+    expect(classifyAutomaticRunOutcome(facts({ status: "cancelled", errorCode: "adapter_interaction_pending" }), rules)).toBe("neutral");
+    expect(classifyAutomaticRunOutcome(facts({ errorCode: "environment_provider_unavailable", providerFailureProvider: "sandbox" }), rules))
+      .toBe("failed_before_starting");
+    expect(classifyAutomaticRunOutcome(facts({ errorCode: "environment_provider_unavailable", providerFailureProvider: "ssh",
+      providerFailureCode: "database_error" }), rules)).toBe("failed_before_starting");
   });
 });
