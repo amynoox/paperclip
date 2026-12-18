@@ -11338,10 +11338,13 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     }
   });
 
-  it("routes paused assigned work to the board without waking available executives", async () => {
+  // STUDIO-0076: a pause no longer blocks a task of the role, so the routing to the board is checked on an assignee
+  // that cannot be invoked for another reason: one pending approval.
+  it("routes assigned work of an agent that cannot be invoked to the board without waking available executives", async () => {
     const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture({
       agentStatus: "paused",
     });
+    await db.update(agents).set({ status: "pending_approval" }).where(eq(agents.id, agentId));
     const executiveIds = [randomUUID(), randomUUID()];
     await db.insert(agents).values(
       executiveIds.map((id, index) => ({
