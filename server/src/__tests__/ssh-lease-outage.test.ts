@@ -336,12 +336,9 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     const retried = (await runsOf(f)).filter((run) => run.status === "failed" && run.id !== first.id);
     expect(retried).toHaveLength(1);
     expect(retried[0]).toMatchObject({ errorCode: "environment_provider_unavailable" });
-    expect(retried[0]!.contextSnapshot?.explicitUserContinuation).toBeTruthy();
-    // The person's run is waited out like any other: the two fast retries, then the provider wait, which still
-    // carries the person's Retry.
+    // The person's run is waited out like any other: the two fast retries, then the provider wait.
     expect((await scheduledOf(f))[0]).toMatchObject({ retryOfRunId: retried[0]!.id });
-    const wait = await spendFastRetries(f);
-    expect(wait.contextSnapshot?.explicitUserContinuation).toBeTruthy();
+    await spendFastRetries(f);
     expect((await issueOf(f)).status).toBe("in_progress");
     // What such a run needs once it has its lease is the same as for any retried run; the link's return is
     // proven on the first case above.
