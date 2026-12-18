@@ -92,6 +92,18 @@ const support = await getEmbeddedPostgresTestSupport();
     .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, agentId)));
   const executionsOf = (agentId: string) => mockAdapterExecute.mock.calls.filter(([context]) => context?.agent.id === agentId);
 
+  /** What the task, its continuation and the wakes of both roles hold, for a failed expectation. */
+  const trace = async (f: Fixture) => JSON.stringify({
+    continuation: (await continuationRecord(f))?.evidence,
+    task: (await db.select().from(issues).where(eq(issues.id, f.issueId))).map(issue =>
+      [issue.status, issue.executionRunId, issue.checkoutRunId, issue.assigneeAgentId === f.assignee]),
+    cards: (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId))).map(card => card.status),
+    wakes: (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+      .map(wake => [wake.agentId === f.assignee ? "assignee" : "responder", wake.status, wake.reason, wake.error, wake.payload?.executionWait]),
+    runs: (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+      .map(run => [run.agentId === f.assignee ? "assignee" : "responder", run.status, run.contextSnapshot?.wakeReason]),
+  });
+
   async function settledResponderRun(f: Fixture) {
     await vi.waitFor(async () => {
       expect((await runsOf(f, f.responder)).map(run => run.status)).toEqual(["succeeded"]);
@@ -114,7 +126,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     const continued = await runsOf(f, f.assignee);
-    expect(continued).toHaveLength(1);
+    expect(continued, await trace(f)).toHaveLength(1);
     expect(continued[0]).toMatchObject({ retryOfRunId: f.sourceRunId,
       contextSnapshot: expect.objectContaining({ issueId: f.issueId, previousRunId: f.sourceRunId }) });
     expect((await continuationRecord(f))!.evidence).toMatchObject({ continuationDelivery: "delivered", continuationRunId: continued[0]!.id });
