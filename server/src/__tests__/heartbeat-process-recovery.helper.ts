@@ -16574,12 +16574,17 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         }
         const result =
           await heartbeatService(db).reconcileStrandedAssignedIssues();
-        expect(result.escalated).toBe(1);
+        // STUDIO-0076: a pause blocks no task of the paused role, whether or not its passive wait is still current:
+        // the sweep leaves the task as it is until the pause lifts (the product escalated it here). A terminated
+        // assignee is not paused, and its task is still escalated as before.
+        const leftWhilePaused = mode !== "terminated_agent";
+        expect(result.escalated).toBe(leftWhilePaused ? 0 : 1);
         expect(result.continuationRequeued).toBe(0);
+        if (leftWhilePaused) expect(result.issueIds).not.toContain(f.issueId);
         expect(
           (await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]
             ?.status,
-        ).toBe("blocked");
+        ).toBe(leftWhilePaused ? "in_progress" : "blocked");
         expect(
           await db
             .select({ id: heartbeatRuns.id })
@@ -16629,12 +16634,15 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
             });
         const result =
           await heartbeatService(db).reconcileStrandedAssignedIssues();
-        expect(result.escalated).toBe(1);
+        // STUDIO-0076: a pause blocks no task of the paused role, whether or not its Board wait is obsolete: the
+        // sweep leaves the task as it is until the pause lifts (the product escalated it here).
+        expect(result.escalated).toBe(0);
         expect(result.continuationRequeued).toBe(0);
+        expect(result.issueIds).not.toContain(f.issueId);
         expect(
           (await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]
             ?.status,
-        ).toBe("blocked");
+        ).toBe("in_progress");
         expect(mockAdapterExecute).not.toHaveBeenCalled();
         expect(mockExecutePaperclipNativeSession).not.toHaveBeenCalled();
       },
