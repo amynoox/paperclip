@@ -65,7 +65,7 @@ describePostgres("AI fallback chain", () => {
     if (home) await rm(home, { recursive: true, force: true });
   });
 
-  const C1 = randomUUID(), G1 = randomUUID(), C2 = randomUUID(), G2 = randomUUID(), OPENAI = randomUUID();
+  const C1 = randomUUID(), G1 = randomUUID(), C2 = randomUUID(), G2 = randomUUID(), C3 = randomUUID(), G3 = randomUUID(), OPENAI = randomUUID();
   const claudeBinding = (connectionId: string, grantId: string) => ({ provider: "anthropic", method: "subscription", mode: "shared", connectionId, grantId });
   const codexBinding = { provider: "openai", method: "subscription", mode: "responsible_user" };
   const homeClaude = { model: "claude-opus-5-5", effort: "high", cwd: "/work/role" };
@@ -297,5 +297,109 @@ describePostgres("AI fallback chain", () => {
     await db.update(agents).set({ runtimeConfig: { aiConnection: claudeBinding(randomUUID(), randomUUID()), aiFallback: { enabled: true, steps: defaultSteps } } })
       .where(eq(agents.id, manual.agentId));
     expect(await planAiFallback(db, await agentOf(manual.agentId), new Date())).toBeNull();
+  }, 60_000);
+
+  // Record risk B: a move must not spend the role's failure retries (two), or the third stop of a chain would end
+  // the role's work with no retry at all.
+  it("moves three times in a row without spending the role's failure retries, then waits for the chain's earliest reset", async () => {
+    const heartbeat = heartbeatService(db);
+    const f = await seed([
+      { engine: "claude", connectionId: C1, grantId: G1 },
+      { engine: "claude", connectionId: C2, grantId: G2 },
+      { engine: "claude", connectionId: C3, grantId: G3 },
+      { engine: "codex" },
+    ]);
+    const retryOf = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId)))[0];
+    const weekly = "You've hit your weekly limit · resets Dec 8 at 6am";
+    let failed = await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, weekly, 40, 3);
+    const next: Array<[Record<string, unknown>, number, string]> = [
+      [{ provider: "anthropic", connectionId: C2, grantId: G2 }, 30, weekly],
+      [{ provider: "anthropic", connectionId: C3, grantId: G3 }, 20, weekly],
+      [{ provider: "openai", connectionId: OPENAI }, 10, "You’ve hit your usage limit. Try again later."],
+    ];
+    for (const [connection, resetInHours, message] of next) {
+      expect(await heartbeat.scheduleBoundedRetry(failed.id)).toMatchObject({ outcome: "scheduled" });
+      const retry = (await retryOf(failed.id))!;
+      expect(retry.scheduledRetryAt!.getTime()).toBeLessThan(Date.now() + 60_000);
+      // The retry moves the agent before it runs, then stops on the next account's limit.
+      const plan = await planAiFallback(db, await agentOf(f.agentId), new Date());
+      expect(await applyAiFallbackStep(db, await agentOf(f.agentId), plan!, { runId: retry.id, now: new Date() })).toBe(true);
+      const finishedAt = new Date();
+      failed = (await db.update(heartbeatRuns).set({ status: "failed", errorCode: "provider_quota", error: message,
+        startedAt: new Date(finishedAt.getTime() - 60_000), finishedAt,
+        contextSnapshot: { ...(retry.contextSnapshot ?? {}), aiConnection: connection },
+        resultJson: { errorFamily: "provider_quota", conversationContinuation: CONVERSATION_CONTINUATION_POLICY,
+          retryNotBefore: new Date(Date.now() + resetInHours * 60 * 60_000).toISOString() } })
+        .where(eq(heartbeatRuns.id, retry.id)).returning())[0]!;
+    }
+    expect((await agentOf(f.agentId)).adapterType).toBe("codex_local");
+    // Three moves, then every step is out of allowance: the role still gets its retry, at the earliest reset (Codex, 10 h).
+    expect(await heartbeat.scheduleBoundedRetry(failed.id)).toMatchObject({ outcome: "scheduled" });
+    const waiting = (await retryOf(failed.id))!;
+    expect(Math.abs(waiting.scheduledRetryAt!.getTime() - (Date.now() + 10 * 60 * 60_000))).toBeLessThan(5 * 60_000);
+    expect((await fallbackActivity(f.agentId)).map(entry => entry.kind).sort()).toEqual(["chain_full", "switch", "switch", "switch"]);
+  }, 60_000);
+
+  // Negative control of the record: on the official release alone, a limit with no reported reset stops the role with no retry.
+  it("moves on a limit with no reported reset, where a role without a chain is stopped", async () => {
+    const heartbeat = heartbeatService(db);
+    const stopWithoutReset = async (f: { companyId: string; agentId: string }) => {
+      const finishedAt = new Date(Date.now() - 60_000);
+      const message = "You've hit your weekly limit.";
+      return (await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", triggerDetail: "system",
+        status: "failed", errorCode: "provider_quota", error: message, startedAt: new Date(finishedAt.getTime() - 60_000), finishedAt,
+        contextSnapshot: { aiConnection: { provider: "anthropic", connectionId: C1, grantId: G1 } },
+        resultJson: { errorFamily: "provider_quota", conversationContinuation: CONVERSATION_CONTINUATION_POLICY,
+          providerFailure: { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "turn", category: "quota_exhausted",
+            message, retryability: "requires_action" } } }).returning())[0]!;
+    };
+    const chained = await seed(defaultSteps);
+    const stopped = await stopWithoutReset(chained);
+    expect(await heartbeat.scheduleBoundedRetry(stopped.id)).toMatchObject({ outcome: "scheduled" });
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, stopped.id));
+    expect(retry!.scheduledRetryAt!.getTime()).toBeLessThan(Date.now() + 60_000);
+    expect(await planAiFallback(db, await agentOf(chained.agentId), new Date())).toMatchObject({ current: 0, target: 1 });
+
+    const alone = await seed(defaultSteps);
+    await db.update(agents).set({ runtimeConfig: { aiConnection: claudeBinding(C1, G1) } }).where(eq(agents.id, alone.agentId));
+    const refused = await stopWithoutReset(alone);
+    expect(await heartbeat.scheduleBoundedRetry(refused.id)).toMatchObject({ outcome: "not_scheduled" });
+  }, 60_000);
+
+  it("holds a moved run one second with no reset time, and leaves the chain alone on an SSH host's own sign-in", async () => {
+    const f = await seed(defaultSteps);
+    await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit · resets Dec 8 at 6am", 48);
+    const dependencies = (sshAuthentication?: () => Promise<"host" | "managed" | null | "undecided">) => ({
+      setRunStatusIfRunning: vi.fn(async (_id: string, _status: string, _patch: Record<string, any>) => ({ updated: true, run: null })),
+      setWakeupStatus: vi.fn(async () => undefined),
+      appendRunEvent: vi.fn(async () => undefined),
+      scheduleBoundedRetryForRun: vi.fn(async (_run: unknown, _agent: unknown, _opts: Record<string, any>) => ({ outcome: "scheduled" })),
+      releaseIssueExecutionAndPromote: vi.fn(async () => undefined),
+      finalizeAgentStatus: vi.fn(async () => undefined),
+      ...(sshAuthentication ? { sshAuthentication } : {}),
+    });
+    const options = { resumingAdmittedRun: false, conversation: false };
+    const running = async () => (await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running",
+      invocationSource: "automation", triggerDetail: "system", contextSnapshot: {} }).returning())[0]!;
+
+    // The harness signs in with the SSH host's own login, or the environment is not known yet: no move.
+    for (const ssh of ["host", "undecided"] as const) {
+      const deps = dependencies(async () => ssh);
+      await createProviderLimitWait(db, deps as never).deferRunForProviderLimit(await running(), await agentOf(f.agentId), options);
+      expect((await agentOf(f.agentId)).runtimeConfig.aiConnection).toEqual(claudeBinding(C1, G1));
+      expect(deps.setRunStatusIfRunning.mock.calls.map(call => call[2].errorCode)).not.toContain("ai_fallback_move");
+    }
+
+    // The agent's own account: it moves, and the run waits one second with no reset time and no usage-limit code,
+    // so no usage limit card can show this wait.
+    const deps = dependencies(async () => "managed");
+    expect(await createProviderLimitWait(db, deps as never).deferRunForProviderLimit(await running(), await agentOf(f.agentId), options)).toBe(true);
+    expect((await agentOf(f.agentId)).runtimeConfig.aiConnection).toEqual(claudeBinding(C2, G2));
+    const patch = deps.setRunStatusIfRunning.mock.calls[0]![2];
+    expect(patch.errorCode).toBe("ai_fallback_move");
+    expect(patch.resultJson).not.toHaveProperty("providerLimitWait");
+    expect(patch.resultJson).not.toHaveProperty("retryAt");
+    expect(patch.resultJson.aiFallbackMove).toEqual({ fromStep: 1, toStep: 2, engine: "claude" });
+    expect(deps.scheduleBoundedRetryForRun.mock.calls[0]![2].delayMs).toBe(1000);
   }, 60_000);
 });

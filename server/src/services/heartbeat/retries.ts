@@ -541,6 +541,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!fallback && isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    // STUDIO-0138: a move along the chain, or a full chain's wait, waits for an
+    // account; it is not a failed attempt. It takes the account-wait lane, which
+    // spends no failure retry, so moves in a row never exhaust the role's two
+    // failure retries (three moves then a full chain still get their retry).
+    if (fallback && opts?.retryReason === undefined) {
+      const at = opts?.now ?? new Date();
+      opts = { ...opts, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
+        maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
+        delayMs: fallback.kind === "full" ? Math.max(1000, fallback.resetAt.getTime() - at.getTime() + 1000) : 0 };
+    }
     const preparation = parseObject(run.resultJson?.executionRecovery);
     if (typeof preparation.preparationSettledAt === "string" && await isInterruptedNativePreparation(db, run)) {
       const children = await db.select().from(heartbeatRuns).where(and(
