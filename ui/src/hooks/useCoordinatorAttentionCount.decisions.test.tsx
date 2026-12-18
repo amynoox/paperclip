@@ -64,6 +64,8 @@ describe("Inbox badge count (STUDIO-0136)", () => {
     expect(badge()).toBe("2");
     await act(async () => {
       client.setQueryData(key, { companyId: "company", generatedAt: "2026-12-03T10:05:00.000Z", totalCount: 4, deskBadgeCount: 4, decisionCount: 0, items: [] });
+      // React Query tells its observers on a zero-delay timer: let it fire inside act, as render() does.
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(badge()).toBe("0");
   });
