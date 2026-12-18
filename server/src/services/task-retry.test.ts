@@ -9,6 +9,7 @@ import { priorRecoveryApiReceipt, unresolvedRecoveryToolInvocation } from "./rec
 import { recordRunnerApiOutcome, runnerCallOutcomeMiddleware } from "../middleware/runner-call-outcome.js";
 import { RUNNER_API_CALL_HEADER } from "./native-runtime/runner-api-client.js";
 import { requestTaskRetry } from "./task-retry.js";
+import { heldTaskRetryRefusals } from "./task-retry-eligibility.js";
 import { HttpError } from "../errors.js";
 import { NativeChatReviewPresentationContentionError } from "./native-runtime/native-chat-review-presentation.js";
 import { readFreshWorkspaceReadiness } from "./fresh-workspace-continuation.js";
@@ -1432,6 +1433,20 @@ describe("durable task Retry admission", () => {
     expect(await requestTaskRetry({ ...input, observedRunId: review.id }))
       .toMatchObject({ accepted: false, stale: true, observedRunId: review.id });
     expect(reviewerId).not.toBe(newcomer);
+  });
+
+  it("keeps a held Retry's wait current while only another agent has run on the task since", async () => {
+    const { input, cut, review } = await seedCutByPauseThenReviewed();
+    const receipt = await requestTaskRetry({ ...input, observedRunId: review.id });
+    expect(receipt).toMatchObject({ accepted: true, stale: false, observedRunId: cut.id });
+    await heartbeatService(db).resumeTaskRetry(input.companyId, receipt.requestId!);
+    // The Retry waits on the cut run's stop. The task's display still reads its wait, though the task's latest run
+    // belongs to the other agent.
+    expect((await heldTaskRetryRefusals(db, input.companyId, [input.issueId])).get(input.issueId)).toBe("process_identity_missing");
+    // A newer run of the assignee itself supersedes it.
+    await db.insert(heartbeatRuns).values({ companyId: input.companyId, issueId: input.issueId, agentId: cut.agentId,
+      status: "failed", createdAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: input.issueId } });
+    expect((await heldTaskRetryRefusals(db, input.companyId, [input.issueId])).has(input.issueId)).toBe(false);
   });
 
   async function seedChatTask() {

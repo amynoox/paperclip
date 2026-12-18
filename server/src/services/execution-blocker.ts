@@ -558,7 +558,7 @@ export async function listExecutionBlockersForIssues(
   };
   const loadWakeups = (ids: readonly string[]) => ids.length ? db.select({
     id: agentWakeupRequests.id, issueId: wakeIssue, reason: agentWakeupRequests.reason, runId: agentWakeupRequests.runId, requestedAt: agentWakeupRequests.requestedAt,
-    payload: agentWakeupRequests.payload,
+    agentId: agentWakeupRequests.agentId, payload: agentWakeupRequests.payload,
     taskRetrySourceRunId: sql<string | null>`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`,
     executionWaitReason: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
   }).from(agentWakeupRequests).where(and(
@@ -773,7 +773,7 @@ export async function listExecutionBlockersForIssues(
     [...new Map(evaluated.flatMap((c) => (c.canRetryCandidate && c.run ? [[c.run.id, c.run] as const] : []))).values()]);
 
   const chatBindingIssueIds: string[] = [];
-  const heldRefusalCandidates = new Map<string, { sourceRunId: string; reason: string }>();
+  const heldRefusalCandidates = new Map<string, { sourceRunId: string; reason: string; agentId: string }>();
   for (const ctx of evaluated) {
     const canRetry = ctx.canRetryCandidate && Boolean(ctx.run && retryableRunIds.has(ctx.run.id));
     if (ctx.eligibleContinuation || canRetry) chatBindingIssueIds.push(ctx.issueId);
@@ -784,7 +784,7 @@ export async function listExecutionBlockersForIssues(
       if (!latest || wake.requestedAt > latest.requestedAt || (wake.requestedAt.getTime() === latest.requestedAt.getTime() && wake.id > latest.id)) latest = wake;
     }
     if (latest?.executionWaitReason && latest.taskRetrySourceRunId) {
-      heldRefusalCandidates.set(ctx.issueId, { sourceRunId: latest.taskRetrySourceRunId, reason: latest.executionWaitReason });
+      heldRefusalCandidates.set(ctx.issueId, { sourceRunId: latest.taskRetrySourceRunId, reason: latest.executionWaitReason, agentId: latest.agentId });
     }
   }
 
