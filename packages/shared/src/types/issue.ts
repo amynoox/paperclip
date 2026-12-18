@@ -524,7 +524,8 @@ export type IssueReviewAttentionPathKind =
   | "human_reviewer"
   | "active_run"
   | "queued_wake"
-  | "recovery";
+  | "recovery"
+  | "blocker";
 
 export interface IssueReviewAttentionPath {
   kind: IssueReviewAttentionPathKind;

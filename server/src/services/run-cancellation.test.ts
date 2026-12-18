@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { cancellationResultJson, canContinueCancelledRun, controllerLeaseLossCancellation, isUnexpectedRunCancellation,
+import { cancellationResultJson, canContinueCancelledRun, controllerLeaseLossCancellation, isQueuedDependencyWait, isUnexpectedRunCancellation,
   readControllerLeaseLossCause, readRunCancellation, requestedRunCancellation } from "./run-cancellation.js";
+import { scheduledRetrySuppressionReceipt } from "./suppressed-scheduled-retry.js";
 
 describe("cancellation provenance", () => {
   const run = { status: "cancelled", runtimeMode: "legacy" as const, startedAt: new Date(0), finishedAt: new Date(1),
@@ -33,6 +34,16 @@ describe("cancellation provenance", () => {
     expect(canContinueCancelledRun({ ...queued, resultJson })).toBe(false);
     expect(cancellationResultJson(run, "cancelled", {}, "issue_dependencies_blocked")?.cancellation)
       .toMatchObject({ expected: false });
+  });
+  it("records a scheduled retry refused for open blockers as the same expected wait", () => {
+    const refused = { ...run, startedAt: null };
+    const receipt = scheduledRetrySuppressionReceipt("issue_dependencies_blocked");
+    const resultJson = cancellationResultJson(refused, "cancelled", receipt, "issue_dependencies_blocked");
+    expect(resultJson?.cancellation).toMatchObject({ source: "control_plane", expected: true });
+    expect(canContinueCancelledRun({ ...refused, resultJson })).toBe(false);
+    expect(isQueuedDependencyWait({ status: "cancelled", errorCode: "issue_dependencies_blocked", startedAt: new Date(), resultJson: receipt })).toBe(false);
+    expect(isQueuedDependencyWait({ status: "cancelled", errorCode: "issue_dependencies_blocked", startedAt: null,
+      resultJson: scheduledRetrySuppressionReceipt("issue_terminal_status") })).toBe(false);
   });
   it("attributes a host lease loss instead of reporting an unknown stop", () => {
     const resultJson = cancellationResultJson(run, "cancelled", {

@@ -1699,6 +1699,13 @@ describe("LiveUpdatesProvider run lifecycle toasts", () => {
     }, () => "Assistant")).toBeNull();
   });
 
+  it("does not toast a wake refused while the task waits for its blockers", () => {
+    expect(__liveUpdatesTestUtils.buildRunStatusToast({
+      runId: "waiting-run", agentId: "agent-1", status: "cancelled",
+      errorCode: "issue_dependencies_blocked", error: "Cancelled because issue dependencies are still blocked",
+    }, () => "Assistant")).toBeNull();
+  });
+
   it("still builds failure toasts for agent errors and failed runs", () => {
     const queryClient = {
       getQueryData: () => [

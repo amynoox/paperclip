@@ -5086,6 +5086,250 @@
         "f34dff3cf8b8309e5ab16d7d364c07bd928b84be"
       ],
       "origin": "Production 13 Dec 2026 (run 6921079d: cancelled by a pause at 17:40:09 while preparing, adapter.invoke at 17:41:44, pause closed at 17:45:39)."
+    },
+    {
+      "id": "STUDIO-0163",
+      "title": "The Codex model list offers gpt-6.3-astra, gpt-6.2-sol and gpt-6.2-astra, with the oldest Codex CLI that runs each",
+      "status": "implemented-not-deployed",
+      "problem": "The model list of a codex_local agent is written in the adapter and stopped at gpt-6.1-sol. Without an OpenAI API key the server returns that list as it is, so Refresh models cannot add a newer model. The three models could only be typed by hand, without their ultra and max reasoning efforts and without a minimum CLI version.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Codex adapter metadata: packages/adapters/codex-local/src/index.ts.",
+      "paths": [
+        "packages/adapters/codex-local/src/index.ts",
+        "packages/adapters/codex-local/src/index.test.ts",
+        "packages/adapters/codex-local/src/server/acp.test.ts",
+        "packages/adapters/codex-local/src/server/codex-args.test.ts",
+        "packages/adapters/codex-local/src/ui/build-config.test.ts",
+        "server/src/__tests__/adapter-models.test.ts",
+        "server/src/services/native-runtime/codex-model-fallback.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-17",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"gpt-6.2-sol\"",
+          "gh search prs --repo paperclipai/paperclip \"gpt-6.3-astra\"",
+          "gh search prs --repo paperclipai/paperclip \"codex models cache\"",
+          "git show eaac8ed0f7",
+          "git show dcfcf1b621",
+          "git show cfb3158d52"
+        ],
+        "details": "Upstream added GPT-6.2 in paperclipai/paperclip#22222 (eaac8ed0f7) and GPT-6.3 Astra in paperclipai/paperclip#25024 (dcfcf1b621). Their codex_local model entries, reasoning efforts, fast mode and CLI floors are taken as they are. Not taken: the moves of the runner, Daytona and observability pins to 0.177.4, the models added to other adapters. paperclipai/paperclip#13134 (cfb3158d52) makes Refresh models read models_cache.json in the CODEX_HOME of the server; it is not taken, because agents that run over SSH keep that file on their own machine and the server has none."
+      },
+      "validation": "17 Dec 2026, Linux, vitest on the lot 36 sources plus this change: all of codex-local 669 of 669; on the server, adapter-models, codex-model-fallback, heartbeat-runner-provider-config and acpx-qualification 140 of 140. Typecheck: codex-local clean; server 309 errors with and without the change, none in a changed file (the runner package is not built there). No run was made with the new models.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. An agent saved with one of the three models keeps it as a manually entered model.",
+      "retireWhen": "The base includes paperclipai/paperclip#22222 and paperclipai/paperclip#25024.",
+      "upgradeDecisions": [
+        "The default model stays gpt-6.1-sol and no stored model is rewritten.",
+        "The runner pin stays at 0.160.0, below the three floors: on a remote target whose Codex is that version, the Paperclip Runner falls back to gpt-6.1-sol or gpt-6-astra."
+      ],
+      "commits": [
+        "4354282c07b9d808f797f9b6bb1103332de1cd41"
+      ],
+      "origin": "Request of 17 Dec 2026: choose the newer Codex models from the agent page once the Codex CLI of the agents is updated."
+    },
+    {
+      "id": "STUDIO-0164",
+      "title": "A wake refused because the task waits for its blockers programs no retry and reads as a wait, not as a failed run",
+      "status": "implemented-not-deployed",
+      "problem": "A task in review waits for a blocking task. Another agent answers one of its cards: the server creates a run, cancels it before any start (issue_dependencies_blocked), then schedules a first and a second retry that the same gate refuses. The task reads as failed three times in a row although nothing failed. Over 30 days no such retry ever ran; the assignee was always woken by the resolution of the blocker or by another wake.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Retry admission: server/src/services/heartbeat/retries.ts. Presentation: server/src/services/run-cancellation.ts and the task pages of the UI.",
+      "paths": [
+        "server/src/__tests__/heartbeat-process-recovery.test.ts",
+        "server/src/services/heartbeat/retries.ts",
+        "server/src/services/run-cancellation.test.ts",
+        "server/src/services/run-cancellation.ts",
+        "server/src/services/task-interruption-presentation.test.ts",
+        "server/src/services/task-interruption-presentation.ts",
+        "ui/src/components/IssueRunLedger.test.tsx",
+        "ui/src/components/IssueRunLedger.tsx",
+        "ui/src/components/TaskChatThread.test.tsx",
+        "ui/src/components/TaskChatThread.tsx",
+        "ui/src/components/task-chat/status-relevance.test.ts",
+        "ui/src/components/task-chat/status-relevance.ts",
+        "ui/src/context/LiveUpdatesProvider.test.ts",
+        "ui/src/context/LiveUpdatesProvider.tsx"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-17",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"issue_dependencies_blocked\"",
+          "gh search issues --repo paperclipai/paperclip \"issue_dependencies_blocked\"",
+          "gh search prs --repo paperclipai/paperclip \"dependency-blocked\""
+        ],
+        "details": "Nothing merged on master 0361d37b95. Open: paperclipai/paperclip#19923 treats a dependency-blocked dispatch as a wait in recovery, but leaves out tasks in review, which is the case seen here; paperclipai/paperclip#24033 reports the same chain of retries for issue_terminal_status."
+      },
+      "validation": "17 Dec 2026, Linux, vitest on the lot 36 sources plus this change: server, seven files around blocked tasks, retries, run presentation and model lists, 262 of 263; the other one, \"records pre-provider quota rejection\", fails the same way without the change. Recovery file (heartbeat-process-recovery): the new test passes alone. In a full run the bench was too slow for this file: with and without the change, the run stopped at its 3000 s limit with about 125 tests over their 15 s time budget. The tests that timed out with the change also timed out without it, except four at the end of the file that the run without the change never reached. The new recovery test fails without the change. Interface, task thread, run log, live updates and blocker notice: 1558 passed, 1 skipped. Typecheck: no new error in ui or the server. The task pages were not opened in a browser.",
+      "migration": "None. Runs already recorded are read with the new rule; nothing is rewritten.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "The base schedules no retry after issue_dependencies_blocked, tasks in review included, and shows that cancellation as a wait.",
+      "upgradeDecisions": [
+        "The retry is refused only while a blocker is still open when it would be scheduled. If the blockers were resolved in between, the retry is kept as before, because the wake of their resolution may already be past.",
+        "A comment or a card answer from a person does not go through this path: it passes the blocker gate and runs at once.",
+        "The runs stay in the run log with their error code."
+      ],
+      "commits": [
+        "472fa2d5f22bace91ea71220b47d2b4fe075c4c6"
+      ],
+      "origin": "Report of 17 Dec 2026: two tasks in review were taken for failed while they waited for a blocking task."
+    },
+    {
+      "id": "STUDIO-0165",
+      "title": "The Claude model list offers claude-fable-5-2, with the oldest Claude Code that runs it",
+      "status": "implemented-not-deployed",
+      "problem": "The model list of a claude_local agent stopped at claude-fable-5-1. Fable 5.2 could only be typed by hand, without its xhigh and max reasoning efforts and without a minimum CLI version.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Claude adapter metadata: packages/adapters/claude-local/src/index.ts.",
+      "paths": [
+        "packages/adapters/claude-local/src/index.test.ts",
+        "packages/adapters/claude-local/src/index.ts",
+        "packages/adapters/claude-local/src/server/cli-capabilities.ts",
+        "packages/adapters/claude-local/src/server/execute.remote.test.ts",
+        "packages/adapters/claude-local/src/server/models.ts",
+        "packages/adapters/claude-local/src/server/test.remote.test.ts",
+        "server/src/__tests__/adapter-models.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-17",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "git show eaac8ed0f7"
+        ],
+        "details": "Upstream added the model in paperclipai/paperclip#22222 (eaac8ed0f7). Its claude_local entries are taken as they are: first in the list, all reasoning efforts, Claude Code 2.1.321 or later, the global Bedrock profile. Not taken: its check of the Claude Code version bundled in the runner image."
+      },
+      "validation": "17 Dec 2026, Linux, vitest on the lot 36 sources plus this change: all of claude-local, 491 passed and 1 skipped; on the server, adapter-models passes. Typecheck: claude-local clean, no new error on the server. No run was made with the new model.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. An agent saved with the model keeps it as a manually entered model.",
+      "retireWhen": "The base includes paperclipai/paperclip#22222.",
+      "upgradeDecisions": [
+        "The default model stays claude-opus-5-5 and no stored model is rewritten.",
+        "A machine whose Claude Code is older than 2.1.321 refuses the model before launch and names the version it needs."
+      ],
+      "commits": [
+        "f9a3ad22dcb14dc98de8a5b24bee95d2f315b08e"
+      ],
+      "origin": "Request of 17 Dec 2026: choose Claude Fable 5.2 from the agent page."
+    },
+    {
+      "id": "STUDIO-0166",
+      "title": "A task in review that waits on an open blocker has its continuation: no decision card, no Inbox entry, no badge",
+      "status": "implemented-not-deployed",
+      "problem": "A task in review waits for a blocking task that is still open. When the blocker is resolved the assignee is woken, so the task has a native continuation. The review attention did not count open blockers: it read the task as stalled, raised the « Choose how this task continues » card in the Inbox, its badge, and the escalation to the board.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Review attention: server/src/services/recovery/issue-graph-liveness.ts (classifyIssueReviewPaths) and server/src/services/issues.ts (listIssueReviewAttentionMap).",
+      "paths": [
+        "packages/shared/src/types/issue.ts",
+        "server/src/__tests__/attention-service.test.ts",
+        "server/src/services/issues.ts",
+        "server/src/services/recovery/issue-graph-liveness.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-18",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"review attention blocker\"",
+          "gh search prs --repo paperclipai/paperclip \"in_review blocked by\"",
+          "gh search prs --repo paperclipai/paperclip \"stalled review\""
+        ],
+        "details": "Nothing merged or open counts an open blocker as a continuation of a task in review. paperclipai/paperclip#11686 (closed) recovered direct stalled reviews in place; paperclipai/paperclip#23192 only marks the decision route board-only."
+      },
+      "validation": "18 Dec 2026, Linux, vitest on the lot 36 sources plus STUDIO-0164 to 0167: eleven server files around review attention, the Inbox, questions, tasks and stalled-review decisions, 609 of 609. The new test fails without the change. Typecheck: no new error on the server.",
+      "migration": "None. The attention is computed on read; tasks already in review with an open blocker stop showing the card at once.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "The base counts an open blocker (not done, not cancelled) as a continuation of a task in review.",
+      "upgradeDecisions": [
+        "A blocker counts while it is neither done nor cancelled: only done resolves a blocker, and a cancelled blocker wakes nobody.",
+        "The card comes back as before once no continuation is left: no open blocker, no pending question, no scheduled check.",
+        "Sending that card to the assignee's manager first, rather than the board, is not part of this change: it needs a new wake policy and new rights."
+      ],
+      "commits": [
+        "efc4d64da116704d9af1ec6c9f1060f213d21002"
+      ],
+      "origin": "Report of 17 Dec 2026: tasks in review waiting on a blocking task raised a decision card for the owner."
+    },
+    {
+      "id": "STUDIO-0167",
+      "title": "A pending question expires when its task closes, and no longer shows in the attention queue",
+      "status": "implemented-not-deployed",
+      "problem": "A question asked on a task stayed pending after the task was done: the base kept ordinary questions answerable on done tasks. They stayed in the attention queue as « Pending on a closed task » with no way to act on them. Four such questions of the infrastructure role were still pending on done tasks.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Interaction expiry: server/src/services/issue-thread-interactions.ts. Attention feed: server/src/services/attention.ts. Start sweep: server/src/index.ts.",
+      "paths": [
+        "server/src/__tests__/attention-service.test.ts",
+        "server/src/index.ts",
+        "server/src/services/attention.ts",
+        "server/src/services/issue-thread-interactions.ts",
+        "server/src/services/native-runtime/historical-task-questions.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-18",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"issue_closed interaction\"",
+          "gh search prs --repo paperclipai/paperclip \"pending interaction closed issue expire\"",
+          "gh search prs --repo paperclipai/paperclip \"historical question done\""
+        ],
+        "details": "paperclipai/paperclip#10251 (merged) added terminal-issue expiry; the base later kept ordinary historical questions pending on done tasks. This change reverses that exception on purpose. Nothing open does the same."
+      },
+      "validation": "18 Dec 2026, Linux, vitest on the lot 36 sources plus STUDIO-0164 to 0167: eleven server files around review attention, the Inbox, questions, tasks and stalled-review decisions, 609 of 609, including the start sweep run twice. Typecheck: no new error on the server. The sweep was not run on a copy of the production data.",
+      "migration": "None in the schema. At start the server expires the questions still pending on closed tasks, through the same path as a closing task; the count is logged.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. Questions expired meanwhile stay expired.",
+      "retireWhen": "The base expires every pending question of a closed task and hides it from the attention queue.",
+      "upgradeDecisions": [
+        "This reverses the base's choice to keep ordinary historical questions answerable after done. A question on a closed task is answered by reopening the task or by a new question.",
+        "The start sweep uses the expiry path of the application, not a direct database write.",
+        "Expired questions keep their row with the outcome issue_closed."
+      ],
+      "commits": [
+        "ec859f4760be8a1dbb41d4af9f965efcaa993a10"
+      ],
+      "origin": "Request of 17 Dec 2026: questions left pending on done tasks no longer reach the owner."
+    },
+    {
+      "id": "STUDIO-0168",
+      "title": "Refresh models brings back the current Codex and Claude lists from public sources, with no key, and keeps the last good list",
+      "status": "implemented-not-deployed",
+      "problem": "Refresh models did nothing for codex_local: the server returned the list shipped with the build. For claude_local it called the Anthropic API with the server's key, and without a key returned the shipped list. A model released after the build could only be typed by hand, and the Claude list depended on a key that is not the subscription the agents run on.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Model listing: server/src/adapters/codex-models.ts, server/src/adapters/claude-models.ts, server/src/adapters/model-catalog-cache.ts, server/src/adapters/registry.ts. Codex CLI floors: packages/adapters/codex-local/src/index.ts.",
+      "paths": [
+        "packages/adapters/claude-local/src/server/index.ts",
+        "packages/adapters/codex-local/src/index.ts",
+        "server/src/__tests__/adapter-models.test.ts",
+        "server/src/adapters/codex-models.ts",
+        "server/src/adapters/claude-models.ts",
+        "server/src/adapters/model-catalog-cache.ts",
+        "server/src/adapters/registry.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-18",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"codex model catalog\"",
+          "gh search prs --repo paperclipai/paperclip \"model discovery\"",
+          "gh search prs --repo paperclipai/paperclip \"refresh models codex models.json\""
+        ],
+        "details": "Open: paperclipai/paperclip#15534 lists the ChatGPT subscription's Codex catalogue through the account; this change reads the public catalogue instead and touches no account. paperclipai/paperclip#13086 and #23935 discover models through the agent's own gateway. None reads a public Claude source."
+      },
+      "validation": "18 Dec 2026, Linux, vitest on the lot 36 sources plus STUDIO-0164 to 0168: server model lists, refresh routes, adapter registry, agent adapter validation and Codex fallback, 192 passed and 1 skipped; codex-local index and CLI version, 34 of 34; claude-local model order, 7 of 7. The sources are mocked in the tests; the two real sources were read once by hand on 18 Dec 2026 and parsed as expected. Typecheck: codex-local and claude-local clean, no new error on the server. No refresh was made on the production server.",
+      "migration": "None. The last list a refresh returns is kept in the instance cache folder (cache/adapter-models).",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. The cache files are then ignored.",
+      "retireWhen": "The base refreshes the Codex and Claude lists from a source that needs no key and keeps the last good list.",
+      "upgradeDecisions": [
+        "Codex source: codex-rs/models-manager/models.json of the latest openai/codex release, models with visibility list, in the catalogue's priority order.",
+        "Claude source: Anthropic's public models overview (platform.claude.com/docs/en/models/overview.md): the API IDs of the latest models and every model with its own page; retired models have none.",
+        "No OpenAI or Anthropic key is read or sent; listing never calls the network, only Refresh does.",
+        "A Codex model the build does not ship carries the CLI version the catalogue names, in its label and in the check before a run; shipped models keep their verified versions. Anthropic publishes no Claude Code version per model, so Claude models carry none.",
+        "Choosing a model changes neither the account, nor the connection, nor the fallback chain.",
+        "Bedrock keeps its own list."
+      ],
+      "commits": [
+        "2ca0bb70d6ee010267eef2f347b292004359aef1"
+      ],
+      "origin": "Request of 17 Dec 2026: Refresh models brings back the current list for Codex and Claude roles, without a key."
     }
   ]
 }

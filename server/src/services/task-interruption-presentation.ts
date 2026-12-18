@@ -362,6 +362,8 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
         'stopReason', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'stopReason'`, 80)},
         'timeoutSource', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'timeoutSource'`, 80)},
         'timeoutFired', coalesce(${heartbeatRuns.resultJson}->'timeoutFired' = 'true'::jsonb, false),
+        'scheduledRetrySuppression', jsonb_build_object(
+          'errorCode', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'scheduledRetrySuppression'->'errorCode'`, 80)}),
         'projectAccessDenied', ${heartbeatRuns.resultJson}->'projectAccessDenied',
         'cancelledByActorType', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'cancelledByActorType'`, 32)},
         'cancelledByUserId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'cancelledByUserId'`, 160)},

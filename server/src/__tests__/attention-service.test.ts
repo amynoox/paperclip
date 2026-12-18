@@ -45,6 +45,7 @@ import { issueThreadInteractionService } from "../services/issue-thread-interact
 import { decisionHistoryService } from "../services/decision-history.js";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
 import { agentService } from "../services/agents.js";
+import { issueService } from "../services/issues.js";
 import { ROUTABLE_BLOCKED_ROLLOUT_AT } from "../services/routable-blocked.js";
 import { isAttentionDecisionForViewer } from "@paperclipai/shared";
 
@@ -780,6 +781,37 @@ describeEmbeddedPostgres("attention service", () => {
     });
   });
 
+  // STUDIO-0166 (18 Dec 2026): a task in review that waits on an open blocker has a continuation:
+  // resolving the blocker wakes its assignee. It gave a "Choose review path" card, an Inbox row and
+  // a badge. An open blocker is now a maintained path; a done or cancelled one is not.
+  it("treats an open blocker of a task in review as its continuation, with no review card", async () => {
+    const { companyId, workerId, reviewerId } = await seedCompany("ABK");
+    const reviewId = await insertIssue({ companyId, identifier: "ABK-1", title: "Review waiting on a blocker", status: "in_review", assigneeAgentId: reviewerId });
+    const blockerId = await insertIssue({ companyId, identifier: "ABK-2", title: "Open blocker", status: "in_progress", assigneeAgentId: workerId });
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: reviewId, type: "blocks" });
+
+    const reviewRow = { id: reviewId, companyId, status: "in_review" };
+    const readAttention = async () =>
+      (await issueService(db).listReviewAttention(companyId, [reviewRow])).get(reviewId);
+    const reviewCards = async () => (await attentionService(db).list(companyId, { userId: "board-user" })).items
+      .filter((item) => item.sourceKind === "review" && item.subject.id === reviewId);
+
+    const covered = await readAttention();
+    expect(covered?.state).toBe("covered");
+    expect(covered?.paths).toEqual([
+      expect.objectContaining({ kind: "blocker", ref: blockerId, label: "Waiting on blocker ABK-2" }),
+    ]);
+    expect(await reviewCards()).toHaveLength(0);
+
+    // A cancelled blocker never wakes the assignee: the review has no continuation left.
+    await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, blockerId));
+    expect((await readAttention())?.state).toBe("stalled");
+    expect(await reviewCards()).toHaveLength(1);
+
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, blockerId));
+    expect((await readAttention())?.state).toBe("stalled");
+  });
+
   // STUDIO-0136 (3 Dec 2026): the Inbox badge showed 6 beside 2 decisions; it was the number of
   // rows of the feed. The badge is now decisionCount, the rows the Inbox page lists as decisions.
   it("counts in decisionCount only the decisions waiting for the reader, the same rows in the feed, the summary and the route", async () => {
@@ -871,12 +903,20 @@ describeEmbeddedPostgres("attention service", () => {
     const byTitle = new Map(feed.items.filter((item) => item.sourceKind === "issue_thread_interaction").map((item) => [item.subject.title, item]));
     expect(byTitle.get("Answerable")?.notAnswerableReason ?? null).toBeNull();
     expect(byTitle.get("Pending beside a stale card")?.notAnswerableReason).toBe("unreadable");
-    expect(byTitle.get("Pending on a closed task")?.notAnswerableReason).toBe("issue_closed");
+    // STUDIO-0167: a card on a closed task has expired; it is no longer in the queue at all.
+    expect(byTitle.has("Pending on a closed task")).toBe(false);
     expect(feed.items.filter(isAttentionDecisionForViewer).map((item) => item.subject.title)).toEqual(["Answerable"]);
     expect(feed.decisionCount).toBe(1);
     const summary = await service.summary(companyId, { userId: "board-user" });
     expect(summary.decisionCount).toBe(1);
     expect(summary.totalCount).toBe(feed.totalCount);
+
+    // STUDIO-0167: the start sweep expires the stored row through the closing-task path, once.
+    expect((await interactions.sweepPendingInteractionsOnClosedIssues()).expired).toBeGreaterThanOrEqual(1);
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, closedId)))
+      .map((row) => [row.status, (row.result as { outcome?: string } | null)?.outcome])).toEqual([["expired", "issue_closed"]]);
+    expect(await interactions.sweepPendingInteractionsOnClosedIssues()).toMatchObject({ expired: 0 });
+    expect((await interactions.listForIssue(openId)).map((row) => row.status)).toEqual(["pending"]);
   });
 
   it("returns addressed interactions to board attention after addressee pause or termination", async () => {
