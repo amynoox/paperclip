@@ -30,6 +30,7 @@ vi.mock("./ssh.js", () => ({
 import { prepareRemoteManagedRuntime } from "./remote-managed-runtime.js";
 import { resolveReferencedSourceIgnore } from "./sandbox-managed-runtime.js";
 import { setExpensiveWorkspaceGitExecutor } from "./git-workspace-sync.js";
+import { END_OF_RUN_MERGE_LOCK_WAIT_MS } from "./workspace-restore-merge.js";
 
 describe("remote managed runtime", () => {
   const cleanupDirs: string[] = [];
@@ -58,6 +59,25 @@ describe("remote managed runtime", () => {
     }));
     const args = vi.mocked(restoreWorkspaceFromSshExecution).mock.calls[0] as unknown as [{ baselineSnapshot: { entries: Map<string, unknown> } }];
     expect(args[0].baselineSnapshot.entries.has("node_modules/personal.bin")).toBe(true);
+  });
+
+  // STUDIO-0190: only the end-of-run copy-back takes the long merge-lock wait.
+  it("waits longer for the merge lock at the end of a run, and keeps the default wait when a preparation unwinds", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-lock-wait-"));
+    cleanupDirs.push(root);
+    const input = {
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app",
+        privateKey: "PRIVATE KEY", knownHosts: "KNOWN HOSTS", strictHostKeyChecking: true as const },
+      adapterKey: "test", workspaceLocalDir: root, assets: [{ key: "home", localDir: root }],
+    };
+    const prepared = await prepareRemoteManagedRuntime({ ...input, runId: "finished" });
+    await prepared.restoreWorkspace();
+    expect(restoreWorkspaceFromSshExecution).toHaveBeenLastCalledWith(expect.objectContaining({ lockWaitMs: END_OF_RUN_MERGE_LOCK_WAIT_MS }));
+
+    syncDirectoryToSsh.mockRejectedValueOnce(new Error("asset sync failed"));
+    await expect(prepareRemoteManagedRuntime({ ...input, runId: "unwound" })).rejects.toThrow("asset sync failed");
+    expect(restoreWorkspaceFromSshExecution).toHaveBeenCalledTimes(2);
+    expect(restoreWorkspaceFromSshExecution).toHaveBeenLastCalledWith(expect.not.objectContaining({ lockWaitMs: expect.anything() }));
   });
 
 

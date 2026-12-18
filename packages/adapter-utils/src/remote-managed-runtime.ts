@@ -13,7 +13,7 @@ import {
   type SandboxAdditionalSource,
   type SandboxManagedRuntimeAssetRestoreContext,
 } from "./sandbox-managed-runtime.js";
-import { captureDirectorySnapshot, type DirectorySnapshot } from "./workspace-restore-merge.js";
+import { captureDirectorySnapshot, END_OF_RUN_MERGE_LOCK_WAIT_MS, type DirectorySnapshot } from "./workspace-restore-merge.js";
 import type { RuntimeProgressSink } from "./runtime-progress.js";
 
 // The fixed heavy-directory excludes every referenced project drops,
@@ -348,6 +348,9 @@ export async function prepareRemoteManagedRuntime(input: {
         restoreGitHistory: preparedWorkspace.gitBacked,
         onProgress,
         repositories: repositoryBaselines,
+        // STUDIO-0190: end of run; another agent's copy-back into the same
+        // project directory can hold the merge lock past the default wait.
+        lockWaitMs: END_OF_RUN_MERGE_LOCK_WAIT_MS,
       });
     } catch (error) { failure = error; }
     for (const asset of input.assets ?? []) {

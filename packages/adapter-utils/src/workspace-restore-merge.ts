@@ -238,6 +238,15 @@ function directorySnapshotsMatch(left: DirectorySnapshot, right: DirectorySnapsh
 }
 
 const LOCK_WAIT_MS = 30_000;
+/**
+ * STUDIO-0190: how long an end-of-run merge (the copy-back of a remote
+ * workspace into the shared project directory, and the collection of an
+ * agent's stopped file copy) waits for a directory-merge lock. Another
+ * agent's copy-back into the same project directory routinely holds the lock
+ * for longer than the default budget, and a timeout there discards finished
+ * provider work. Interactive and preparation callers keep the default.
+ */
+export const END_OF_RUN_MERGE_LOCK_WAIT_MS = 10 * 60_000;
 const LOCK_DIAGNOSTIC_READ_TIMEOUT_MS = 100;
 const activeDirectoryMergeLocks = new Set<string>();
 const MAX_LOCK_DIAGNOSTIC_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -246,7 +255,9 @@ export type DirectoryMergeLockOperation =
   | "agent_directory_release"
   | "agent_directory_collect"
   | "agent_directory_checkpoint"
-  | "agent_directory_handoff";
+  | "agent_directory_handoff"
+  // A workspace copy-back through mergeDirectoryWithBaseline (STUDIO-0190).
+  | "workspace_merge";
 
 /** Evidence only: neither process age nor this module's holder set can prove
  * that a lock in another process or PID namespace is safe to reclaim. */
@@ -268,7 +279,7 @@ async function directoryMergeLockDiagnostics(lockDir: string, waitMs: number, ow
       }),
     ]);
     if (raw === undefined) return diagnostics;
-    let owner: { pid?: unknown; createdAt?: unknown } | null;
+    let owner: { pid?: unknown; createdAt?: unknown; operation?: unknown } | null;
     try {
       owner = JSON.parse(raw) as typeof owner;
     } catch {
@@ -281,6 +292,8 @@ async function directoryMergeLockDiagnostics(lockDir: string, waitMs: number, ow
     }
     const pid = owner.pid as number;
     diagnostics.ownerSameProcess = pid === process.pid;
+    // The holder's own operation label; callers allowlist it before use.
+    if (typeof owner.operation === "string" && owner.operation.length <= 64) diagnostics.holderOperation = owner.operation;
     try {
       process.kill(pid, 0);
       diagnostics.ownerState = "alive";
@@ -442,7 +455,7 @@ async function acquireDirectoryMergeLock(lockDir: string, operation?: DirectoryM
 
     const owner = await fs.open(ownerPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW, 0o600);
     try {
-      await owner.writeFile(`${JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() })}\n`, "utf8");
+      await owner.writeFile(`${JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString(), ...(operation ? { operation } : {}) })}\n`, "utf8");
     } finally { await owner.close(); }
     activeDirectoryMergeLocks.add(lockDir);
     let released = false;
@@ -537,8 +550,9 @@ export async function withDirectoryMergeLock<T>(
   fn: (canonicalTargetDir: string) => Promise<T>,
   env: NodeJS.ProcessEnv = process.env,
   diagnosticOperation?: DirectoryMergeLockOperation,
-  // Test seam only: overrides how long acquisition waits before it reports a
-  // timeout. Production callers must omit this and keep the real budget.
+  // How long acquisition waits before it reports a timeout. Production callers
+  // omit this and keep the default budget, except end-of-run merges, which pass
+  // END_OF_RUN_MERGE_LOCK_WAIT_MS (STUDIO-0190). Tests may pass a short wait.
   waitMs: number = LOCK_WAIT_MS,
 ): Promise<T> {
   // Canonicalize before we hash or lock: a retargeted symlink must not let the
@@ -795,6 +809,8 @@ export async function mergeDirectoryWithBaseline(input: {
   /** Caller holds the target's writer lock and validated an immutable sparse
    * source. Unchanged entries need no payload and are never copied. */
   snapshots?: { source: DirectorySnapshot; current?: DirectorySnapshot };
+  /** How long to wait for the target's merge lock; see {@link END_OF_RUN_MERGE_LOCK_WAIT_MS}. */
+  lockWaitMs?: number;
 }): Promise<void> {
   const capture = input.workspaceSnapshotIsolation === "worker" ? captureDirectorySnapshotOffThread : captureDirectorySnapshot;
   const options = { exclude: input.baseline.exclude, ignoredPaths: input.baseline.ignoredPaths, diskBacked: true };
@@ -832,7 +848,7 @@ export async function mergeDirectoryWithBaseline(input: {
         }
         await input.afterApply?.();
       } finally { await disposeDirectorySnapshot(current); }
-    });
+    }, process.env, "workspace_merge", input.lockWaitMs ?? LOCK_WAIT_MS);
   } finally { await disposeDirectorySnapshot(source); }
 }
 
