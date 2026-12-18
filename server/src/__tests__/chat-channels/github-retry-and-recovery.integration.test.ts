@@ -1239,6 +1239,8 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
         const continued = await request(app).post(`/api/issues/${issueId}/retry`)
           .send({ idempotencyKey: randomUUID(), observedRunId: current!.id }).expect(202);
         expect(continued.body).toMatchObject({ accepted: true, stale: false, observedRunId: f.runId });
+        // The continued run is a chat turn: its Retry saved a chat retry action. Both go before the next checks.
+        await db.delete(chatActions).where(and(eq(chatActions.companyId, companyId), eq(chatActions.kind, "failed_run_retry")));
         await db.delete(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
           eq(agentWakeupRequests.reason, "task_retry")));
         await denySource(() => db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.runId)),
