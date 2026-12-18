@@ -12,7 +12,8 @@ import { registerServerAdapter, unregisterServerAdapter } from "../adapters/inde
 import { heartbeatService } from "../services/heartbeat.js";
 import { agentExecutionStopBlocker, agentExecutionsHaveStopped, SSH_CLIENT_STOP_PAUSE_PROOF_DELAY_MS } from "../services/agent-execution-stop.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
-import { markCancelledBeforeProcessLaunch, preDispatchCancellationResult, SETTLED_STOP_MARK_DELAY_MS } from "../services/pre-dispatch-cancellation.js";
+import { markCancelledBeforeProcessLaunch, markSettledStopsBeforeProcessLaunch, preDispatchCancellationResult, SETTLED_STOP_MARK_DELAY_MS }
+  from "../services/pre-dispatch-cancellation.js";
 
 // STUDIO-0043: production, 14 Nov 2026. After a pause, three agents stayed
 // `pausing`: five runs had been cancelled by the server before their adapter
@@ -208,6 +209,19 @@ const support = await getEmbeddedPostgresTestSupport();
     // Settled a few seconds ago: the adapter may still be writing; nothing is recorded yet.
     const fresh = await boardStopBeforeAdapter({ ssh: true, minutesAgo: 0.1 });
     expect(await agentExecutionsHaveStopped(db, [fresh.agentId], { pauseStop: true })).toBe(false);
+  });
+
+  // The executor of a stopped legacy run settles it (upstream settleCancelledLegacyPreparation) before it clears its
+  // controller lease; the pause-time marker waits for that, or for the lease to lapse after a restart.
+  it("records nothing at pause time while the run's executor still holds its controller lease", async () => {
+    const f = await boardStopBeforeAdapter({ ssh: false, minutesAgo: 5 });
+    const now = new Date();
+    await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(now.getTime() + 60_000) }).where(eq(heartbeatRuns.id, f.run.id));
+    expect(await markSettledStopsBeforeProcessLaunch(db, [f.agentId], now)).toBe(0);
+    expect(await markSettledStopsBeforeProcessLaunch(db, [f.agentId], new Date(now.getTime() + 2 * 60_000))).toBe(1);
+    const [marked] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
+    expect(marked!.resultJson).toMatchObject({ executionCancellation: { state: "requested" },
+      preDispatchCancellation: { source: "stopped_before_process_launch" } });
   });
 
   it("marks at pause time only the paused agent's cancelled runs without any process, session or execution event", async () => {

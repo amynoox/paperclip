@@ -12,7 +12,7 @@
 // execution-start event (executionStartedEventPredicate: adapter invocation, process start, harness, session,
 // turn, provider or tool event). adapter.invoke alone proves nothing: ACP adapters write it after launching
 // their engine; the proof rests on the absence of a recorded process.
-import { and, eq, inArray, isNull, lt, notExists, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 
@@ -70,6 +70,9 @@ export async function markSettledStopsBeforeProcessLaunch(db: Db, agentIds: stri
     updatedAt: at,
   })
     .where(and(inArray(heartbeatRuns.agentId, agentIds), lt(heartbeatRuns.finishedAt, new Date(at.getTime() - SETTLED_STOP_MARK_DELAY_MS)),
+      // Only once the run's executor has settled it (upstream settleCancelledLegacyPreparation runs before the
+      // executor clears its controller lease) or its owner is gone: the marker never comes before that settlement.
+      or(isNull(heartbeatRuns.controllerLeaseExpiresAt), lte(heartbeatRuns.controllerLeaseExpiresAt, at)),
       stoppedBeforeProcessLaunchCondition(db)))
     .returning({ id: heartbeatRuns.id });
   return rows.length;
