@@ -158,7 +158,13 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await continuationRecord(f))!.evidence).toMatchObject({ continuationDelivery: "delivered", continuationRunId: continued[0]!.id });
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     await deliverReconciledExecutions(db, heartbeat.wakeup);
-    expect(await runsOf(f, f.assignee), await trace(f)).toHaveLength(1);
+    // Once the card is answered nothing holds the task: the stand-in turn leaves it in progress without a disposition,
+    // and the product's own disposition repair (issue_disposition_repair) may wake the assignee after it. That is not
+    // the continuation, which ran once.
+    const continuations = (await runsOf(f, f.assignee)).filter(run => run.contextSnapshot?.recoveryActionId === record!.id);
+    expect(continuations.map(run => run.id), await trace(f)).toEqual([continued[0]!.id]);
+    expect((await runsOf(f, f.assignee)).filter(run => run.contextSnapshot?.wakeReason !== "issue_disposition_repair"),
+      await trace(f)).toHaveLength(1);
     expect(await runsOf(f, f.responder), await trace(f)).toHaveLength(1);
   }
 
