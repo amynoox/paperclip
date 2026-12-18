@@ -63,7 +63,7 @@ describe("connection management gateway tokens, AI accounts, and grant scopes", 
   }
 
   it("lets agents create and revoke gateway client tokens without ever receiving a token value", async () => {
-    const f = await fixture();
+    const f = await fixture({ administersCompanyTools: true });
     const profile = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, { profileKey: "gateway-profile", name: "Gateway profile", entries: [] });
     expect(profile, JSON.stringify(profile)).toMatchObject({ status: 201 });
     const gateway = await f.request("POST", `/companies/${f.companyId}/tools/gateways`, { name: "Delegated gateway", slug: "delegated", profileId: profile.body.id });
@@ -132,7 +132,7 @@ describe("connection management gateway tokens, AI accounts, and grant scopes", 
   });
 
   it("reveals an agent-created gateway token value only to its responsible person", async () => {
-    const f = await fixture();
+    const f = await fixture({ administersCompanyTools: true });
     const profile = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, { profileKey: "gateway-profile", name: "Gateway profile", entries: [] });
     const gateway = await f.request("POST", `/companies/${f.companyId}/tools/gateways`, { name: "Delegated gateway", slug: "delegated", profileId: profile.body.id });
     const created = await f.request("POST", `/tool-gateway/gateways/${gateway.body.id}/tokens`, { companyId: f.companyId, name: "Fixture client", clientLabel: "fixture" });
