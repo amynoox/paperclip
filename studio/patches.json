@@ -5330,6 +5330,40 @@
         "2ca0bb70d6ee010267eef2f347b292004359aef1"
       ],
       "origin": "Request of 17 Dec 2026: Refresh models brings back the current list for Codex and Claude roles, without a key."
+    },
+    {
+      "id": "STUDIO-0169",
+      "title": "A wake refused in a second pause, folded into the skipped row of the first, is replayed when the pause lifts",
+      "status": "implemented-not-deployed",
+      "problem": "A wake refused while the agent is paused is folded into the skipped row of the same wait (execution-wait.ts): its count and updatedAt move, its finishedAt keeps the first refusal. The replay at resume dated the row by finishedAt alone. After a first pause and its replay, the agent ran on the task; a refusal in a second pause was folded into the old row, looked older than that run (or older than the 24 h lookback), and the second resume woke nobody. Read on production on 18 Dec 2026: 120 such skipped rows, 56 folded, none swallowed yet.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Pause replay: server/src/services/pause-missed-wakes.ts.",
+      "paths": [
+        "server/src/__tests__/pause-missed-wakes.test.ts",
+        "server/src/services/pause-missed-wakes.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-18",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"coalesced skipped wakeup pause\"",
+          "gh search prs --repo paperclipai/paperclip \"missed wake pause resume\"",
+          "gh search prs --repo paperclipai/paperclip \"agent.not_invokable replay\""
+        ],
+        "details": "No result. The pause replay is STUDIO-0028; the base has no replay to fix."
+      },
+      "validation": "18 Dec 2026, Linux, vitest on the lot 37 sources plus STUDIO-0169: the three new cases fail without the change (no wake on the second resume, through a mock and through the real queue, and none past the lookback) and pass with it; pause missed wakes 14 of 14, pause cut card wake 8 of 8, person wake and pause 8 of 8, agent ready steps 2 of 2, pause resume continuation 54 of 54. Typecheck: no new error on the server.",
+      "migration": "None. Rows already folded are read with their latest refusal at the next resume.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "The base replays wakes refused during a pause, dated by their latest refusal.",
+      "upgradeDecisions": [
+        "Only skipped rows are dated by the later of finishedAt and updatedAt; a cancelled wake keeps finishedAt.",
+        "Folding is unchanged: the refusal stays one row per wait, and the replay keeps one wake per task, keyed on that row."
+      ],
+      "commits": [
+        "723faa15965cefeeda2a4fc8b25b9475b547211f"
+      ],
+      "origin": "Finding of 18 Dec 2026 while preparing studio.61: a second pause could swallow a folded refusal."
     }
   ]
 }
