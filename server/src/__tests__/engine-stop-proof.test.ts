@@ -482,7 +482,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await heldLease(f, cancelled.id, "ssh");
     // The run has just ended: the link's absence is not accepted yet, and the machine proves nothing.
     expect(await pauseRead(f)).toBe(false);
-    expect(await pauseConcludes(f, 1)).toBe("pending");
+    expect(await pauseConcludes(f, 1)).toEqual({ pending: "remote_stop_unconfirmed" });
     expect(await unprovenLinesOf(f)).toEqual([]);
     // A state read again and again asks the machine once, then leaves it the delay before the next question.
     expect(askedFor(cancelled.id)).toHaveLength(1);
@@ -792,7 +792,7 @@ const support = await getEmbeddedPostgresTestSupport();
     // (otherwise the spacing alone would keep it from being asked during this pause).
     forgetProviderStopObservationAttempts();
     pauseStarted = Date.now();
-    expect(await pauseConcludes(f, 1)).toBe("pending");
+    expect(await pauseConcludes(f, 1)).toEqual({ pending: "remote_stop_unconfirmed" });
     expect(askedDuringThePause()).toEqual([]);
     // Eleven minutes: the ssh client rule stops it without a question, and this pause's run is proven at once.
     await heldLease(f, earlier.id, "ssh", ELEVEN_MINUTES);
