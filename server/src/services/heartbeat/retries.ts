@@ -68,6 +68,7 @@ import {
 import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
 import { logActivity } from "../activity-log.js";
+import { issueService } from "../issues.js";
 import { QUESTION_REDELIVERY_SOURCE } from "../recovery/question-redelivery.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
@@ -514,6 +515,19 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (isSuppressedLegacyDispositionDispatch(run)) {
       return { outcome: "not_scheduled" as const, reason: "This disposition repair was intentionally suppressed before provider dispatch; a new genuine event must use normal admission.",
         errorCode: "legacy_disposition_repair_suppressed" as const, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    }
+    // STUDIO-0164: a wake refused because the task waits for its blockers is not a failed attempt. A retry would be
+    // refused by the same gate, and the resolution of the last blocker wakes the assignee. When the blockers were
+    // resolved meanwhile, that wake may already be past: the retry is kept.
+    if (run.status === "cancelled" && run.errorCode === "issue_dependencies_blocked" && !run.startedAt) {
+      const blockedIssueId = readNonEmptyString(run.contextSnapshot?.issueId);
+      const readiness = blockedIssueId
+        ? (await issueService(db).listDependencyReadiness(run.companyId, [blockedIssueId])).get(blockedIssueId)
+        : null;
+      if (blockedIssueId && readiness?.isDependencyReady === false) {
+        return { outcome: "not_scheduled" as const, reason: "The task is waiting for its blockers; their resolution wakes its assignee.",
+          errorCode: "issue_dependencies_blocked" as const, issueId: blockedIssueId };
+      }
     }
     if (Array.isArray(run.contextSnapshot?.chatCompletionDeliveryIds) &&
         run.contextSnapshot.chatCompletionDeliveryIds.some(id => typeof id === "string")) {

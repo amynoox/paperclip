@@ -226,6 +226,21 @@ describe("IssueRunLedger", () => {
     expect(container.textContent).toContain("Last useful action Unavailable");
   });
 
+  it("shows a wake refused for open blockers as a wait, not as a cancelled run", () => {
+    const refused = {
+      status: "cancelled", errorCode: "issue_dependencies_blocked", livenessState: null, livenessReason: null,
+      continuationAttempt: undefined, lastUsefulActionAt: null, nextAction: null, resultJson: null,
+    };
+    renderLedger({ runs: [createRun({ ...refused, startedAt: null })] });
+    expect(container.textContent).toContain("Last useful action Waiting for blocking tasks");
+    expect(container.textContent).toContain("Stop Waiting for blocking tasks");
+    expect(container.textContent).not.toContain("cancelled");
+    expect(container.textContent).not.toContain("Unavailable");
+
+    renderLedger({ runs: [createRun(refused)] });
+    expect(container.textContent).toContain("cancelled");
+  });
+
   it("interleaves run rows and activity rows by timestamp", () => {
     renderLedger({
       runs: [

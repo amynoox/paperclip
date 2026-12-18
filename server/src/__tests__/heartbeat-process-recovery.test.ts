@@ -11629,6 +11629,35 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(wakes).toEqual([{ status: "deferred_issue_execution" }]);
   });
 
+  it("programs no retry of an answered card refused for open blockers, and requeues it once they are resolved", async () => {
+    const { companyId, agentId, issueId, interactionId, resolvedAt } =
+      await seedResolvedInteractionRecoveryFixture({ title: "Answer waiting for a blocking task" });
+    const blockerId = randomUUID();
+    await db.insert(issues).values({ id: blockerId, companyId, title: "Blocking task", status: "blocked", priority: "medium", issueNumber: 2,
+      identifier: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}-2` });
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
+    const refusedAt = new Date(resolvedAt.getTime() + 1_000);
+    const refusedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: refusedRunId, companyId, agentId, invocationSource: "automation", triggerDetail: "system", status: "cancelled",
+      errorCode: "issue_dependencies_blocked", error: "Cancelled because issue dependencies are still blocked",
+      createdAt: refusedAt, updatedAt: refusedAt, finishedAt: refusedAt,
+      resultJson: { stopReason: "issue_dependencies_blocked", timeoutSource: "dependency_gate", timeoutFired: false },
+      contextSnapshot: { issueId, taskId: issueId, interactionId, interactionStatus: "accepted", wakeReason: "issue_commented" },
+    });
+
+    const waiting = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(waiting.continuationRequeued).toBe(0);
+    expect(waiting.escalated).toBe(0);
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)))
+      .toEqual([{ id: refusedRunId }]);
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId))).toEqual([{ status: "in_review" }]);
+
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, blockerId));
+    const resolved = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(resolved.continuationRequeued).toBe(1);
+  });
+
   it("requeues accepted interaction continuations even when a later successful run is unrelated", async () => {
     const { companyId, agentId, issueId, interactionId, resolvedAt } =
       await seedResolvedInteractionRecoveryFixture({ title: "Accepted plan masked by unrelated run" });

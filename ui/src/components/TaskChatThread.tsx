@@ -1699,11 +1699,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A queued continuation can become unnecessary while another turn finishes
       // the task. Keep that cancellation in the run log, not the conversation.
       // Apply this before native stop markers are assembled as well.
+      // STUDIO-0164: a wake refused while the task waits for its blockers is the
+      // same: the task's blocker notice already names what it waits for.
       if (
         source.status === "cancelled" &&
         entries.length === 0 &&
         (meta?.errorCode === "issue_not_in_progress" ||
-          (meta?.errorCode === "issue_terminal_status" && !meta.startedAt))
+          ((meta?.errorCode === "issue_terminal_status" ||
+            meta?.errorCode === "issue_dependencies_blocked") &&
+            !meta.startedAt))
       ) {
         settledRunIds.add(source.id);
         continue;
