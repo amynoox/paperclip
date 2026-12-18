@@ -205,6 +205,9 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(mockAdapterExecute.mock.calls.filter(([context]) => context?.agent.id === f.cto)).toHaveLength(0);
 
     await f.release();
+    // The stopped run's own execution settles in the background (lease release, reconciliation action); under a busy
+    // machine it can still be settling here. Read the hold once it has.
+    await heartbeat.waitForRunExecutionDrain(devRun!.id, { timeoutMs: 30_000 });
     // The stand-in adapter returns no stop receipt, so the stopped run leaves a reconciliation action that a real
     // provider's acknowledged stop does not leave. Production shows that action cancelled after a reassignment
     // (TR-702, the fixture of STUDIO-0041): put it in that state, by hand. The issue update route is not driven.
