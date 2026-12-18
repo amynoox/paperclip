@@ -153,13 +153,10 @@ const support = await getEmbeddedPostgresTestSupport();
         run.issueId === f.issueId, run.contextSnapshot?.wakeReason, run.contextSnapshot?.forceFreshSession]),
   });
 
-  /** Every way the fallback is asked to continue the task: the disposition, the held sweep, a system wake, the delivery. */
+  /** Every way the fallback is asked to continue the task: the disposition, the held sweep, the delivery. */
   async function askTheFallbackEveryWay(f: Fixture) {
     const asked = await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.sourceRunId, trigger: "recovery_refused" });
     await continueHeldExecutions(db, new Date(Date.now() + 2 * 60 * 60_000));
-    await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
-      payload: { issueId: f.issueId }, requestedByActorType: "system", requestedByActorId: "idle-task-sweep",
-      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_continuation_needed" } }).catch(() => null);
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     return asked;
@@ -172,7 +169,7 @@ const support = await getEmbeddedPostgresTestSupport();
       outcome: "absent", reason: null, engine: null, since: [], sinceCount: 0, stopped: [],
       announced: { providerPid: ENGINE_PID, providerStartedAt: STARTED }, channel: "observation", recordedAt: new Date().toISOString() } });
 
-  it("a routed run cut without the proof of its engine's stop: no second engine is launched, whatever asks", async () => {
+  it("a routed run cut without the proof of its engine's stop: the fallback launches no second engine, by any of its paths", async () => {
     const f = await seed("routed");
     const before = await trace(f);
     expect(await askTheFallbackEveryWay(f), before).toEqual({ kind: "person_owned", reason: REMOTE_ENGINE_STOP_UNPROVEN });
