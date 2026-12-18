@@ -67,7 +67,9 @@ export type AutomaticRunOutcomeFacts = {
 // lease probe that could not connect carries (packages/adapter-utils/src/ssh.ts
 // sshConnectFailureCode). One role's worker machine that cannot be reached for
 // a few minutes says nothing about the company's capacity to start work.
-const SSH_CONNECT_FAILURE_CODES: readonly string[] = ["ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH"];
+// STUDIO-0079: a link reset while ssh connects, and a name that cannot be
+// resolved for now, are such codes too.
+const SSH_CONNECT_FAILURE_CODES: readonly string[] = ["ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH", "ECONNRESET", "EAI_AGAIN"];
 
 /**
  * Studio (STUDIO-0059): outcomes that are neither a start nor a failure to

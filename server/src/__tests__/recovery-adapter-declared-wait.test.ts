@@ -1219,7 +1219,8 @@ describe("continuation causes and adapter-declared waits", () => {
     for (const errorCode of [...ADAPTER_DECLARED_WAIT_ERROR_CODES, ...ROUTER_REFUSAL_ERROR_CODES]) {
       expect(classifyAutomaticRunOutcome(facts({ errorCode }), rules)).toBe("neutral");
     }
-    for (const providerFailureCode of ["ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH"]) {
+    // STUDIO-0079: with the two codes ssh gives for a link reset while connecting and a name not resolved for now.
+    for (const providerFailureCode of ["ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH", "ECONNRESET", "EAI_AGAIN"]) {
       expect(classifyAutomaticRunOutcome(facts({ errorCode: "environment_provider_unavailable", providerFailureProvider: "ssh",
         providerFailureCode }), rules)).toBe("neutral");
     }
