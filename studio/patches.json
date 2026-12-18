@@ -5175,6 +5175,43 @@
         "472fa2d5f22bace91ea71220b47d2b4fe075c4c6"
       ],
       "origin": "Report of 17 Dec 2026: two tasks in review were taken for failed while they waited for a blocking task."
+    },
+    {
+      "id": "STUDIO-0165",
+      "title": "The Claude model list offers claude-fable-5-2, with the oldest Claude Code that runs it",
+      "status": "implemented-not-deployed",
+      "problem": "The model list of a claude_local agent stopped at claude-fable-5-1. Fable 5.2 could only be typed by hand, without its xhigh and max reasoning efforts and without a minimum CLI version.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Claude adapter metadata: packages/adapters/claude-local/src/index.ts.",
+      "paths": [
+        "packages/adapters/claude-local/src/index.test.ts",
+        "packages/adapters/claude-local/src/index.ts",
+        "packages/adapters/claude-local/src/server/cli-capabilities.ts",
+        "packages/adapters/claude-local/src/server/execute.remote.test.ts",
+        "packages/adapters/claude-local/src/server/models.ts",
+        "packages/adapters/claude-local/src/server/test.remote.test.ts",
+        "server/src/__tests__/adapter-models.test.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-17",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "git show eaac8ed0f7"
+        ],
+        "details": "Upstream added the model in paperclipai/paperclip#22222 (eaac8ed0f7). Its claude_local entries are taken as they are: first in the list, all reasoning efforts, Claude Code 2.1.321 or later, the global Bedrock profile. Not taken: its check of the Claude Code version bundled in the runner image."
+      },
+      "validation": "17 Dec 2026, Linux, vitest on the lot 36 sources plus this change: all of claude-local, 491 passed and 1 skipped; on the server, adapter-models passes. Typecheck: claude-local clean, no new error on the server. No run was made with the new model.",
+      "migration": "None.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. An agent saved with the model keeps it as a manually entered model.",
+      "retireWhen": "The base includes paperclipai/paperclip#22222.",
+      "upgradeDecisions": [
+        "The default model stays claude-opus-5-5 and no stored model is rewritten.",
+        "A machine whose Claude Code is older than 2.1.321 refuses the model before launch and names the version it needs."
+      ],
+      "commits": [
+        "f9a3ad22dcb14dc98de8a5b24bee95d2f315b08e"
+      ],
+      "origin": "Request of 17 Dec 2026: choose Claude Fable 5.2 from the agent page."
     }
   ]
 }
