@@ -1269,9 +1269,26 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       expect(countExecuteCallsForRun(runId)).toBe(0);
     });
 
+    // A gate cancellation now releases the task and promotes its deferred
+    // wakes at once (claimQueuedRun in services/heartbeat/queue.ts), so the
+    // saved receipt reaches the assignee of that moment straight away. It waits
+    // for the redelivery sweep only after a claim-time cancellation, which these
+    // redelivery cases need.
+    function resolveInteractionAtClaim(runId: string, interactionId: string) {
+      let resolved = false;
+      beforeClaimCheck = async ({ runId: guardedRunId, stage }) => {
+        if (stage !== "claim" || guardedRunId !== runId || resolved) return;
+        resolved = true;
+        await db.update(issueThreadInteractions)
+          .set({ status: "accepted", resolvedAt: new Date(), updatedAt: new Date() })
+          .where(eq(issueThreadInteractions.id, interactionId));
+      };
+    }
+
     it.each([false, true])("transfers saved stale-addressee comments to a new assignee without an interrupted owner run (queued=%s)", async (withQueuedRun) => {
-      const { companyId, runId, issueId, assigneeAgentId, queuedCommentId } =
-        await seedAddressedInteractionFixture({ withQueuedComments: true, interactionStatus: "accepted" });
+      const { companyId, runId, issueId, assigneeAgentId, interactionId, queuedCommentId } =
+        await seedAddressedInteractionFixture({ withQueuedComments: true });
+      resolveInteractionAtClaim(runId, interactionId);
       await heartbeat.resumeQueuedRuns();
       const [saved] = await db.select().from(agentWakeupRequests)
         .where(eq(agentWakeupRequests.idempotencyKey, `stale-addressee-requeue:${runId}`));
@@ -1316,8 +1333,9 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       { deleteAll: true, withQueuedRun: false },
       { deleteAll: true, withQueuedRun: true },
     ])("filters deleted saved comments before reassignment redelivery (all=$deleteAll, queued=$withQueuedRun)", async ({ deleteAll, withQueuedRun }) => {
-      const { companyId, runId, issueId, assigneeAgentId, wakeupRequestId, queuedCommentId } =
-        await seedAddressedInteractionFixture({ withQueuedComments: true, interactionStatus: "accepted" });
+      const { companyId, runId, issueId, assigneeAgentId, wakeupRequestId, interactionId, queuedCommentId } =
+        await seedAddressedInteractionFixture({ withQueuedComments: true });
+      resolveInteractionAtClaim(runId, interactionId);
       const latestCommentId = randomUUID();
       await db.insert(issueComments).values({
         id: latestCommentId, companyId, issueId, authorUserId: "local-board", authorType: "user",
@@ -1379,8 +1397,9 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     });
 
     it("consumes the redelivery receipt when comments coalesce into a queued assignee run", async () => {
-      const { companyId, runId, issueId, assigneeAgentId, queuedCommentId } =
-        await seedAddressedInteractionFixture({ withQueuedComments: true, interactionStatus: "accepted" });
+      const { companyId, runId, issueId, assigneeAgentId, interactionId, queuedCommentId } =
+        await seedAddressedInteractionFixture({ withQueuedComments: true });
+      resolveInteractionAtClaim(runId, interactionId);
       const busyId = randomUUID();
       await db.insert(heartbeatRuns).values({
         id: busyId, companyId, agentId: assigneeAgentId,
