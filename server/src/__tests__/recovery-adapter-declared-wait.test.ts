@@ -1153,85 +1153,6 @@ describePostgres("stranded-work recovery and adapter-declared waits", () => {
     expect((await brake.reserveCreation(db, sandbox.companyId, sandbox.work)).heldUntil).toBeNull();
     expect((await brake.reserveCreation(db, sandbox.companyId, sandbox.work)).heldUntil).toBeInstanceOf(Date);
   }, 180_000);
-});
-
-// The official fresh-continuation fallback, the assigned-work sweep and the
-// stranded lanes continue every unfinished run whose code is neither a
-// person's nor permanent. The adapter keeps a declared wait and wakes the
-// assignee itself: no automatic continuation.
-describe("continuation causes and adapter-declared waits", () => {
-  const recoveryRun = (errorCode: string) => ({
-    status: "failed", errorCode, error: null, retryOfRunId: randomUUID(), scheduledRetryReason: "transient_failure",
-    contextSnapshot: { retryReason: "assignment_recovery" },
-  });
-
-  it("never continues a run that ended in a declared wait, and still continues another system failure", () => {
-    for (const code of ADAPTER_DECLARED_WAIT_ERROR_CODES) {
-      expect(isSystemOwnedFailureCode(code)).toBe(false);
-      expect(continuationCauseIsSystemOwned(recoveryRun(code))).toBe(false);
-      expect(canContinueRecoveryRunAutomatically(recoveryRun(code))).toBe(false);
-      expect(continuesAutomatically(recoveryRun(code))).toBe(false);
-    }
-    expect(isSystemOwnedFailureCode("codex_transient_upstream")).toBe(true);
-    expect(canContinueRecoveryRunAutomatically(recoveryRun("codex_transient_upstream"))).toBe(true);
-  });
-
-  const now = new Date();
-  const assigneeId = randomUUID();
-  const strandedRun = (errorCode: string, status = "failed") => ({
-    agentId: assigneeId, status, errorCode, error: null, finishedAt: new Date(now.getTime() - 60_000),
-    executionRecovery: { kind: "bootstrap", providerWorkStarted: false }, retryOfRunId: randomUUID(),
-    scheduledRetryReason: "transient_failure", contextSnapshot: { retryReason: "assignment_recovery" },
-  });
-  const boardHold = { kind: STRANDED_KIND, ownerType: "board" };
-
-  // STUDIO-0059: a run the worker router refused before any reservation is permanent for every automatic lane
-  // (fresh-continuation fallback, the assigned-work sweep's continuation of a board hold, the stranded lanes).
-  it("never continues a run the worker router refused", () => {
-    for (const code of ROUTER_REFUSAL_ERROR_CODES) {
-      expect(PERMANENT_FAILURE_CODES).toContain(code);
-      expect(isSystemOwnedFailureCode(code)).toBe(false);
-      expect(continuesAutomatically(recoveryRun(code))).toBe(false);
-      expect(strandedHoldContinuesAutomatically(boardHold, strandedRun(code), assigneeId, now)).toBe(false);
-    }
-    expect(strandedHoldContinuesAutomatically(boardHold, strandedRun("codex_transient_upstream"), assigneeId, now)).toBe(true);
-  });
-
-  // STUDIO-0007, settled with STUDIO-0059: the adapter's admission cancelled a recovery run before any provider
-  // work because a task interaction it requires is pending. Answering wakes the assignee: no lane continues it.
-  it("never continues a recovery run cancelled for a pending adapter interaction", () => {
-    const code = "adapter_interaction_pending";
-    const cancelled = { ...recoveryRun(code), status: "cancelled" };
-    expect(PERSON_OWNED_FAILURE_CODES).toContain(code);
-    expect(isSystemOwnedFailureCode(code)).toBe(false);
-    expect(continuationCauseIsSystemOwned(cancelled)).toBe(false);
-    expect(continuesAutomatically(cancelled)).toBe(false);
-    expect(strandedHoldContinuesAutomatically(boardHold, strandedRun(code, "cancelled"), assigneeId, now)).toBe(false);
-    // Another cancelled recovery run under a system code still continues.
-    expect(continuesAutomatically({ ...recoveryRun("process_lost"), status: "cancelled" })).toBe(true);
-  });
-
-  // STUDIO-0059 (and STUDIO-0052, finding G): the company-wide automatic-run brake counts neither the worker
-  // router's declared waits and refusals, nor one ssh machine that cannot be reached, nor a run cancelled for a
-  // pending adapter interaction. A sandbox provider's refusal still counts as a failure to start.
-  it("leaves the worker router's waits and refusals, unreachable ssh machines and interaction waits out of the brake", async () => {
-    const rules = await automaticRunOutcomeRules();
-    const facts = (overrides: Partial<AutomaticRunOutcomeFacts>): AutomaticRunOutcomeFacts => ({ status: "failed", errorCode: null,
-      runtimeMode: "legacy", executionStage: null, startedAt: new Date(), hasOutput: false, providerWorkStarted: "false", ...overrides });
-    for (const errorCode of [...ADAPTER_DECLARED_WAIT_ERROR_CODES, ...ROUTER_REFUSAL_ERROR_CODES]) {
-      expect(classifyAutomaticRunOutcome(facts({ errorCode }), rules)).toBe("neutral");
-    }
-    // STUDIO-0079: with the two codes ssh gives for a link reset while connecting and a name not resolved for now.
-    for (const providerFailureCode of ["ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH", "ECONNRESET", "EAI_AGAIN"]) {
-      expect(classifyAutomaticRunOutcome(facts({ errorCode: "environment_provider_unavailable", providerFailureProvider: "ssh",
-        providerFailureCode }), rules)).toBe("neutral");
-    }
-    expect(classifyAutomaticRunOutcome(facts({ status: "cancelled", errorCode: "adapter_interaction_pending" }), rules)).toBe("neutral");
-    expect(classifyAutomaticRunOutcome(facts({ errorCode: "environment_provider_unavailable", providerFailureProvider: "sandbox" }), rules))
-      .toBe("failed_before_starting");
-    expect(classifyAutomaticRunOutcome(facts({ errorCode: "environment_provider_unavailable", providerFailureProvider: "ssh",
-      providerFailureCode: "database_error" }), rules)).toBe("failed_before_starting");
-  });
 
   // STUDIO-0076: production, 20 Nov 2026 (TR-2030, TR-2031). The executor's last run waited for a worker machine
   // (`router_waiting_for_resources`, 19 Nov 21:17). The role was paused at 00:51:30 for an update; the sweep moved both
@@ -1661,5 +1582,84 @@ describe("continuation causes and adapter-declared waits", () => {
       await heartbeat.drainActiveRunExecutions();
       expect((await runsOf(again)).length).toBe(again.runIds.length + 1);
     }, 240_000);
+  });
+});
+
+// The official fresh-continuation fallback, the assigned-work sweep and the
+// stranded lanes continue every unfinished run whose code is neither a
+// person's nor permanent. The adapter keeps a declared wait and wakes the
+// assignee itself: no automatic continuation.
+describe("continuation causes and adapter-declared waits", () => {
+  const recoveryRun = (errorCode: string) => ({
+    status: "failed", errorCode, error: null, retryOfRunId: randomUUID(), scheduledRetryReason: "transient_failure",
+    contextSnapshot: { retryReason: "assignment_recovery" },
+  });
+
+  it("never continues a run that ended in a declared wait, and still continues another system failure", () => {
+    for (const code of ADAPTER_DECLARED_WAIT_ERROR_CODES) {
+      expect(isSystemOwnedFailureCode(code)).toBe(false);
+      expect(continuationCauseIsSystemOwned(recoveryRun(code))).toBe(false);
+      expect(canContinueRecoveryRunAutomatically(recoveryRun(code))).toBe(false);
+      expect(continuesAutomatically(recoveryRun(code))).toBe(false);
+    }
+    expect(isSystemOwnedFailureCode("codex_transient_upstream")).toBe(true);
+    expect(canContinueRecoveryRunAutomatically(recoveryRun("codex_transient_upstream"))).toBe(true);
+  });
+
+  const now = new Date();
+  const assigneeId = randomUUID();
+  const strandedRun = (errorCode: string, status = "failed") => ({
+    agentId: assigneeId, status, errorCode, error: null, finishedAt: new Date(now.getTime() - 60_000),
+    executionRecovery: { kind: "bootstrap", providerWorkStarted: false }, retryOfRunId: randomUUID(),
+    scheduledRetryReason: "transient_failure", contextSnapshot: { retryReason: "assignment_recovery" },
+  });
+  const boardHold = { kind: STRANDED_KIND, ownerType: "board" };
+
+  // STUDIO-0059: a run the worker router refused before any reservation is permanent for every automatic lane
+  // (fresh-continuation fallback, the assigned-work sweep's continuation of a board hold, the stranded lanes).
+  it("never continues a run the worker router refused", () => {
+    for (const code of ROUTER_REFUSAL_ERROR_CODES) {
+      expect(PERMANENT_FAILURE_CODES).toContain(code);
+      expect(isSystemOwnedFailureCode(code)).toBe(false);
+      expect(continuesAutomatically(recoveryRun(code))).toBe(false);
+      expect(strandedHoldContinuesAutomatically(boardHold, strandedRun(code), assigneeId, now)).toBe(false);
+    }
+    expect(strandedHoldContinuesAutomatically(boardHold, strandedRun("codex_transient_upstream"), assigneeId, now)).toBe(true);
+  });
+
+  // STUDIO-0007, settled with STUDIO-0059: the adapter's admission cancelled a recovery run before any provider
+  // work because a task interaction it requires is pending. Answering wakes the assignee: no lane continues it.
+  it("never continues a recovery run cancelled for a pending adapter interaction", () => {
+    const code = "adapter_interaction_pending";
+    const cancelled = { ...recoveryRun(code), status: "cancelled" };
+    expect(PERSON_OWNED_FAILURE_CODES).toContain(code);
+    expect(isSystemOwnedFailureCode(code)).toBe(false);
+    expect(continuationCauseIsSystemOwned(cancelled)).toBe(false);
+    expect(continuesAutomatically(cancelled)).toBe(false);
+    expect(strandedHoldContinuesAutomatically(boardHold, strandedRun(code, "cancelled"), assigneeId, now)).toBe(false);
+    // Another cancelled recovery run under a system code still continues.
+    expect(continuesAutomatically({ ...recoveryRun("process_lost"), status: "cancelled" })).toBe(true);
+  });
+
+  // STUDIO-0059 (and STUDIO-0052, finding G): the company-wide automatic-run brake counts neither the worker
+  // router's declared waits and refusals, nor one ssh machine that cannot be reached, nor a run cancelled for a
+  // pending adapter interaction. A sandbox provider's refusal still counts as a failure to start.
+  it("leaves the worker router's waits and refusals, unreachable ssh machines and interaction waits out of the brake", async () => {
+    const rules = await automaticRunOutcomeRules();
+    const facts = (overrides: Partial<AutomaticRunOutcomeFacts>): AutomaticRunOutcomeFacts => ({ status: "failed", errorCode: null,
+      runtimeMode: "legacy", executionStage: null, startedAt: new Date(), hasOutput: false, providerWorkStarted: "false", ...overrides });
+    for (const errorCode of [...ADAPTER_DECLARED_WAIT_ERROR_CODES, ...ROUTER_REFUSAL_ERROR_CODES]) {
+      expect(classifyAutomaticRunOutcome(facts({ errorCode }), rules)).toBe("neutral");
+    }
+    // STUDIO-0079: with the two codes ssh gives for a link reset while connecting and a name not resolved for now.
+    for (const providerFailureCode of ["ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH", "ECONNRESET", "EAI_AGAIN"]) {
+      expect(classifyAutomaticRunOutcome(facts({ errorCode: "environment_provider_unavailable", providerFailureProvider: "ssh",
+        providerFailureCode }), rules)).toBe("neutral");
+    }
+    expect(classifyAutomaticRunOutcome(facts({ status: "cancelled", errorCode: "adapter_interaction_pending" }), rules)).toBe("neutral");
+    expect(classifyAutomaticRunOutcome(facts({ errorCode: "environment_provider_unavailable", providerFailureProvider: "sandbox" }), rules))
+      .toBe("failed_before_starting");
+    expect(classifyAutomaticRunOutcome(facts({ errorCode: "environment_provider_unavailable", providerFailureProvider: "ssh",
+      providerFailureCode: "database_error" }), rules)).toBe("failed_before_starting");
   });
 });
