@@ -79,6 +79,7 @@ describe("review-path recovery prompt delivery", () => {
       expect(prompt).not.toContain("Recovery contract");
       expect(prompt).not.toContain("manual-review state for the board");
       expect(prompt).toContain("Task disposition repair");
+      expect(prompt).toContain("do that work first, then record the disposition");
       expect(prompt).toContain("continue the work in this run, then record the disposition");
     });
 

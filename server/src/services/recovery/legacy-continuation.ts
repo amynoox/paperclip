@@ -29,7 +29,9 @@ export const LEGACY_DISPOSITION_REPAIR_INSTRUCTION =
   "Re-read the current task state. Use Paperclip tools/API to record completion, a real blocker, " +
   "a question or approval request, or a supported next execution path. " +
   "If the task is unfinished and nothing blocks it, continue the work in this run, then record the disposition. " +
-  "A final message alone does not record disposition. Respect Stop, pause, budget and approval gates.";
+  "A final message alone does not record disposition. Respect Stop, pause, budget and approval gates. " +
+  // STUDIO-0044: the owner stays responsible for the work.
+  "You remain the owner of this task: if new comments or instructions arrived, do that work first, then record the disposition.";
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
