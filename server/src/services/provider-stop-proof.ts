@@ -11,6 +11,7 @@ import { resolveEnvironmentExecutionTarget } from "./environment-execution-targe
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { isPreDispatchCancellation } from "./pre-dispatch-cancellation.js";
+import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 
 /**
  * STUDIO-0097: the proof that the ENGINE of a steered run stopped, and what is done without it.
@@ -625,4 +626,42 @@ export async function decideUnprovenContinuation(db: Db, input: { run: { id: str
     return await readUnprovenContinuation(db, run) ?? decision;
   }
   return null;
+}
+
+// --------------------------------------------------------------------------- before the official fallback (K)
+
+/** The reason the official fallback gives when it leaves the task of such a run alone (fresh-continuation-fallback.ts). */
+export const REMOTE_ENGINE_STOP_UNPROVEN = "remote_engine_stop_unproven";
+
+/**
+ * OWNER DECISION K. The official fallback continues the task of an unfinished run without waiting for the run's
+ * executor to stop: in a new isolated workspace, after fencing a remote workspace epoch, or in the task's workspace
+ * once the local writer is gone (fresh-continuation-fallback.ts). For a legacy run whose engine ran on another
+ * machine, that engine may still work in the task's folder there, and a second one would start beside it. Our proof
+ * comes first: no continuation of the task starts until that engine's stop is proven; once it is, the work goes on in
+ * the kept session and folder (STUDIO-0075).
+ *
+ * - On another machine: the run started (a run that never did, or that the server cancelled before its adapter was
+ *   entered, launched no engine), and it held an environment lease that is not `local` (the role's own ssh
+ *   environment, or a plugin's), or it was steered (a run the worker router dispatched holds a `local` lease), or it
+ *   announced its engine.
+ * - Proven: the server's own observation of that engine (hasEngineStopProof). For a run that neither announced an
+ *   engine nor was steered, also a termination receipt on each of its leases that is not local: the proof a person's
+ *   message needs after such a run (explicit-native-continuation.ts).
+ *
+ * Null for any other run: the official fallback is left as it is. A pause cut does not reach the fallback (the
+ * official fallback leaves `agent_paused` to a person); its own rule is above (decideUnprovenContinuation).
+ */
+export async function remoteEngineStopOf(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status"
+  | "runtimeMode" | "startedAt" | "processPid" | "processGroupId" | "resultJson" | "runnerProfileJson">): Promise<{ proven: boolean } | null> {
+  if (run.runtimeMode !== "legacy" || !run.startedAt || isPreDispatchCancellation(run)) return null;
+  const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, run.companyId),
+    eq(environmentLeases.heartbeatRunId, run.id)));
+  const remote = leases.filter(lease => lease.provider && lease.provider !== "local");
+  const steered = run.runnerProfileJson?.adapterInteractiveProtocol === STEERED_PROTOCOL;
+  const announced = await readProviderIdentityAnnouncement(db, run.companyId, run.id) !== null;
+  if (!remote.length && !steered && !announced) return null;
+  if (await hasEngineStopProof(db, run.companyId, run.id)) return { proven: true };
+  return { proven: !steered && !announced
+    && remote.every(lease => hasRemoteTerminationReceipt(lease) || hasRecoveredCleanupStopReceipt(lease)) };
 }

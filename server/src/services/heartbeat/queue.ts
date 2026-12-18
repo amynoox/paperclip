@@ -14,7 +14,8 @@ import { EXECUTION_OWNER_STALL_NOTICE_MS, noteStalledExecutionOwner } from "./ex
 import { OWNER_LEASE_NOT_RELEASED_ACTION, OWNER_PROCESS_STILL_RUNNING_ACTION } from "../conversation-continuation.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattachPhaseActive } from "./run-admission.js";
-import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, pendingTaskDecision, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
+import { continueFreshInTransaction, freshContinuationKeepsSession, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, pendingTaskDecision,
+  settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { refreshRunStartYieldIfStale } from "../run-start-handover.js";
@@ -4664,7 +4665,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               opts.requestedByActorId !== "execution-recovery" ||
               opts.idempotencyKey !== `execution-reconciliation:${actionId}` ||
               enrichedContextSnapshot.source !== "execution.reconciled" ||
-              enrichedContextSnapshot.forceFreshSession !== true ||
+              // STUDIO-0097 (K): or it keeps the session, when its record says so (checked below).
+              (enrichedContextSnapshot.forceFreshSession !== true && enrichedContextSnapshot.engineStopProvenSessionKept !== true) ||
               payload?.issueId !== issue.id ||
               payload?.recoveryActionId !== actionId ||
               issue.assigneeAgentId !== agentId ||
@@ -4706,7 +4708,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               enrichedContextSnapshot.retryOfRunId !== sourceRunId ||
               !["pending", "delivered"].includes(
                 String(action.evidence.continuationDelivery),
-              )
+              ) ||
+              (enrichedContextSnapshot.forceFreshSession !== true && !freshContinuationKeepsSession(action.evidence))
             )
               return { kind: "skipped" as const };
 

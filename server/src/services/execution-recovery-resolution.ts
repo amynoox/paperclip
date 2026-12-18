@@ -44,8 +44,8 @@ import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
 import { continuationDeliveryDue, deferForUnwakeableAssignee, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
-import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, pendingTaskDecision, recordFreshContinuationCheck,
-  settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, freshContinuationKeepsSession, pendingTaskDecision,
+  recordFreshContinuationCheck, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { continueNativeInterruption, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
 import { alias } from "drizzle-orm/pg-core";
@@ -805,7 +805,8 @@ export async function deliverReconciledExecutions(
             recoveryActionId: action.id,
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
-            forceFreshSession: true,
+            // STUDIO-0097 (K): after the proof of a remote engine's stop, the continuation goes on in the kept session.
+            ...(freshContinuationKeepsSession(action.evidence) ? { engineStopProvenSessionKept: true } : { forceFreshSession: true }),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"

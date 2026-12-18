@@ -1,0 +1,215 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, gt, inArray, ne, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  agentTaskSessions, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, environmentLeases, environments,
+  heartbeatRuns, issueRecoveryActions, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+} from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+import { runningProcesses, type AdapterExecutionContext, type AdapterExecutionResult } from "../adapters/index.ts";
+import { heartbeatService } from "../services/heartbeat.ts";
+import { environmentService } from "../services/environments.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
+import { continueHeldExecutions, ensureFreshContinuation, resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
+import {
+  PROVIDER_STOP_OBSERVATION_RECORDED, REMOTE_ENGINE_STOP_UNPROVEN, hasEngineStopProof, recordProviderIdentityAnnouncement,
+} from "../services/provider-stop-proof.js";
+
+const mockAdapterExecute = vi.hoisted(() =>
+  vi.fn(async (_context: AdapterExecutionContext): Promise<AdapterExecutionResult> => ({
+    exitCode: 0, signal: null, timedOut: false, errorMessage: null,
+    summary: "Turn.", provider: "test", model: "test-model",
+  })),
+);
+
+vi.mock("../adapters/index.ts", async () => {
+  const actual = await vi.importActual<typeof import("../adapters/index.ts")>("../adapters/index.ts");
+  return { ...actual, getServerAdapter: vi.fn(() => ({ supportsLocalAgentJwt: false, execute: mockAdapterExecute })) };
+});
+
+// STUDIO-0097, OWNER DECISION K. The official fallback continues the task of an unfinished run without waiting for its
+// executor to stop (fresh-continuation-fallback.ts): a run the worker router dispatched, cut by a server restart, got a
+// fresh run at once, and its engine could still be working on the worker machine. Ours comes first: no continuation
+// starts until that engine's stop is proven; once it is, one continuation goes on in the task's folder and in the
+// session the cut run kept. A pause cut does not reach the fallback (agent_paused is left to a person).
+const ENGINE_PID = 4321;
+const STARTED = "2026-12-01T10:00:00Z";
+const CUT_SESSION = "thread-cut";
+
+const support = await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)("the official fallback and a legacy run whose engine ran on another machine", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let heartbeat: ReturnType<typeof heartbeatService>;
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("fallback-remote-engine-stop-");
+    db = createDb(database.connectionString);
+    heartbeat = heartbeatService(db, { runtimeEnv: { ...process.env, PAPERCLIP_IN_WORKTREE: "false" } });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  afterEach(async () => {
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    mockAdapterExecute.mockClear();
+    runningProcesses.clear();
+    resetBacklogContinuationPacingForTests(db);
+  });
+  afterAll(async () => { await database?.cleanup(); });
+
+  type Shape = "routed" | "ssh" | "local";
+  /**
+   * A first run of the assignee whose engine opens a session, kept for the task as production keeps it; then what a
+   * server restart leaves of that run: failed (`process_lost`), its lease, and the hold on its task.
+   * - `routed`: steered, a `local` lease, and it announced its engine (a run the worker router dispatched);
+   * - `ssh`: neither steered nor announced, a lease of the role's own ssh environment, released without a receipt;
+   * - `local`: neither, a `local` lease: a run that ran on the server's own host.
+   */
+  async function seed(shape: Shape) {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Cut task", defaultResponsibleUserId: "responsible-user",
+      issuePrefix: `K${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`, requireBoardApprovalForNewAgents: false });
+    await db.insert(authUsers).values({ id: "responsible-user", name: "Fixture user", email: "responsible-user@example.test",
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user",
+      status: "active", membershipRole: "member" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Dev Unity", role: "engineer", status: "idle",
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+      permissions: {} });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Routed task", status: "todo", priority: "medium",
+      assigneeAgentId: agentId });
+    mockAdapterExecute.mockImplementationOnce(async () => ({ exitCode: 0, signal: null, timedOut: false, errorMessage: null,
+      summary: "Turn.", provider: "test", model: "test-model", sessionId: CUT_SESSION, sessionDisplayId: CUT_SESSION,
+      sessionParams: { sessionId: CUT_SESSION } }));
+    await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId, mutation: "update" }, requestedByActorType: "user", requestedByActorId: "responsible-user",
+      contextSnapshot: { issueId, taskId: issueId, source: "issue.update" } });
+    let sourceRunId = "";
+    await vi.waitFor(async () => {
+      const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+      expect(run?.status).toBe("succeeded");
+      sourceRunId = run!.id;
+    }, { timeout: 20_000, interval: 100 });
+    await heartbeat.waitForRunExecutionDrain(sourceRunId);
+    const [session] = await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId),
+      eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId)));
+    expect(session).toMatchObject({ sessionDisplayId: CUT_SESSION, lastRunId: sourceRunId });
+    // What a server restart leaves of that run. Nothing else was asked of the role since.
+    const finishedAt = new Date(Date.now() - 60_000);
+    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, sourceRunId));
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "process_lost",
+      error: "Process lost -- server may have restarted; retrying once", finishedAt,
+      runnerProfileJson: { ...(source!.runnerProfileJson ?? {}),
+        ...(shape === "routed" ? { adapterInteractiveProtocol: "adapter_interactive_v1" } : {}) } })
+      .where(eq(heartbeatRuns.id, sourceRunId));
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(and(eq(heartbeatRuns.agentId, agentId),
+      ne(heartbeatRuns.id, sourceRunId), inArray(heartbeatRuns.status, ["queued", "scheduled_retry"])));
+    await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(and(
+      eq(agentWakeupRequests.agentId, agentId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"])));
+    await db.update(issues).set({ status: "blocked", blockedTransitionAt: finishedAt, executionRunId: null, checkoutRunId: null })
+      .where(eq(issues.id, issueId));
+    await db.delete(environmentLeases).where(eq(environmentLeases.heartbeatRunId, sourceRunId));
+    const environmentId = shape === "ssh"
+      ? (await db.insert(environments).values({ name: `Role machine ${companyId.slice(0, 8)}`, driver: "ssh",
+        config: { host: "role-host-7", port: 22, username: "worker", remoteWorkspacePath: "/srv/work" } }).returning())[0]!.id
+      : (await environmentService(db).ensureLocalEnvironment(companyId)).id;
+    await db.insert(environmentLeases).values({ companyId, environmentId, heartbeatRunId: sourceRunId, issueId,
+      provider: shape === "ssh" ? "ssh" : "local", status: "expired", leasePolicy: "ephemeral", releasedAt: finishedAt,
+      ...(shape === "ssh" ? { providerLeaseId: `ssh://worker@role-host-7:22/srv/work/${sourceRunId}`, cleanupStatus: "success" } : {}),
+      metadata: { agentId, driver: shape === "ssh" ? "ssh" : "local" } });
+    if (shape === "routed") expect(await recordProviderIdentityAnnouncement(db, { companyId, runId: sourceRunId, agentId }, {
+      schema: "paperclip.provider-identity.v1", runId: sourceRunId, protocol: "codex_owned_v1", route: "router",
+      machine: "role-host-7", providerPid: ENGINE_PID, providerStartedAt: STARTED, providerName: "codex" })).toEqual({ recorded: true });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+      status: "active", ownerType: "board", returnOwnerAgentId: agentId, cause: "legacy_execution_requires_reconciliation",
+      fingerprint: `legacy-execution:${sourceRunId}`, nextAction: "Inspect the original failure.", maxAttempts: 3,
+      createdAt: finishedAt, evidence: { runId: sourceRunId, originalFailureCode: "process_lost" } });
+    mockAdapterExecute.mockClear();
+    return { companyId, agentId, issueId, sourceRunId, since: new Date() };
+  }
+  type Fixture = Awaited<ReturnType<typeof seed>>;
+
+  /** The runs of the role created since the cut. */
+  const runsAfter = (f: Fixture) => db.select().from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, f.companyId), gt(heartbeatRuns.createdAt, f.since)));
+  const continuationRecords = (f: Fixture) => db.select().from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.sourceIssueId, f.issueId), sql`${issueRecoveryActions.evidence}->'freshContinuation' is not null`));
+  const executions = (f: Fixture) => mockAdapterExecute.mock.calls.filter(([context]) => context?.agent.id === f.agentId);
+  const trace = async (f: Fixture) => JSON.stringify({
+    holds: (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId)))
+      .map(hold => [hold.status, hold.outcome, hold.evidence.freshContinuation, hold.evidence.continuationDelivery]),
+    wakes: (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+      .map(wake => [wake.status, wake.reason, wake.error]),
+    runs: (await runsAfter(f)).map(run => [run.status, run.contextSnapshot?.wakeReason, run.contextSnapshot?.forceFreshSession]),
+  });
+
+  /** Every way the fallback is asked to continue the task: the disposition, the held sweep, a system wake, the delivery. */
+  async function askTheFallbackEveryWay(f: Fixture) {
+    const asked = await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.sourceRunId, trigger: "recovery_refused" });
+    await continueHeldExecutions(db, new Date(Date.now() + 2 * 60 * 60_000));
+    await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      payload: { issueId: f.issueId }, requestedByActorType: "system", requestedByActorId: "idle-task-sweep",
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_continuation_needed" } }).catch(() => null);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    return asked;
+  }
+
+  /** The server's own observation of the machine: the announced engine is absent and nothing was born since it started. */
+  const recordEngineStopProof = (f: Fixture) => appendHeartbeatRunEvent(db, { companyId: f.companyId, runId: f.sourceRunId,
+    agentId: f.agentId, eventType: PROVIDER_STOP_OBSERVATION_RECORDED, stream: "system", level: "info", message: "observed",
+    payload: { schema: "paperclip.provider-stop-observation.v1", runId: f.sourceRunId, observedAt: new Date().toISOString(),
+      outcome: "absent", reason: null, engine: null, since: [], sinceCount: 0, stopped: [],
+      announced: { providerPid: ENGINE_PID, providerStartedAt: STARTED }, channel: "observation", recordedAt: new Date().toISOString() } });
+
+  it("a routed run cut without the proof of its engine's stop: no second engine is launched, whatever asks", async () => {
+    const f = await seed("routed");
+    expect(await askTheFallbackEveryWay(f)).toEqual({ kind: "person_owned", reason: REMOTE_ENGINE_STOP_UNPROVEN });
+    expect(await runsAfter(f), await trace(f)).toHaveLength(0);
+    expect(executions(f)).toHaveLength(0);
+    expect(await continuationRecords(f)).toHaveLength(0);
+  });
+
+  it("a run on the role's own ssh environment, released without a termination receipt: nothing starts either", async () => {
+    const f = await seed("ssh");
+    expect(await askTheFallbackEveryWay(f)).toEqual({ kind: "person_owned", reason: REMOTE_ENGINE_STOP_UNPROVEN });
+    expect(await runsAfter(f), await trace(f)).toHaveLength(0);
+    expect(executions(f)).toHaveLength(0);
+  });
+
+  it("after the proof: one continuation, in the task's folder and in the session the cut run kept", async () => {
+    const f = await seed("routed");
+    expect(await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.sourceRunId, trigger: "recovery_refused" }))
+      .toEqual({ kind: "person_owned", reason: REMOTE_ENGINE_STOP_UNPROVEN });
+    await recordEngineStopProof(f);
+    expect(await hasEngineStopProof(db, f.companyId, f.sourceRunId)).toBe(true);
+    expect(await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.sourceRunId, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded", isolation: "writer_ended" });
+    const [record] = await continuationRecords(f);
+    expect(record!.evidence.freshContinuation).toMatchObject({ isolation: "writer_ended", engineStopProvenSessionKept: true });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    const continued = (await runsAfter(f)).filter(run => run.contextSnapshot?.recoveryActionId === record!.id);
+    expect(continued, await trace(f)).toHaveLength(1);
+    expect(continued[0]!.contextSnapshot).toMatchObject({ previousRunId: f.sourceRunId, engineStopProvenSessionKept: true });
+    expect(continued[0]!.contextSnapshot?.forceFreshSession).not.toBe(true);
+    expect(continued[0]!.contextSnapshot).not.toHaveProperty("freshContinuationIsolation");
+    const [execution] = executions(f).filter(([context]) => context.runId === continued[0]!.id);
+    expect(execution![0].runtime.sessionId ?? execution![0].runtime.sessionParams?.sessionId).toBe(CUT_SESSION);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    expect((await runsAfter(f)).filter(run => run.contextSnapshot?.recoveryActionId === record!.id)).toHaveLength(1);
+  });
+
+  it("a run that ran on the server's own host: the official fallback as it is, a fresh session", async () => {
+    const f = await seed("local");
+    expect(await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.sourceRunId, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "continued" });
+    const [record] = await continuationRecords(f);
+    expect(record!.evidence.freshContinuation).not.toHaveProperty("engineStopProvenSessionKept");
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const continued = (await runsAfter(f)).filter(run => run.contextSnapshot?.recoveryActionId === record!.id);
+    expect(continued, await trace(f)).toHaveLength(1);
+    expect(continued[0]!.contextSnapshot).toMatchObject({ forceFreshSession: true });
+  });
+});
