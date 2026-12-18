@@ -58,14 +58,14 @@ const support = await getEmbeddedPostgresTestSupport();
 
   type Shape = "routed" | "ssh" | "local";
   /**
-   * A first run of the assignee whose engine opens a session, kept for the task as production keeps it; then what a
-   * server restart leaves of that run: failed (`process_lost`), its lease, and the hold on its task.
+   * An earlier turn of the assignee whose engine opened a session, kept for the task as production keeps it; then the
+   * run that resumed it, as a server restart leaves it: failed (`process_lost`), its lease, and the hold on its task.
    * - `routed`: steered, a `local` lease, and it announced its engine (a run the worker router dispatched);
    * - `ssh`: neither steered nor announced, a lease of the role's own ssh environment, released without a receipt;
    * - `local`: neither, a `local` lease: a run that ran on the server's own host.
    */
   async function seed(shape: Shape) {
-    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), sourceRunId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Cut task", defaultResponsibleUserId: "responsible-user",
       issuePrefix: `K${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`, requireBoardApprovalForNewAgents: false });
     await db.insert(authUsers).values({ id: "responsible-user", name: "Fixture user", email: "responsible-user@example.test",
@@ -83,31 +83,39 @@ const support = await getEmbeddedPostgresTestSupport();
     await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
       payload: { issueId, mutation: "update" }, requestedByActorType: "user", requestedByActorId: "responsible-user",
       contextSnapshot: { issueId, taskId: issueId, source: "issue.update" } });
-    let sourceRunId = "";
+    let openerId = "";
     await vi.waitFor(async () => {
       const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
       expect(run?.status).toBe("succeeded");
-      sourceRunId = run!.id;
+      openerId = run!.id;
     }, { timeout: 20_000, interval: 100 });
-    await heartbeat.waitForRunExecutionDrain(sourceRunId);
+    await heartbeat.waitForRunExecutionDrain(openerId);
+    // Whatever that turn's end asked of the role is set aside: the cut run below is the task's latest.
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(and(eq(heartbeatRuns.agentId, agentId),
+      inArray(heartbeatRuns.status, ["queued", "scheduled_retry"])));
+    await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(and(
+      eq(agentWakeupRequests.agentId, agentId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"])));
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    await db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: new Date() })
+      .where(and(eq(issueRecoveryActions.sourceIssueId, issueId), inArray(issueRecoveryActions.status, ["active", "escalated"])));
+    const [opener] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, openerId));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    // The run that resumed that session, cut by a server restart.
+    const cutAt = new Date();
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, runtimeMode: "legacy",
+      invocationSource: "assignment", issueId, status: "failed", errorCode: "process_lost",
+      error: "Process lost -- server may have restarted; retrying once", startedAt: cutAt, finishedAt: cutAt, createdAt: cutAt,
+      responsibleUserId: opener!.responsibleUserId, contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" },
+      runnerProfileJson: { ...(opener!.runnerProfileJson ?? {}),
+        ...(shape === "routed" ? { adapterInteractiveProtocol: "adapter_interactive_v1" } : {}) } });
+    await db.update(agentTaskSessions).set({ lastRunId: sourceRunId }).where(and(eq(agentTaskSessions.companyId, companyId),
+      eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId)));
     const [session] = await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId),
       eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId)));
     expect(session).toMatchObject({ sessionDisplayId: CUT_SESSION, lastRunId: sourceRunId });
-    // What a server restart leaves of that run. Nothing else was asked of the role since.
-    const finishedAt = new Date(Date.now() - 60_000);
-    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, sourceRunId));
-    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "process_lost",
-      error: "Process lost -- server may have restarted; retrying once", finishedAt,
-      runnerProfileJson: { ...(source!.runnerProfileJson ?? {}),
-        ...(shape === "routed" ? { adapterInteractiveProtocol: "adapter_interactive_v1" } : {}) } })
-      .where(eq(heartbeatRuns.id, sourceRunId));
-    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(and(eq(heartbeatRuns.agentId, agentId),
-      ne(heartbeatRuns.id, sourceRunId), inArray(heartbeatRuns.status, ["queued", "scheduled_retry"])));
-    await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(and(
-      eq(agentWakeupRequests.agentId, agentId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"])));
+    const finishedAt = cutAt;
     await db.update(issues).set({ status: "blocked", blockedTransitionAt: finishedAt, executionRunId: null, checkoutRunId: null })
       .where(eq(issues.id, issueId));
-    await db.delete(environmentLeases).where(eq(environmentLeases.heartbeatRunId, sourceRunId));
     const environmentId = shape === "ssh"
       ? (await db.insert(environments).values({ name: `Role machine ${companyId.slice(0, 8)}`, driver: "ssh",
         config: { host: "role-host-7", port: 22, username: "worker", remoteWorkspacePath: "/srv/work" } }).returning())[0]!.id
@@ -119,21 +127,18 @@ const support = await getEmbeddedPostgresTestSupport();
     if (shape === "routed") expect(await recordProviderIdentityAnnouncement(db, { companyId, runId: sourceRunId, agentId }, {
       schema: "paperclip.provider-identity.v1", runId: sourceRunId, protocol: "codex_owned_v1", route: "router",
       machine: "role-host-7", providerPid: ENGINE_PID, providerStartedAt: STARTED, providerName: "codex" })).toEqual({ recorded: true });
-    // The hold a restart leaves is the task's one active hold: whatever the first run's own end left is set aside.
-    await db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: new Date() })
-      .where(and(eq(issueRecoveryActions.sourceIssueId, issueId), inArray(issueRecoveryActions.status, ["active", "escalated"])));
     await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
       status: "active", ownerType: "board", returnOwnerAgentId: agentId, cause: "legacy_execution_requires_reconciliation",
       fingerprint: `legacy-execution:${sourceRunId}`, nextAction: "Inspect the original failure.", maxAttempts: 3,
       createdAt: finishedAt, evidence: { runId: sourceRunId, originalFailureCode: "process_lost" } });
     mockAdapterExecute.mockClear();
-    return { companyId, agentId, issueId, sourceRunId, since: new Date() };
+    return { companyId, agentId, issueId, sourceRunId, since: cutAt };
   }
   type Fixture = Awaited<ReturnType<typeof seed>>;
 
   /** The runs of the role created since the cut. */
   const runsAfter = (f: Fixture) => db.select().from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, f.companyId), gt(heartbeatRuns.createdAt, f.since)));
+    .where(and(eq(heartbeatRuns.companyId, f.companyId), gt(heartbeatRuns.createdAt, f.since), ne(heartbeatRuns.id, f.sourceRunId)));
   const continuationRecords = (f: Fixture) => db.select().from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.sourceIssueId, f.issueId), sql`${issueRecoveryActions.evidence}->'freshContinuation' is not null`));
   const executions = (f: Fixture) => mockAdapterExecute.mock.calls.filter(([context]) => context?.agent.id === f.agentId);
