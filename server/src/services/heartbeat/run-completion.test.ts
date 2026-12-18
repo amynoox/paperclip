@@ -36,6 +36,7 @@ import { environmentTaskErrorCodeData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
 import { RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { STORAGE_CREDENTIALS_REJECTED_HELD_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_HELD_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY } from "../../storage/storage-unavailable.js";
 import { withS3FailureDiagnostics } from "../../storage/s3-failure.js";
+import { WORKSPACE_RESTORE_LOCK_BUSY_CODE, WORKSPACE_RESTORE_LOCK_BUSY_EVENT } from "../workspace-restore-lock-busy.js";
 import { WORKSPACE_RUNTIME_UPDATING_RETRY, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 import { logger } from "../../middleware/logger.js";
 import { unprocessable } from "../../errors.js";
@@ -1036,6 +1037,43 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const run = await read(f.run.id);
     expect(run.errorCode).toBe("provider_quota");
     expect(run.resultJson).not.toHaveProperty("failureCause");
+  });
+
+  // STUDIO-0190: the end-of-run copy-back gave up on a busy shared merge lock.
+  const restoreLockTimeout = () => {
+    const timeout = Object.assign(new Error("Timed out waiting for workspace restore lock at /srv/private/locks/abc"), {
+      code: "ERR_WORKSPACE_RESTORE_LOCK_TIMEOUT",
+      workspaceRestoreLock: { operation: "workspace_merge", holderOperation: "agent_directory_collect", ownerState: "alive",
+        knownLocalHolder: true, ownerSameProcess: true, ownerPredatesProcess: false, ownerAgeMs: 612_000, waitMs: 600_000, pid: 4242 },
+    });
+    return new Error("Failed to restore workspace changes from the remote runtime", { cause: timeout });
+  };
+
+  it("records the lock holder and retries a run whose copy-back found the restore lock busy", async () => {
+    const f = await fixture();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled", run: { id: "retry" } } as never);
+    await f.completion.failRun(f.failure(restoreLockTimeout()));
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: WORKSPACE_RESTORE_LOCK_BUSY_CODE });
+    const [event] = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, f.run.id),
+      eq(heartbeatRunEvents.eventType, WORKSPACE_RESTORE_LOCK_BUSY_EVENT)));
+    expect(event).toMatchObject({ level: "warn", payload: { restoreLock: { operation: "workspace_merge",
+      holderOperation: "agent_directory_collect", ownerState: "alive", ownerAgeMs: 612_000, waitMs: 600_000 } } });
+    expect(JSON.stringify(event!.payload)).not.toContain("/srv/private");
+    expect(JSON.stringify(event!.payload)).not.toContain("4242");
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: true }));
+  });
+
+  it.each(["retry_exhausted", "not_scheduled"] as const)("hands a busy restore lock to issue recovery when the run retry is %s", async outcome => {
+    const f = await fixture();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome } as never);
+    await f.completion.failRun(f.failure(restoreLockTimeout()));
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: WORKSPACE_RESTORE_LOCK_BUSY_CODE });
+    expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).toHaveBeenCalledOnce();
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: false }));
   });
 
   it("keeps an ordinary adapter failure on the normal recovery path", async () => {

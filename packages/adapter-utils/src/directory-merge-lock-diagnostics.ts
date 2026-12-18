@@ -6,6 +6,7 @@ const OPERATIONS = [
   "agent_directory_collect",
   "agent_directory_checkpoint",
   "agent_directory_handoff",
+  "workspace_merge",
 ] as const satisfies readonly DirectoryMergeLockOperation[];
 // Fails to compile when the lock module adds an operation this list omits.
 const OPERATIONS_COMPLETE: [Exclude<DirectoryMergeLockOperation, typeof OPERATIONS[number]>] extends [never] ? true : false = true;
@@ -20,6 +21,8 @@ const MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
  */
 export interface DirectoryMergeLockTimeoutDiagnostics {
   operation?: DirectoryMergeLockOperation;
+  /** The operation the lock holder recorded when it took the lock. */
+  holderOperation?: DirectoryMergeLockOperation;
   ownerState?: typeof OWNER_STATES[number];
   knownLocalHolder?: boolean;
   ownerSameProcess?: boolean;
@@ -49,6 +52,9 @@ export function directoryMergeLockTimeoutDiagnosticsFor(error: unknown): Directo
   const operation = read(lock, "operation");
   const operationLabel = OPERATIONS.find((value) => value === operation);
   if (operationLabel) diagnostics.operation = operationLabel;
+  const holderOperation = read(lock, "holderOperation");
+  const holderOperationLabel = OPERATIONS.find((value) => value === holderOperation);
+  if (holderOperationLabel) diagnostics.holderOperation = holderOperationLabel;
   const ownerState = read(lock, "ownerState");
   const ownerStateLabel = OWNER_STATES.find((value) => value === ownerState);
   if (ownerStateLabel) diagnostics.ownerState = ownerStateLabel;
@@ -61,4 +67,19 @@ export function directoryMergeLockTimeoutDiagnosticsFor(error: unknown): Directo
     if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_DURATION_MS) diagnostics[field] = value;
   }
   return diagnostics;
+}
+
+/**
+ * Like {@link directoryMergeLockTimeoutDiagnosticsFor}, but also looks through
+ * the `cause` chain (bounded), because callers often wrap the lock timeout.
+ * Returns `null` when no directory-merge lock timeout is in the chain.
+ */
+export function directoryMergeLockTimeoutDiagnosticsInChain(error: unknown): DirectoryMergeLockTimeoutDiagnostics | null {
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current; depth += 1) {
+    const diagnostics = directoryMergeLockTimeoutDiagnosticsFor(current);
+    if (diagnostics) return diagnostics;
+    current = read(current, "cause");
+  }
+  return null;
 }
