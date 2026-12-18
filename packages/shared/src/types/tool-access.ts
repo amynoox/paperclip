@@ -1667,6 +1667,8 @@ export interface ToolTrustRuleArgumentFilters {
   fieldMatches?: Record<string, string>;
   fieldExists?: string[];
   fieldAbsent?: string[];
+  /** Top-level argument fields allowed; any other top-level field fails the filter. */
+  onlyFields?: string[];
 }
 
 export interface ToolPolicyConditions {
@@ -1677,6 +1679,8 @@ export interface ToolPolicyConditions {
     fieldMatches?: Record<string, string>;
     fieldExists?: string[];
     fieldAbsent?: string[];
+    /** Top-level argument fields allowed; any other top-level field fails the condition. */
+    onlyFields?: string[];
   };
   args?: ToolPolicyConditions["arguments"];
   actor?: ToolAccessSelector;
