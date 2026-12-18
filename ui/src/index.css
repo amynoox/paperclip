@@ -1115,8 +1115,11 @@ html[data-section-rail="true"] .paperclip-app-shell[data-mobile="true"][data-key
   padding-bottom: 0;
 }
 
-/* Floating cards on the phone keep clear of the rail and no longer wait above a bottom bar. */
+/* Floating cards on the phone keep clear of the rail and no longer wait above a bottom bar. The bottom bar's
+   height is zero while the rail is shown, so every offset built on it (toasts, notices, the selection bar,
+   save bars, the pinned composer's visible-nav offset) sits at the bottom edge instead of above a missing bar. */
 html[data-section-rail="true"] {
+  --mobile-nav-height: 0px;
   --announcement-available-width: calc(100vw - var(--spacing) * 6 - var(--section-rail-inset));
   --announcement-mobile-bottom: calc(var(--spacing) * 3 + env(safe-area-inset-bottom, 0px));
 }
