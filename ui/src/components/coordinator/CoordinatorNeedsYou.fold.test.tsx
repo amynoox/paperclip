@@ -11,9 +11,15 @@ import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 
 // STUDIO-0133: an open Inbox card folds to one bar and reopens as it was.
 
+// The stand-ins are stable: the page re-runs its panel effects when they change.
 const fixture = vi.hoisted(() => ({
   items: [] as AttentionItem[],
   mobile: false,
+  openPanel: vi.fn(),
+  closePanel: vi.fn(),
+  setPanelVisible: vi.fn(),
+  setBreadcrumbs: vi.fn(),
+  navigate: vi.fn(),
 }));
 
 vi.mock("@/api/inboxDismissals", () => ({
@@ -23,10 +29,15 @@ vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1" }),
 }));
 vi.mock("@/context/BreadcrumbContext", () => ({
-  useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
+  useBreadcrumbs: () => ({ setBreadcrumbs: fixture.setBreadcrumbs }),
 }));
 vi.mock("@/context/PanelContext", () => ({
-  usePanel: () => ({ openPanel: vi.fn(), closePanel: vi.fn(), setPanelVisible: vi.fn(), panelVisible: false }),
+  usePanel: () => ({
+    openPanel: fixture.openPanel,
+    closePanel: fixture.closePanel,
+    setPanelVisible: fixture.setPanelVisible,
+    panelVisible: false,
+  }),
 }));
 vi.mock("@/context/SidebarContext", () => ({
   useSidebar: () => ({ isMobile: fixture.mobile }),
@@ -36,7 +47,7 @@ vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
 }));
 vi.mock("@/lib/router", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/router")>()),
-  useNavigate: () => vi.fn(),
+  useNavigate: () => fixture.navigate,
 }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: async () => [] } }));
 vi.mock("@/api/projects", () => ({ projectsApi: { list: async () => [] } }));
