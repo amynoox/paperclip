@@ -119,6 +119,9 @@ const support = await getEmbeddedPostgresTestSupport();
     if (shape === "routed") expect(await recordProviderIdentityAnnouncement(db, { companyId, runId: sourceRunId, agentId }, {
       schema: "paperclip.provider-identity.v1", runId: sourceRunId, protocol: "codex_owned_v1", route: "router",
       machine: "role-host-7", providerPid: ENGINE_PID, providerStartedAt: STARTED, providerName: "codex" })).toEqual({ recorded: true });
+    // The hold a restart leaves is the task's one active hold: whatever the first run's own end left is set aside.
+    await db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: new Date() })
+      .where(and(eq(issueRecoveryActions.sourceIssueId, issueId), inArray(issueRecoveryActions.status, ["active", "escalated"])));
     await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
       status: "active", ownerType: "board", returnOwnerAgentId: agentId, cause: "legacy_execution_requires_reconciliation",
       fingerprint: `legacy-execution:${sourceRunId}`, nextAction: "Inspect the original failure.", maxAttempts: 3,

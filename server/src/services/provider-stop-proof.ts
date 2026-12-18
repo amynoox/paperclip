@@ -642,12 +642,12 @@ export const REMOTE_ENGINE_STOP_UNPROVEN = "remote_engine_stop_unproven";
  * the kept session and folder (STUDIO-0075).
  *
  * - On another machine: the run started (a run that never did, or that the server cancelled before its adapter was
- *   entered, launched no engine), and it held an environment lease that is not `local` (the role's own ssh
- *   environment, or a plugin's), or it was steered (a run the worker router dispatched holds a `local` lease), or it
- *   announced its engine.
+ *   entered, launched no engine), and it held a lease of an ssh environment (the role's own), or it was steered (a
+ *   run the worker router dispatched holds a `local` lease), or it announced its engine. A sandbox provider's lease
+ *   is left to the official fallback, which fences its workspace epoch.
  * - Proven: the server's own observation of that engine (hasEngineStopProof). For a run that neither announced an
- *   engine nor was steered, also a termination receipt on each of its leases that is not local: the proof a person's
- *   message needs after such a run (explicit-native-continuation.ts).
+ *   engine nor was steered, also a termination receipt on each of its ssh leases: the proof a person's message needs
+ *   after such a run (explicit-native-continuation.ts).
  *
  * Null for any other run: the official fallback is left as it is. A pause cut does not reach the fallback (the
  * official fallback leaves `agent_paused` to a person); its own rule is above (decideUnprovenContinuation).
@@ -657,7 +657,7 @@ export async function remoteEngineStopOf(db: Db, run: Pick<typeof heartbeatRuns.
   if (run.runtimeMode !== "legacy" || !run.startedAt || isPreDispatchCancellation(run)) return null;
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, run.companyId),
     eq(environmentLeases.heartbeatRunId, run.id)));
-  const remote = leases.filter(lease => lease.provider && lease.provider !== "local");
+  const remote = leases.filter(lease => lease.provider === "ssh");
   const steered = run.runnerProfileJson?.adapterInteractiveProtocol === STEERED_PROTOCOL;
   const announced = await readProviderIdentityAnnouncement(db, run.companyId, run.id) !== null;
   if (!remote.length && !steered && !announced) return null;
