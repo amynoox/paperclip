@@ -7069,9 +7069,8 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.status, "pending"),
-            // Completed work retains ordinary historical questions for later
-            // human answers. Cancellation and governed requests still expire.
-            issue.status === "done" ? sql`not ${historicalQuestionCondition()}` : undefined,
+            // STUDIO-0167: ordinary historical questions expire when their task closes,
+            // done included: a closed task keeps no open question.
             // A routine offer is made after the task is done and stays open;
             // cancelling the task still withdraws it.
             issue.status === "done" ? ne(issueThreadInteractions.kind, "suggest_routine") : undefined,

@@ -1,9 +1,8 @@
-import { and, eq, gte, or, sql } from "drizzle-orm";
+import { and, eq, gte, notInArray, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { issues, issueThreadInteractions } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
-import { historicalQuestionCondition } from "./issue-question-context.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 
 const SWEEP_SOURCE = "attention.closed_issue_sweep";
@@ -16,10 +15,11 @@ const SWEEP_SOURCE = "attention.closed_issue_sweep";
  *
  * Each issue goes through `expirePendingInteractionsForTerminalIssue`, so the
  * rules stay in one place: a cancelled issue expires every pending card, and a
- * done issue keeps its ordinary historical questions answerable. The candidate
- * query uses the same conditions, so a second run finds nothing and changes
- * nothing. It runs once per server start; it recovers durable rows and is not
- * a polling loop.
+ * done issue expires every pending card except the offers and proposals that
+ * stay open after done (STUDIO-0167: ordinary historical questions expire
+ * too). The candidate query uses the same conditions, so a second run finds
+ * nothing and changes nothing. It runs once per server start; it recovers
+ * durable rows and is not a polling loop.
  */
 export async function expirePendingInteractionsOnClosedIssues(db: Db) {
   const candidates = await db
@@ -38,7 +38,14 @@ export async function expirePendingInteractionsOnClosedIssues(db: Db) {
       eq(issueThreadInteractions.status, "pending"),
       or(
         eq(issues.status, "cancelled"),
-        and(eq(issues.status, "done"), sql`not ${historicalQuestionCondition()}`),
+        // STUDIO-0167: the kinds that stay open on a done task, as in
+        // expirePendingInteractionsForTerminalIssue.
+        and(eq(issues.status, "done"), notInArray(issueThreadInteractions.kind, [
+          "suggest_routine",
+          "propose_responsibility_bar",
+          "propose_automation",
+          "propose_dashboard_changes",
+        ])),
       ),
     ));
 

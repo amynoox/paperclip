@@ -12532,8 +12532,8 @@ export function issueService(db: Db) {
             await finalizeSummarySlotsForTerminalIssue(tx, updated);
             // Every terminal transition funnels through here, including direct
             // service callers (tree control, recovery, status cards)
-            // that never touch the HTTP routes. Governed cards expire; ordinary
-            // historical questions remain answerable after completion.
+            // that never touch the HTTP routes. Governed cards expire, and so do
+            // ordinary historical questions (STUDIO-0167).
             // Dynamic import breaks the module
             // cycle (issue-thread-interactions.js imports issueService).
             const { issueThreadInteractionService } =

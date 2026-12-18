@@ -1719,6 +1719,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       for (const interaction of visibleInteractionRows) {
         const issue = getInteractionIssue(interaction.issueId);
         if (!issue) continue;
+        // STUDIO-0167: a card on a closed task has expired; it is no longer in the queue.
+        // Approvals keep the official stale label.
+        if (issue.status === "done" || issue.status === "cancelled") continue;
         const payload = readRecord(interaction.payload);
         const isPlanTarget = interaction.kind === "request_confirmation" && isPlanDocumentTarget(payload);
         const dedupKey = `interaction:${interaction.id}`;

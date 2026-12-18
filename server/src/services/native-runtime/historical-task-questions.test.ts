@@ -196,13 +196,14 @@ describe("historical task questions", () => {
     if (mode === "dismissed-review") {
       expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.question.id)))[0]).toMatchObject({ status: "expired", dismissedByUserId: "board-user" });
     } else if (historical) {
+      // STUDIO-0167: a closed task keeps no open question; the historical question expires with it.
       expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.question.id)))
-        .toEqual([expect.objectContaining({ status: "pending", result: null, resolvedAt: null })]);
-      const answered = await issueThreadInteractionService(db).answerQuestions(
+        .toEqual([expect.objectContaining({ status: "expired", result: expect.objectContaining({ outcome: "issue_closed" }) })]);
+      // A board answer on the done task is refused: the question closed with its task.
+      await expect(issueThreadInteractionService(db).answerQuestions(
         { id: f.issueId, companyId: f.companyId, status: "done" }, f.question.id,
-        { answers: [{ questionId: "configuration", optionIds: ["configured"] }] }, { userId: "board-user" });
-      expect(answered).toMatchObject({ status: "answered", resolvedByUserId: "board-user",
-        result: { answers: [{ questionId: "configuration", optionIds: ["configured"] }] } });
+        { answers: [{ questionId: "configuration", optionIds: ["configured"] }] }, { userId: "board-user" }))
+        .rejects.toMatchObject({ status: 409, details: { code: "interaction_issue_closed" } });
       expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0].status).toBe("done");
       expect(await db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.issueId, f.issueId)))
         .toEqual([]);
