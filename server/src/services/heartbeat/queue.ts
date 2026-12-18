@@ -1,6 +1,7 @@
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
+import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "../recovery/review-path-recovery.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { agentCommentHeldByDependencies, allUnresolvedBlockersCancelled, HELD_DEPENDENCY_COMMENT_IDS_KEY,
   HELD_DEPENDENCY_HANDOVER_AT_KEY, HELD_DEPENDENCY_OLDER_COUNT_KEY, HELD_DEPENDENCY_REASON_KEY, HELD_DEPENDENCY_TRACE_KEY,
@@ -4753,8 +4754,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // diagnostic; the sweep of STUDIO-0041 (resumeDeferredExecutionReceipts) re-admits it through ordinary admission
             // once the task has no execution blocker left. One kept wake per assignee and task: a later one of the same kind
             // is counted on it.
+            // The review-path recovery wake is not a hand-over: the holding run's own completion queues it about itself.
+            // Kept and replayed once the lease is released, it became a second run that exhausted the one-shot review-path
+            // recovery and blocked the issue (TR-1318). It stays a skipped diagnostic, as before this hook.
             const keepOwnershipHandoverWake = isPreviousOwnerHold(executionBlocker) && issue.assigneeAgentId === agentId
               && !OWNERSHIP_HOLD_UNSWEPT_KEY_RE.test(opts.idempotencyKey ?? "")
+              && reason !== ISSUE_REVIEW_PATH_LOST_WAKE_REASON
               ? async (condition: { recoveryActionId: string | null; reason: string; message: string }) => {
                 // A kept wake of ANOTHER agent on this task belongs to an assignee the task has left since: retire it now, so
                 // that no release ever promotes a former assignee.
