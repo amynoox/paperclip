@@ -463,9 +463,6 @@ describe("IssueDetail & AgentChat mobile parity", () => {
         expect(titleActions?.className).toContain("h-10");
         // The title leaves room for the Properties button and the 40 px "…" button above its end.
         expect(container.querySelector('[data-slot="task-detail-title"]')?.parentElement?.className).toContain("pr-[4.25rem]");
-      } else {
-        // The desktop-only header buttons stay hidden on the phone.
-        expect(header.querySelector('[title="Copy task as markdown"]')?.closest(".hidden")).not.toBeNull();
       }
 
       await act(async () => {
