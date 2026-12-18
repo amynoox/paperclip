@@ -31,7 +31,8 @@ vi.mock("../adapters/index.ts", async () => {
 // of the task, and a system wake that comes while that continuation has no run yet is skipped as
 // `issue_continuation_pending`. The question wake of a role named by a card on the task, which is not the task's
 // assignee, came from an agent, a plugin or the replay after a pause, so it counted as such a wake and was dropped for
-// good. That role only answers its card: it still wakes once, and the task's continuation still runs once.
+// good. That role only answers its card: it still wakes once, and the task's continuation still runs once, after the
+// card is answered (F26: a held run with an open card waits for the card).
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("question wake of a non-assignee responder on a task whose continuation is pending", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -113,7 +114,18 @@ const support = await getEmbeddedPostgresTestSupport();
     return run;
   }
 
-  /** The responder answered its card once, and the delivery pass then starts the task's continuation, once. */
+  /** The continuation's own wake, as the delivery pass sends it (execution-recovery-resolution.ts). */
+  const continuationWake = (f: Fixture, recoveryActionId: string) => heartbeat.wakeup(f.assignee, { source: "automation",
+    triggerDetail: "system", reason: "issue_recovery_action_restored", idempotencyKey: `execution-reconciliation:${recoveryActionId}`,
+    payload: { issueId: f.issueId, recoveryActionId }, requestedByActorType: "system", requestedByActorId: "execution-recovery",
+    contextSnapshot: { issueId: f.issueId, taskId: f.issueId, recoveryActionId, previousRunId: f.sourceRunId,
+      retryOfRunId: f.sourceRunId, forceFreshSession: true, wakeReason: "issue_recovery_action_restored", source: "execution.reconciled" } });
+
+  /**
+   * The responder answered its card once. While the card is pending the task's continuation does not start, neither
+   * by the delivery pass nor by the admission of its own wake (F26: a held run with an open card waits for the card,
+   * whoever the card is addressed to). Once the card is answered the delivery pass starts it, once.
+   */
   async function expectAnswerThenOneContinuation(f: Fixture, interactionId: string) {
     const answer = await settledResponderRun(f);
     expect(answer.contextSnapshot).toMatchObject({ issueId: f.issueId, wakeReason: "interaction_pending", interactionId });
@@ -123,6 +135,20 @@ const support = await getEmbeddedPostgresTestSupport();
     // The responder's run did not take the task's continuation: it is still the assignee's to start.
     expect(await runsOf(f, f.assignee)).toHaveLength(0);
     expect((await continuationRecord(f))!.evidence).toMatchObject({ continuationDelivery: "pending" });
+    // The card is still pending: the delivery pass keeps the continuation pending.
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    expect(await runsOf(f, f.assignee), await trace(f)).toHaveLength(0);
+    const record = await continuationRecord(f);
+    expect(record!.evidence).toMatchObject({ continuationDelivery: "pending" });
+    // Its own wake, admitted while the card is pending, starts nothing either.
+    expect(await continuationWake(f, record!.id)).toBeNull();
+    expect(await runsOf(f, f.assignee), await trace(f)).toHaveLength(0);
+    expect(executionsOf(f.assignee)).toHaveLength(0);
+    expect((await continuationRecord(f))!.evidence).toMatchObject({ continuationDelivery: "pending" });
+    // The card is answered: the next delivery pass starts the continuation, once.
+    await db.update(issueThreadInteractions).set({ status: "accepted", resolvedAt: new Date() })
+      .where(eq(issueThreadInteractions.id, interactionId));
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     const continued = await runsOf(f, f.assignee);

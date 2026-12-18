@@ -144,19 +144,30 @@ function holdRunId(evidence: Record<string, unknown>): string | null {
   return typeof value === "string" ? value : null;
 }
 
+/**
+ * A pending approval or an active pending card on the task, whoever it is addressed to. STUDIO-0075 (F26): read again
+ * when a recorded continuation is delivered and admitted, not only when it is recorded: a held run with an open card
+ * waits for the card.
+ */
+export async function pendingTaskDecision(tx: Db, companyId: string, issueId: string): Promise<"approval_pending" | "question_pending" | null> {
+  const [approval] = await tx.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, and(
+    eq(approvals.id, issueApprovals.approvalId), eq(approvals.companyId, companyId),
+  )).where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issueId),
+    inArray(approvals.status, ["pending", "revision_requested"]))).limit(1);
+  if (approval) return "approval_pending";
+  const [question] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
+    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
+  if (question) return "question_pending";
+  return null;
+}
+
 /** Task-level waits that belong to a person. Read under the task lock. */
 async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect;
   run: typeof heartbeatRuns.$inferSelect }): Promise<string | null> {
   const { companyId, issue, run } = input;
-  const [approval] = await tx.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, and(
-    eq(approvals.id, issueApprovals.approvalId), eq(approvals.companyId, companyId),
-  )).where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issue.id),
-    inArray(approvals.status, ["pending", "revision_requested"]))).limit(1);
-  if (approval) return "approval_pending";
-  const [question] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
-    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issue.id),
-    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
-  if (question) return "question_pending";
+  const decision = await pendingTaskDecision(tx, companyId, issue.id);
+  if (decision) return decision;
   const [agent] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState }).from(agents)
     .where(and(eq(agents.companyId, companyId), eq(agents.id, run.agentId)));
   if (!agent || ["paused", "terminated", "pending_approval"].includes(agent.status) || agent.lifecycleState !== "ready")

@@ -44,7 +44,7 @@ import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
 import { continuationDeliveryDue, deferForUnwakeableAssignee, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
-import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, recordFreshContinuationCheck,
+import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, pendingTaskDecision, recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { continueNativeInterruption, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
@@ -780,6 +780,9 @@ export async function deliverReconciledExecutions(
               });
             continue;
           }
+          // STUDIO-0075 (F26): a held run with an open card waits for the card. A pending approval or card on the task,
+          // whoever it is addressed to, keeps the continuation pending; the next pass after its answer starts it.
+          if (await pendingTaskDecision(db, action.companyId, task.id)) { await deferRefusedContinuation(action); continue; }
         }
         if (await deferForUnwakeableAssignee(db, action)) { seenAgents.add(action.returnOwnerAgentId); continue; }
         if (!await agentHasRoom(action, action.returnOwnerAgentId, kind)) {

@@ -14,7 +14,7 @@ import { EXECUTION_OWNER_STALL_NOTICE_MS, noteStalledExecutionOwner } from "./ex
 import { OWNER_LEASE_NOT_RELEASED_ACTION, OWNER_PROCESS_STILL_RUNNING_ACTION } from "../conversation-continuation.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattachPhaseActive } from "./run-admission.js";
-import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
+import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, pendingTaskDecision, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { refreshRunStartYieldIfStale } from "../run-start-handover.js";
@@ -4776,6 +4776,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   delivery: intervening ? "delivered" : "invalidated", continuationRunId: intervening?.id ?? null });
                 return { kind: "skipped" as const };
               }
+              // STUDIO-0075 (F26): a held run with an open card waits for the card. Read again under the task lock: the
+              // continuation stays pending, and the delivery pass starts it once the card or approval is answered.
+              if (await pendingTaskDecision(tx as unknown as Db, issue.companyId, issue.id)) return { kind: "skipped" as const };
             }
             const [reconciledRun] = await tx.select().from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sourceRunId),
