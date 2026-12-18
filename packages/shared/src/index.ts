@@ -209,6 +209,7 @@ export type {
   AttentionPersonalView,
   AttentionProjectRef,
   AttentionQueueRef,
+  AttentionNotAnswerableReason,
   AttentionResolverAudience,
   AttentionSeverity,
   AttentionSortMode,

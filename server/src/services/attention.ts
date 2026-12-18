@@ -65,7 +65,7 @@ import { authorizationService, canActorReadApproval, issueReadSqlCondition, type
 import { humanCreatedIssueCondition } from "./issue-participation.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
 import { inboxDismissalService } from "./inbox-dismissals.js";
-import { assertInteractionRoutingRecipientAllowed, issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { assertInteractionRoutingRecipientAllowed, issueThreadInteractionService, storedInteractionIsReadable } from "./issue-thread-interactions.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
@@ -142,6 +142,33 @@ const OPEN_DECISION_MAX_LIMIT = 1_000;
 const ATTENTION_PAGE_DEFAULT_LIMIT = 50;
 const ATTENTION_PAGE_MAX_LIMIT = 100;
 const ATTENTION_GRAPH_QUERY_CHUNK_SIZE = 500;
+
+/**
+ * STUDIO-0136: the open tasks among `issueIds` whose card list (`GET
+ * /issues/:id/interactions`, `listForIssue`) cannot be served because a stored
+ * card of the task no longer reads with the current card schemas. Their pending
+ * cards read "This decision is no longer available" in the Inbox and ask no
+ * gesture of the reader, so they are not counted as decisions. Read on the
+ * bench of 3 Dec 2026 (pending cards of 14-15 Nov).
+ */
+async function unreadableInteractionIssueIds(
+  db: Db,
+  companyId: string,
+  issueStatusById: ReadonlyMap<string, string>,
+) {
+  const unreadable = new Set<string>();
+  for (const issueIds of chunkValues([...issueStatusById.keys()], ATTENTION_GRAPH_QUERY_CHUNK_SIZE)) {
+    const stored = await db.select().from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.companyId, companyId),
+      inArray(issueThreadInteractions.issueId, issueIds),
+    ));
+    for (const row of stored) {
+      if (unreadable.has(row.issueId)) continue;
+      if (!storedInteractionIsReadable(row, issueStatusById.get(row.issueId)!)) unreadable.add(row.issueId);
+    }
+  }
+  return unreadable;
+}
 
 function chunkValues<T>(values: T[], size: number): T[][] {
   const chunks: T[][] = [];
@@ -1681,6 +1708,14 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
       }
 
+      const openInteractionIssueStatus = new Map<string, string>();
+      for (const interaction of visibleInteractionRows) {
+        const status = getInteractionIssue(interaction.issueId)?.status;
+        if (status && status !== "done" && status !== "cancelled") openInteractionIssueStatus.set(interaction.issueId, status);
+      }
+      const unreadableIssueIds = openInteractionIssueStatus.size > 0
+        ? await unreadableInteractionIssueIds(readDb, companyId, openInteractionIssueStatus)
+        : new Set<string>();
       for (const interaction of visibleInteractionRows) {
         const issue = getInteractionIssue(interaction.issueId);
         if (!issue) continue;
@@ -1735,6 +1770,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             interaction,
             (agentId) => companyAgentMap.get(agentId)?.name ?? null,
           ),
+          // STUDIO-0136: no decision when the task's card list cannot be read.
+          ...(unreadableIssueIds.has(interaction.issueId) ? { notAnswerableReason: "unreadable" as const } : {}),
         }), { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId }, {
           content: interaction.changeContent,
           since: interaction.createdAt,

@@ -35,6 +35,8 @@ import { expirePendingInteractionsOnClosedIssues } from "../services/closed-issu
 import { inboxDismissalService } from "../services/inbox-dismissals.js";
 import { attentionRunHistory, attentionRunHistoryQuery } from "../services/attention-provider-limits.js";
 import { pendingUserRequestRowCondition } from "../services/issue-participation.js";
+import { attentionCardKind } from "@paperclipai/shared";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 
 const TOOL_ACTION = {
   version: 1,
@@ -478,6 +480,36 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       .innerJoin(issues, eq(issues.id, issueThreadInteractions.issueId))
       .where(pendingUserRequestRowCondition(companyId, SCOTT));
     expect(mine.map((row) => row.id).sort()).toEqual([current, governed].sort());
+  });
+
+  // STUDIO-0136, bench of 3 Dec 2026: pending cards on open tasks read "This decision is no longer available"
+  // when a stored card of their task no longer reads, so the task's card list fails. They ask no gesture of
+  // the reader: not a decision, neither in the badge count nor in the Decisions section.
+  it("does not count a pending card whose task's card list cannot be read (STUDIO-0136)", async () => {
+    const { companyId, workerId } = await seedCompany();
+    const readableTask = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const brokenTask = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const answerable = await insertInteraction({ companyId, issueId: readableTask, workerId, addresseeUserId: SCOTT });
+    const besideBroken = await insertInteraction({ companyId, issueId: brokenTask, workerId, addresseeUserId: SCOTT });
+    // An older answered card whose payload the current schema refuses (a question with no option).
+    const broken = await insertInteraction({ companyId, issueId: brokenTask, workerId, kind: "ask_user_questions", ageDays: 1,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Why?", selectionMode: "single", options: [] }] } });
+    await db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: new Date() })
+      .where(eq(issueThreadInteractions.id, broken));
+
+    // What the Inbox card reads, through the same service as GET /issues/:id/interactions.
+    const interactions = issueThreadInteractionService(db);
+    await expect(interactions.listForIssue(brokenTask)).rejects.toThrow();
+    expect((await interactions.listForIssue(readableTask)).map((row) => row.id)).toEqual([answerable]);
+
+    const feed = await attentionService(db).list(companyId, { userId: SCOTT, view: "mine" });
+    const byId = new Map(feed.items.map((item) => [item.subject.id, item]));
+    expect(byId.get(answerable)?.notAnswerableReason ?? null).toBeNull();
+    expect(byId.get(besideBroken)?.notAnswerableReason).toBe("unreadable");
+    expect(attentionCardKind(byId.get(answerable)!)).toBe("decision");
+    expect(attentionCardKind(byId.get(besideBroken)!)).toBe("problem");
+    expect(feed.decisionCount).toBe(1);
+    expect((await attentionService(db).summary(companyId, { userId: SCOTT })).decisionCount).toBe(1);
   });
 
   it("counts a historical or deferred question of an open task as a decision, and drops one of a closed task (STUDIO-0136)", async () => {

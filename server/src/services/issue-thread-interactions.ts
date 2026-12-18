@@ -1084,6 +1084,24 @@ function isHeldRoutineSuggestion(row: Pick<IssueThreadInteractionRow, "kind" | "
     && issueStatus !== undefined && !isTerminalIssueStatus(issueStatus);
 }
 
+/**
+ * STUDIO-0136: whether `listForIssue` can serve this stored row of a task in
+ * `issueStatus`. A row whose payload no longer reads with the current schema
+ * (or whose kind is unknown) makes the hydration throw, and with it the whole
+ * card list of its task: every card of that task then reads "This decision is
+ * no longer available" in the Inbox. The attention feed uses this to keep such
+ * cards out of the reader's decisions.
+ */
+export function storedInteractionIsReadable(row: IssueThreadInteractionRow, issueStatus: string): boolean {
+  if (isHeldRoutineSuggestion(row, issueStatus)) return true;
+  try {
+    hydrateInteractionForIssue(row, { status: issueStatus });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function interactionNotFoundError() {
   return notFound("Interaction not found", { code: "interaction_not_found" });
 }

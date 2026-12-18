@@ -498,8 +498,14 @@ const ATTENTION_PROBLEM_SOURCE_KINDS: ReadonlySet<AttentionSourceKind> = new Set
   "recovery_action",
 ]);
 
-export function attentionCardKind(item: Pick<AttentionItem, "sourceKind" | "subject">): AttentionCardKind {
+/** STUDIO-0136: why a pending card cannot be answered from the Inbox (see `AttentionItem.notAnswerableReason`). */
+export type AttentionNotAnswerableReason = "unreadable";
+
+export function attentionCardKind(item: Pick<AttentionItem, "sourceKind" | "subject" | "notAnswerableReason">): AttentionCardKind {
   if (ATTENTION_PROBLEM_SOURCE_KINDS.has(item.sourceKind)) return "problem";
+  // STUDIO-0136: a card its task's card list cannot serve is no decision for the
+  // reader: the badge does not count it and the Inbox lists it under Problems.
+  if (item.notAnswerableReason) return "problem";
   // A review with no reviewer and no way forward is a stuck task.
   if (item.sourceKind === "review" && item.subject.metadata?.reviewAttentionState === "stalled") return "problem";
   return "decision";
@@ -674,6 +680,14 @@ export interface AttentionItem {
    * kind, whose decisions are not governed by a resolver policy.
    */
   resolverAudience?: AttentionResolverAudience | null;
+  /**
+   * STUDIO-0136: set on a pending `issue_thread_interaction` card of an open
+   * task whose card list the task cannot serve: a stored card of that task no
+   * longer reads with the current card schemas, so the task's list fails and
+   * the Inbox card reads "This decision is no longer available". It asks no
+   * gesture of the reader, so it is not a decision (`attentionCardKind`).
+   */
+  notAnswerableReason?: AttentionNotAnswerableReason | null;
   /**
    * Optional hydrated interaction record attached by task-question projections
    * so inline cards can render immediately without per-task interaction fetches.
