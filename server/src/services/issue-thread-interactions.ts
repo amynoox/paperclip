@@ -3762,6 +3762,27 @@ export function issueThreadInteractionService(
       return cancelled;
     },
 
+    // STUDIO-0167: cards left pending on a task closed before every card expired on close
+    // (ordinary historical questions on a done task) expire once at start, through the
+    // same path as a closing task. Idempotent: nothing to do next time.
+    sweepPendingInteractionsOnClosedIssues: async () => {
+      const closedIssues = await db
+        .selectDistinct({ id: issues.id, companyId: issues.companyId, status: issues.status })
+        .from(issueThreadInteractions)
+        .innerJoin(issues, eq(issueThreadInteractions.issueId, issues.id))
+        .where(
+          and(
+            eq(issueThreadInteractions.status, "pending"),
+            inArray(issues.status, ["done", "cancelled"]),
+          ),
+        );
+      let expired = 0;
+      for (const issue of closedIssues) {
+        expired += (await issueThreadInteractionService(db, opts).expirePendingInteractionsForTerminalIssue(issue)).length;
+      }
+      return { issues: closedIssues.length, expired };
+    },
+
     sweepSupersededPendingRequestConfirmations: async () => {
       const rows = await db
         .select()
@@ -5555,9 +5576,8 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.status, "pending"),
-            // Completed work retains ordinary historical questions for later
-            // human answers. Cancellation and governed requests still expire.
-            issue.status === "done" ? sql`not ${historicalQuestionCondition()}` : undefined,
+            // STUDIO-0167: every pending card expires when its task closes, ordinary
+            // historical questions included: a closed task keeps no open question.
           ),
         );
       if (rows.length === 0) return [];

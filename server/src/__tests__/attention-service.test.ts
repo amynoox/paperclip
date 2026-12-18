@@ -903,12 +903,20 @@ describeEmbeddedPostgres("attention service", () => {
     const byTitle = new Map(feed.items.filter((item) => item.sourceKind === "issue_thread_interaction").map((item) => [item.subject.title, item]));
     expect(byTitle.get("Answerable")?.notAnswerableReason ?? null).toBeNull();
     expect(byTitle.get("Pending beside a stale card")?.notAnswerableReason).toBe("unreadable");
-    expect(byTitle.get("Pending on a closed task")?.notAnswerableReason).toBe("issue_closed");
+    // STUDIO-0167: a card on a closed task has expired; it is no longer in the queue at all.
+    expect(byTitle.has("Pending on a closed task")).toBe(false);
     expect(feed.items.filter(isAttentionDecisionForViewer).map((item) => item.subject.title)).toEqual(["Answerable"]);
     expect(feed.decisionCount).toBe(1);
     const summary = await service.summary(companyId, { userId: "board-user" });
     expect(summary.decisionCount).toBe(1);
     expect(summary.totalCount).toBe(feed.totalCount);
+
+    // STUDIO-0167: the start sweep expires the stored row through the closing-task path, once.
+    expect((await interactions.sweepPendingInteractionsOnClosedIssues()).expired).toBeGreaterThanOrEqual(1);
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, closedId)))
+      .map((row) => [row.status, (row.result as { outcome?: string } | null)?.outcome])).toEqual([["expired", "issue_closed"]]);
+    expect(await interactions.sweepPendingInteractionsOnClosedIssues()).toMatchObject({ expired: 0 });
+    expect((await interactions.listForIssue(openId)).map((row) => row.status)).toEqual(["pending"]);
   });
 
   it("returns addressed interactions to board attention after addressee pause or termination", async () => {

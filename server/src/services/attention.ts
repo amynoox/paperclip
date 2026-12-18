@@ -1275,6 +1275,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       for (const interaction of visibleInteractionRows) {
         const issue = interactionIssueMap.get(interaction.issueId) ?? null;
         if (!issue) continue;
+        // STUDIO-0167: a card on a closed task has expired; it is no longer in the queue.
+        if (notAnswerable.get(interaction.id) === "issue_closed") continue;
         const payload = readRecord(interaction.payload);
         const detail = summaryOnly ? null : interactionDetail({
           kind: interaction.kind,

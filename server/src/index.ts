@@ -825,6 +825,12 @@ async function startServerWithDatabaseTeardown(
   if (confirmationSweep.expired > 0) {
     logger.info(confirmationSweep, "Expired pending confirmations superseded by newer agent requests");
   }
+  // STUDIO-0167: cards still pending on a closed task expire once, as a closing task does.
+  const closedTaskSweep = await issueThreadInteractionService(db as any)
+    .sweepPendingInteractionsOnClosedIssues();
+  if (closedTaskSweep.expired > 0) {
+    logger.info(closedTaskSweep, "Expired pending cards left on closed tasks");
+  }
   if (config.deploymentMode === "authenticated") {
     const {
       createBetterAuthHandler,
