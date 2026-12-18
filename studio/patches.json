@@ -5128,6 +5128,53 @@
         "4354282c07b9d808f797f9b6bb1103332de1cd41"
       ],
       "origin": "Request of 17 Dec 2026: choose the newer Codex models from the agent page once the Codex CLI of the agents is updated."
+    },
+    {
+      "id": "STUDIO-0164",
+      "title": "A wake refused because the task waits for its blockers programs no retry and reads as a wait, not as a failed run",
+      "status": "implemented-not-deployed",
+      "problem": "A task in review waits for a blocking task. Another agent answers one of its cards: the server creates a run, cancels it before any start (issue_dependencies_blocked), then schedules a first and a second retry that the same gate refuses. The task reads as failed three times in a row although nothing failed. Over 30 days no such retry ever ran; the assignee was always woken by the resolution of the blocker or by another wake.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Retry admission: server/src/services/heartbeat/retries.ts. Presentation: server/src/services/run-cancellation.ts and the task pages of the UI.",
+      "paths": [
+        "server/src/__tests__/heartbeat-process-recovery.test.ts",
+        "server/src/services/heartbeat/retries.ts",
+        "server/src/services/run-cancellation.test.ts",
+        "server/src/services/run-cancellation.ts",
+        "server/src/services/task-interruption-presentation.test.ts",
+        "server/src/services/task-interruption-presentation.ts",
+        "ui/src/components/IssueRunLedger.test.tsx",
+        "ui/src/components/IssueRunLedger.tsx",
+        "ui/src/components/TaskChatThread.test.tsx",
+        "ui/src/components/TaskChatThread.tsx",
+        "ui/src/components/task-chat/status-relevance.test.ts",
+        "ui/src/components/task-chat/status-relevance.ts",
+        "ui/src/context/LiveUpdatesProvider.test.ts",
+        "ui/src/context/LiveUpdatesProvider.tsx"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-17",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"issue_dependencies_blocked\"",
+          "gh search issues --repo paperclipai/paperclip \"issue_dependencies_blocked\"",
+          "gh search prs --repo paperclipai/paperclip \"dependency-blocked\""
+        ],
+        "details": "Nothing merged on master 0361d37b95. Open: paperclipai/paperclip#19923 treats a dependency-blocked dispatch as a wait in recovery, but leaves out tasks in review, which is the case seen here; paperclipai/paperclip#24033 reports the same chain of retries for issue_terminal_status."
+      },
+      "validation": "17 Dec 2026, Linux, vitest on the lot 36 sources plus this change: server, seven files around blocked tasks, retries, run presentation and model lists, 262 of 263; the other one, \"records pre-provider quota rejection\", fails the same way without the change. Recovery file (heartbeat-process-recovery): the new test passes alone. In a full run the bench was too slow for this file: with and without the change, the run stopped at its 3000 s limit with about 125 tests over their 15 s time budget. The tests that timed out with the change also timed out without it, except four at the end of the file that the run without the change never reached. The new recovery test fails without the change. Interface, task thread, run log, live updates and blocker notice: 1558 passed, 1 skipped. Typecheck: no new error in ui or the server. The task pages were not opened in a browser.",
+      "migration": "None. Runs already recorded are read with the new rule; nothing is rewritten.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure.",
+      "retireWhen": "The base schedules no retry after issue_dependencies_blocked, tasks in review included, and shows that cancellation as a wait.",
+      "upgradeDecisions": [
+        "The retry is refused only while a blocker is still open when it would be scheduled. If the blockers were resolved in between, the retry is kept as before, because the wake of their resolution may already be past.",
+        "A comment or a card answer from a person does not go through this path: it passes the blocker gate and runs at once.",
+        "The runs stay in the run log with their error code."
+      ],
+      "commits": [
+        "472fa2d5f22bace91ea71220b47d2b4fe075c4c6"
+      ],
+      "origin": "Report of 17 Dec 2026: two tasks in review were taken for failed while they waited for a blocking task."
     }
   ]
 }
