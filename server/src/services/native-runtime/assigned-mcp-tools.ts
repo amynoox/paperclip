@@ -634,18 +634,19 @@ export async function createAssignedMcpTools(input: {
         throw new Error("assigned_mcp_tool_execution_incomplete");
       }
       // The gateway normally throws provider errors. Keep a malformed or older
-      // provider response from being reported as successful through PRP. A
-      // plugin tool reports its failure as a string `error` in its own result;
-      // its message is passed on, as the MCP route does.
+      // provider response from being reported as successful through PRP.
       const toolResult = result.result;
       if (toolResult && typeof toolResult === "object" && (
         ("isError" in toolResult && toolResult.isError === true) ||
         ("error" in toolResult && typeof toolResult.error === "string")
       )) {
-        const pluginError = "error" in toolResult && typeof toolResult.error === "string" && toolResult.error.length > 0
-          ? toolResult.error
-          : undefined;
-        throw toolReportedError({ ...toolResultErrorDetails(toolResult as Record<string, unknown>), paperclipRefusal: pluginError });
+        // STUDIO-0014: a plugin tool reports its failure as a string `error` in
+        // its own result. The runner gets the plugin's bare message (or a
+        // generic one) as a 502 tool error, as before.
+        if ("error" in toolResult && typeof toolResult.error === "string") {
+          throw new ToolGatewayHttpError(502, toolResult.error.length > 0 ? toolResult.error : "The assigned tool returned an error.", "tool_error");
+        }
+        throw toolReportedError({ ...toolResultErrorDetails(toolResult as Record<string, unknown>), paperclipRefusal: undefined });
       }
       return result.result;
     },

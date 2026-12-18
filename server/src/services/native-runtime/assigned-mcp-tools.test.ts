@@ -838,8 +838,8 @@ describe("assigned MCP runner tools", () => {
     });
 
     it.each([
-      { error: "plugin refused the call", message: "assigned_tool_error: plugin refused the call" },
-      { error: "", message: "assigned_tool_error: The connected tool reported an error." },
+      { error: "plugin refused the call", message: "plugin refused the call" },
+      { error: "", message: "The assigned tool returned an error." },
     ])("rejects plugin errors through direct and wrapped calls: %j", async ({ error, message }) => {
       const f = fixture([descriptor("demo-plugin:failing")]);
       f.executeTool.mockResolvedValue({ status, result: { error } });
@@ -849,7 +849,7 @@ describe("assigned MCP runner tools", () => {
         { tool: name, arguments: {} },
         { tool: callName, arguments: { name, arguments: {} } },
       ]) {
-        await expect(assigned.execute(call)).rejects.toMatchObject({ reasonCode: "tool_error", status: 422, message });
+        await expect(assigned.execute(call)).rejects.toMatchObject({ reasonCode: "tool_error", status: 502, message });
       }
     });
   });
