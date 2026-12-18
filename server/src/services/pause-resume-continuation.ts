@@ -4,6 +4,7 @@ import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { latestAgentWorkRunOnTask } from "./latest-agent-run.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON, BUDGET_PAUSE_STOP_REASON, isGovernancePauseStop } from "./governance-pause-stop.js";
 import type { PauseResumeOperation, ResumeRequester } from "../modules/agent-lifecycle/index.js";
@@ -429,7 +430,9 @@ async function holdCutRunNotHeldYet(db: Db, input: { companyId: string; agentId:
   // A run the pause cut before it started did no work: the resume leaves it as before (not_held).
   if (!run || run.agentId !== agentId || run.runtimeMode !== "legacy" || !run.startedAt) return false;
   if (!await legacyExecutionNeedsReconciliationWithEvidence(db, run)) return false;
-  await terminalizeLegacyExecution({ db, run, status: run.status, fromStatuses: [run.status] });
+  // A row lock held past the settlement's lock_timeout rolls the whole transaction back: it is run again, as the
+  // official settlement of a legacy run does (heartbeat/run-lifecycle.ts).
+  await retryTransientLockContention(() => terminalizeLegacyExecution({ db, run, status: run.status, fromStatuses: [run.status] }));
   return Boolean((await getExecutionBlocker(db, companyId, issueId))?.recoveryActionId);
 }
 
