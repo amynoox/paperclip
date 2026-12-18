@@ -120,7 +120,9 @@ export async function deliverDecisionPush(
   for (const [userId, subscriptions] of byUser) {
     const actor = await boardActorFor(db, companyId, userId);
     if (!actor) continue;
-    const feed = await attention.list(companyId, { userId, actor, view: "mine", all: true, allowUnscopedAll: true, summaryOnly: true });
+    // The full read, not summaryOnly: the official summary read leaves card titles out,
+    // and the notification names the card.
+    const feed = await attention.list(companyId, { userId, actor, view: "mine", all: true, allowUnscopedAll: true });
     const item = feed.items.find((row) => row.sourceKind === ref.sourceKind && row.subject.id === ref.subjectId);
     if (!item || !countsAsReaderDecision(item, feed.items)) continue;
     outcome.recipients += 1;

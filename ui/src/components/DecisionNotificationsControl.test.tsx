@@ -18,6 +18,8 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("@/api/push", () => ({ pushApi: { publicKey: api.publicKey, subscribe: api.subscribe, unsubscribe: api.unsubscribe } }));
 vi.mock("@/api/attention", () => ({ attentionApi: { summary: api.summary, list: vi.fn(), taskIndex: vi.fn() } }));
+// The official count hook reads only for a signed-in person.
+vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ userId: "board-user", loaded: true }) }));
 
 // A fabricated P-256 point, never a real server key.
 const PUBLIC_KEY = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";

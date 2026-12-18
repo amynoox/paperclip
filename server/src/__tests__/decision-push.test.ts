@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, issueThreadInteractions, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "./helpers/embedded-postgres.js";
@@ -157,17 +157,26 @@ describeEmbeddedPostgres("decision push", () => {
     await expect(import("node:fs/promises").then((fs) => fs.stat(webPushVapidKeysPath()))).rejects.toThrow();
   });
 
-  it("notifies every person who can answer a new approval, each with their own count", async () => {
+  // STUDIO-0136/0140 on the official attention audiences: a push rings for the person whose Inbox
+  // decision count counts the card. An ownerless approval sits in the Unassigned pool, counted for
+  // nobody, until the company's default decision owner takes it; then it rings that person only.
+  it("notifies the person a new approval is for, with their own count", async () => {
     const f = await seed();
     await writeVapidKeysFile(resolvePaperclipInstanceRoot());
     const ownerPhone = await subscribe(f.companyId, f.owner);
     const otherPhone = await subscribe(f.companyId, f.other);
+    await approvalService(db).create(f.companyId, { type: "hire_agent", status: "pending", payload: { name: "Writer" } });
+    await flushDecisionPushes();
+    expect(sent).toEqual([]);
+
+    await db.update(companies).set({ defaultDecisionOwnerUserId: f.owner }).where(eq(companies.id, f.companyId));
     const approval = await approvalService(db).create(f.companyId, { type: "hire_agent", status: "pending", payload: { name: "Designer" } });
     await flushDecisionPushes();
-    expect(sent).toHaveLength(2);
+    expect(sent.map((entry) => entry.endpoint)).toEqual([ownerPhone.endpoint]);
+    expect(sent.some((entry) => entry.endpoint === otherPhone.endpoint)).toBe(false);
     const read = (subscriber: typeof ownerPhone) => JSON.parse(decryptWebPushBody(sent.find((entry) => entry.endpoint === subscriber.endpoint)!.body, subscriber).toString());
-    expect(read(ownerPhone)).toMatchObject({ title: "BlackBird", tag: `decision-${approval!.id}`, badgeCount: 2 });
-    expect(read(otherPhone)).toMatchObject({ title: "BlackBird", tag: `decision-${approval!.id}`, badgeCount: 1 });
+    // The earlier question and both approvals, now all the owner's.
+    expect(read(ownerPhone)).toMatchObject({ title: "BlackBird", tag: `decision-${approval!.id}`, badgeCount: 3 });
   });
 
   it("never fails the creation of the decision when the push service is unreachable", async () => {
