@@ -758,8 +758,11 @@ export async function deliverReconciledExecutions(
         // recorded already continues the task, so it is never a second run.
         const fresh = action.evidence.freshContinuation as { recordedAt?: unknown } | undefined;
         if (fresh && typeof fresh.recordedAt === "string") {
+          // STUDIO-0075 (for STUDIO-0040): only a run of the role the continuation returns to continues the task. The
+          // run of another role that answered a card on the task (a verified responder) does not.
           const [newer] = await db.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
             eq(heartbeatRuns.companyId, action.companyId), sql`${heartbeatRuns.id}::text <> ${decision.runId}`,
+            eq(heartbeatRuns.agentId, action.returnOwnerAgentId),
             or(eq(heartbeatRuns.nativeIssueId, task.id), eq(heartbeatRuns.issueId, task.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${task.id}::text`),
             sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);

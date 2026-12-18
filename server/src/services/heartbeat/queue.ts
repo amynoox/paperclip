@@ -4898,7 +4898,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             && !executionReconciliationWake;
           // A recorded fresh continuation that has no run yet is this task's
           // next run: another system wake is coalesced into it, never a second run.
-          if (systemWake && !executionBlocker && await hasPendingFreshContinuation(tx as unknown as Db, issue.companyId, issue.id)) {
+          // STUDIO-0075 (for STUDIO-0040): except the question wake of a verified responder that is not the task's
+          // assignee (the card's own wake, from an agent or a plugin, or its replay after a pause): that role answers
+          // its card and does not execute the task, so it is not the task's next run and is never dropped here.
+          if (systemWake && !executionBlocker && await hasPendingFreshContinuation(tx as unknown as Db, issue.companyId, issue.id)
+              && !(await verifyNonAssigneeAddresseeInteractionWake(tx as unknown as Db, { companyId: issue.companyId,
+                issueId: issue.id, agentId, contextSnapshot: enrichedContextSnapshot }))) {
             await tx.insert(agentWakeupRequests).values({
               ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail,
               reason: "issue_continuation_pending", payload, status: "skipped",

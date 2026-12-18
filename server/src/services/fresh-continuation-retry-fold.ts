@@ -57,8 +57,12 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
   const fresh = record.evidence.freshContinuation as { recordedAt?: unknown; isolation?: unknown } | undefined;
   const sourceRunId = (record.evidence.executionReconciliation as { runId?: unknown } | undefined)?.runId;
   if (typeof sourceRunId !== "string" || typeof fresh?.recordedAt !== "string") return null;
+  // STUDIO-0075 (for STUDIO-0040): only a run of the role the continuation returns to intervenes. The run of
+  // another role that answered a card on the task (a verified responder) does not continue the task.
   const [intervening] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), sql`${heartbeatRuns.id}::text <> ${sourceRunId}`,
+    sql`${heartbeatRuns.agentId} = (select source_run.agent_id from heartbeat_runs source_run
+      where source_run.company_id = ${input.companyId} and source_run.id::text = ${sourceRunId})`,
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}::text`),
     sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
