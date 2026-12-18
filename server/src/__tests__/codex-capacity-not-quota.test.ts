@@ -78,7 +78,8 @@ async function nextRunHold(runs: Array<{ exitCode: number | null; errorCode?: st
       status: (run.exitCode ?? 0) === 0 ? "succeeded" : "failed", errorCode: run.errorCode ?? null,
       resultJson: (run.resultJson ?? {}) as Record<string, unknown>, startedAt: at, finishedAt: at, updatedAt: at });
   }
-  return agentProviderLimitCooldown(db, { companyId, agentId, now: new Date(now) });
+  // The runs record no connection grant: the evidence is the host account's, the credential the role would use.
+  return agentProviderLimitCooldown(db, { companyId, agentId, credential: { kind: "host" }, now: new Date(now) });
 }
 
 const started = [event({ type: "thread.started", thread_id: "codex-session-1" }), event({ type: "turn.started" })];
