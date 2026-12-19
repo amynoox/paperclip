@@ -699,7 +699,8 @@ export async function resolveEnvironmentExecutionTarget(input: {
     leaseId: input.leaseId ?? null,
     remoteCwd,
     spec: {
-      useHostAuth: parsed.config.useHostAuth !== false,
+      // STUDIO-0178: only an explicit true hands the harness the remote user's own login.
+      useHostAuth: parsed.config.useHostAuth === true,
       host: parsed.config.host,
       port: parsed.config.port,
       username: parsed.config.username,

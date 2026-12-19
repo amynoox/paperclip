@@ -60,7 +60,9 @@ export async function resolveSshAuthenticationBeforeRouting(input: {
   const id = input.lowTrustIssueEnvironmentId ?? input.agentDefaultEnvironmentId ?? settings.defaultEnvironmentId;
   if (!id) return null;
   const environment = await input.environmentsSvc.getById(id);
-  return environment?.driver === "ssh" ? environment.config.useHostAuth === false ? "managed" : "host" : null;
+  // STUDIO-0178: only an explicit true uses the remote user's own login. An SSH
+  // environment saved before the setting existed keeps the agent's AI account.
+  return environment?.driver === "ssh" ? environment.config.useHostAuth === true ? "host" : "managed" : null;
 }
 
 /** Selects policy and reuse inputs; lease acquisition and cleanup belong to the executor. */

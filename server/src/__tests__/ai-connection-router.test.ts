@@ -473,7 +473,8 @@ describe("durable, authorized connection routing", () => {
       expect(run).not.toBeNull();
       await heartbeat.drainActiveRunExecutions();
       const saved = await heartbeat.getRun(run!.id);
-      if (useHostAuth === false) {
+      // STUDIO-0178: an environment saved without the setting routes the pool like an explicit false.
+      if (useHostAuth !== true) {
         expect(proposal).toHaveBeenCalled();
         expect(preparation).not.toHaveBeenCalled();
         expect(saved?.errorCode).toBe("ai_connection_pool_exhausted");

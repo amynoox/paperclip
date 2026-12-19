@@ -203,7 +203,8 @@ function normalizeNonLocalEnvironmentId(
 function readSshConfig(environment: Environment) {
   const config = environment.config ?? {};
   return {
-    useHostAuth: config.useHostAuth !== false,
+    // STUDIO-0178: an environment saved before the setting existed shows it off, as the server reads it.
+    useHostAuth: config.useHostAuth === true,
     network: config.network === "tailscale" ? "tailscale" as const : "direct" as const,
     tailscaleAuthKeySecretId: typeof (config.tailscaleAuthKeySecretRef as { secretId?: unknown } | null)?.secretId === "string"
       ? (config.tailscaleAuthKeySecretRef as { secretId: string }).secretId : "",

@@ -454,6 +454,46 @@ describe("resolveEnvironmentExecutionTarget", () => {
     expect(target).not.toHaveProperty("paperclipApiUrl");
   });
 
+  // STUDIO-0178: an SSH environment saved before the setting existed keeps the
+  // agent's AI account; only an explicit true hands the harness the remote login.
+  it.each([
+    { saved: undefined, expected: false },
+    { saved: true, expected: true },
+    { saved: false, expected: false },
+  ])("gives the harness the remote user's login only when the SSH environment says so (saved=$saved)", async ({ saved, expected }) => {
+    mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
+      driver: "ssh",
+      config: {
+        host: "ssh.example.test",
+        port: 22,
+        username: "paperclip",
+        remoteWorkspacePath: "/srv/paperclip",
+        privateKey: "PRIVATE KEY",
+        knownHosts: "[ssh.example.test]:22 ssh-ed25519 AAAA",
+        strictHostKeyChecking: true,
+        ...(saved === undefined ? {} : { useHostAuth: saved }),
+      },
+    });
+
+    const target = await resolveEnvironmentExecutionTarget({
+      db: {} as never,
+      companyId: "company-1",
+      adapterType: "codex_local",
+      environment: {
+        id: "env-ssh-1",
+        driver: "ssh",
+        config: {},
+      },
+      leaseId: "lease-ssh-1",
+      leaseMetadata: {},
+      lease: null,
+      environmentRuntime: null,
+    });
+
+    expect(target).toMatchObject({ kind: "remote", transport: "ssh" });
+    expect((target as { spec: { useHostAuth?: boolean } }).spec.useHostAuth).toBe(expected);
+  });
+
   it("exposes a sandbox runner with single-stream stdin upload disabled", async () => {
     mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
       driver: "sandbox",
