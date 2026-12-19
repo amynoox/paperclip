@@ -94,7 +94,10 @@ suite("a run cancelled while its adapter prepares never starts its provider", ()
       // The preparation step in flight finishes, then the adapter announces its invocation.
       adapter.release();
       await heartbeat.waitForRunExecutionDrain(ctx.runId, { timeoutMs: 5_000 });
-      expect(adapter.seen.metaError).toBeInstanceOf(ProviderStartRefusedError);
+      // Since the official preparation abort (#23752) the pause aborts the run's signal itself, in this process: the
+      // guard refuses the announcement with that abort reason (its first branch) before it reads the run.
+      expect(adapter.seen.metaError).toBe(ctx.signal?.reason);
+      expect((adapter.seen.metaError as Error).message).toBe("Agent paused");
       expect(adapter.seen.spawned).toBe(false);
       expect(await invokeEvents(ctx.runId)).toHaveLength(0);
       expect(ctx.signal?.aborted).toBe(true);
