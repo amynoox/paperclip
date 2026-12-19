@@ -224,6 +224,45 @@ describeEmbeddedPostgres("agent write idempotency (routes + postgres)", () => {
     expect(reused.body.code).toBe("client_request_id_reused");
   }, 30_000);
 
+  // The stored text of an agent comment has its made-up-host links made
+  // relative; a re-sent body with the same link is still the same write.
+  it("replays a re-sent agent comment whose link the server made relative", async () => {
+    const f = await seed();
+    const clientRequestId = randomUUID();
+    const prefix = f.assigneeIssue.identifier!.split("-")[0];
+    const body = { body: `See https://paperclip.local/${prefix}/issues/${f.assigneeIssue.identifier}`, clientRequestId };
+
+    const first = await request(writerApp(f)).post(`/api/issues/${f.assigneeIssue.id}/comments`).send(body);
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    expect(first.body.body).not.toBe(body.body);
+    await settle();
+    const afterFirst = await counts(f, f.assigneeIssue.id);
+
+    const second = await request(writerApp(f)).post(`/api/issues/${f.assigneeIssue.id}/comments`).send(body);
+    expect(second.status, JSON.stringify(second.body)).toBe(201);
+    expect(second.headers[IDEMPOTENT_REPLAY_HEADER]).toBe("true");
+    expect(second.body).toMatchObject({ id: first.body.id, body: first.body.body });
+    await settle();
+    expect(await counts(f, f.assigneeIssue.id)).toEqual(afterFirst);
+  }, 30_000);
+
+  it("answers a re-sent agent PATCH in the shape of the first answer, without the claim token hash", async () => {
+    const f = await seed();
+    await db.update(issues).set({ claimTokenHash: "stored-claim-token-hash" }).where(eq(issues.id, f.ownIssue.id));
+    const body = { comment: "Status note with the patch", commentClientRequestId: randomUUID() };
+
+    const first = await request(writerApp(f)).patch(`/api/issues/${f.ownIssue.id}`).send(body);
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect(first.body).not.toHaveProperty("claimTokenHash");
+
+    const second = await request(writerApp(f)).patch(`/api/issues/${f.ownIssue.id}`).send(body);
+    expect(second.status, JSON.stringify(second.body)).toBe(200);
+    expect(second.headers[IDEMPOTENT_REPLAY_HEADER]).toBe("true");
+    expect(second.body).not.toHaveProperty("claimTokenHash");
+    expect(second.body).toHaveProperty("channelPath", first.body.channelPath);
+    expect(second.body).toMatchObject({ id: f.ownIssue.id, changes: {} });
+  }, 30_000);
+
   it("reads back the caller's own comment by clientRequestId only", async () => {
     const f = await seed();
     const clientRequestId = randomUUID();
