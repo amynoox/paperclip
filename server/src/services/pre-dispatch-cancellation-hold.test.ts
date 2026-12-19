@@ -10,6 +10,7 @@ import { getExecutionBlocker } from "./execution-blocker.js";
 import * as legacyRecovery from "./legacy-execution-recovery.js";
 import { legacyExecutionNeedsReconciliation } from "./legacy-execution-recovery.js";
 import { markCancelledBeforeProcessLaunch, preDispatchCancellationResult } from "./pre-dispatch-cancellation.js";
+import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 
 /** Read from the module, so that these cases also run, and fail on their behaviour, against a server without it. */
 type Settle = (db: unknown, scope?: { runIds?: string[]; agentIds?: string[] }) => Promise<number>;
@@ -140,6 +141,20 @@ describe("the legacy hold of a run stopped before its process launch", () => {
     // Once only.
     expect(await settleHolds(db, { runIds: [f.runId] })).toBe(0);
     expect(await settledTraces(f)).toHaveLength(1);
+  });
+
+  it("settles the hold of a user's own Stop as the official preparation settlement does: confirmed, no recovery notice", async () => {
+    const f = await fixture({ marked: true, blockedByDisposition: true, runResult: {
+      cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "board-user" },
+        reason: "Stopped from the task page", recordedAt: new Date(Date.now() - 10 * MINUTE).toISOString() },
+    } });
+    expect(isAcknowledgedLegacyUserStop(await run(f))).toBe(false);
+    expect(await settleHolds(db, { runIds: [f.runId] })).toBe(1);
+    await expectSettled(f);
+    expect((await hold(f)).evidence.automaticRecovery).toBeUndefined();
+    expect((await run(f)).resultJson?.executionCancellation).toMatchObject({ state: "acknowledged", proof: "preparation_settled" });
+    expect(isAcknowledgedLegacyUserStop(await run(f))).toBe(true);
+    expect((await task(f)).status).toBe("in_progress");
   });
 
   it("settles at start the holds left on runs marked before this fix, and only those", async () => {

@@ -617,7 +617,8 @@ export const PRE_DISPATCH_CANCELLATION_HOLD_SETTLED_REASON = "legacy_stopped_bef
  * to recover, has no native finalization, and every environment lease taken for it is settled (a local lease released
  * without a failed cleanup, an ssh lease released or expired without a failed cleanup as the marker itself requires,
  * any other remote lease with its termination receipt). The hold is resolved as a false positive with the task's own
- * block undone, as for a run stopped before its adapter (settleCancelledLegacyPreparation). Left alone: a hold already
+ * block undone, as for a run stopped before its adapter (settleCancelledLegacyPreparation), including its rule for a
+ * user's own Stop (confirmed, no recovery notice). Left alone: a hold already
  * reconciled, one kept for workspace repair or system recovery. Each run in its own transaction; a failure on one run
  * never stops the others. Scoped by runs or agents when the marker is written, unscoped for the sweep at server start
  * that settles holds made before this fix. Returns the number of holds resolved.
@@ -657,11 +658,23 @@ export async function settlePreDispatchCancellationHolds(db: Db,
       const leases = await tx.select().from(environmentLeases)
         .where(and(eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id)));
       if (native || execution || !leases.every(preDispatchLeaseSettled)) return 0;
-      return (await resolveHoldsOfRunStoppedBeforeLaunch(tx as unknown as Db, run, task, new Date(), {
+      const now = new Date();
+      // A user's own Stop is settled as settleCancelledLegacyPreparation settles it: the Stop is confirmed and its
+      // holds lose the recovery notice. System cancellations keep their delivery path.
+      const cancellation = readRunCancellation(run.resultJson);
+      const operatorStop = cancellation?.expected === true && cancellation.source === "operator" && cancellation.initiator.type === "user";
+      const resolved = await resolveHoldsOfRunStoppedBeforeLaunch(tx as unknown as Db, run, task, now, {
         resolutionNote: "The run was stopped before its process was launched; there are no provider actions to reconcile.",
-        reason: PRE_DISPATCH_CANCELLATION_HOLD_SETTLED_REASON,
+        reason: PRE_DISPATCH_CANCELLATION_HOLD_SETTLED_REASON, operatorStop,
         holdConditions: [sql`not (${issueRecoveryActions.evidence} ?| array['workspaceRestoreFailure', 'workspaceRestoreRecovery', 'systemRecovery'])`],
-      })).length;
+      });
+      const receipt = run.resultJson?.executionCancellation as Record<string, unknown> | undefined;
+      if (resolved.length && operatorStop && receipt?.state !== "acknowledged") {
+        await tx.update(heartbeatRuns).set({ resultJson: { ...run.resultJson, executionCancellation: {
+          ...receipt, state: "acknowledged", proof: "preparation_settled", acknowledgedAt: now.toISOString(),
+        } }, updatedAt: now }).where(eq(heartbeatRuns.id, run.id));
+      }
+      return resolved.length;
     });
   }
   return settled;
