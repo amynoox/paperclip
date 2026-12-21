@@ -53,7 +53,7 @@ export function ToolbarFilterPopover({
             ) : null}
           </Button>
         </PopoverTrigger>
-        <PopoverContent align={align} className={cn("p-0", contentClassName)} aria-label={contentLabel}>
+        <PopoverContent align={align} stayBelow className={cn("p-0", contentClassName)} aria-label={contentLabel}>
           <FlyoutHeader className="flex items-center justify-between">
             <span>Filters</span>
             {active && onClear ? (
