@@ -23,7 +23,7 @@ function deferred() {
 const queue: IssueQueuedCommentQueue = {
   issueId: "issue-1",
   queueId: "wake-1",
-  state: "pending",
+  state: "queued",
   targetRunId: "run-1",
   revision: "rev-1",
   protocol: "adapter_interactive_v1",

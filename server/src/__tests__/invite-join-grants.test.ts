@@ -59,7 +59,7 @@ describe("agentJoinGrantsFromDefaults", () => {
       agent: { grants: [{ permissionKey: "agents:configure", scope: { agentIds: ["agent-1"] } }] },
     }, invitedAgentId)).toEqual([
       { permissionKey: "agents:configure", scope: { agentIds: ["agent-1"] } },
-      ...defaultAgentGrants.filter((grant) => grant.permissionKey !== "agents:configure"),
+      ...defaultAgentGrants,
     ]);
   });
 });

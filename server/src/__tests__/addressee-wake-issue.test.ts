@@ -422,7 +422,7 @@ vi.setConfig({ testTimeout: 120_000 });
     // The pause lifts.
     await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.guestId));
     const [guest] = await db.select().from(agents).where(eq(agents.id, f.guestId));
-    await createLifecycleDriver(db, {} as never).onReady(guest as never);
+    await createLifecycleDriver(db, {} as never).onReady!(guest as never);
     const launch = await wokenFor(f, card.id);
     expect(launch.context).toMatchObject({ issueId: f.guestIssueId, wakeReason: "interaction_pending", interactionId: card.id,
       interactionIssueId: f.hostIssueId, source: "agent.pause_lifted" });
@@ -434,7 +434,7 @@ vi.setConfig({ testTimeout: 120_000 });
     const resume = async (f: Fixture) => {
       await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.guestId));
       const [guest] = await db.select().from(agents).where(eq(agents.id, f.guestId));
-      await createLifecycleDriver(db, {} as never).onReady(guest as never);
+      await createLifecycleDriver(db, {} as never).onReady!(guest as never);
       await vi.waitFor(async () => expect(launchesOf(f.guestIssueId, f.guestId).length, await state(f)).toBeGreaterThanOrEqual(1), { timeout: 30_000, interval: 100 });
       await drainHeartbeatRunsToQuiescence(db, heartbeat);
       return launchesOf(f.guestIssueId, f.guestId)[0]!;

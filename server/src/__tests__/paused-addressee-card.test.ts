@@ -72,7 +72,7 @@ describe("card addressed to a paused agent", () => {
   async function resume(agentId: string) {
     await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
-    await createLifecycleDriver(db, {} as never).onReady(agent as never);
+    await createLifecycleDriver(db, {} as never).onReady!(agent as never);
   }
 
   async function replayed(f: { companyId: string }, agentId: string) {
