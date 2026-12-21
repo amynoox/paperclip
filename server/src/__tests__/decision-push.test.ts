@@ -101,6 +101,10 @@ describeEmbeddedPostgres("decision push", () => {
     return subscriber;
   }
 
+  function read(subscriber: ReturnType<typeof fabricatedSubscriber>) {
+    return JSON.parse(decryptWebPushBody(sent.find((entry) => entry.endpoint === subscriber.endpoint)!.body, subscriber).toString());
+  }
+
   it("sends one BlackBird notification per device of the addressee with the Inbox decision count, and drops a gone device", async () => {
     const f = await seed();
     await writeVapidKeysFile(resolvePaperclipInstanceRoot());
@@ -181,24 +185,31 @@ describeEmbeddedPostgres("decision push", () => {
     await expect(import("node:fs/promises").then((fs) => fs.stat(webPushVapidKeysPath()))).rejects.toThrow();
   });
 
-  // STUDIO-0136/0140 on the official attention audiences: a push rings for the person whose Inbox
-  // decision count counts the card. An ownerless approval sits in the Unassigned pool, counted for
-  // nobody, until the company's default decision owner takes it; then it rings that person only.
-  it("notifies the person a new approval is for, with their own count", async () => {
+  // STUDIO-0140 on the official attention audiences: an ownerless approval sits in the Unassigned pool,
+  // which no badge counts, and rings every person who can answer it, each with their own count. Once the
+  // company has a default decision owner, an approval is that person's and rings only them.
+  it("notifies every person who can answer a new approval, each with their own count, then only its owner", async () => {
     const f = await seed();
+    const reader = `reader-${f.companyId}`;
+    await db.insert(authUsers).values({ id: reader, name: reader, email: `${reader}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalId: reader, principalType: "user", status: "active", membershipRole: "viewer" });
     await writeVapidKeysFile(resolvePaperclipInstanceRoot());
     const ownerPhone = await subscribe(f.companyId, f.owner);
     const otherPhone = await subscribe(f.companyId, f.other);
-    await approvalService(db).create(f.companyId, { type: "hire_agent", status: "pending", payload: { name: "Writer" } });
+    // A viewer reads the card and cannot answer it: nothing for them.
+    await subscribe(f.companyId, reader);
+    const ownerless = await approvalService(db).create(f.companyId, { type: "hire_agent", status: "pending", payload: { name: "Writer" } });
     await flushDecisionPushes();
-    expect(sent).toEqual([]);
+    expect(sent.map((entry) => entry.endpoint).sort()).toEqual([ownerPhone.endpoint, otherPhone.endpoint].sort());
+    // The count of the Inbox badge: the owner's earlier question, nothing for the other person.
+    expect(read(ownerPhone)).toMatchObject({ title: "BlackBird", tag: `decision-${ownerless!.id}`, badgeCount: 1 });
+    expect(read(otherPhone)).toMatchObject({ title: "BlackBird", tag: `decision-${ownerless!.id}`, badgeCount: 0 });
+    sent.length = 0;
 
     await db.update(companies).set({ defaultDecisionOwnerUserId: f.owner }).where(eq(companies.id, f.companyId));
     const approval = await approvalService(db).create(f.companyId, { type: "hire_agent", status: "pending", payload: { name: "Designer" } });
     await flushDecisionPushes();
     expect(sent.map((entry) => entry.endpoint)).toEqual([ownerPhone.endpoint]);
-    expect(sent.some((entry) => entry.endpoint === otherPhone.endpoint)).toBe(false);
-    const read = (subscriber: typeof ownerPhone) => JSON.parse(decryptWebPushBody(sent.find((entry) => entry.endpoint === subscriber.endpoint)!.body, subscriber).toString());
     // The earlier question and both approvals, now all the owner's.
     expect(read(ownerPhone)).toMatchObject({ title: "BlackBird", tag: `decision-${approval!.id}`, badgeCount: 3 });
   });
