@@ -59,7 +59,7 @@ describe("a question between roles left without an answer", () => {
   const after = (card: Card, minutes: number) => new Date(card.createdAt.getTime() + minutes * 60_000);
 
   // What the card's creation leaves: its one wake of the addressee, in the state given.
-  async function firstWake(f: Fixture, card: Card, status: string, onIssueId = f.issueId) {
+  async function firstWake(f: Fixture, card: Card, status: string, onIssueId: string = f.issueId) {
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.addressee, source: "automation",
       triggerDetail: "system", reason: "interaction_pending", status, idempotencyKey: `interaction-pending:${card.id}`,
       payload: { issueId: onIssueId, interactionId: card.id, interactionKind: card.kind, mutation: "interaction" } }).returning();
@@ -72,7 +72,7 @@ describe("a question between roles left without an answer", () => {
     return id;
   }
   // A run of the addressee on the task, started by that wake.
-  async function ran(f: Fixture, card: Card, status: string, extra: Record<string, unknown> = {}, onIssueId = f.issueId) {
+  async function ran(f: Fixture, card: Card, status: string, extra: Record<string, unknown> = {}, onIssueId: string = f.issueId) {
     const live = ["queued", "running", "scheduled_retry"].includes(status);
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.addressee, status,
       createdAt: after(card, 0.5), finishedAt: live ? null : after(card, 1),
