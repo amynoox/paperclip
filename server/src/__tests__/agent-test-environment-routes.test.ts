@@ -607,9 +607,20 @@ describe("agent test-environment route", () => {
     const target = { kind: "remote", transport: "ssh", remoteCwd: "/workspace", spec: { host: "fixture.invalid", port: 22, username: "fixture", remoteCwd: "/workspace", remoteWorkspacePath: "/workspace", useHostAuth: useHostAuth === true } };
     mockResolveEnvironmentExecutionTarget.mockResolvedValue(target);
     mockManagedRuntime("api_key");
-    const response = await request(await createApp()).post("/api/companies/company-1/adapters/external_test/test-environment")
-      .send({ agentId, adapterConfig: { cwd: "/" }, environmentId });
+    // The managed probe first reads the project's authentication settings on the
+    // machine over SSH. The fixture host does not exist, so that one command is answered here.
+    const executionTargets = await import("@paperclipai/adapter-utils/execution-target");
+    const remoteProcess = vi.spyOn(executionTargets, "runAdapterExecutionTargetProcess").mockResolvedValue(
+      { exitCode: 0, stdout: "", stderr: "", signal: null, timedOut: false } as Awaited<ReturnType<typeof executionTargets.runAdapterExecutionTargetProcess>>);
+    let response: request.Response;
+    let checkedTargets: unknown[];
+    try {
+      response = await request(await createApp()).post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ agentId, adapterConfig: { cwd: "/" }, environmentId });
+      checkedTargets = remoteProcess.mock.calls.map(call => call[1]);
+    } finally { remoteProcess.mockRestore(); }
     expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(checkedTargets).toEqual(useHostAuth === true ? [] : [target]);
     expect(testEnvironmentSpy).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: target }));
     if (useHostAuth === true) {
       expect(mockPrepareManagedAiRuntime).not.toHaveBeenCalled();
