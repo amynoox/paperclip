@@ -2140,6 +2140,27 @@ describe("question text details and safety", () => {
     expect(link.querySelector("svg")).not.toBeNull();
   });
 
+  // Untitled, a compact card states the prompt as its heading; titled, under the title or in its panel.
+  it.each([
+    ["confirmation, thread card", pendingRequestConfirmationInteraction, "default", null],
+    ["confirmation, untitled Inbox card", pendingRequestConfirmationInteraction, "coordinator-decision", null],
+    ["confirmation, titled Inbox card", pendingRequestConfirmationInteraction, "coordinator-decision", "Close it?"],
+    ["checkbox confirmation, thread card", pendingRequestCheckboxConfirmationInteraction, "default", null],
+    ["checkbox confirmation, untitled Inbox card", pendingRequestCheckboxConfirmationInteraction, "coordinator-decision", null],
+    ["checkbox confirmation, titled Inbox card", pendingRequestCheckboxConfirmationInteraction, "coordinator-decision", "Close it?"],
+  ] as const)("keeps the status of an external link in a pending confirmation prompt (%s)", (_name, base, presentationVariant, title) => {
+    const href = "https://tracker.example.com/items/42";
+    const node = renderCard({
+      presentationVariant,
+      interaction: { ...base, title, summary: null, payload: { ...base.payload, prompt: `Close [the report](${href})?`, detailsMarkdown: null } } as never,
+      externalReferences: { [href]: { providerKey: "tracker", objectType: "item", displayKey: "ITEM-42", statusCategory: "open", statusLabel: "Open", liveness: "fresh" } },
+    });
+    const links = node.querySelectorAll<HTMLAnchorElement>(`a[href="${href}"]`);
+    expect(links).toHaveLength(1);
+    expect(links[0]!.dataset.externalStatus).toBe("open");
+    expect(links[0]!.querySelector("svg")).not.toBeNull();
+  });
+
   it("renders a one-line prompt as a single paragraph", () => {
     const block = promptBlock(cardWith("Que fait-on de la PR ?"));
     expect(block.querySelectorAll("p")).toHaveLength(1);

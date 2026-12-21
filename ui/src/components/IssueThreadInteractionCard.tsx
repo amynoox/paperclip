@@ -236,8 +236,8 @@ function compactDecisionNote(interaction: IssueThreadInteraction, prompts: Reado
   return prompts.some(text => text?.trim() === note) ? null : note;
 }
 
-function CompactDecisionNote({ note }: { note: string | null }) {
-  return note ? <div data-decision-note className="text-sm text-muted-foreground"><PromptText>{note}</PromptText></div> : null;
+function CompactDecisionNote({ note, externalReferences }: { note: string | null; externalReferences?: MarkdownExternalReferenceMap }) {
+  return note ? <div data-decision-note className="text-sm text-muted-foreground"><PromptText externalReferences={externalReferences}>{note}</PromptText></div> : null;
 }
 
 /** The ask on a compact decision: the largest text on the card (UI1). */
@@ -3211,8 +3211,9 @@ function RequestConfirmationCard({
         <div className="space-y-3">
           {/* The card header no longer names the request, so its title is the
               ask and the prompt the one line under it. */}
-          <CompactDecisionAsk><PromptText>{compactAsk}</PromptText></CompactDecisionAsk>
-          <CompactDecisionNote note={compactAsk !== interaction.payload.prompt
+          {/* STUDIO-0054: the prompt keeps the status of its links, as the ask or as the line under it. */}
+          <CompactDecisionAsk><PromptText externalReferences={externalReferences}>{compactAsk}</PromptText></CompactDecisionAsk>
+          <CompactDecisionNote externalReferences={externalReferences} note={compactAsk !== interaction.payload.prompt
             ? interaction.payload.prompt
             : compactDecisionNote(interaction, [interaction.payload.prompt, interaction.payload.detailsMarkdown])} />
           <DecisionPanel>
@@ -3227,7 +3228,7 @@ function RequestConfirmationCard({
       ) : interaction.status === "pending" ? (
         <div className="space-y-3 rounded-sm border border-border/70 bg-background/75 p-4">
           <div className="text-sm leading-6 text-foreground">
-            <PromptText>{interaction.payload.prompt}</PromptText>
+            <PromptText externalReferences={externalReferences}>{interaction.payload.prompt}</PromptText>
           </div>
           {interaction.payload.detailsMarkdown ? (
             <div className="border-t border-border/60 pt-3 text-sm">
@@ -3606,7 +3607,7 @@ function RequestCheckboxConfirmationCard({
         <DecisionPanel>
           {/* Without a title the prompt is the card's ask. */}
           {interaction.payload.prompt === (interaction.title ?? interaction.payload.prompt) ? null : (
-            <div className="text-(length:--text-compact) leading-5 text-foreground"><PromptText>{interaction.payload.prompt}</PromptText></div>
+            <div className="text-(length:--text-compact) leading-5 text-foreground"><PromptText externalReferences={externalReferences}>{interaction.payload.prompt}</PromptText></div>
           )}
           {interaction.payload.detailsMarkdown ? (
             <DecisionPanelMarkdown markdown={interaction.payload.detailsMarkdown} lead={false} externalReferences={externalReferences} />
@@ -4574,7 +4575,7 @@ export function IssueThreadInteractionCard({
       <CompactArtifactRowContext.Provider value={compactDecision ? artifactRow : null}>
       <div data-presentation={presentationVariant} className={compactDecision ? cn("coordinator-decision-content min-w-0 space-y-4 wrap-anywhere", ANALYTICS_MASK_CLASS) : cn("min-w-0 rounded-lg border p-5 shadow-none wrap-anywhere", styles.shell, ANALYTICS_MASK_CLASS)}>
         {compactDecision ? <>
-          {!bodyNamesDecision ? <CompactDecisionAsk><PromptText>{compactTitle}</PromptText></CompactDecisionAsk> : null}
+          {!bodyNamesDecision ? <CompactDecisionAsk><PromptText externalReferences={externalReferences}>{compactTitle}</PromptText></CompactDecisionAsk> : null}
           {/* Questions and confirmations put the note under their ask (UI1). */}
           {interaction.summary && !summaryIsRepeated && !bodyNamesDecision && !connectionAuthorization && interaction.kind !== "connection_intent" ? <CompactDecisionNote note={interaction.summary} /> : null}
           {interaction.status === "pending" ? <div className={addressedElsewhere && !audienceStated ? undefined : "sr-only"}><InteractionAudienceLine audience={audience} variant="compact" /></div> : null}
