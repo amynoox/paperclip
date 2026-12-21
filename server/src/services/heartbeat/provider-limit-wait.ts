@@ -153,13 +153,17 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
   }
 
   /**
-   * STUDIO-0138. Null when the chain has nothing to do: no chain in use, the
-   * current step is usable, the harness signs in with the SSH host's own login,
-   * or the move could not be written. The usual wait then applies. Otherwise
-   * the run is held: one second after a move, so it starts again at once under
-   * the new settings, or until the chain's earliest reset when every step is out
-   * of allowance. Safe on the second call once the environment is known: a held
-   * run is no longer running, and a move checks the settings it read.
+   * STUDIO-0138. Null when the chain does not decide: no chain in use, the
+   * harness signs in with the SSH host's own login (or the environment is not
+   * known yet), or the move could not be written. The usual wait then applies.
+   * False when the current step is usable: the run starts, whatever limit its
+   * account has on record. The chain judged that step, and a limit on another
+   * model of the same account, or a passing saturation, is not a reason to hold
+   * it. Otherwise the run is held: one second after a move, so it starts again
+   * at once under the new settings, or until the chain's earliest reset when
+   * every step is out of allowance. Safe on the second call once the environment
+   * is known: a held run is no longer running, and a move checks the settings it
+   * read.
    */
   async function moveAlongAiFallbackChain(
     run: HeartbeatRun, agent: Agent, options: { sshAuthentication?: SshAuthentication }, now: Date,
@@ -169,15 +173,10 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       return null;
     });
     if (!plan) return null;
-    // STUDIO-0145: a chain just saved applies its step here, before the run starts, even on the step the agent matches.
-    if (plan.target === plan.current && !plan.chain.pendingApply) {
-      // STUDIO-0144: the agent stays on its step; on the last step it may consume paid credits.
-      await paidCredits(run, agent, plan, now);
-      return null;
-    }
     // On an SSH host that keeps its own sign-in the agent's selected account is
-    // not used, so a move would change nothing. Undecided: dispatch checks again
-    // once the environment is known.
+    // not used, so a move would change nothing and the chain cannot tell whether
+    // the host's login is usable. Undecided: dispatch checks again once the
+    // environment is known.
     let ssh: SshAuthentication | "undecided" = null;
     try {
       ssh = options.sshAuthentication !== undefined ? options.sshAuthentication
@@ -186,13 +185,22 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       logger.warn({ err, runId: run.id }, "SSH sign-in unknown before the AI fallback chain");
       ssh = "undecided";
     }
+    const usableStepResult = ssh === "host" || ssh === "undecided" ? null : false;
+    // STUDIO-0145: a chain just saved applies its step here, before the run starts, even on the step the agent matches.
+    if (plan.target === plan.current && !plan.chain.pendingApply) {
+      // STUDIO-0144: the agent stays on its step; on the last step it may consume paid credits.
+      await paidCredits(run, agent, plan, now);
+      return usableStepResult;
+    }
     // STUDIO-0145: a chain a person just saved still applies there, as it does at the save with no live run.
     if (ssh === "undecided" || (ssh === "host" && !plan.chain.pendingApply)) return null;
     if (plan.target !== null) {
       if (!(await applyAiFallbackStep(db, agent, plan, { runId: run.id, now }))) {
+        // The move did not happen: the agent waits as it would without a chain.
+        if (plan.target !== plan.current) return null;
         // STUDIO-0145: already on the step the chain just saved: the run starts as it is.
-        if (plan.target === plan.current) await paidCredits(run, agent, plan, now);
-        return null;
+        await paidCredits(run, agent, plan, now);
+        return usableStepResult;
       }
       // STUDIO-0144: arriving on the last step is reported at once when it consumes paid credits.
       await paidCredits(run, agent, { ...plan, current: plan.target }, now);

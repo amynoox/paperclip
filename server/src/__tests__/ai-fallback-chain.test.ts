@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueRecoveryActions, issues, toolApplications, toolConnections } from "@paperclipai/db";
+import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueRecoveryActions, issues, toolApplications, toolConnections } from "@paperclipai/db";
 import {
   aiFallbackChainSchema, aiFallbackCurrentStep, aiFallbackHasUsableStep, applyAiFallbackOnSave, applyAiFallbackStep, classifyUsageLimit, describeAiFallbackUsage,
   earliestChainReset, planAiFallback, recordPaidCreditsRun, settleAiChainOnSave,
@@ -568,6 +568,74 @@ describePostgres("AI fallback chain", () => {
   });
   const runningRun = async (f: { companyId: string; agentId: string }) => (await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
     status: "running", invocationSource: "automation", triggerDetail: "system", contextSnapshot: {} }).returning())[0]!;
+
+  // The limits an account reported count in the usual wait only on a grant that exists and is active.
+  async function connectClaude(companyId: string) {
+    const connectionId = randomUUID(), grantId = randomUUID();
+    const [application] = await db.insert(toolApplications).values({ companyId, applicationKey: `anthropic-${connectionId}`,
+      name: "Anthropic", type: "app_token" }).returning();
+    await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId: application!.id, name: "Ultra rôles 1", uid: `claude-${connectionId}`,
+      connectionPurpose: "ai", transport: "runtime_auth", authKind: "oauth", status: "active", enabled: true });
+    await db.insert(connectionGrants).values({ id: grantId, companyId, connectionId, kind: "organization", status: "active" });
+    return { connectionId, grantId };
+  }
+  const automatic = { resumingAdmittedRun: false, conversation: false };
+
+  it("starts work on the lighter model of the same account once the chain moved there, whatever the limited model's reset", async () => {
+    const f = await seed(defaultSteps);
+    const account = await connectClaude(f.companyId);
+    await db.update(agents).set({ adapterConfig: { ...homeClaude, model: "claude-fable-5-2" }, runtimeConfig: {
+      aiConnection: claudeBinding(account.connectionId, account.grantId), aiFallback: { enabled: true, steps: [
+        { engine: "claude", ...account },
+        { engine: "claude", ...account, model: "claude-opus-5-5" },
+        { engine: "claude", connectionId: C2, grantId: G2 },
+      ] } } }).where(eq(agents.id, f.agentId));
+    await limitRun(f, { provider: "anthropic", ...account }, "You've hit your Fable limit · resets Dec 8 at 6am (Africa/Casablanca)", 72);
+    const deps = dispatchDeps();
+    const { deferRunForProviderLimit } = createProviderLimitWait(db, deps as never);
+    // The move itself holds the run one second.
+    expect(await deferRunForProviderLimit(await runningRun(f), await agentOf(f.agentId), automatic)).toBe(true);
+    expect((await agentOf(f.agentId)).adapterConfig).toMatchObject({ model: "claude-opus-5-5" });
+    expect(deps.setRunStatusIfRunning).toHaveBeenCalledTimes(1);
+    // Then the work starts: the limit on record is the other model's.
+    expect(await deferRunForProviderLimit(await runningRun(f), await agentOf(f.agentId), automatic)).toBe(false);
+    expect(deps.setRunStatusIfRunning).toHaveBeenCalledTimes(1);
+
+    // Without a chain in use, the usual wait still holds the same agent on that account.
+    await db.update(agents).set({ runtimeConfig: { aiConnection: claudeBinding(account.connectionId, account.grantId) } }).where(eq(agents.id, f.agentId));
+    expect(await deferRunForProviderLimit(await runningRun(f), await agentOf(f.agentId), automatic)).toBe(true);
+    expect((deps.setRunStatusIfRunning.mock.calls[1] as any[])[2].errorCode).toBe("provider_limit_wait");
+  }, 60_000);
+
+  it("starts work on a usable step after a passing saturation, a chain just saved included, but not on an SSH host's limited own login", async () => {
+    const f = await seed(defaultSteps);
+    const account = await connectClaude(f.companyId);
+    const steps = [{ engine: "claude", ...account }, { engine: "claude", connectionId: C2, grantId: G2 }];
+    const binding = claudeBinding(account.connectionId, account.grantId);
+    const saturated = "API Error: Selected model is at capacity. Please try a different model.";
+    const chain = async (pending: Record<string, unknown> = {}) => {
+      await db.update(agents).set({ runtimeConfig: { aiConnection: binding, aiFallback: { enabled: true, steps, ...pending } } })
+        .where(eq(agents.id, f.agentId));
+      return agentOf(f.agentId);
+    };
+    await limitRun(f, { provider: "anthropic", ...account }, saturated, 5);
+    const deps = dispatchDeps();
+    const { deferRunForProviderLimit } = createProviderLimitWait(db, deps as never);
+    expect(await planAiFallback(db, await chain(), new Date())).toMatchObject({ current: 0, target: 0 });
+    expect(await deferRunForProviderLimit(await runningRun(f), await chain(), automatic)).toBe(false);
+    // STUDIO-0145: a chain just saved whose first step the agent is already on: nothing to move, the run starts too.
+    expect(await deferRunForProviderLimit(await runningRun(f), await chain({ pendingApply: "current" }), automatic)).toBe(false);
+    expect((await agentOf(f.agentId)).runtimeConfig.aiFallback).not.toHaveProperty("pendingApply");
+    expect(deps.setRunStatusIfRunning).not.toHaveBeenCalled();
+
+    // On the SSH host's own login, no account is recorded and the chain cannot judge it: the usual wait decides.
+    await limitRun(f, {}, "You've hit your weekly limit · resets Dec 8 at 6am", 5);
+    for (const pending of [{}, { pendingApply: "current" }]) {
+      deps.setRunStatusIfRunning.mockClear();
+      expect(await deferRunForProviderLimit(await runningRun(f), await chain(pending), { ...automatic, sshAuthentication: "host" })).toBe(true);
+      expect((deps.setRunStatusIfRunning.mock.calls[0] as any[])[2].errorCode).toBe("provider_limit_wait");
+    }
+  }, 60_000);
 
   it("STUDIO-0145: applies a Claude step's effort, a Codex step's shared OpenAI subscription, then the role's own sign-in", async () => {
     const OA = randomUUID(), OG = randomUUID();
