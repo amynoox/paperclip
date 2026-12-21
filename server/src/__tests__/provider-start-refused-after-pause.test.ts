@@ -4,6 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { logger } from "../middleware/logger.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { guardProviderStartAnnouncement, ProviderStartRefusedError } from "../services/provider-start-guard.js";
 
@@ -55,7 +56,7 @@ suite("a run cancelled while its adapter prepares never starts its provider", ()
   }
 
   /** A fake adapter that prepares (held by a gate), then announces its invocation and spawns, like codex_local. */
-  function preparingAdapter(options: { registerControl?: boolean } = {}) {
+  function preparingAdapter(options: { registerControl?: boolean; preparationError?: Error } = {}) {
     let release!: () => void, entered!: (ctx: Ctx) => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const enteredCtx = new Promise<Ctx>(resolve => { entered = resolve; });
@@ -65,6 +66,7 @@ suite("a run cancelled while its adapter prepares never starts its provider", ()
       if (options.registerControl) await ctx.onCancellationReady?.();
       entered(ctx);
       await gate; // remote workspace and CODEX_HOME sync
+      if (options.preparationError) throw options.preparationError;
       try {
         await ctx.onMeta?.({ adapterType: "process", command: "engine" });
       } catch (error) {
@@ -77,6 +79,10 @@ suite("a run cancelled while its adapter prepares never starts its provider", ()
     return { release: () => release(), entered: enteredCtx, seen };
   }
 
+  /** The server log lines of one run. */
+  const linesOf = (spy: { mock: { calls: unknown[][] } }, runId: string) =>
+    spy.mock.calls.filter(([fields]) => (fields as { runId?: unknown } | null)?.runId === runId);
+
   const invokeEvents = async (runId: string) =>
     db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "adapter.invoke")));
 
@@ -84,6 +90,7 @@ suite("a run cancelled while its adapter prepares never starts its provider", ()
     const f = await seed();
     const adapter = preparingAdapter();
     const heartbeat = heartbeatService(db);
+    const errors = vi.spyOn(logger, "error"), infos = vi.spyOn(logger, "info");
     try {
       await heartbeat.invoke(f.agentId, "on_demand", { issueId: f.issueId }, "manual");
       const ctx = await adapter.entered;
@@ -103,10 +110,38 @@ suite("a run cancelled while its adapter prepares never starts its provider", ()
       expect(ctx.signal?.aborted).toBe(true);
       // The run keeps the pause's cancellation; nothing rewrites it as an adapter failure.
       expect(await heartbeat.getRun(ctx.runId)).toMatchObject({ status: "cancelled", errorCode: "agent_paused" });
+      // An expected end: one information line in the server log, and no error line.
+      expect(linesOf(infos, ctx.runId)).toContainEqual([{ runId: ctx.runId, runStatus: "cancelled" }, "heartbeat execution stopped before provider startup"]);
+      expect(linesOf(errors, ctx.runId)).toEqual([]);
       // Nothing in memory holds the pause: its stop sweep concludes without waiting for an engine run.
       expect(await heartbeat.stopInvocationsForAgents([f.agentId], "Agent lifecycle stop requested",
         { preservePauseDeferred: true, pauseStop: true })).toBe(true);
     } finally {
+      errors.mockRestore();
+      infos.mockRestore();
+      adapter.release();
+      await heartbeat.drainActiveRunExecutions();
+    }
+  }, 30_000);
+
+  it("negative control: a preparation that fails by itself after the pause is still an error in the server log", async () => {
+    const f = await seed();
+    const adapter = preparingAdapter({ preparationError: new Error("remote workspace sync failed") });
+    const heartbeat = heartbeatService(db);
+    const errors = vi.spyOn(logger, "error"), infos = vi.spyOn(logger, "info");
+    try {
+      await heartbeat.invoke(f.agentId, "on_demand", { issueId: f.issueId }, "manual");
+      const ctx = await adapter.entered;
+      await heartbeat.cancelActiveForAgent(f.agentId, "Agent paused");
+      adapter.release();
+      await heartbeat.waitForRunExecutionDrain(ctx.runId, { timeoutMs: 5_000 });
+      expect(adapter.seen.spawned).toBe(false);
+      expect(await heartbeat.getRun(ctx.runId)).toMatchObject({ status: "cancelled", errorCode: "agent_paused" });
+      expect(linesOf(errors, ctx.runId).map(([, message]) => message)).toEqual(["heartbeat execution failed"]);
+      expect(linesOf(infos, ctx.runId).map(([, message]) => message)).not.toContain("heartbeat execution stopped before provider startup");
+    } finally {
+      errors.mockRestore();
+      infos.mockRestore();
       adapter.release();
       await heartbeat.drainActiveRunExecutions();
     }
