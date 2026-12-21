@@ -5917,7 +5917,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // An already-deferred interrupt, saved-comment, or task-retry receipt
             // is its own durable outbox. Never fold it into an active run or insert
             // a second deferred wake that loses its exact receipt-binding authority.
-            if (opts.queuedCommentInterruptId || opts.queuedCommentRequestId || opts.taskRetryRequestId) {
+            // STUDIO-0006: except comments saved from a cancelled question run (the stranded-queue sweep's
+            // redelivery): they join the assignee's run that is already queued, one run instead of two, and the
+            // coalesced branch below consumes this exact receipt under the issue lock.
+            const staleAddresseeDelivery = opts.idempotencyKey?.startsWith("stale-addressee-delivery:") === true;
+            if (opts.queuedCommentInterruptId || (opts.queuedCommentRequestId && !staleAddresseeDelivery) || opts.taskRetryRequestId) {
               return { kind: "deferred" as const };
             }
 

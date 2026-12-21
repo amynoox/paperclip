@@ -1322,12 +1322,8 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
         queuedCommentIdsFromRunContext(context.context).includes(queuedCommentId!),
       )).toHaveLength(1);
       const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved!.id));
-      // A saved-comment receipt is never folded into a live run of the task
-      // (official enqueueWakeup): behind a queued assignee run it waits for
-      // that run to release the task, then runs on its own.
-      expect(receipt).toMatchObject({ agentId: nextAgentId, status: queued ? "completed" : "coalesced" });
-      if (queued) expect(receipt?.runId).toBeTruthy();
-      if (queued) expect(receipt?.runId).not.toBe(queued.runId);
+      expect(receipt).toMatchObject({ agentId: nextAgentId, status: "coalesced" });
+      if (queued) expect(receipt?.runId).toBe(queued.runId);
       expect(countExecuteCallsForRun(runId)).toBe(0);
     });
 
@@ -1379,8 +1375,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       await drainHeartbeatRunsToQuiescence(db, heartbeat);
 
       const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved!.id));
-      // Behind a queued assignee run the receipt waits and runs on its own (see above).
-      expect(receipt).toMatchObject({ agentId: nextAgentId, status: deleteAll ? "skipped" : queued ? "completed" : "coalesced" });
+      expect(receipt).toMatchObject({ agentId: nextAgentId, status: deleteAll ? "skipped" : "coalesced" });
       expect(queuedCommentIdsFromWakePayload(receipt!.payload)).toEqual(deleteAll ? [] : [queuedCommentId]);
       const delivered = mockAdapterExecute.mock.calls.filter(([context]) =>
         queuedCommentIdsFromRunContext(context.context).includes(queuedCommentId!),
@@ -1389,8 +1384,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       if (!deleteAll) {
         expect(delivered[0]![0].agent.id).toBe(nextAgentId);
         expect(delivered[0]![0].context.wakeCommentId).toBe(queuedCommentId);
-        if (queued) expect(receipt!.runId).toBeTruthy();
-        if (queued) expect(receipt!.runId).not.toBe(queued.runId);
+        if (queued) expect(receipt!.runId).toBe(queued.runId);
       } else {
         expect(receipt!.runId).toBeNull();
         expect(receipt!.finishedAt).not.toBeNull();
@@ -1402,7 +1396,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       expect(countExecuteCallsForRun(runId)).toBe(0);
     });
 
-    it("keeps the redelivery receipt out of a queued assignee run and delivers it once afterwards", async () => {
+    it("consumes the redelivery receipt when comments coalesce into a queued assignee run", async () => {
       const { companyId, runId, issueId, assigneeAgentId, interactionId, queuedCommentId } =
         await seedAddressedInteractionFixture({ withQueuedComments: true });
       resolveInteractionAtClaim(runId, interactionId);
@@ -1416,12 +1410,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       try {
         for (let pass = 0; pass < 3; pass++) await heartbeat.resumeQueuedRuns();
         expect((await heartbeat.getRun(runId))?.status).toBe("cancelled");
-        // A saved-comment receipt is never folded into a live run of the task
-        // (official enqueueWakeup); it stays saved until that run releases it.
-        expect(queuedCommentIdsFromRunContext((await heartbeat.getRun(queued.runId))?.contextSnapshot)).toEqual([]);
-        const [waiting] = await db.select().from(agentWakeupRequests)
-          .where(eq(agentWakeupRequests.idempotencyKey, `stale-addressee-requeue:${runId}`));
-        expect(waiting).toMatchObject({ agentId: assigneeAgentId, status: "deferred_issue_execution" });
+        expect((await heartbeat.getRun(queued.runId))?.contextSnapshot?.wakeCommentIds).toContain(queuedCommentId);
       } finally {
         await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busyId));
       }
@@ -1435,9 +1424,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       expect(deliveries).toHaveLength(1);
       const [receipt] = await db.select().from(agentWakeupRequests)
         .where(eq(agentWakeupRequests.idempotencyKey, `stale-addressee-requeue:${runId}`));
-      expect(receipt).toMatchObject({ status: "completed" });
-      expect(receipt?.runId).toBeTruthy();
-      expect(receipt?.runId).not.toBe(queued.runId);
+      expect(receipt).toMatchObject({ status: "coalesced", runId: queued.runId });
     });
 
     it.each([
