@@ -127,8 +127,8 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
             ...(agent.lifecycleOperation?.id ? { trigger: `lifecycle:${agent.lifecycleOperation.id}` } : {}) });
         if (blocker) return { pending: blocker };
         // STUDIO-0097: the pause concludes; a steered run it cut without a proof of its engine's stop is marked,
-        // and said once on its task.
-        if (agent.lifecycleState === "pausing") await markEngineStopsUnprovenAtPause(db, agent);
+        // and said once on its task. The claimed agent carries the time this pause began: nothing is read for it.
+        if (agent.lifecycleState === "pausing") await markEngineStopsUnprovenAtPause(db, agent, agent.pausedAt ?? null);
       }
       return "complete";
     },
