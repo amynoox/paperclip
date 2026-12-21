@@ -692,6 +692,12 @@ function betterDuplicate(left: AttentionItem, right: AttentionItem) {
 
 function approvalTitle(type: string, payload: Record<string, unknown>) {
   const title = typeof payload.title === "string" ? payload.title.trim() : "";
+  // STUDIO-0192: a hire says it is one and names the agent; its bare job title
+  // reads like any other row. The summary feed carries no payload, so no name.
+  if (type === "hire_agent") {
+    const subject = (typeof payload.name === "string" ? payload.name.trim() : "") || title;
+    return subject ? `Hire agent · ${subject}` : "Hire agent";
+  }
   if (title) return title;
   const summary = typeof payload.summary === "string" ? payload.summary.trim() : "";
   if (summary) return summary;
@@ -1162,7 +1168,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
         for (const approval of pendingApprovals) {
           const linkedIssueId = approval.linkedIssueId ?? null;
-          if (linkedIssueId && !readableApprovalIssues.has(linkedIssueId)) continue;
+          const linkedIssue = linkedIssueId ? readableApprovalIssues.get(linkedIssueId) ?? null : null;
+          if (linkedIssueId && !linkedIssue) continue;
           const dedupKey = `approval:${approval.id}`;
           const title = approvalTitle(approval.type, approval.payload);
           add(createItem({
@@ -1197,7 +1204,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             activityAt: toIso(approval.updatedAt),
             createdAt: toIso(approval.createdAt),
             updatedAt: toIso(approval.updatedAt),
-            relatedIssue: null,
+            // STUDIO-0192: the row cites the task the approval was asked on.
+            relatedIssue: linkedIssue ? issueSubject(prefix, linkedIssue) : null,
+            ...issueContext(linkedIssue),
             detail: approvalDetail(approval.type, approval.payload),
           }));
         }

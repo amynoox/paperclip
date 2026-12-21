@@ -5,18 +5,20 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isAttentionDecisionForViewer, type AttentionItem, type DecisionHistoryItem } from "@paperclipai/shared";
+import { ApiError } from "@/api/client";
 import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-const fixture = vi.hoisted(() => ({ pending: [] as AttentionItem[], history: [] as DecisionHistoryItem[], url: "/decisions", mobile: false, partial: false, historyFail: false, feedFail: false, openPanel: vi.fn(), closePanel: vi.fn(), setPanelVisible: vi.fn(), navigate: vi.fn(), breadcrumbs: vi.fn() }));
+const fixture = vi.hoisted(() => ({ pending: [] as AttentionItem[], history: [] as DecisionHistoryItem[], agents: [] as Array<{ id: string; name: string }>, approve: vi.fn(), reject: vi.fn(), requestRevision: vi.fn(), url: "/decisions", mobile: false, partial: false, historyFail: false, feedFail: false, openPanel: vi.fn(), closePanel: vi.fn(), setPanelVisible: vi.fn(), navigate: vi.fn(), breadcrumbs: vi.fn() }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company" }) }));
 vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: fixture.breadcrumbs }) }));
 vi.mock("@/context/PanelContext", () => ({ usePanel: () => ({ openPanel: fixture.openPanel, closePanel: fixture.closePanel, setPanelVisible: fixture.setPanelVisible }) }));
 vi.mock("@/context/SidebarContext", () => ({ useSidebar: () => ({ isMobile: fixture.mobile }) }));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ userId: "reviewer" }) }));
 vi.mock("@/lib/router", async importOriginal => ({ ...await importOriginal<typeof import("@/lib/router")>(), useNavigate: () => fixture.navigate }));
-vi.mock("@/api/agents", () => ({ agentsApi: { list: async () => [] } }));
+vi.mock("@/api/agents", () => ({ agentsApi: { list: async () => fixture.agents } }));
+vi.mock("@/api/approvals", () => ({ approvalsApi: { approve: fixture.approve, reject: fixture.reject, requestRevision: fixture.requestRevision } }));
 vi.mock("@/api/projects", () => ({ projectsApi: { list: async () => [] } }));
 vi.mock("@/api/attention", () => ({ attentionApi: {
   // Shaped like the server's answer: decisionCount is counted with the same shared rule (STUDIO-0136).
@@ -50,7 +52,7 @@ let root: Root;
 let container: HTMLDivElement;
 beforeEach(() => {
   fixture.pending = ["1", "2", "3"].map((id) => ({ id, sourceKind: "issue_thread_interaction", inlineResolvable: true, subject: { id, kind: "interaction", title: `Review ${id}`, metadata: { issueId: `task-${id}` } }, relatedIssue: { id: `task-${id}`, identifier: `PAP-${id}`, title: `Task ${id}`, href: `/PAP/issues/PAP-${id}` }, activityAt: new Date().toISOString() } as unknown as AttentionItem));
-  fixture.history = []; fixture.url = "/decisions"; vi.clearAllMocks();
+  fixture.history = []; fixture.agents = []; fixture.url = "/decisions"; vi.clearAllMocks();
   fixture.historyFail = false; fixture.feedFail = false; fixture.partial = false; fixture.mobile = false;
   container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container);
 });
@@ -331,6 +333,90 @@ describe("Coordinator Needs You", () => {
     // Answering one decision lowers both by one.
     await click("Resolve mine"); await flush();
     expect(container.querySelector("[data-inbox-badge]")?.textContent).toBe("1");
+    client.clear();
+  });
+
+  describe("pending approvals (STUDIO-0192)", () => {
+    // 18 Dec 2026: a hire waited two days under its bare job title, with a link and no way to answer in the list.
+    const approval = (type = "hire_agent") => ({ id: `approval:${type}`, sourceKind: "approval", inlineResolvable: type !== "request_board_approval",
+      subject: { id: "approval-1", kind: "approval", title: "Hire agent · * 3D Artist", href: "/PAP/approvals/approval-1", metadata: { type, issueId: "task-9" } },
+      relatedIssue: { id: "task-9", identifier: "PAP-9", title: "Create the 3D Artist role", href: "/PAP/issues/PAP-9" },
+      whyNow: "Approval is pending a board decision.", detail: { kind: "approval", approvalType: type, summaryExcerpt: "3D Artist", images: [] },
+      activityAt: new Date().toISOString() }) as unknown as AttentionItem;
+    const button = (text: string) => [...container.querySelectorAll("button")].find(entry => entry.textContent?.trim() === text);
+    async function render() {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><InboxBadge /><CoordinatorNeedsYou /></MemoryRouter></QueryClientProvider>));
+      await flush(); await flush();
+      return client;
+    }
+
+    it.each([["Approve", "approve"], ["Reject", "reject"], ["Request revision", "requestRevision"]] as const)("settles a hire in the list with %s, and the row leaves", async (label, call) => {
+      fixture.pending = [approval(), fixture.pending[0]!];
+      fixture[call].mockImplementation(async (id: string) => { fixture.pending = fixture.pending.filter(item => item.subject.id !== id); return {}; });
+      const client = await render();
+      expect(container.querySelectorAll("article")).toHaveLength(2);
+      expect(container.querySelector("[data-inbox-badge]")?.textContent).toBe("2");
+      const card = [...container.querySelectorAll("article")].find(entry => entry.textContent?.includes("Hire agent"))!;
+      expect(card.querySelector("h2")?.textContent).toBe("Hire agent · * 3D Artist");
+      expect(card.textContent).toContain("PAP-9");
+      expect(card.textContent).not.toContain("Open to review");
+      // The verbs wrap on a phone instead of leaving the card.
+      expect(button("Approve")!.parentElement!.className).toContain("flex-wrap");
+      const note = card.querySelector("textarea")!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(note, "Seen with the lead");
+        note.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => button(label)!.click()); await flush(); await flush();
+      expect(fixture[call]).toHaveBeenCalledExactlyOnceWith("approval-1", "Seen with the lead");
+      // No receipt exists for an approval: the row must not wait for one.
+      expect(container.textContent).not.toContain("Hire agent");
+      expect(container.querySelectorAll("article")).toHaveLength(1);
+      expect(container.querySelector("[data-inbox-badge]")?.textContent).toBe("1");
+      client.clear();
+    });
+
+    it("shows why an answer was refused and keeps the row answerable", async () => {
+      fixture.pending = [approval()];
+      fixture.approve.mockRejectedValueOnce(new ApiError("Only pending approvals can be approved", 422, { error: "Only pending approvals can be approved" }));
+      const client = await render();
+      await act(async () => button("Approve")!.click()); await flush();
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe("Only pending approvals can be approved");
+      expect(container.querySelectorAll("article")).toHaveLength(1);
+      expect(button("Approve")!.disabled).toBe(false);
+      client.clear();
+    });
+
+    it("answers a board request in place too, still opens the approval, and leaves a budget stop to the budget controls", async () => {
+      const budget = approval("budget_override_required");
+      fixture.pending = [approval("request_board_approval"), { ...budget, subject: { ...budget.subject, id: "approval-2", title: "Budget stop", href: "/PAP/approvals/approval-2" } }];
+      const client = await render();
+      const card = (title: string) => [...container.querySelectorAll("article")].find(entry => entry.querySelector("h2")?.textContent === title)!;
+      expect(card("Hire agent · * 3D Artist").textContent).toContain("Request revision");
+      expect(card("Budget stop").textContent).not.toContain("Request revision");
+      expect(card("Budget stop").textContent).toContain("Open to review");
+      await click("Open approval");
+      expect(fixture.navigate).toHaveBeenCalledWith("/PAP/approvals/approval-1");
+      client.clear();
+    });
+  });
+
+  it("keeps a decision no agent wrote under an agent filter, and still filters the others (STUDIO-0192)", async () => {
+    // 21 Dec 2026: a plugin's card has no author, so any agent filter took it off the page.
+    fixture.agents = [{ id: "agent-1", name: "Developer" }, { id: "agent-2", name: "Designer" }];
+    const [plugin, developer, designer] = fixture.pending as [AttentionItem, AttentionItem, AttentionItem];
+    fixture.pending = [plugin,
+      { ...developer, originAgentName: "Developer", subject: { ...developer.subject, metadata: { issueId: "task-2", createdByAgentId: "agent-1" } } },
+      { ...designer, originAgentName: "Designer", subject: { ...designer.subject, metadata: { issueId: "task-3", createdByAgentId: "agent-2" } } },
+      { id: "blocked", sourceKind: "blocker_attention", inlineResolvable: false, subject: { id: "blocked", kind: "issue", title: "Blocked task", href: "/PAP/issues/PAP-8", metadata: {} }, relatedIssue: null, activityAt: new Date().toISOString() } as unknown as AttentionItem];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /></MemoryRouter></QueryClientProvider>));
+    await flush(); await flush();
+    expect(container.querySelectorAll("article")).toHaveLength(4);
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="Filter decisions by agent"]')!;
+    await act(async () => { select.value = "agent-1"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect([...container.querySelectorAll("article")].map(entry => entry.textContent?.match(/Resolve \d/)?.[0])).toEqual(["Resolve 1", "Resolve 2"]);
     client.clear();
   });
 });
