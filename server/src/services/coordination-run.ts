@@ -159,3 +159,20 @@ export async function verifyCoordinationRunWake(db: Pick<Db, "select">, input: {
       eq(issues.assigneeAgentId, input.agentId))).limit(1);
   return Boolean(request && COORDINATION_ISSUE_STATUSES.includes(request.status));
 }
+
+/**
+ * Whether a wake is a requested coordination run that will run in the bounded mode: verified, on an issue that still
+ * has unresolved blockers. Such a run is not the task's next run. A recorded fresh continuation of the task neither
+ * replaces it nor is taken by it, and stays pending until the blockers are gone.
+ */
+export async function isBoundedCoordinationRunWake(db: Db, input: Parameters<typeof verifyCoordinationRunWake>[1]): Promise<boolean> {
+  if (!await verifyCoordinationRunWake(db, input)) return false;
+  const readiness = (await issueService(db).listDependencyReadiness(input.companyId, [input.issueId], db)).get(input.issueId);
+  return readiness?.isDependencyReady === false;
+}
+
+/** The same on a stored run: true for every run but a bounded coordination run (its retries keep the context). */
+export function notBoundedCoordinationRun() {
+  return sql`not (coalesce(${heartbeatRuns.contextSnapshot}->>'dependencyBlockedInteraction', '') = 'true'
+    and ${heartbeatRuns.contextSnapshot}#>>'{coordinationRun,requestId}' is not null)`;
+}

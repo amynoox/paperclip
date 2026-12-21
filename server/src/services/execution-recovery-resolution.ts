@@ -12,6 +12,7 @@ import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } 
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { notBoundedCoordinationRun } from "./coordination-run.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { logger } from "../middleware/logger.js";
 import { and, asc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
@@ -765,6 +766,8 @@ export async function deliverReconciledExecutions(
             eq(heartbeatRuns.agentId, action.returnOwnerAgentId),
             or(eq(heartbeatRuns.nativeIssueId, task.id), eq(heartbeatRuns.issueId, task.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${task.id}::text`),
+            // STUDIO-0191: nor does a bounded coordination run on the blocked task.
+            notBoundedCoordinationRun(),
             sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
           if (newer) {
             await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(
