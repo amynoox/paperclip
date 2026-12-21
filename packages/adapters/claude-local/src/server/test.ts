@@ -416,6 +416,9 @@ export async function testEnvironment(
           parsed,
           stdout: probe.stdout,
           stderr: probe.stderr,
+          // Same rule as a run: a failed CLI can leave its login prompt beside a
+          // result event with no error mark (STUDIO-0064).
+          processFailed: (probe.exitCode ?? 1) !== 0,
         });
 
         if (probe.timedOut) {
