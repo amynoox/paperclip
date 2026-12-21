@@ -543,6 +543,7 @@ import {
 } from "./recovery/stranded-notice.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 
+import { reviewBlockedTasks } from "./recovery/blocked-task-review.js";
 import { reconcileHeldCommentHandover as reconcileHeldCommentHandoverForIssue } from "./recovery/held-comment-handover-backstop.js";
 import {
   redeliverAfterQuestionRelaunch, relaunchUnansweredAgentQuestions as relaunchUnansweredAgentQuestionsForIssue,
@@ -1899,7 +1900,8 @@ export function heartbeatService(
   }
 
   // STUDIO-0063: the periodic hand-over backstop for one issue (held-comment-handover-backstop.ts). Run by the
-  // stranded-assignment and resolved-dependency recovery queues before their own pass; never fails that pass.
+  // stranded-assignment and resolved-dependency recovery queues before their own pass, and by the company's
+  // blocked-task review for the blocked issues those leave out; never fails that pass.
   async function reconcileHeldCommentHandover(scope: {
     companyId: string; issueId: string; now?: Date; onDeferredDeadline?: (at: number) => void;
   }) {
@@ -1923,7 +1925,7 @@ export function heartbeatService(
   }
 
   // STUDIO-0089: a question between roles left without an answer (recovery/unanswered-agent-question.ts). Run by the
-  // same two recovery queues, for one issue; never fails their pass.
+  // same three recovery queues, for one issue; never fails their pass.
   async function relaunchUnansweredAgentQuestions(scope: {
     companyId: string; issueId: string; now?: Date; onDeferredDeadline?: (at: number) => void;
   }) {
@@ -1954,6 +1956,12 @@ export function heartbeatService(
       treeHoldActive: async issueId => Boolean(await treeControlSvc.getActivePauseHoldGate(scope.companyId, issueId)),
     }, { companyId: scope.companyId });
     return result.retryAt;
+  }
+
+  // STUDIO-0089: the blocked tasks the official dependency queue leaves out (recovery/blocked-task-review.ts). Run per
+  // company by its recovery queue.
+  function reviewCompanyBlockedTasks(scope: { companyId: string }) {
+    return reviewBlockedTasks(db, { tasks: [reconcileHeldCommentHandover, relaunchUnansweredAgentQuestions] }, scope);
   }
 
   // Await every background heartbeat execution that is currently in flight. A
@@ -5037,6 +5045,7 @@ export function heartbeatService(
         },
         orphanBlockers: recovery.reconcileUnassignedBlockingIssues,
         ownerAttention: reviewOwnerAttention,
+        blockedTasks: reviewCompanyBlockedTasks,
         recoveryActions: recovery.reconcileActiveRecoveryActions,
         dependencies: async scope => {
           await reconcileHeldCommentHandover(scope);

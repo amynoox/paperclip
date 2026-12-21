@@ -2,16 +2,22 @@ import { randomUUID } from "node:crypto";
 import { setImmediate as immediate } from "node:timers/promises";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, issueRelations, issueThreadInteractions, issues,
-  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueRelations,
+  issueThreadInteractions, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { agentService } from "../services/agents.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "../services/delivery-work-notifications.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { HELD_DEPENDENCY_TRACE_KEY } from "../services/heartbeat/held-dependency-comments.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { issueService } from "../services/issues.js";
+import { listBlockedTasksToReview, reviewBlockedTasks } from "../services/recovery/blocked-task-review.js";
+import { reconcileHeldCommentHandover } from "../services/recovery/held-comment-handover-backstop.js";
 import { reviewOwnerAttention } from "../services/recovery/owner-attention.js";
+import { relaunchUnansweredAgentQuestions, UNANSWERED_QUESTION_RELAUNCH_REASON, unansweredQuestionManagerKey,
+} from "../services/recovery/unanswered-agent-question.js";
 import { registerIssueRecoveryWork } from "../services/recovery/work.js";
 
 vi.setConfig({ testTimeout: 120_000 });
@@ -148,6 +154,115 @@ describe("the company reviews of the recovery work", () => {
       await createAgentLifecycle(db).pauseAgent(f.ceo);
       await advance(31_000);
       expect(looks).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  describe("a blocked task the dependency queue leaves out (STUDIO-0089)", () => {
+    const MINUTE = 60_000;
+    type Fixture = Awaited<ReturnType<typeof seed>>;
+    /** The two pieces of the review that look at one task, with their wakes written down instead of sent. */
+    const review = () => {
+      const wake = vi.fn().mockResolvedValue(null);
+      const tasks = [
+        (scope: { companyId: string; issueId: string; onDeferredDeadline: (at: number) => void }) =>
+          reconcileHeldCommentHandover(db, { ...scope, wake: wake as never }),
+        (scope: { companyId: string; issueId: string; onDeferredDeadline: (at: number) => void }) =>
+          relaunchUnansweredAgentQuestions(db, { ...scope, wake: wake as never }),
+      ];
+      return { wake, blockedTasks: (scope: { companyId: string }) => reviewBlockedTasks(db, { tasks }, scope) };
+    };
+    /** The Dev asks the CTO on its own task; the CTO was woken for it, its run succeeded, and it did not answer. */
+    async function ask(f: Fixture, issueId: string) {
+      const card = await issueThreadInteractionService(db).createFromRole({ id: issueId, companyId: f.companyId }, {
+        kind: "ask_user_questions", addresseeAgentId: f.manager, title: "Which build do we ship?",
+        payload: { version: 1, questions: [{ id: "build", prompt: "Which build do we ship?", selectionMode: "single",
+          options: [{ id: "a", label: "3061" }, { id: "b", label: "3062" }] }] } } as never, { agentId: f.dev });
+      const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id));
+      await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.manager, source: "automation",
+        triggerDetail: "system", reason: "interaction_pending", status: "completed", idempotencyKey: `interaction-pending:${card.id}`,
+        payload: { issueId, interactionId: card.id, interactionKind: card.kind, mutation: "interaction" } });
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.manager, status: "succeeded",
+        finishedAt: new Date(row!.createdAt.getTime() + 1_000),
+        contextSnapshot: { issueId, interactionId: card.id, wakeReason: "interaction_pending" } } as never);
+      return row!;
+    }
+    const held = (f: Fixture, issueId: string) => db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.dev,
+      source: "automation", triggerDetail: "system", reason: "issue_dependencies_blocked", status: "skipped", finishedAt: new Date(),
+      payload: { issueId, [HELD_DEPENDENCY_TRACE_KEY]: true } });
+    const wakes = (wake: ReturnType<typeof review>["wake"]) => wake.mock.calls.map(call => [call[0], call[1].reason]);
+
+    it.each([["no blocker", false], ["a blocker nobody finished", true]])(
+      "with %s: the question a role asks on it is relaunched at its delay", async (_name, withBlocker) => {
+        const f = await seed();
+        const task = await f.issue({ status: "blocked", assigneeAgentId: f.dev });
+        if (withBlocker) await f.blocks((await f.issue({ status: "todo", assigneeAgentId: f.manager })).id, task.id);
+        const pieces = review();
+        await start({ blockedTasks: pieces.blockedTasks });
+        expect(deadlineOf(DELIVERY_QUEUES.blockedTaskReview)).toBeNull();
+        const card = await ask(f, task.id);
+        await advance(31_000);
+        expect(deadlineOf(DELIVERY_QUEUES.blockedTaskReview)).toBe(card.createdAt.getTime() + 5 * MINUTE);
+        expect(pieces.wake).not.toHaveBeenCalled();
+        await advance(card.createdAt.getTime() + 5 * MINUTE + 1_500 - Date.now());
+        expect(wakes(pieces.wake)).toEqual([[f.manager, UNANSWERED_QUESTION_RELAUNCH_REASON]]);
+      });
+
+    it("with only cancelled blockers left: its held comment is handed over, and it is looked at again if that starts no run", async () => {
+      const f = await seed();
+      const task = await f.issue({ status: "blocked", assigneeAgentId: f.dev });
+      const blocker = await f.issue({ status: "in_progress", assigneeAgentId: f.manager });
+      await f.blocks(blocker.id, task.id);
+      await held(f, task.id);
+      const pieces = review();
+      await start({ blockedTasks: pieces.blockedTasks });
+      expect(pieces.wake).not.toHaveBeenCalled();
+      await issueService(db).update(blocker.id, { status: "cancelled" });
+      await advance(31_000);
+      expect(wakes(pieces.wake)).toEqual([[f.dev, "issue_commented"]]);
+      expect(pieces.wake.mock.calls[0]![1].payload).toMatchObject({ issueId: task.id, cancelledBlockerIssueId: blocker.id });
+      expect(deadlineOf(DELIVERY_QUEUES.blockedTaskReview)).toBeGreaterThan(Date.now());
+    });
+
+    it("reads only the blocked tasks a piece can act on, and none of the dependency queue's", async () => {
+      const f = await seed();
+      const role = { status: "blocked", assigneeAgentId: f.dev } as const;
+      const open = await f.issue({ status: "todo", assigneeAgentId: f.manager });
+      const done = await f.issue({ status: "done", assigneeAgentId: f.manager });
+      const cancelled = await f.issue({ status: "cancelled", assigneeAgentId: f.manager });
+      const behind = async (blockerId: string) => { const task = await f.issue(role); await f.blocks(blockerId, task.id); return task; };
+      for (let count = 0; count < 5; count += 1) { await f.issue(role); await behind(open.id); }
+      const asked = [await f.issue(role), await behind(open.id), await behind(cancelled.id)];
+      const resolved = await behind(done.id), hidden = await f.issue({ ...role, hiddenAt: new Date() });
+      const persons = await f.issue({ status: "blocked", assigneeUserId: f.owner }), working = await f.issue({ assigneeAgentId: f.dev });
+      for (const task of [...asked, resolved, hidden, persons, working]) await ask(f, task.id);
+      const old = await f.issue(role);
+      await db.update(issueThreadInteractions).set({ createdAt: new Date(Date.now() - 25 * 60 * MINUTE) })
+        .where(eq(issueThreadInteractions.id, (await ask(f, old.id)).id));
+      const heldFree = [await f.issue(role), await behind(cancelled.id)];
+      for (const task of [...heldFree, await behind(open.id), await behind(done.id)]) await held(f, task.id);
+      const expected = [...asked, ...heldFree].map(task => task.id).sort();
+      expect((await listBlockedTasksToReview(db, { companyId: f.companyId })).map(row => row.id)).toEqual(expected);
+      expect((await listBlockedTasksToReview(db, { companyId: f.companyId, after: expected[1], limit: 2 })).map(row => row.id))
+        .toEqual(expected.slice(2, 4));
+      expect(await listBlockedTasksToReview(db, { companyId: randomUUID() })).toEqual([]);
+    });
+
+    it("is reviewed by the server's own registration", async () => {
+      const f = await seed();
+      const task = await f.issue({ status: "blocked", assigneeAgentId: f.dev });
+      const question = await ask(f, task.id);
+      // The server's card to the manager's manager, whose question was answered since: the review withdraws it.
+      const interactions = issueThreadInteractionService(db);
+      const own = await interactions.create({ id: task.id, companyId: f.companyId }, { kind: "ask_user_questions",
+        addresseeAgentId: f.ceo, idempotencyKey: unansweredQuestionManagerKey(question.id), title: "No answer", continuationPolicy: "none",
+        payload: { version: 1, questions: [{ id: "decision", prompt: "What do you decide?", selectionMode: "single",
+          options: [{ id: "take_over", label: "I take it from here" }] }] } } as never,
+        { systemId: "unanswered-agent-question" }, { supersedePendingSiblingInteractions: false });
+      await db.update(issueThreadInteractions).set({ status: "answered" }).where(eq(issueThreadInteractions.id, question.id));
+      await heartbeatService(db).registerIssueStateRecoveryWork(coordinator, () => true).ready;
+      await advance(1_500);
+      const [after] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, own.id));
+      expect(after!.status).not.toBe("pending");
     });
   });
 });

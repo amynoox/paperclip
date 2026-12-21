@@ -40,6 +40,8 @@ export function registerIssueRecoveryWork(
     orphanBlockers(scope: { companyId: string }): Promise<unknown>;
     /** STUDIO-0128: what waits on a person (owner-attention.ts); gives back the next time worth a pass. */
     ownerAttention?(scope: { companyId: string }): Promise<number | null>;
+    /** STUDIO-0089: the blocked tasks `dependencies` never sees (blocked-task-review.ts); gives back the same. */
+    blockedTasks?(scope: { companyId: string }): Promise<number | null>;
     recoveryActions(scope: { companyId: string }): Promise<{ blockerStallWakeFailures?: number; blockerStallRetryAt?: number | null } | unknown>;
     dependencies(scope: Scope): Promise<{ enqueueFailed: number }>;
     locks(scope: Scope): Promise<unknown>;
@@ -364,7 +366,7 @@ export function registerIssueRecoveryWork(
     }, canRun);
     return worker;
   }
-  function registerCompany(queue: DeliveryQueue, kind: "blockers" | "actions" | "owner", check: (scope: { companyId: string }) => Promise<number | null | void>) {
+  function registerCompany(queue: DeliveryQueue, kind: "blockers" | "actions" | "owner" | "blocked", check: (scope: { companyId: string }) => Promise<number | null | void>) {
     const cursors = new Map<string, string>();
     let enabled = false;
     return registerScopedDeadlineWork<Entry, IssueRecoveryScope>(coordinator, {
@@ -395,6 +397,14 @@ export function registerIssueRecoveryWork(
                   and dependent.status not in ('done', 'cancelled') and dependent.hidden_at is null
                   and dependent.assignee_agent_id is not null)`,
               ),
+            )).orderBy(asc(companies.id)).limit(PAGE_SIZE)
+          : kind === "blocked"
+          // STUDIO-0089: the companies with a blocked task of a role.
+          ? await db.select({ id: companies.id, companyId: companies.id }).from(companies).where(and(
+              scope ? eq(companies.id, scope.companyId) : undefined,
+              cursor ? gt(companies.id, cursor) : undefined,
+              sql`exists (select 1 from ${issues} blocked where blocked.company_id = ${companies.id} and blocked.status = 'blocked'
+                and blocked.hidden_at is null and blocked.assignee_agent_id is not null and blocked.assignee_user_id is null)`,
             )).orderBy(asc(companies.id)).limit(PAGE_SIZE)
           : kind === "actions"
           ? await db.selectDistinct({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
@@ -428,6 +438,9 @@ export function registerIssueRecoveryWork(
   const ownerAttentionCheck = owner.ownerAttention?.bind(owner);
   const ownerAttention = ownerAttentionCheck
     ? registerCompany(DELIVERY_QUEUES.ownerAttention, "owner", scope => ownerAttentionCheck(scope)) : null;
+  const blockedTasksCheck = owner.blockedTasks?.bind(owner);
+  const blockedTasks = blockedTasksCheck
+    ? registerCompany(DELIVERY_QUEUES.blockedTaskReview, "blocked", scope => blockedTasksCheck(scope)) : null;
   const recoveryActions = registerCompany(DELIVERY_QUEUES.activeRecoveryActions, "actions", async scope => {
     const result = await owner.recoveryActions(scope);
     // A stall wake that failed to enqueue must be retried, not dropped with the entry.
@@ -451,10 +464,12 @@ export function registerIssueRecoveryWork(
   const watchdogs = registerTaskWatchdogWork(db, coordinator, {
     reconcile: owner.watchdogs, enabled: async () => !(await owner.schedulingSuppressed()),
   }, canRun);
-  const workers = [assignments, orphanBlockers, ...(ownerAttention ? [ownerAttention] : []), recoveryActions, dependencies, locks, watchdogs,
+  const workers = [assignments, orphanBlockers, ...(ownerAttention ? [ownerAttention] : []), ...(blockedTasks ? [blockedTasks] : []),
+    recoveryActions, dependencies, locks, watchdogs,
     ...(assignedWork ? [assignedWork] : [])];
   const queues: string[] = [DELIVERY_QUEUES.strandedAssignments, DELIVERY_QUEUES.orphanBlockers,
-    ...(ownerAttention ? [DELIVERY_QUEUES.ownerAttention] : []), DELIVERY_QUEUES.activeRecoveryActions,
+    ...(ownerAttention ? [DELIVERY_QUEUES.ownerAttention] : []), ...(blockedTasks ? [DELIVERY_QUEUES.blockedTaskReview] : []),
+    DELIVERY_QUEUES.activeRecoveryActions,
     DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks, DELIVERY_QUEUES.taskWatchdogs,
     ...(assignedWork ? [DELIVERY_QUEUES.assignedWorkInvariant] : [])];
   return { watchdogs, assignments, assignedWork, ready: Promise.all(workers.map(worker => worker.ready)),
