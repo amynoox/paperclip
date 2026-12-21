@@ -75,12 +75,14 @@ const SSH_CONNECT_FAILURE_CODES: readonly string[] = ["ETIMEDOUT", "ECONNREFUSED
  * Studio (STUDIO-0059): outcomes that are neither a start nor a failure to
  * start for the company: a resource wait the worker router declared (it keeps
  * the request and wakes the assignee), a refusal of the router before any
- * reservation (a gesture on one ticket lifts it), and one ssh machine that
- * cannot be reached (STUDIO-0052).
+ * reservation (a gesture on one ticket lifts it), and one machine that cannot
+ * be reached: by ssh (STUDIO-0052), or by the router, which names it with
+ * `router_worker_unreachable`.
  */
 function isNeutralWorkerOutcome(run: AutomaticRunOutcomeFacts): boolean {
   if (isAdapterDeclaredWaitErrorCode(run.errorCode)) return true;
   if (run.errorCode && ROUTER_REFUSAL_ERROR_CODES.includes(run.errorCode)) return true;
+  if (run.errorCode === "router_worker_unreachable") return true;
   return run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE && run.providerFailureProvider === "ssh"
     && typeof run.providerFailureCode === "string" && SSH_CONNECT_FAILURE_CODES.includes(run.providerFailureCode);
 }

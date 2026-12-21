@@ -1770,9 +1770,11 @@ describe("continuation causes and adapter-declared waits", () => {
     const rules = await automaticRunOutcomeRules();
     const facts = (overrides: Partial<AutomaticRunOutcomeFacts>): AutomaticRunOutcomeFacts => ({ status: "failed", errorCode: null,
       runtimeMode: "legacy", executionStage: null, startedAt: new Date(), hasOutput: false, providerWorkStarted: "false", ...overrides });
-    for (const errorCode of [...ADAPTER_DECLARED_WAIT_ERROR_CODES, ...ROUTER_REFUSAL_ERROR_CODES]) {
+    // The router's name for one worker machine it cannot reach is neither a wait nor a refusal: it stands beside them.
+    for (const errorCode of [...ADAPTER_DECLARED_WAIT_ERROR_CODES, ...ROUTER_REFUSAL_ERROR_CODES, "router_worker_unreachable"]) {
       expect(classifyAutomaticRunOutcome(facts({ errorCode }), rules)).toBe("neutral");
     }
+    expect(classifyAutomaticRunOutcome(facts({ errorCode: "router_unknown_failure" }), rules)).toBe("failed_before_starting");
     // STUDIO-0079: with the two codes ssh gives for a link reset while connecting and a name not resolved for now.
     for (const providerFailureCode of ["ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH", "ECONNRESET", "EAI_AGAIN"]) {
       expect(classifyAutomaticRunOutcome(facts({ errorCode: "environment_provider_unavailable", providerFailureProvider: "ssh",
