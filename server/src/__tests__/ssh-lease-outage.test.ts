@@ -190,7 +190,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
 
   type Fixture = { companyId: string; agentId: string; issueId: string; environmentId: string };
 
-  async function seed(): Promise<Fixture> {
+  async function seed(input: { remoteManagedProject?: boolean } = {}): Promise<Fixture> {
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
     const companyId = randomUUID(), projectId = randomUUID(), projectWorkspaceId = randomUUID();
     const agentId = randomUUID(), issueId = randomUUID(), sshEnvironmentId = randomUUID();
@@ -203,7 +203,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member" });
     await db.insert(projects).values({ id: projectId, companyId, name: "Infra project" });
     await db.insert(projectWorkspaces).values({ id: projectWorkspaceId, companyId, projectId, name: "Primary workspace",
-      sourceType: "local_path", cwd: workspaceCwd, isPrimary: true });
+      ...(input.remoteManagedProject ? { sourceType: "remote_managed" } : { sourceType: "local_path", cwd: workspaceCwd }), isPrimary: true });
     // An infrastructure server: an ssh environment, the default of the role.
     await db.insert(environments).values({ id: sshEnvironmentId, name: `Infra server ${sshEnvironmentId.slice(0, 8)}`, driver: "ssh", status: "active",
       config: { host: "infra-test.invalid", username: "infra-role", remoteWorkspacePath: workspaceCwd } });
@@ -395,8 +395,11 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(executedRunIds).toEqual([wait.id]);
   }, 180_000);
 
-  it("the Board's Retry during the outage fails on the lease too, and its run keeps being retried", async () => {
-    const f = await seed();
+  it.each([
+    { project: "a project with its own directory", remoteManagedProject: false },
+    { project: "a remote-managed project", remoteManagedProject: true },
+  ])("the Board's Retry during the outage fails on the lease too, and its run keeps being retried ($project)", async ({ remoteManagedProject }) => {
+    const f = await seed({ remoteManagedProject });
     // A first run failed for a reason that is not the network (a refused key): nothing is retried.
     probe.failure = sshExit255("infra-role@203.0.113.20: Permission denied (publickey).");
     const first = await start(f);
@@ -418,8 +421,18 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(scheduled).toHaveLength(1);
     expect(scheduled[0]).toMatchObject({ retryOfRunId: retried[0]!.id, scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON });
     expect((await issueOf(f)).status).toBe("in_progress");
-    // What such a run needs once it has its lease is the same as for any retried run; the link's return is
-    // proven on the first case above.
+    // What such a run needs once it has its lease is the same as for any retried run. A project with its own directory
+    // would need a Git checkout for the Retry's isolated workspace, so the rest is proven on a remote-managed project,
+    // whose task directory each later run reuses: it is waited out like any other, and starts when the link returns.
+    if (!remoteManagedProject) return;
+    const second = await promote(f);
+    expect(second).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
+    expect((await scheduledOf(f))[0]).toMatchObject({ scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, scheduledRetryAttempt: 2 });
+    probe.failure = null;
+    const worked = await promote(f);
+    expect(worked).toMatchObject({ status: "succeeded" });
+    expect(executedRunIds).toEqual([worked.id]);
+    expect((await issueOf(f)).status).toBe("done");
   }, 180_000);
 
   it("the continuation of an answered question fails on the lease: it takes the wait at once and still carries the question", async () => {
