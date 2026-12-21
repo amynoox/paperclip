@@ -5,7 +5,7 @@
 // independently maintained copy in either file could silently drift out of
 // sync with the other and change only one of the two gates that read it.
 
-import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "../../../lib/environment-provider-wait-reason.js";
+import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, FORMER_SSH_LEASE_OUTAGE_RETRY_REASON } from "../../../lib/environment-provider-wait-reason.js";
 import { WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
 export { WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
 
@@ -33,7 +33,7 @@ export const AGENT_DIRECTORY_BUSY_RETRY_REASON = "agent_directory_busy";
 export { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON };
 export const PREPARATION_WAIT_RETRY_REASONS: ReadonlySet<string> = new Set([
   RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON,
-  ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
+  ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, FORMER_SSH_LEASE_OUTAGE_RETRY_REASON,
 ]);
 export function isPreparationWaitRetryReason(reason: string | null | undefined): boolean {
   return typeof reason === "string" && PREPARATION_WAIT_RETRY_REASONS.has(reason);
