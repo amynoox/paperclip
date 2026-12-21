@@ -16,12 +16,15 @@ export const ENVIRONMENT_PROVIDER_WAIT = {
 // Studio (STUDIO-0079): the machines of an `ssh` environment are reached over the office link, whose cuts last
 // hours (TR-2093, 20 Nov 2026: from 03:26 to 07:04). Their wait lasts 12 h, the bound of a machine wait
 // (recovery/adapter-declared-wait.ts), with enough attempts for all of it at the longest delay, so the ceiling
-// ends the wait and not the count. Every other provider keeps the ceiling above.
+// ends the wait and not the count. The wait starts at the first failed lease (heartbeat/retries.ts), so its delays
+// start as short as the fast retries it stands in for. Every other provider keeps the wait above.
 const SSH_ENVIRONMENT_PROVIDER_WAIT_CEILING_MS = 12 * 60 * 60_000;
+const SSH_ENVIRONMENT_PROVIDER_WAIT_DELAYS_MS = [30_000, 60_000, 2 * 60_000, 4 * 60_000, 5 * 60_000] as const;
 export const SSH_ENVIRONMENT_PROVIDER_WAIT = {
+  delaysMs: SSH_ENVIRONMENT_PROVIDER_WAIT_DELAYS_MS,
   ceilingMs: SSH_ENVIRONMENT_PROVIDER_WAIT_CEILING_MS,
-  maxAttempts: Math.ceil(SSH_ENVIRONMENT_PROVIDER_WAIT_CEILING_MS / ENVIRONMENT_PROVIDER_WAIT.delaysMs[ENVIRONMENT_PROVIDER_WAIT.delaysMs.length - 1]!)
-    + ENVIRONMENT_PROVIDER_WAIT.delaysMs.length,
+  maxAttempts: Math.ceil(SSH_ENVIRONMENT_PROVIDER_WAIT_CEILING_MS / SSH_ENVIRONMENT_PROVIDER_WAIT_DELAYS_MS[SSH_ENVIRONMENT_PROVIDER_WAIT_DELAYS_MS.length - 1]!)
+    + SSH_ENVIRONMENT_PROVIDER_WAIT_DELAYS_MS.length,
 } as const;
 
 export const ENVIRONMENT_PROVIDER_WAIT_KEY = "environmentProviderWait";
@@ -89,8 +92,7 @@ export function environmentProviderWaitRetry(run: WaitRun, now: Date) {
   if (!wait) return null;
   const consumed = run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON ? run.scheduledRetryAttempt ?? 0 : 0;
   const remainingMs = Date.parse(wait.waitingSince) + environmentProviderWaitCeilingMs(wait) - now.getTime();
-  const maxAttempts = wait.ceilingMs === undefined ? ENVIRONMENT_PROVIDER_WAIT.maxAttempts : SSH_ENVIRONMENT_PROVIDER_WAIT.maxAttempts;
-  const delays = ENVIRONMENT_PROVIDER_WAIT.delaysMs;
+  const { delaysMs: delays, maxAttempts } = wait.ceilingMs === undefined ? ENVIRONMENT_PROVIDER_WAIT : SSH_ENVIRONMENT_PROVIDER_WAIT;
   const delayMs = Math.min(delays[Math.min(consumed, delays.length - 1)]!, Math.max(0, remainingMs));
   return {
     retryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,

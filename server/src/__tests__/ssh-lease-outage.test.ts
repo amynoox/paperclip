@@ -37,6 +37,7 @@ import {
 import { heartbeatService } from "../services/heartbeat.js";
 import { isTransientWorkspacePreparationCode } from "../services/heartbeat/retries.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { issueService } from "../services/issues.js";
 import { legacyExecutionNeedsReconciliation } from "../services/legacy-execution-recovery.js";
 import { classifyContinuationFailure } from "../services/recovery/service.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
@@ -49,7 +50,7 @@ import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recove
 // STUDIO-0079 (TR-2093, 20 Nov 2026): the office link to a worker machine was cut from 03:26 to 07:04. The ssh
 // lease of its environment could not be acquired, and the task must wait for the machine instead of being blocked.
 // The official provider wait lane (services/environment-provider-wait.ts) waits for it; for an ssh environment the
-// wait lasts 12 h instead of 30 minutes.
+// wait starts at the first failure and lasts 12 h instead of 30 minutes.
 
 // The ssh lease probe is the only thing replaced: every other step is the server's real path (the ssh driver's
 // lease, the orchestrator's classification, the run's failure, the retry scheduler, the sweep). A failing probe
@@ -91,7 +92,7 @@ describe("ssh outage on the provider wait lane: an ssh environment waits 12 h", 
   it("gives the 12 h ceiling to a failed ssh lease only, and carries it in the saved wait", () => {
     expect(SSH_ENVIRONMENT_PROVIDER_WAIT.ceilingMs).toBe(12 * HOUR);
     // At five minutes a try, the attempts outlast the ceiling.
-    expect(SSH_ENVIRONMENT_PROVIDER_WAIT.maxAttempts * ENVIRONMENT_PROVIDER_WAIT.delaysMs.at(-1)!).toBeGreaterThan(12 * HOUR);
+    expect(SSH_ENVIRONMENT_PROVIDER_WAIT.maxAttempts * SSH_ENVIRONMENT_PROVIDER_WAIT.delaysMs.at(-1)!).toBeGreaterThan(12 * HOUR);
     expect(environmentProviderWaitFor(failed("ssh"), now)).toEqual({ environmentId, environmentName: "Infra server",
       waitingSince: now.toISOString(), ceilingMs: 12 * HOUR });
     for (const provider of ["daytona", "e2b", "local", null]) {
@@ -237,14 +238,13 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     return (await heartbeat.getRun(scheduled[0]!.id))!;
   }
 
-  // The two fast retries every transient failure has; the provider wait starts after them.
-  async function spendFastRetries(f: Fixture) {
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-      expect((await scheduledOf(f))[0]).toMatchObject({ scheduledRetryReason: "transient_failure", scheduledRetryAttempt: attempt });
-      expect(await promote(f)).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
-    }
-    const [wait] = await scheduledOf(f);
+  // The wait starts at the first failed lease: no fast transient retry before it, and no failure spent.
+  async function expectWaitStarted(f: Fixture) {
+    const scheduled = await scheduledOf(f);
+    expect(scheduled).toHaveLength(1);
+    const wait = scheduled[0];
     expect(wait).toMatchObject({ scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, scheduledRetryAttempt: 1 });
+    expect(wait!.contextSnapshot).toMatchObject({ executionRetryAccounting: { failureRetries: 0 } });
     expect(wait!.contextSnapshot?.[ENVIRONMENT_PROVIDER_WAIT_KEY]).toMatchObject({ environmentId: f.environmentId, ceilingMs: 12 * HOUR });
     return wait!;
   }
@@ -273,7 +273,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(first.error).toContain("(ssh)");
     expect(first.resultJson).toMatchObject({ providerFailure: { provider: "ssh", phase: "startup", providerCode: "ETIMEDOUT", retryability: "transient" },
       environmentProvider: { environmentId: f.environmentId } });
-    await spendFastRetries(f);
+    await expectWaitStarted(f);
 
     // Eight attempts in the wait, each due after its delay; the delay grows and then stays at five minutes.
     const delays: number[] = [];
@@ -281,6 +281,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     for (let attempt = 1; attempt <= 8; attempt += 1) {
       const [retry] = await scheduledOf(f);
       expect(retry).toMatchObject({ retryOfRunId: previous.id, scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, scheduledRetryAttempt: attempt });
+      expect(retry!.contextSnapshot).toMatchObject({ executionRetryAccounting: { failureRetries: 0 } });
       // Read again: the rows were moved back in time since `previous` was read.
       const predecessor = (await heartbeat.getRun(previous.id))!;
       delays.push(Math.round((retry!.scheduledRetryAt!.getTime() - predecessor.finishedAt!.getTime()) / 10_000) * 10);
@@ -294,7 +295,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
       // Time passes: five minutes per attempt, forty in all.
       await age(f, 5);
     }
-    expect(delays).toEqual([60, 120, 300, 300, 300, 300, 300, 300]);
+    expect(delays).toEqual([30, 60, 120, 240, 300, 300, 300, 300]);
     expect(executedRunIds).toHaveLength(0);
     // Past the official 30 minutes, the wait of an ssh environment goes on.
     const [stillWaiting] = await scheduledOf(f);
@@ -307,7 +308,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     const done = await promote(f);
     expect(done).toMatchObject({ status: "succeeded", scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, scheduledRetryAttempt: 9 });
     expect(executedRunIds).toEqual([done.id]);
-    expect(probe.calls).toBe(12);
+    expect(probe.calls).toBe(10);
     expect((await issueOf(f)).status).toBe("done");
     expect(await actionsOf(f)).toHaveLength(0);
     expect(await scheduledOf(f)).toHaveLength(0);
@@ -319,8 +320,45 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     await start(f);
     const waiting = await issueOf(f);
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
-    expect(await taskInterruptionPresentation(db, waiting)).toMatchObject({ state: "retry_scheduled", responsibility: "system",
-      providerFailure: { provider: "ssh", phase: "startup", retryability: "transient" } });
+    // What the task reads during the wait itself: when the next try is due, a Retry, and the failed environment by name.
+    const [environment] = await db.select().from(environments).where(eq(environments.id, f.environmentId));
+    for (const attempt of [1, 2]) {
+      const [retry] = await scheduledOf(f);
+      expect(retry).toMatchObject({ scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, scheduledRetryAttempt: attempt });
+      const presentation = await taskInterruptionPresentation(db, waiting);
+      expect(presentation).toMatchObject({ state: "retry_scheduled", responsibility: "system", canRetry: true,
+        nextRetryAt: retry!.scheduledRetryAt!.toISOString(),
+        providerFailure: { provider: "ssh", phase: "startup", retryability: "transient", message: expect.stringContaining(environment!.name) } });
+      expect(presentation).not.toHaveProperty("retryWait");
+      expect(await issueService(db).getCurrentScheduledRetry(f.issueId)).toMatchObject({ runId: retry!.id, status: "scheduled_retry",
+        scheduledRetryAttempt: attempt, waitingForEnvironmentDriver: "ssh" });
+      await promote(f);
+    }
+  }, 180_000);
+
+  it("a person's Retry during the wait asks the machine at once, even behind an earlier waiter of the same environment", async () => {
+    const f = await seed();
+    probe.failure = killedByLocalTimeout;
+    await start(f);
+    const wait = await expectWaitStarted(f);
+    // Another task has waited for the same machine for longer: it is the one that probes.
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation",
+      triggerDetail: "system", status: "scheduled_retry", scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
+      scheduledRetryAttempt: 3, scheduledRetryAt: new Date(Date.now() + 5 * MINUTE),
+      contextSnapshot: { [ENVIRONMENT_PROVIDER_WAIT_KEY]: { environmentId: f.environmentId, environmentName: null,
+        waitingSince: new Date(Date.now() - 50 * MINUTE).toISOString(), ceilingMs: 12 * HOUR } } });
+    // By itself the due retry stays parked behind it.
+    await heartbeat.promoteDueScheduledRetries(new Date(wait.scheduledRetryAt!.getTime() + 1_000));
+    expect((await heartbeat.getRun(wait.id))!.status).toBe("scheduled_retry");
+    expect(probe.calls).toBe(1);
+    // The machine is back and a person says so.
+    probe.failure = null;
+    expect(await heartbeat.retryScheduledRetryNow({ issueId: f.issueId, actor: { actorType: "user", actorId: "responsible-user" } }))
+      .toMatchObject({ outcome: "promoted" });
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(await heartbeat.getRun(wait.id)).toMatchObject({ status: "succeeded" });
+    expect(executedRunIds).toEqual([wait.id]);
   }, 180_000);
 
   it("the Board's Retry during the outage fails on the lease too, and its run keeps being retried", async () => {
@@ -344,7 +382,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     // The person's run is retried like any other: one retry is scheduled behind it.
     const scheduled = await scheduledOf(f);
     expect(scheduled).toHaveLength(1);
-    expect(scheduled[0]).toMatchObject({ retryOfRunId: retried[0]!.id, scheduledRetryReason: "transient_failure" });
+    expect(scheduled[0]).toMatchObject({ retryOfRunId: retried[0]!.id, scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON });
     expect((await issueOf(f)).status).toBe("in_progress");
     // What such a run needs once it has its lease is the same as for any retried run; the link's return is
     // proven on the first case above.
@@ -408,7 +446,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     const first = await start(f);
     expect(first).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
     expect(first.resultJson).toMatchObject({ providerFailure: { provider: "ssh", providerCode: code } });
-    await spendFastRetries(f);
+    await expectWaitStarted(f);
   }, 180_000);
 
   it.each([
@@ -431,7 +469,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     const f = await seed();
     probe.failure = killedByLocalTimeout;
     await start(f);
-    await spendFastRetries(f);
+    await expectWaitStarted(f);
     // Twelve hours and one minute have passed since the wait began.
     await age(f, 12 * 60 + 1);
     const last = await promote(f);
@@ -493,7 +531,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     const f = await seed();
     probe.failure = killedByLocalTimeout;
     await start(f);
-    await spendFastRetries(f);
+    await expectWaitStarted(f);
     await promote(f);
     expect((await issueOf(f)).status).toBe("in_progress");
     await age(f, 12 * 60 + 1);
@@ -530,7 +568,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(await actionsOf(f)).toHaveLength(0);
 
     // Past the bound the wait stops; what follows is the path the code has today.
-    await spendFastRetries(f);
+    await expectWaitStarted(f);
     await age(f, 12 * 60 + 1);
     const last = await promote(f);
     expect(await scheduledOf(f)).toHaveLength(0);
@@ -539,7 +577,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(classifyContinuationFailure(last)).toMatchObject({ kind: "non_retryable", errorCode: "environment_provider_unavailable" });
     await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
     await heartbeat.drainActiveRunExecutions();
-    expect((await runsOf(f)).map((run) => run.status)).toEqual(["failed", "failed", "failed", "failed"]);
+    expect((await runsOf(f)).map((run) => run.status)).toEqual(["failed", "failed"]);
     expect((await issueOf(f)).status).toBe("blocked");
     expect((await actionsOf(f))[0]).toMatchObject({ kind: "stranded_assigned_issue", status: "active" });
     // 7. The notice of that code (recovery/stranded-notice.ts), not a generic one, with the wait of an ssh environment.
@@ -563,7 +601,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(first).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
     expect((await scheduledOf(f))[0]).toMatchObject({ retryOfRunId: first.id, scheduledRetryAttempt: 1 });
     // The ssh outage began with this run, not thirteen hours ago: its wait has its own 12 h.
-    const wait = readEnvironmentProviderWait((await spendFastRetries(f)).contextSnapshot)!;
+    const wait = readEnvironmentProviderWait((await expectWaitStarted(f)).contextSnapshot)!;
     expect(Date.parse(wait.waitingSince)).toBeGreaterThanOrEqual(startedAt - 1_000);
     expect(wait.ceilingMs).toBe(12 * HOUR);
   }, 180_000);
@@ -572,7 +610,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     const f = await seed();
     probe.failure = killedByLocalTimeout;
     await start(f);
-    await spendFastRetries(f);
+    await expectWaitStarted(f);
     await age(f, 12 * 60 - 1);
     const last = await promote(f);
     expect(last.status).toBe("failed");

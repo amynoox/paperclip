@@ -574,9 +574,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
-          // Studio (STUDIO-0079): the continuation of an answered question that an ssh outage stops takes the wait at
-          // once; a fast transient retry would no longer be known as that continuation.
-          || (isSshEnvironmentProviderFailure(run) && isResolvedInteractionContinuationWakeContext(run.contextSnapshot)))) {
+          // Studio (STUDIO-0079): an ssh outage takes the wait at its first failure. It is no failed attempt of the
+          // run: it spends none of the two fast retries, which stay whole for the run's own failures, and the
+          // continuation of an answered question stays known as that continuation.
+          || isSshEnvironmentProviderFailure(run))) {
       const providerWait = environmentProviderWaitRetry(run, opts?.now ?? new Date());
       if (providerWait) opts = { ...providerWait, ...opts };
     }
