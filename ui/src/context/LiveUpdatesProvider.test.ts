@@ -2117,6 +2117,12 @@ describe("LiveUpdatesProvider run lifecycle toasts", () => {
       error: "Waiting to recheck the provider usage limit",
     }, () => "Assistant")).toBeNull();
   });
+  it("does not announce a run held one second while its agent moves along the AI fallback chain (STUDIO-0138)", () => {
+    expect(__liveUpdatesTestUtils.buildRunStatusToast({
+      runId: "moved-run", agentId: "agent-1", status: "cancelled", errorCode: "ai_fallback_move",
+      error: "Paperclip moved this agent to step 2 of its AI fallback chain (claude). This work starts again at once.",
+    }, () => "Agent")).toBeNull();
+  });
   it("does not build start or success toasts for agent runs", () => {
     const queryClient = {
       getQueryCache: () => ({ findAll: () => [] }),

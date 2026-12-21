@@ -43,7 +43,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     return { agent, run };
   }
 
-  it.each(["workspace_busy", "ai_connection_busy", "ai_connection_pool_exhausted", "provider_limit_wait"].flatMap(errorCode =>
+  it.each(["workspace_busy", "ai_connection_busy", "ai_connection_pool_exhausted", "provider_limit_wait", "ai_fallback_move"].flatMap(errorCode =>
     ["preparing", "settled"].map(stage => [errorCode, stage])))("finishes a pause after a %s wait at %s", async (errorCode, stage) => {
     const { agent, run } = await fixture(errorCode, stage);
     const work = configureAgentLifecycle(db, {

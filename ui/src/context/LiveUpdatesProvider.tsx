@@ -1394,6 +1394,8 @@ function buildRunStatusToast(
   // feedback; the terminal event must not announce a cancelled/failed run.
   if (errorCode === "operator_interrupted") return null;
   if (status === "cancelled" && errorCode === "provider_limit_wait") return null;
+  // STUDIO-0138: the agent moved along its AI fallback chain; the same work starts again one second later.
+  if (status === "cancelled" && errorCode === "ai_fallback_move") return null;
   // Workspace contention is ordinary scheduling, not a failed user action.
   if (errorCode === "workspace_busy" || errorCode === "agent_directory_busy") return null;
   // STUDIO-0164: so is a wake refused while the task waits for its blockers.

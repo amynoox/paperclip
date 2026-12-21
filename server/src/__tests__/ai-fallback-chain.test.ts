@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, toolApplications, toolConnections } from "@paperclipai/db";
+import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueRecoveryActions, issues, toolApplications, toolConnections } from "@paperclipai/db";
 import {
   aiFallbackChainSchema, aiFallbackCurrentStep, aiFallbackHasUsableStep, applyAiFallbackOnSave, applyAiFallbackStep, classifyUsageLimit, describeAiFallbackUsage,
   earliestChainReset, planAiFallback, recordPaidCreditsRun, settleAiChainOnSave,
@@ -531,6 +531,31 @@ describePostgres("AI fallback chain", () => {
     expect(patch.resultJson).not.toHaveProperty("retryAt");
     expect(patch.resultJson.aiFallbackMove).toEqual({ fromStep: 1, toStep: 2, engine: "claude" });
     expect(deps.scheduleBoundedRetryForRun.mock.calls[0]![2].delayMs).toBe(1000);
+  }, 60_000);
+
+  // The server's own dispatch and retry scheduler, no stand-in: the hold of a move is a wait before any provider work,
+  // so its retry is accepted and the task keeps its lock.
+  it("as a running server plays it: a move keeps the task and starts it again one second later, with nothing to reconcile", async () => {
+    const heartbeat = heartbeatService(db);
+    const f = await seed(defaultSteps);
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Work", status: "todo", assigneeAgentId: f.agentId,
+      responsibleUserId: `fallback-user-${f.companyId}`, issueNumber: 1 });
+    await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit · resets Dec 8 at 6am", 48);
+    const woken = await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId }, contextSnapshot: { issueId } });
+    await heartbeat.drainActiveRunExecutions();
+
+    expect((await agentOf(f.agentId)).runtimeConfig.aiConnection).toEqual(claudeBinding(C2, G2));
+    const [held] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, woken!.id));
+    expect(held).toMatchObject({ status: "cancelled", errorCode: "ai_fallback_move", runtimeMode: "legacy" });
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, held!)).toBe(false);
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, held!.id));
+    expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "ai_connection_pool_wait" });
+    expect(retry!.scheduledRetryAt!.getTime() - held!.finishedAt!.getTime()).toBeLessThanOrEqual(2_000);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue!.executionRunId).toBe(retry!.id);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual([]);
   }, 60_000);
 
   const dispatchDeps = () => ({

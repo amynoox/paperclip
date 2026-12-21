@@ -13,7 +13,8 @@ export function isPreDispatchResourceWait(run: Pick<typeof heartbeatRuns.$inferS
       (run.resultJson?.adapterInteractionWait as Record<string, unknown> | undefined)?.version === 1 ||
       run.errorCode === "workspace_busy" && evidence.kind === "workspace_wait" ||
       run.errorCode === "agent_directory_busy" && evidence.kind === "agent_directory_wait" ||
-      ["ai_connection_busy", "ai_connection_pool_exhausted", "provider_limit_wait"].includes(run.errorCode ?? "") &&
+      // STUDIO-0138: ai_fallback_move, a run held one second after its agent moved along the AI fallback chain.
+      ["ai_connection_busy", "ai_connection_pool_exhausted", "provider_limit_wait", "ai_fallback_move"].includes(run.errorCode ?? "") &&
       evidence.kind === "ai_connection_wait");
 }
 
