@@ -896,7 +896,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           // 4-name denylist missed and that a sandbox run never needs.
           if (!useSshHostAuth) stagedCodexHomeDir = await stageCodexHomeForSync(effectiveCodexHome, { runId, additionalFiles: observabilityProfile ? [observabilityProfile.filename] : [] });
           const prepared = await prepareAdapterExecutionTargetRuntime({
-            privateRuntime: useSshHostAuth || Boolean(config.managedAiConnection),
+            // STUDIO-0179: an SSH target that says nothing of useHostAuth keeps its Codex home beside the work.
+            privateRuntime: useSshHostAuth || (Boolean(config.managedAiConnection)
+              && !(executionTarget?.kind === "remote" && executionTarget.transport === "ssh" && executionTarget.spec.useHostAuth === undefined)),
             runId,
             target: executionTarget,
             adapterKey: "codex",

@@ -14,6 +14,11 @@ import {
   SANDBOX_STARTUP_SPAN_ATTRS,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import {
+  buildRemoteExecutionSessionIdentity,
+  remoteExecutionSessionMatches,
+} from "@paperclipai/adapter-utils/remote-managed-runtime";
+import type { SshRemoteExecutionSpec } from "@paperclipai/adapter-utils/ssh";
+import {
   DEFAULT_SANDBOX_REMOTE_CWD,
   resolveEnvironmentExecutionTarget,
 } from "../services/environment-execution-target.js";
@@ -456,11 +461,13 @@ describe("resolveEnvironmentExecutionTarget", () => {
 
   // STUDIO-0178: an SSH environment saved before the setting existed keeps the
   // agent's AI account; only an explicit true hands the harness the remote login.
+  // STUDIO-0179: such an environment gives a target without the key, not a false:
+  // its sessions were saved without it, and its Codex home stays beside the work.
   it.each([
-    { saved: undefined, expected: false },
-    { saved: true, expected: true },
-    { saved: false, expected: false },
-  ])("gives the harness the remote user's login only when the SSH environment says so (saved=$saved)", async ({ saved, expected }) => {
+    { saved: undefined },
+    { saved: true },
+    { saved: false },
+  ])("gives the harness the remote user's login only when the SSH environment says so (saved=$saved)", async ({ saved }) => {
     mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
       driver: "ssh",
       config: {
@@ -491,7 +498,14 @@ describe("resolveEnvironmentExecutionTarget", () => {
     });
 
     expect(target).toMatchObject({ kind: "remote", transport: "ssh" });
-    expect((target as { spec: { useHostAuth?: boolean } }).spec.useHostAuth).toBe(expected);
+    const { spec } = target as { spec: SshRemoteExecutionSpec };
+    if (saved === undefined) expect(spec).not.toHaveProperty("useHostAuth");
+    else expect(spec.useHostAuth).toBe(saved);
+
+    // A session saved before the setting existed carries no key: it is resumed as long as the environment has none.
+    const savedSession = { transport: "ssh", host: "ssh.example.test", port: 22, username: "paperclip", remoteCwd: "/srv/paperclip" };
+    expect(remoteExecutionSessionMatches(savedSession, spec)).toBe(saved === undefined);
+    expect(remoteExecutionSessionMatches(buildRemoteExecutionSessionIdentity(spec), spec)).toBe(true);
   });
 
   it("exposes a sandbox runner with single-stream stdin upload disabled", async () => {
