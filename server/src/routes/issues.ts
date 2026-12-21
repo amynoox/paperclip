@@ -9695,7 +9695,12 @@ export function issueRoutes(
       // search was given (never its text) and when the caller gave up, if it did.
       // A slow list, or one its caller gave up on, goes where operators read the
       // server log; a fast one stays at debug.
-      const phases = new Map<string, number>(coordinated.response.kind !== "inbox" ? coordinated.response.serverTimingPhases ?? [] : []);
+      // A cached body carries the phases of the read that built it, not of this
+      // request: only a coalesced request adds the shared read's phases.
+      const sharedPhases = coordinated.cacheStatus === "coalesced" && coordinated.response.kind !== "inbox"
+        ? coordinated.response.serverTimingPhases
+        : undefined;
+      const phases = new Map<string, number>(sharedPhases ?? []);
       for (const [phase, duration] of timing.phases()) phases.set(phase, duration);
       const durationMs = Date.now() - startedAt;
       const closedAfterMs: number | null = clientClosedAfterMs;
