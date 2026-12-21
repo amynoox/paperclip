@@ -1491,7 +1491,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       && run.nativeSessionId === null && run.runnerInstanceId === null && err instanceof RemoteWorkspacePreparationTimeoutError
       ? err : null;
     // STUDIO-0190: the end-of-run copy-back could not take the shared merge lock.
-    const restoreLockBusy = findWorkspaceRestoreLockBusy(err);
+    // Retiring the previous warm session can meet the same busy lock before any
+    // provider work: that run copied nothing back, so its prepared fallback
+    // (uncharged retry on a fresh sandbox) settles it instead of this lane.
+    const restoreLockBusy = predecessorRetirementFallback ? null : findWorkspaceRestoreLockBusy(err);
     const failureErrorCode =
       workspaceValidationFailure?.code ??
       configurationIncompleteFailure?.code ??

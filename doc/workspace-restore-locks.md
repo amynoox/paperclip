@@ -48,6 +48,12 @@ only while its issue still admits a successor. If that retry is spent or
 refused, issue recovery treats the code as transient infrastructure, so the issue
 gets a next run rather than staying blocked.
 
+Retiring the previous warm session on a reused sandbox can meet the same busy
+lock before the new run starts any provider work. That run copied nothing back.
+When its fresh-sandbox fallback was prepared, the fallback settles it: the run
+keeps `adapter_failed` with the retirement as its cause, records no lock event,
+and gets the uncharged retry instead of the bounded one.
+
 An unchanged returned snapshot still acquires the target writer lock and runs
 both authorization/publication hooks. If every returned path, type, file hash,
 file mode and symlink target matches the baseline, there is no incoming delta.
