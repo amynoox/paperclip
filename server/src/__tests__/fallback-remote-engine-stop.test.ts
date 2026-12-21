@@ -3,7 +3,7 @@ import { and, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentTaskSessions, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, environmentLeases, environments,
-  heartbeatRuns, issueRecoveryActions, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  heartbeatRuns, issueComments, issueRecoveryActions, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
@@ -207,6 +207,36 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(execution![0].runtime.sessionId ?? execution![0].runtime.sessionParams?.sessionId).toBe(CUT_SESSION);
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     expect((await runsAfter(f)).filter(run => run.contextSnapshot?.recoveryActionId === record!.id)).toHaveLength(1);
+  });
+
+  it.each(["person", "role"] as const)("after the proof, a message of a %s comes before the delivery: its run is the continuation, in the cut run's session", async author => {
+    const f = await seed("routed");
+    await recordEngineStopProof(f);
+    expect(await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.sourceRunId, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded", isolation: "writer_ended" });
+    const [record] = await continuationRecords(f);
+    expect(record!.evidence).toMatchObject({ continuationDelivery: "pending" });
+    const otherRoleId = randomUUID();
+    if (author === "role") await db.insert(agents).values({ id: otherRoleId, companyId: f.companyId, name: "Reviewer", role: "engineer",
+      status: "idle", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, body: "One more point.",
+      ...(author === "person" ? { authorUserId: "responsible-user" } : { authorAgentId: otherRoleId }) }).returning();
+    await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: comment!.id }, requestedByActorType: author === "person" ? "user" : "agent",
+      requestedByActorId: author === "person" ? "responsible-user" : otherRoleId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: comment!.id, wakeCommentId: comment!.id,
+        source: "issue.comment", wakeReason: "issue_commented" } });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    const continued = (await runsAfter(f)).filter(run => run.contextSnapshot?.recoveryActionId === record!.id);
+    expect(continued, await trace(f)).toHaveLength(1);
+    expect(continued[0]).toMatchObject({ retryOfRunId: f.sourceRunId });
+    expect(continued[0]!.contextSnapshot).toMatchObject({ wakeReason: "issue_commented", wakeCommentId: comment!.id,
+      previousRunId: f.sourceRunId, engineStopProvenSessionKept: true });
+    expect(continued[0]!.contextSnapshot?.forceFreshSession).not.toBe(true);
+    const [execution] = executions(f).filter(([context]) => context.runId === continued[0]!.id);
+    expect(execution![0].runtime.sessionId ?? execution![0].runtime.sessionParams?.sessionId).toBe(CUT_SESSION);
+    expect((await continuationRecords(f))[0]!.evidence).toMatchObject({ continuationDelivery: "delivered", continuationRunId: continued[0]!.id });
   });
 
   it("a run that ran on the server's own host: the official fallback as it is, a fresh session", async () => {
