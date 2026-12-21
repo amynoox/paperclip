@@ -7,15 +7,20 @@ import {
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+import { resolveAdapterExecutionTargetCommandForLogs } from "@paperclipai/adapter-utils/execution-target";
 import { runningProcesses, type AdapterExecutionContext, type AdapterExecutionResult } from "../adapters/index.ts";
+import { redactEventPayload } from "../redaction.js";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { environmentService } from "../services/environments.js";
+import { boundHeartbeatRunEventPayloadForStorage } from "../services/heartbeat/run-log.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
 import { continueHeldExecutions, ensureFreshContinuation, resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
 import {
   PROVIDER_STOP_OBSERVATION_RECORDED, REMOTE_ENGINE_STOP_UNPROVEN, hasEngineStopProof, recordProviderIdentityAnnouncement,
+  remoteEngineStopOf,
 } from "../services/provider-stop-proof.js";
+import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async (_context: AdapterExecutionContext): Promise<AdapterExecutionResult> => ({
@@ -56,13 +61,16 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   afterAll(async () => { await database?.cleanup(); });
 
-  type Shape = "routed" | "ssh" | "local";
+  type Shape = "routed" | "routed_classic" | "ssh" | "local";
   /**
    * An earlier turn of the assignee whose engine opened a session, kept for the task as production keeps it; then the
    * run that resumed it, as a server restart leaves it: failed (`process_lost`), its lease, and the hold on its task.
    * - `routed`: steered, a `local` lease, and it announced its engine (a run the worker router dispatched);
+   * - `routed_classic`: the same dispatch on the classic launch: a `local` lease, neither steered nor announced;
    * - `ssh`: neither steered nor announced, a lease of the role's own ssh environment, released without a receipt;
    * - `local`: neither, a `local` lease: a run that ran on the server's own host.
+   * Each one recorded its invocation before its engine started, as the server keeps it: the command, and the machine it
+   * ran on when it ran over ssh.
    */
   async function seed(shape: Shape) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), sourceRunId = randomUUID();
@@ -125,9 +133,13 @@ const support = await getEmbeddedPostgresTestSupport();
       provider: shape === "ssh" ? "ssh" : "local", status: "expired", leasePolicy: "ephemeral", releasedAt: finishedAt,
       ...(shape === "ssh" ? { providerLeaseId: `ssh://worker@role-host-7:22/srv/work/${sourceRunId}`, cleanupStatus: "success" } : {}),
       metadata: { agentId, driver: shape === "ssh" ? "ssh" : "local" } });
-    if (shape === "routed") expect(await recordProviderIdentityAnnouncement(db, { companyId, runId: sourceRunId, agentId }, {
-      schema: "paperclip.provider-identity.v1", runId: sourceRunId, protocol: "codex_owned_v1", route: "router",
-      machine: "role-host-7", providerPid: ENGINE_PID, providerStartedAt: STARTED, providerName: "codex" })).toEqual({ recorded: true });
+    const command = shape === "local" ? "/usr/local/bin/codex" : await resolveAdapterExecutionTargetCommandForLogs("codex", {
+      kind: "remote", transport: "ssh", remoteCwd: "/srv/work", spec: { host: "role-host-7", port: 22, username: "worker",
+        remoteWorkspacePath: "/srv/work", remoteCwd: "/srv/work", privateKey: null, knownHosts: null, strictHostKeyChecking: true } }, "/srv/work", {});
+    await appendHeartbeatRunEvent(db, { companyId, runId: sourceRunId, agentId, eventType: "adapter.invoke", stream: "system",
+      level: "info", message: "adapter invocation", payload: redactEventPayload(boundHeartbeatRunEventPayloadForStorage({
+        adapterType: "codex_local", command, cwd: "/srv/work", commandArgs: ["exec", "--json", "-"], prompt: "Go on." })) });
+    if (shape === "routed") await announceEngine({ companyId, agentId, sourceRunId });
     await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
       status: "active", ownerType: "board", returnOwnerAgentId: agentId, cause: "legacy_execution_requires_reconciliation",
       fingerprint: `legacy-execution:${sourceRunId}`, nextAction: "Inspect the original failure.", maxAttempts: 3,
@@ -136,6 +148,12 @@ const support = await getEmbeddedPostgresTestSupport();
     return { companyId, agentId, issueId, sourceRunId, since: cutAt };
   }
   type Fixture = Awaited<ReturnType<typeof seed>>;
+  /** The adapter that drives the engine says which one it is, on its machine. */
+  async function announceEngine(f: Pick<Fixture, "companyId" | "agentId" | "sourceRunId">) {
+    expect(await recordProviderIdentityAnnouncement(db, { companyId: f.companyId, runId: f.sourceRunId, agentId: f.agentId }, {
+      schema: "paperclip.provider-identity.v1", runId: f.sourceRunId, protocol: "codex_owned_v1", route: "router",
+      machine: "role-host-7", providerPid: ENGINE_PID, providerStartedAt: STARTED, providerName: "codex" })).toEqual({ recorded: true });
+  }
 
   /** The runs of the role created since the cut. */
   const runsAfter = (f: Fixture) => db.select().from(heartbeatRuns)
@@ -178,11 +196,33 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await continuationRecords(f)).toHaveLength(0);
   });
 
+  it("a routed run on the classic launch, neither steered nor announced: no continuation until the proof, then one", async () => {
+    const f = await seed("routed_classic");
+    const before = await trace(f);
+    expect(await askTheFallbackEveryWay(f), before).toEqual({ kind: "person_owned", reason: REMOTE_ENGINE_STOP_UNPROVEN });
+    expect(await runsAfter(f), await trace(f)).toHaveLength(0);
+    expect(executions(f)).toHaveLength(0);
+    expect(await continuationRecords(f)).toHaveLength(0);
+    await announceEngine(f);
+    await recordEngineStopProof(f);
+    expect(await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.sourceRunId, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded", isolation: "writer_ended" });
+    const [record] = await continuationRecords(f);
+    expect(record!.evidence.freshContinuation).toMatchObject({ isolation: "writer_ended", engineStopProvenSessionKept: true });
+  });
+
   it("a run on the role's own ssh environment, released without a termination receipt: nothing starts either", async () => {
     const f = await seed("ssh");
     expect(await askTheFallbackEveryWay(f)).toEqual({ kind: "person_owned", reason: REMOTE_ENGINE_STOP_UNPROVEN });
     expect(await runsAfter(f), await trace(f)).toHaveLength(0);
     expect(executions(f)).toHaveLength(0);
+    // Its invocation names a machine too, but that machine is its own lease's: the receipt of that lease is its proof.
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, f.sourceRunId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceRunId));
+    expect(await remoteEngineStopOf(db, run!)).toEqual({ proven: false });
+    await db.update(environmentLeases).set({ metadata: { ...lease!.metadata, remoteExecutionTermination:
+      remoteTerminationReceipt(lease!, { providerLeaseId: lease!.providerLeaseId, state: "destroyed" }) } }).where(eq(environmentLeases.id, lease!.id));
+    expect(await remoteEngineStopOf(db, run!)).toEqual({ proven: true });
   });
 
   it("after the proof: one continuation, in the task's folder and in the session the cut run kept", async () => {

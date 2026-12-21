@@ -646,6 +646,20 @@ export async function decideUnprovenContinuation(db: Db, input: { run: { id: str
 
 // --------------------------------------------------------------------------- before the official fallback (K)
 
+/**
+ * The mark a dispatch by the worker router leaves on the run, steered or not: the invocation the server records before
+ * the engine starts (`adapter.invoke`) names a command run over ssh (`ssh://...`, resolveCommandForLogs of
+ * adapter-utils), while the run holds no lease of another machine. The router hands the machine it reserved to the
+ * engine's adapter itself; the server knows only its own `local` lease.
+ */
+async function routedInvocationRecorded(db: Db, run: { id: string; companyId: string }) {
+  const [invoked] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    eq(heartbeatRunEvents.eventType, "adapter.invoke"),
+    sql`${heartbeatRunEvents.payload}->>'command' like 'ssh://%'`)).limit(1);
+  return invoked !== undefined;
+}
+
 /** The reason the official fallback gives when it leaves the task of such a run alone (fresh-continuation-fallback.ts). */
 export const REMOTE_ENGINE_STOP_UNPROVEN = "remote_engine_stop_unproven";
 
@@ -659,11 +673,12 @@ export const REMOTE_ENGINE_STOP_UNPROVEN = "remote_engine_stop_unproven";
  *
  * - On another machine: the run started (a run that never did, or that the server cancelled before its adapter was
  *   entered, launched no engine), and it held a lease of an ssh environment (the role's own), or it was steered (a
- *   run the worker router dispatched holds a `local` lease), or it announced its engine. A sandbox provider's lease
- *   is left to the official fallback, which fences its workspace epoch.
- * - Proven: the server's own observation of that engine (hasEngineStopProof). For a run that neither announced an
- *   engine nor was steered, also a termination receipt on each of its ssh leases: the proof a person's message needs
- *   after such a run (explicit-native-continuation.ts).
+ *   run the worker router dispatched holds a `local` lease), or it announced its engine, or the worker router
+ *   dispatched it on the classic launch, neither steered nor announced (routedInvocationRecorded). A sandbox
+ *   provider's lease is left to the official fallback, which fences its workspace epoch.
+ * - Proven: the server's own observation of that engine (hasEngineStopProof). For a run of the role's own ssh
+ *   environment that neither announced an engine nor was steered, also a termination receipt on each of its ssh
+ *   leases: the proof a person's message needs after such a run (explicit-native-continuation.ts).
  *
  * Null for any other run: the official fallback is left as it is. A pause cut does not reach the fallback (the
  * official fallback leaves `agent_paused` to a person); its own rule is above (decideUnprovenContinuation).
@@ -676,8 +691,9 @@ export async function remoteEngineStopOf(db: Db, run: Pick<typeof heartbeatRuns.
   const remote = leases.filter(lease => lease.provider === "ssh");
   const steered = run.runnerProfileJson?.adapterInteractiveProtocol === STEERED_PROTOCOL;
   const announced = await readProviderIdentityAnnouncement(db, run.companyId, run.id) !== null;
-  if (!remote.length && !steered && !announced) return null;
+  const routed = !leases.some(lease => lease.provider && lease.provider !== "local") && await routedInvocationRecorded(db, run);
+  if (!remote.length && !steered && !announced && !routed) return null;
   if (await hasEngineStopProof(db, run.companyId, run.id)) return { proven: true };
-  return { proven: !steered && !announced
+  return { proven: !steered && !announced && !routed
     && remote.every(lease => hasRemoteTerminationReceipt(lease) || hasRecoveredCleanupStopReceipt(lease)) };
 }
