@@ -1,5 +1,5 @@
-// Studio (STUDIO-0079): defined with the other preparation waits, which carry an answered question and a person's Retry.
-import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "../modules/run-dispatch/domain/wake-context.js";
+// Studio (STUDIO-0079): shared with the other preparation waits, which carry an answered question and a person's Retry.
+import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "../lib/environment-provider-wait-reason.js";
 
 export { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON };
 
