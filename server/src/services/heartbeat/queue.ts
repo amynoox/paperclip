@@ -5,7 +5,7 @@ import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "../recovery/review-path-reco
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { verifyPluginBlockedWake } from "../plugin-blocked-wake.js";
 import { readOwnIssueInteractionWake, verifyOwnIssueInteractionWake } from "../addressee-wake-issue.js";
-import { verifyCoordinationRunWake } from "../coordination-run.js";
+import { isBoundedCoordinationRunWake, notBoundedCoordinationRun, verifyCoordinationRunWake } from "../coordination-run.js";
 import { agentCommentHeldByDependencies, allUnresolvedBlockersCancelled, HELD_DEPENDENCY_COMMENT_IDS_KEY,
   HELD_DEPENDENCY_HANDOVER_AT_KEY, HELD_DEPENDENCY_OLDER_COUNT_KEY, HELD_DEPENDENCY_REASON_KEY, HELD_DEPENDENCY_TRACE_KEY,
   isDependencyHandoffWake, readCommentsToHandOver,
@@ -4913,6 +4913,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 eq(heartbeatRuns.agentId, agentId),
                 or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
                   sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}::text`),
+                // STUDIO-0191: nor does a bounded coordination run on the blocked task.
+                notBoundedCoordinationRun(),
                 sql`${heartbeatRuns.createdAt} >= ${freshRecordedAt}::timestamptz`)).limit(1);
               if (intervening || issue.status === "in_review") {
                 await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(
@@ -5124,7 +5126,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // STUDIO-0075 (for STUDIO-0040): except the question wake of a verified responder that is not the task's
           // assignee (the card's own wake, from an agent or a plugin, or its replay after a pause): that role answers
           // its card and does not execute the task, so it is not the task's next run and is never dropped here.
-          if (systemWake && !executionBlocker && await hasPendingFreshContinuation(tx as unknown as Db, issue.companyId, issue.id)
+          // STUDIO-0191: and except a coordination run asked for on the blocked issue. It is bounded, so it is not the
+          // task's next run either: it is not dropped here, and below it does not take the continuation.
+          const boundedCoordinationRun = await isBoundedCoordinationRunWake(tx as unknown as Db, { companyId: issue.companyId,
+            issueId: issue.id, agentId, contextSnapshot: enrichedContextSnapshot });
+          if (systemWake && !executionBlocker && !boundedCoordinationRun
+              && await hasPendingFreshContinuation(tx as unknown as Db, issue.companyId, issue.id)
               && !(await verifyNonAssigneeAddresseeInteractionWake(tx as unknown as Db, { companyId: issue.companyId,
                 issueId: issue.id, agentId, contextSnapshot: enrichedContextSnapshot }))) {
             // STUDIO-0123: a saved question redelivery waits behind the pending continuation, like behind any other
@@ -5140,7 +5147,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           // STUDIO-0075 (F26): only the assignee's wake is that continuation. Another role's (a person's card to
           // it) runs beside it and leaves it pending.
-          const continuationToDeliver = !systemWake && !executionReconciliationWake && !executionBlocker && agentId === issue.assigneeAgentId
+          const continuationToDeliver = !systemWake && !executionReconciliationWake && !executionBlocker && !boundedCoordinationRun
+            && agentId === issue.assigneeAgentId
             ? await undeliveredContinuation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }) : null;
           // A held run with an open card waits for the card, whoever asks for the task meanwhile (a person's message or
           // Retry, a comment of another role): the wake is saved as behind the hold and the continuation stays pending.

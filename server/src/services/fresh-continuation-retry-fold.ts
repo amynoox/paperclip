@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
+import { notBoundedCoordinationRun } from "./coordination-run.js";
 import { ENGINE_STOP_PROVEN_SESSION_KEPT, FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession,
   settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 
@@ -66,6 +67,8 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
       where source_run.company_id = ${input.companyId} and source_run.id::text = ${sourceRunId})`,
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}::text`),
+    // STUDIO-0191: nor does a bounded coordination run on the blocked task.
+    notBoundedCoordinationRun(),
     sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
   if (intervening) return null;
   return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null,

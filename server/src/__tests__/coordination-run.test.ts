@@ -1,13 +1,13 @@
 // STUDIO-0191: a coordination run on an issue that still has unresolved blockers, through the real issue routes and the
 // real run path, with a stand-in adapter whose "engine" calls the API as the run it is.
 import { randomUUID } from "node:crypto";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueRelations,
-  issueThreadInteractions, issues, principalPermissionGrants, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  issueRecoveryActions, issueThreadInteractions, issues, principalPermissionGrants, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
@@ -15,6 +15,8 @@ import { registerServerAdapter, unregisterServerAdapter } from "../adapters/inde
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
+import { ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
 import { COORDINATION_RUN_REQUESTED_ACTION, verifyCoordinationRunWake } from "../services/coordination-run.js";
 import { COORDINATION_RUN_WAKE_REASON, carriesPluginBlockedWake, readCoordinationRun } from "../modules/run-dispatch/domain/wake-context.js";
 
@@ -303,6 +305,58 @@ vi.setConfig({ testTimeout: 120_000 });
     const [, retry] = await settled(f, 2);
     expect(retry!.context).toMatchObject({ dependencyBlockedInteraction: true, coordinationRun: { reason: REASON } });
     expect(await issueOf(f.followUpId)).toMatchObject({ assigneeAgentId: f.ctoId, checkoutRunId: null });
+  });
+
+  // The official fallback records a fresh continuation of a task whose run was cut. While that continuation has no run
+  // yet, a system wake of the task is dropped (issue_continuation_pending) and a person's wake becomes the continuation.
+  // The continuation itself waits for the blocker, so without an exception nothing could be asked until then.
+  it.each([["the assignee", false], ["the Board", true]])("a recorded continuation waits for the blocker: the coordination run asked by %s starts, and the continuation is kept for after the blocker", async (_name, byBoard) => {
+    const f = await seed({ blockerStatus: "done" });
+    const sourceRunId = randomUUID(), finishedAt = new Date(Date.now() - 60_000);
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId: f.companyId, agentId: f.ctoId, runtimeMode: "legacy",
+      invocationSource: "assignment", issueId: f.followUpId, status: "failed", errorCode: "process_lost",
+      error: "Process lost -- server may have restarted; retrying once", startedAt: new Date(finishedAt.getTime() - 600_000), finishedAt,
+      createdAt: new Date(finishedAt.getTime() - 660_000), responsibleUserId: "responsible-user",
+      contextSnapshot: { issueId: f.followUpId, taskId: f.followUpId, wakeReason: "issue_assigned" },
+      runnerProfileJson: { adapterDispatch: { adapterType } } });
+    await db.update(issues).set({ blockedTransitionAt: finishedAt }).where(eq(issues.id, f.followUpId));
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.followUpId, kind: "active_run_watchdog",
+      status: "active", ownerType: "board", returnOwnerAgentId: f.ctoId, cause: "legacy_execution_requires_reconciliation",
+      fingerprint: `legacy-execution:${sourceRunId}`, nextAction: "Inspect the original failure.", maxAttempts: 3,
+      createdAt: finishedAt, evidence: { runId: sourceRunId, originalFailureCode: "process_lost" } });
+    expect(await ensureFreshContinuation(db, { companyId: f.companyId, runId: sourceRunId, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    const continuation = async () => (await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.followUpId),
+      sql`${issueRecoveryActions.evidence}->'freshContinuation' is not null`)))[0]!;
+    expect((await continuation()).evidence).toMatchObject({ continuationDelivery: "pending" });
+    // The blocker opens again before the continuation started.
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.missionId));
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.followUpId));
+
+    const asked = await ask(byBoard ? board(f.companyId) : await agentOnMission(f, f.ctoId), f);
+    expect(asked.status, JSON.stringify(asked.body)).toBe(202);
+    const [launch] = await settled(f, 1);
+    expect(launch).toMatchObject({ runId: asked.body.runId, context: { dependencyBlockedInteraction: true, coordinationRun: { reason: REASON } } });
+    expect(launch!.context).not.toHaveProperty("recoveryActionId");
+    // The bounded run is not the continuation, and the delivery pass does not take it for the task's next run.
+    expect((await continuation()).evidence).toMatchObject({ continuationDelivery: "pending" });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    expect((await continuation()).evidence).toMatchObject({ continuationDelivery: "pending" });
+    expect(launches.filter((entry) => entry.issueId === f.followUpId)).toHaveLength(1);
+    // An ordinary system wake is still dropped, by the blocker or by the continuation.
+    await heartbeat.wakeup(f.ctoId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", payload: { issueId: f.followUpId },
+      requestedByActorType: "system", requestedByActorId: "test", contextSnapshot: { issueId: f.followUpId, wakeReason: "issue_assigned" } });
+    expect(launches.filter((entry) => entry.issueId === f.followUpId)).toHaveLength(1);
+    // The blocker is done: the continuation starts, once, as itself.
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.missionId));
+    await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - 'continuationDeliveryRetryAt'` })
+      .where(eq(issueRecoveryActions.id, (await continuation()).id));
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const record = await continuation();
+    expect(record.evidence, JSON.stringify(record.evidence)).toMatchObject({ continuationDelivery: "delivered" });
+    const continued = (await runsOf(f)).filter((run) => (run.contextSnapshot as Record<string, unknown>).recoveryActionId === record.id);
+    expect(continued.map((run) => run.id)).toEqual([(record.evidence as Record<string, unknown>).continuationRunId]);
+    expect(continued[0]!.contextSnapshot).not.toHaveProperty("coordinationRun");
   });
 
   it("one run at a time: two requests together start one run, and a request during a run of the issue is refused", async () => {
