@@ -1919,7 +1919,8 @@ export function heartbeatService(
           recovery.declaredWaitDeadlineForIssue({ companyId: scope.companyId, issueId, agentId, now }),
       });
     } catch (err) {
-      logger.warn({ err, issueId: scope.issueId }, "held comment hand-over backstop failed; the next pass retries");
+      logger.warn({ err, issueId: scope.issueId }, "held comment hand-over backstop failed; it runs again in a minute");
+      scope.onDeferredDeadline?.(Date.now() + 60_000);
       return null;
     }
   }
@@ -1942,7 +1943,8 @@ export function heartbeatService(
         treeHoldActive: async issueId => Boolean(await treeControlSvc.getActivePauseHoldGate(scope.companyId, issueId)),
       });
     } catch (err) {
-      logger.warn({ err, issueId: scope.issueId }, "unanswered question pass failed; the next pass retries");
+      logger.warn({ err, issueId: scope.issueId }, "unanswered question pass failed; it runs again in a minute");
+      scope.onDeferredDeadline?.(Date.now() + 60_000);
       return null;
     }
   }

@@ -478,7 +478,8 @@ describe("a question between roles left without an answer", () => {
       const wake = spy();
       const deadlines: number[] = [];
       expect(await pass(f, card, 5, wake, deadlines)).toBe("not_read_yet");
-      expect(deadlines).toEqual([after(card, 15).getTime()]);
+      // The manager's due time, and a look a minute later: the end of a run on another task says nothing of this one.
+      expect(deadlines).toEqual([after(card, 15).getTime(), after(card, 6).getTime()]);
       expect(await pass(f, card, 15, wake)).toBe("manager_asked");
       expect(wakesTo(wake, f.manager)).toHaveLength(1);
       expect(wakesTo(wake, f.addressee)).toHaveLength(0);
@@ -812,6 +813,48 @@ describe("a question between roles left without an answer", () => {
     expect(await relaunchUnansweredAgentQuestions(db, { companyId: f.companyId, issueId: f.issueId, wake: wake as never })).toEqual([]);
     expect(wake).not.toHaveBeenCalled();
     expect(await cardsOf(f)).toHaveLength(1);
+  });
+
+  // The recovery queues of the official release look at a task when something changed on it or at the deadline given
+  // back, no longer every 30 s: a step still to come must always give one back.
+  it("gives back the manager's due time after the relaunch, on time or late, sent or not", async () => {
+    for (const [minutes, read, outcome, due] of [
+      [5, true, "relaunched", 15], [62, true, "relaunched", 72], [5, false, "relaunch_not_sent", 15], [62, false, "relaunch_not_sent", 72],
+    ] as const) {
+      const f = await seed();
+      const card = await ask(f);
+      if (read) await readAndDidNotAnswer(f, card); else await firstWake(f, card, "skipped");
+      const deadlines: number[] = [];
+      expect(await pass(f, card, minutes, spy(), deadlines)).toBe(outcome);
+      expect(deadlines).toEqual([after(card, due).getTime()]);
+      // The deadline is the pass that asks the manager.
+      expect(await pass(f, card, due, spy())).toBe("manager_asked");
+    }
+  });
+
+  it("looks again a minute later while the addressee is held, or has not read yet", async () => {
+    const f = await seed();
+    const card = await ask(f);
+    await readAndDidNotAnswer(f, card);
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.addressee));
+    const paused: number[] = [], budget: number[] = [], waiting: number[] = [], managerAsked: number[] = [];
+    expect(await pass(f, card, 20, spy(), paused)).toBe("addressee_held");
+    expect(paused).toEqual([after(card, 21).getTime()]);
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.addressee));
+    await relaunchUnansweredAgentQuestions(db, { companyId: f.companyId, issueId: f.issueId, now: after(card, 30), wake: spy() as never,
+      invocationBlocked: async () => true, onDeferredDeadline: at => { budget.push(at); } });
+    expect(budget).toEqual([after(card, 31).getTime()]);
+    // A run of the addressee for the card, on a task of its own: its end sends no notice for the card's task.
+    const other = await seed();
+    const elsewhere = await ask(other);
+    const own = await ownTaskOfAddressee(other);
+    await firstWake(other, elsewhere, "completed", own);
+    await ran(other, elsewhere, "running", { startedAt: after(elsewhere, 0.5) }, own);
+    expect(await pass(other, elsewhere, 14.5, spy(), waiting)).toBe("not_read_yet");
+    expect(waiting).toEqual([after(elsewhere, 15).getTime(), after(elsewhere, 15.5).getTime()]);
+    // The manager asked over that run: the relaunch it holds back is still to come.
+    expect(await pass(other, elsewhere, 15, spy(), managerAsked)).toBe("manager_asked");
+    expect(managerAsked).toEqual([after(elsewhere, 16).getTime()]);
   });
 
   it("a paused addressee is left as it is, and is relaunched once it works again", async () => {
