@@ -112,7 +112,31 @@ the turn remains unpriced and the existing completeness guard can refuse MCP
 refresh. This conservative exceptional case is retained explicitly: historical
 usage is never billed again or inferred after the new turn starts.
 
+## Where the checks live now
+
+The harness these results come from (`studio/steering-tests`) was retired when
+the fork moved to the official version v2026.1214.0. It sliced the steer handler
+out of `server/src/routes/issues.ts` and stubbed the modules around it; the
+official version moved that code into the wake-queue module, and the harness no
+longer built. Its cases run with the ordinary vitest suite, on the real modules:
+
+| Retired file | Cases | Now in |
+| --- | --- | --- |
+| `steering.test.mjs`, `database-integration.test.mjs` | delivery only after the durable ACK, duplicates, stale revision, ambiguous delivery and owner replacement, rollback after the ACK, mismatched ACK, detached owner, legacy protocol, another company, an agent caller, another target run | `server/src/__tests__/adapter-interactive-steering-routes.test.ts` |
+| `steering.test.mjs` | feature off, ACK after the timeout, cancellation, protocol fixed at dispatch, another company in the registry | `server/src/services/adapter-interactive-control.test.ts` |
+| `steering.test.mjs` | fresh-session answer, viewer refused | official `server/src/__tests__/issue-queued-comments-routes.test.ts` |
+| `steering.test.mjs` | run stopped around the ACK | official `server/src/__tests__/issue-queued-comments-dispatch-routes.test.ts` |
+| `steering.test.mjs` | audience of a question refused | official `server/src/services/agent-interaction-delivery.test.ts` |
+| `prepared-boundary.test.mjs`, `native-preparation.test.mjs` | all | `packages/adapters/codex-local/src/server/execute.prepared-process.test.ts`, `packages/adapter-utils/src/provider-stopped-boundary.test.ts` |
+| `ui-integration.test.mjs` | all | `ui/src/components/task-chat/TaskChatQueuedMessages.adapter-interactive.test.tsx` |
+| `full-integration.test.mjs` | none: it needs the official Codex executable, a local WSL and the companion plugin | the companion plugin's own tests, described below, run the public adapter with a real Codex executable; the file and its fixtures stay in this folder's Git history (`git log -- studio/steering-tests`) |
+
+`typecheck.mjs` is replaced by the ordinary workspace type check.
+
 ## Local validation and precise limits
+
+The rest of this section records what was run in November 2026 with the retired
+harness, when STUDIO-0005 was first released.
 
 Validation is intentionally reported by boundary, rather than treating every
 fixture as a real worker:
@@ -168,20 +192,13 @@ test was run. The initial pnpm dependency-resolution failure remains a failed
 preliminary attempt, not a passing check. PostgreSQL uses the source-pinned
 postgres 3.4.9 patch, not an unpatched substitute.
 
-Reproduce from the repository root with prepared local dependencies:
+The cases that are still run need no separate dependencies:
 
 ```sh
-STUDIO_TEST_DEPS=/path/to/http-fixture-deps node studio/steering-tests/build.mjs
-STUDIO_TEST_DEPS=/path/to/http-fixture-deps node --test studio/steering-tests/steering.test.mjs studio/steering-tests/prepared-boundary.test.mjs
-STUDIO_TYPE_DEPS=/path/to/typescript-deps STUDIO_PLUGIN_TEST_DEPS=/path/to/plugin-deps node studio/steering-tests/typecheck.mjs
+pnpm exec vitest run packages/adapters/codex-local/src/server/execute.prepared-process.test.ts packages/adapter-utils/src/provider-stopped-boundary.test.ts
+pnpm exec vitest run server/src/services/adapter-interactive-control.test.ts server/src/__tests__/adapter-interactive-steering-routes.test.ts
+pnpm exec vitest run ui/src/components/task-chat/TaskChatQueuedMessages.adapter-interactive.test.tsx
 ```
-
-For the complete integration prerequisites and build order, see
-[`steering-tests/fixtures/README.md`](steering-tests/fixtures/README.md). Configure
-the PostgreSQL URL only in the test environment and use a short isolated scratch
-path on Windows (native SQLite lock files do not tolerate every long path).
-The local WSL facade launches its shell with `nohup` to avoid a fixture-only
-SIGHUP race when `wsl.exe` exits; it does not edit the native SSH payload.
 
 The upstream version pin is unchanged. Publication/activation are tracked
 separately under the owner's deployment mandate; see [steering-release.md](steering-release.md).

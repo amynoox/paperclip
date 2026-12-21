@@ -233,4 +233,26 @@ describeEmbeddedPostgres("host-owned interactive adapter steering routes", () =>
       expect(await f.adapterEvents()).toHaveLength(0);
     });
   });
+
+  it("refuses an agent and a run that is not the queue's target before any provider access", async () => {
+    const f = await seedInteractiveRun();
+    let calls = 0;
+    await f.withOwner({
+      snapshot: () => ({ activeTurnId: "guarded-turn", steering: true }),
+      steer: async (): Promise<never> => { calls++; throw new Error("Must never reach provider"); },
+    }, async () => {
+      const queue = await f.queue();
+      const body = { queueId: queue.body.queueId, revision: queue.body.revision, targetRunId: queue.body.targetRunId };
+      const agent = h.app(f.seeded.companyId, "queue-owner", { agentId: f.seeded.agentId, runId: f.seeded.runId });
+      const refused = await request(agent)
+        .post(`/api/issues/${f.seeded.issueId}/queued-comments/${f.seeded.commentIds[0]}/steer`).send(body);
+      expect(refused.status).toBe(403);
+      const elsewhere = await f.steer({ ...body, targetRunId: randomUUID() });
+      expect(elsewhere.status).toBe(409);
+      expect(elsewhere.body.details.code).toBe("queued_comment_stale_target");
+      expect(calls).toBe(0);
+      expect(await f.adapterEvents()).toHaveLength(0);
+      expect((await f.queue()).body.entries).toHaveLength(2);
+    });
+  });
 });
