@@ -636,6 +636,28 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(JSON.stringify(notices.map((row) => [row.body, row.presentation]))).toContain("kept retrying automatically for 12 hours");
   }, 240_000);
 
+  // The server is upgraded while an ssh outage is under way: the retry that waits was written by the version before.
+  it("a retry that was already waiting at the upgrade joins the wait, on the same clock and with no failure spent", async () => {
+    const f = await seed();
+    probe.failure = killedByLocalTimeout;
+    const first = await start(f);
+    const { [ENVIRONMENT_PROVIDER_WAIT_KEY]: _wait, ...context } = (await expectWaitStarted(f)).contextSnapshot!;
+    const formerReason = "ssh_lease_outage_wait";
+    await db.update(heartbeatRuns).set({ scheduledRetryReason: formerReason, scheduledRetryAttempt: 6,
+      contextSnapshot: { ...context, retryReason: formerReason, wakeReason: "ssh_lease_outage_retry" } })
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "scheduled_retry")));
+    await age(f, 40);
+    const former = await promote(f);
+    expect(former).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable", scheduledRetryReason: formerReason });
+    const next = await expectWaitStarted(f);
+    expect(next.retryOfRunId).toBe(former.id);
+    expect(readEnvironmentProviderWait(next.contextSnapshot)!.waitingSince).toBe((await heartbeat.getRun(first.id))!.finishedAt!.toISOString());
+    expect(isResolvedInteractionContinuationWakeContext({ interactionId: randomUUID(), interactionStatus: "accepted",
+      mutation: "interaction", retryReason: formerReason })).toBe(true);
+    probe.failure = null;
+    expect((await promote(f)).status).toBe("succeeded");
+  }, 180_000);
+
   it("an old outage of the role on another issue does not shorten this one", async () => {
     const f = await seed();
     const [other] = await db.insert(issues).values({ companyId: f.companyId, title: "Another infra task", status: "in_progress",
