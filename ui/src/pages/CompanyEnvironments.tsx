@@ -74,7 +74,8 @@ type EnvironmentFormState = {
   name: string;
   description: string;
   driver: "local" | "ssh" | "sandbox";
-  sshNetwork: "direct" | "tailscale";
+  /** Undefined for an environment saved before the setting existed: a direct connection, left unset by a save. */
+  sshNetwork: "direct" | "tailscale" | undefined;
   /** Undefined for an environment saved before the setting existed; a save then leaves it unset. */
   sshUseHostAuth: boolean | undefined;
   tailscaleConnectionId: string;
@@ -140,7 +141,7 @@ function buildEnvironmentPayload(form: EnvironmentFormState) {
             ...(form.sshNetwork === "tailscale" ? { network: "tailscale" as const,
               ...(form.tailscaleConnectionId ? { tailscaleConnectionId: form.tailscaleConnectionId, tailscaleDeviceId: form.tailscaleDeviceId } :
                 { tailscaleAuthKeySecretRef: form.tailscaleAuthKeySecretId ? { type: "secret_ref" as const, secretId: form.tailscaleAuthKeySecretId, version: "latest" as const } : null }),
-            } : { network: "direct" as const }),
+            } : form.sshNetwork === "direct" ? { network: "direct" as const } : {}),
             host: form.sshHost.trim(),
             port: Number.parseInt(form.sshPort || "22", 10) || 22,
             username: form.sshUsername.trim(),
@@ -207,7 +208,9 @@ function readSshConfig(environment: Environment) {
     // STUDIO-0179: an unset value is a third state. An explicit false makes the agents placed here lose
     // their saved conversation and moves their HOME, so editing another field must not write one.
     useHostAuth: typeof config.useHostAuth === "boolean" ? config.useHostAuth : undefined,
-    network: config.network === "tailscale" ? "tailscale" as const : "direct" as const,
+    // STUDIO-0179: unset also means a direct connection, but the session fingerprint hashes the stored keys,
+    // so adding this one while another field is edited would start the agents' conversations over.
+    network: config.network === "tailscale" ? "tailscale" as const : config.network === undefined ? undefined : "direct" as const,
     tailscaleAuthKeySecretId: typeof (config.tailscaleAuthKeySecretRef as { secretId?: unknown } | null)?.secretId === "string"
       ? (config.tailscaleAuthKeySecretRef as { secretId: string }).secretId : "",
     host: typeof config.host === "string" ? config.host : "",
@@ -2354,7 +2357,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                 <div className="grid gap-3 md:grid-cols-2">
                   <div className="md:col-span-2">
                     {environmentForm.sshNetwork === "tailscale" || hasConnectedTailnet ? <Field label="Network" hint="Choose how Paperclip reaches this SSH server.">
-                      <select aria-label="SSH network" className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm" value={environmentForm.sshNetwork}
+                      <select aria-label="SSH network" className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm" value={environmentForm.sshNetwork ?? "direct"}
                         onChange={event => setEnvironmentForm(current => ({ ...current, sshNetwork: event.target.value === "tailscale" ? "tailscale" : "direct",
                           tailscaleConnectionId: "", tailscaleDeviceId: "", tailscaleAuthKeySecretId: "", sshHost: "", sshPrivateKey: "", sshPrivateKeySecretId: "", sshKnownHosts: "" }))}>
                         <option value="direct">Direct connection</option>
@@ -2362,7 +2365,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                       </select>
                     </Field> : null}
                     {tailscaleConnections.error ? <p role="alert" className="text-sm text-destructive">{describeError(tailscaleConnections.error, { action: "load Tailscale connections" }).body}</p> : null}
-                    {tailscaleConnections.data !== undefined && !hasConnectedTailnet && environmentForm.sshNetwork === "direct" ?
+                    {tailscaleConnections.data !== undefined && !hasConnectedTailnet && environmentForm.sshNetwork !== "tailscale" ?
                       <p className="text-sm text-muted-foreground"><Link className="underline" to="/apps/tailscale">Connect Tailscale Network</Link> to choose machines from your tailnet.</p> : null}
                   </div>
                   {environmentForm.sshNetwork === "tailscale" && selectedCompanyId ? (

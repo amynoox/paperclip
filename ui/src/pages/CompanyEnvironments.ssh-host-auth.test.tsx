@@ -11,7 +11,8 @@ import { CompanyEnvironments } from "./CompanyEnvironments";
  * STUDIO-0179: an SSH environment saved before useHostAuth existed has no such
  * key, and that is a state of its own (an explicit false makes the agents
  * placed on it lose their saved conversation and moves their HOME). Editing
- * another field of the environment must leave the key unset.
+ * another field of the environment must leave the key unset, and must not add
+ * any other: the session fingerprint hashes the stored configuration by key.
  */
 const mockEnvironmentsApi = vi.hoisted(() => ({
   list: vi.fn(),
@@ -58,6 +59,8 @@ function sshEnvironment(config: Record<string, unknown>) {
       port: 22,
       username: "worker",
       remoteWorkspacePath: "/srv/work",
+      privateKey: null,
+      privateKeySecretRef: null,
       knownHosts: null,
       strictHostKeyChecking: true,
       ...config,
@@ -146,6 +149,15 @@ describe("CompanyEnvironments SSH authentication setting", () => {
     expect(body.config).not.toHaveProperty("useHostAuth");
   });
 
+  it.each([{}, { useHostAuth: false, network: "direct" }])("a rename leaves the stored configuration %j as it is", async (config) => {
+    await render("edit", config);
+    await type("Name", "Renamed worker");
+    await save("Save environment");
+    // The update route merges what it receives into the stored configuration.
+    const stored = sshEnvironment(config).config;
+    expect({ ...stored, ...mockEnvironmentsApi.update.mock.calls[0]![1].config }).toEqual(stored);
+  });
+
   it("sends the explicit value once the setting is switched", async () => {
     await render("edit");
     await click(hostAuthToggle());
@@ -169,6 +181,6 @@ describe("CompanyEnvironments SSH authentication setting", () => {
     await type("Username", "worker");
     await type("Remote workspace path", "/srv/work");
     await save("Create environment");
-    expect(mockEnvironmentsApi.create.mock.calls[0]![1].config.useHostAuth).toBe(false);
+    expect(mockEnvironmentsApi.create.mock.calls[0]![1].config).toMatchObject({ useHostAuth: false, network: "direct" });
   });
 });
