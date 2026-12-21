@@ -63,7 +63,7 @@ describe("SSH authentication before account routing", () => {
     { useHostAuth: false, expected: "managed" },
   ] as const)("keeps an explicit SSH authentication choice: %j", async ({ useHostAuth, expected }) => {
     const get = vi.fn(async () => ({ defaultEnvironmentId: null, general: { executionMode: "any" as const } }));
-    const getById = vi.fn(async (id: string) => ({ id, driver: "ssh", config: { useHostAuth } } as Environment));
+    const getById = vi.fn(async (id: string) => ({ id, driver: "ssh", config: { useHostAuth } } as unknown as Environment));
     expect(await resolveSshAuthenticationBeforeRouting({ agentDefaultEnvironmentId: "agent", lowTrustIssueEnvironmentId: null,
       instanceSettings: { get }, environmentsSvc: { getById } })).toBe(expected);
   });
@@ -385,7 +385,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     }
   });
 
-  async function configuration(f: Awaited<ReturnType<typeof seed>>, config: Record<string, unknown>, snapshot: Record<string, unknown> = {}, type = "paperclip_runner", explicitTaskDirectory = false, requestedExecutionWorkspaceMode: HeartbeatExecutionConfigurationInput["policy"]["requestedExecutionWorkspaceMode"] = "shared_workspace", selectedEnvironmentForConfig: HeartbeatExecutionConfigurationInput["environment"]["selectedEnvironmentForConfig"] = null, pinnedSkillTest?: HeartbeatExecutionConfigurationInput["task"]["pinnedSkillTest"], adoptingLiveRunner = false, aiBinding?: HeartbeatExecutionConfigurationInput["config"]["aiBinding"]) {
+  async function configuration(f: Awaited<ReturnType<typeof seed>>, config: Record<string, unknown>, snapshot: Record<string, unknown> = {}, type = "paperclip_runner", explicitTaskDirectory = false, requestedExecutionWorkspaceMode: HeartbeatExecutionConfigurationInput["policy"]["requestedExecutionWorkspaceMode"] = "shared_workspace", selectedEnvironmentForConfig: HeartbeatExecutionConfigurationInput["environment"]["selectedEnvironmentForConfig"] = null, pinnedSkillTest?: HeartbeatExecutionConfigurationInput["task"]["pinnedSkillTest"], adoptingLiveRunner = false, aiBinding?: HeartbeatExecutionConfigurationInput["config"]["aiBinding"], responsibleUserId: string | null = null) {
     const [agent] = await db.update(agents).set({ adapterType: type, adapterConfig: config }).where(eq(agents.id, f.agentId)).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, scopeKind: "issue", status: "running", contextSnapshot: snapshot }).returning();
     const resolvedInstanceSettings = await instanceSettingsService(db).get();
@@ -393,7 +393,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const environment = selectedEnvironmentForConfig ?? await environmentService(db).ensureLocalEnvironment();
     return { run, appendRunEvent, prepare: () => prepareHeartbeatExecutionConfiguration(db, {
       run, agent,
-      task: { issueId: f.issueId, context: { ...snapshot, issueId: f.issueId }, responsibleUserId: null, pinnedSkillTest, adoptingLiveRunner,
+      task: { issueId: f.issueId, context: { ...snapshot, issueId: f.issueId }, responsibleUserId, pinnedSkillTest, adoptingLiveRunner,
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null,
         taskProjectContext: null, routineEnvContext: { routineId: null, env: null, responsibleUserId: null } },
       config: { sourceWorkspaceConfig: config, aiBinding },
@@ -454,7 +454,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const f = await seed();
     const binding = account === "shared account" ? await sharedAccountBinding(f, "openai") : undefined;
     const environment = legacySshEnvironment(await environmentService(db).ensureLocalEnvironment());
-    const opening = await configuration(f, { provider: "codex" }, {}, "paperclip_runner", false, "shared_workspace", environment, undefined, false, binding);
+    const opening = await configuration(f, { provider: "codex" }, {}, "paperclip_runner", false, "shared_workspace", environment, undefined, false, binding, f.userId);
     // A role without an account is not refused there: it keeps the sign-in it has today.
     const { result, prepare } = await withTrackedManagedRuntime(() => opening.prepare());
     expect(result.prepared).toBe(true);
@@ -471,7 +471,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const binding = await sharedAccountBinding(f, provider);
     if (binding.mode !== "shared") throw new Error("fixture binding is not shared");
     const environment = legacySshEnvironment(await environmentService(db).ensureLocalEnvironment());
-    const opening = await configuration(f, {}, {}, adapterType, false, "shared_workspace", environment, undefined, false, binding);
+    const opening = await configuration(f, {}, {}, adapterType, false, "shared_workspace", environment, undefined, false, binding, f.userId);
     const { result, prepare } = await withTrackedManagedRuntime(() => opening.prepare());
     expect(prepare).toHaveBeenCalledOnce();
     expect(result.prepared).toBe(true);
