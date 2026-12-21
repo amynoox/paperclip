@@ -1145,6 +1145,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         parsed,
         stdout: proc.stdout,
         stderr: proc.stderr,
+        // Paperclip's own stop of a background task left after the result is not a failure of the CLI.
+        processFailed: !proc.terminalResultCleanup && ((proc.exitCode ?? 0) !== 0 || Boolean(proc.signal)),
       });
       const errorMeta =
         loginMeta.loginUrl != null

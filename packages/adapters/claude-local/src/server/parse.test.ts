@@ -306,6 +306,26 @@ describe("detectClaudeLoginRequired", () => {
       expect(isClaudeProviderQuotaError(input)).toBe(false);
     });
 
+    it("sees a login prompt outside a result event that carries no login word, when the run failed", () => {
+      const init = event({ type: "system", subtype: "init" });
+      const prompt = "Not logged in · Please run /login";
+      // The CLI process failed; its result event has no error mark and the prompt is on stderr or on a plain stdout line.
+      const unmarked = { is_error: false, subtype: "success", result: "Done." };
+      const beside = (parsed: Record<string, unknown>) => [init, prompt, event({ type: "result", ...parsed })].join("\n");
+      expect(detectClaudeLoginRequired({ parsed: unmarked, stdout: "", stderr: prompt, processFailed: true }).requiresLogin).toBe(true);
+      expect(detectClaudeLoginRequired({ parsed: unmarked, stdout: beside(unmarked), stderr: "", processFailed: true }).requiresLogin).toBe(true);
+      // The result event reports another error; the prompt is only on a plain stdout line.
+      const failed = { is_error: true, subtype: "error_during_execution", result: "Claude exited unexpectedly" };
+      expect(detectClaudeLoginRequired({ parsed: failed, stdout: beside(failed), stderr: "" }).requiresLogin).toBe(true);
+      // A run that succeeded, and a usage limit, are never a login request.
+      expect(detectClaudeLoginRequired({ parsed: unmarked, stdout: beside(unmarked), stderr: prompt }).requiresLogin).toBe(false);
+      const limited = { is_error: true, subtype: "success", api_error_status: 429, result: "You've hit your weekly limit · resets 6am" };
+      expect(detectClaudeLoginRequired({ parsed: limited, stdout: beside(limited), stderr: prompt, processFailed: true }).requiresLogin).toBe(false);
+      // With a result event, that event is the authority on the CLI's own events: an earlier retry's error is not read.
+      const retried = [event({ type: "system", subtype: "api_retry", error: "authentication required" }), event({ type: "result", ...failed })].join("\n");
+      expect(detectClaudeLoginRequired({ parsed: failed, stdout: retried, stderr: "" }).requiresLogin).toBe(false);
+    });
+
     it("still finds a login URL quoted in the transcript although requiresLogin ignores it", () => {
       const parsed = { is_error: false, subtype: "success", result: "done" };
       const result = detectClaudeLoginRequired({

@@ -189,6 +189,15 @@ describe("Claude login detection by the real path (STUDIO-0064)", () => {
       event({ type: "result", subtype: "success", session_id: SESSION, is_error: true, result: "Invalid API key · Please run /login" }),
     ] }],
     ["stderr", { stdout: [], stderr: "Invalid API key · Please run /login\n" }],
+    ["stderr, the result event of the failed run carrying no error mark", { stdout: [
+      event({ type: "system", subtype: "init", session_id: SESSION }),
+      event({ type: "result", subtype: "success", session_id: SESSION, is_error: false, result: "Done." }),
+    ], stderr: "Not logged in · Please run /login\n" }],
+    ["a plain stdout line beside a failed result that says something else", { stdout: [
+      event({ type: "system", subtype: "init", session_id: SESSION }),
+      "Not logged in · Please run /login",
+      event({ type: "result", subtype: "error_during_execution", session_id: SESSION, is_error: true, result: "Claude exited unexpectedly" }),
+    ] }],
     ["a 401 status with a refused bearer token", { stdout: [
       event({ type: "system", subtype: "api_retry", attempt: 1, error_status: 401, error: "authentication_failed: bearer is invalid", session_id: SESSION }),
       event({ type: "assistant", session_id: SESSION, error: "authentication_failed",

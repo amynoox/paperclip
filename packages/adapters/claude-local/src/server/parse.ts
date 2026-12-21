@@ -432,11 +432,10 @@ function claudeResultReportsUsageLimit(parsed: Record<string, unknown>): boolean
   );
 }
 
-// Reduce a Claude CLI stdout stream that has NO result event (it was cut, or
-// the CLI refused to start) to what the CLI itself wrote about a login
+// Reduce a Claude CLI stdout stream to what the CLI itself wrote about a login
 // (STUDIO-0064; adapted from paperclipai/paperclip#13647, commit 306451274e).
-// With a result event, that event's fields are the authority and stdout is not
-// read.
+// Read when the stream has no result event (it was cut, or the CLI refused to
+// start) and when the run failed.
 //
 // `--output-format stream-json` puts the agent's whole transcript on stdout:
 // tool results, the model's text, and the CLI's own events. A transcript line
@@ -444,12 +443,14 @@ function claudeResultReportsUsageLimit(parsed: Record<string, unknown>): boolean
 // must not decide that the account is logged out. Kept are:
 // - every plain-text line: a CLI that refuses to start writes its login prompt
 //   as plain text, before or outside the stream;
-// - the `error` field the CLI sets on its own events (`authentication_failed`
-//   on an assistant or system event).
+// - when the stream has NO result event: the `error` field the CLI sets on its
+//   own events (`authentication_failed` on an assistant or system event). With a
+//   result event, that event's fields are the authority.
 // Never kept: the content of a message, whatever its role.
 //
 // The capture keeps the last MAX_CAPTURE_BYTES of stdout, so its first line can
-// be the cut tail of an event: that fragment is not plain text.
+// be the cut tail of an event: that fragment is not plain text. A first line
+// that closes more braces than it opens is such a tail too, whatever its size.
 // A stdout line that is a JSON object is a stream event.
 function parseClaudeStreamEvent(line: string): Record<string, unknown> | null {
   const event = parseJson(line) as unknown;
@@ -481,7 +482,11 @@ function isPlainClaudeLine(line: string): boolean {
   }
 }
 
-function claudeStdoutLoginSurface(stdout: string): string {
+function closesMoreBracesThanItOpens(line: string): boolean {
+  return line.split("}").length > line.split("{").length;
+}
+
+function claudeStdoutLoginSurface(stdout: string, hasResult: boolean): string {
   const surface: string[] = [];
   const lines = stdout.split(/\r?\n/);
   const firstLineMayBeCut = stdout.length >= MAX_CAPTURE_BYTES;
@@ -492,10 +497,11 @@ function claudeStdoutLoginSurface(stdout: string): string {
 
     const event = parseClaudeStreamEvent(line);
     if (!event) {
-      if (index === 0 && firstLineMayBeCut) continue;
+      if (index === 0 && (firstLineMayBeCut || closesMoreBracesThanItOpens(line))) continue;
       if (!line.startsWith("{") && isPlainClaudeLine(line)) surface.push(line);
       continue;
     }
+    if (hasResult) continue;
     const eventError = asString(event.error, "").trim();
     if (eventError) surface.push(eventError);
   }
@@ -521,6 +527,13 @@ export function detectClaudeLoginRequired(input: {
   parsed: Record<string, unknown> | null;
   stdout: string;
   stderr: string;
+  /**
+   * The CLI process itself failed (a non-zero exit or a signal, other than the
+   * stop of a background task Claude left behind its result). Its result event
+   * can carry no error mark while the login prompt is on stderr or on a plain
+   * stdout line (STUDIO-0064).
+   */
+  processFailed?: boolean;
 }): { requiresLogin: boolean; loginUrl: string | null } {
   const parsed = input.parsed ?? null;
   // The login URL keeps its broad scope: it can sit in the model's own turn.
@@ -537,13 +550,14 @@ export function detectClaudeLoginRequired(input: {
   // prose out of both auth scans, while retaining explicit provider errors
   // (collectClaudeTerminalText leaves the result of such a stop out).
   const terminalText = terminalFailed ? collectClaudeTerminalText(parsed) : "";
-  // Plain startup output and failed-run stderr can carry a CLI login prompt.
-  // JSON transcript records and diagnostics after success are not auth evidence.
-  // Without a result event, the stdout surface also keeps the `error` field the
-  // CLI sets on its own events, and leaves out the cut head of a capped capture
-  // (STUDIO-0064, see claudeStdoutLoginSurface).
-  const stdoutSurface = parsed === null ? claudeStdoutLoginSurface(input.stdout) : "";
-  const stderrLines = parsed === null || terminalFailed
+  // Plain startup output, and the plain stdout lines and stderr of a failed run,
+  // can carry a CLI login prompt. JSON transcript records and diagnostics after
+  // success are not auth evidence. Without a result event, the stdout surface
+  // also keeps the `error` field the CLI sets on its own events; it always leaves
+  // out the cut head of a capture (STUDIO-0064, see claudeStdoutLoginSurface).
+  const readDiagnostics = parsed === null || terminalFailed || input.processFailed === true;
+  const stdoutSurface = readDiagnostics ? claudeStdoutLoginSurface(input.stdout, parsed !== null) : "";
+  const stderrLines = readDiagnostics
     ? input.stderr.split(/\r?\n/).filter(isPlainClaudeLine)
     : [];
   const diagnosticText = [stdoutSurface, ...stderrLines].join("\n");
