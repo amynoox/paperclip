@@ -13,6 +13,7 @@ import { type Agent, type AttentionDetailImage, type AttentionItem } from "@pape
 import { Link } from "@/lib/router";
 import { accessApi } from "../api/access";
 import { approvalsApi } from "../api/approvals";
+import { describeError } from "../api/errors";
 import { issuesApi } from "../api/issues";
 import { getAdapterLabel } from "../adapters/adapter-display-registry";
 import { queryKeys } from "../lib/queryKeys";
@@ -788,9 +789,10 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
    * and the in-flight action with it, so typing mirrors and nothing sends twice. */
   shareDraft?: boolean;
   /**
-   * "card": the Needs You card — what is being approved in an inset panel, then
-   * View details · Reject · Approve, no note. "panel" (default): the full
-   * resolver with the decision note and Request revision, as in the side panel.
+   * "card": the Needs You card — what is being approved in an inset panel, the
+   * optional decision note, then View details · Request revision · Reject ·
+   * Approve (STUDIO-0192: the row answers all the classic page does). "panel"
+   * (default): the note and the verbs alone, as in the side panel.
    */
   presentation?: "card" | "panel";
   /** Card only: a row for the artifact the card opens, shown as the panel instead of the payload summary. */
@@ -802,7 +804,7 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
 }) {
   const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
-  const onError = (error: unknown) => setActionError(error instanceof Error ? error.message : "The decision could not be saved.");
+  const onError = (error: unknown) => setActionError(describeError(error).body);
   // Keyed by the request's last (re)submission: a revised request starts clean.
   const draftKey = shareDraft ? reviseDraftKey(`approval:${item.subject.id}`, item.updatedAt) : null;
   const [sharedDraft, updateSharedDraft] = useReviseDraft(draftKey);
@@ -841,14 +843,29 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
   const working = approve.isPending ? "accept" : reject.isPending ? "reject" : revise.isPending ? "revise" : sharedDraft.working;
   const pending = working !== null;
 
+  const noteField = (
+    <Textarea
+      value={note}
+      onChange={(e) => setNote(e.target.value)}
+      placeholder="Optional decision note…"
+      className="min-h-16 text-sm"
+      disabled={pending}
+    />
+  );
+
   if (presentation === "card") {
     const hire = item.subject.metadata?.type === "hire_agent";
     return <>
       <ApprovalCardPanel item={item} companyId={companyId} artifactRow={artifactRow} onViewDetails={onViewDetails} />
       {footerContext}
+      {noteField}
       {actionError ? <p role="alert" className="text-sm text-destructive">{actionError}</p> : null}
       <DecisionCardFooter leading={toggle}>
         {onViewDetails ? <Button size="sm" variant="ghost" onClick={onViewDetails}>{hire ? "View configuration" : "View details"}</Button> : null}
+        <Button size="sm" variant="outline" onClick={() => revise.mutate()} disabled={pending}>
+          {working === "revise" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+          Request revision
+        </Button>
         <Button size="sm" variant="outline" onClick={() => reject.mutate()} disabled={pending}>
           {working === "reject" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           Reject
@@ -866,13 +883,7 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
   return (
     <>
       {actionError ? <p role="alert" className="text-sm text-destructive">{actionError}</p> : null}
-      <Textarea
-        value={note}
-        onChange={(e) => setNote(e.target.value)}
-        placeholder="Optional decision note…"
-        className="min-h-16 text-sm"
-        disabled={pending}
-      />
+      {noteField}
       <ResolverFooter toggle={toggle}>
         <Button size="sm" variant="outline" onClick={() => revise.mutate()} disabled={pending}>
           {working === "revise" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}

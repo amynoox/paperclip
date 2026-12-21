@@ -112,12 +112,14 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(client.getQueryState(theirs)?.isInvalidated).toBe(false);
     client.clear();
   });
-  it.each(["issue.thread_interaction_accepted", "issue.thread_interaction_answered", "decision.decided", "decision.effect_succeeded", "decision.effect_failed", "issue.conversation_session_started", "inbox.dismissed", "inbox.snoozed", "inbox.restored"])("refreshes canonical attention, history and source-chat projections after %s", action => {
+  it.each(["issue.thread_interaction_accepted", "issue.thread_interaction_answered", "decision.decided", "decision.effect_succeeded", "decision.effect_failed", "issue.conversation_session_started", "inbox.dismissed", "inbox.snoozed", "inbox.restored",
+    // STUDIO-0192: approvals are rows of the same feed.
+    "approval.created", "approval.approved", "approval.rejected", "approval.revision_requested", "approval.resubmitted"])("refreshes canonical attention, history and source-chat projections after %s", action => {
     const client = new QueryClient();
     const invalidate = vi.spyOn(client, "invalidateQueries");
     const cancel = vi.spyOn(client, "cancelQueries");
     __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
-      entityType: action.startsWith("decision.") ? "decision" : "issue", entityId: "task-1", action,
+      entityType: ["decision", "approval"].find(type => action.startsWith(`${type}.`)) ?? "issue", entityId: "task-1", action,
     }, { userId: "user-1", agentId: null });
     for (const queryKey of [queryKeys.attention("company-1"), ["decisions", "company-1"], ["issues", "decision-receipts"], ["issues", "chat-handoffs"], ["issues", "pending-questions"]]) {
       expect(invalidate).toHaveBeenCalledWith({ queryKey });
