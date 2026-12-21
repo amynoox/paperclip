@@ -18,4 +18,14 @@ describe("needsYouSection for a card its task cannot serve", () => {
   it("moves an unreadable pending card to Problems", () => {
     expect(needsYouSection(card({ notAnswerableReason: "unreadable" }))).toBe("problems");
   });
+
+  // STUDIO-0140: such a card is listed only while its agent cannot run; the agent answers it, not the reader.
+  it("lists a card addressed to an agent under Problems and one addressed to a person or to nobody under Decisions", () => {
+    const audience = (extra: Partial<NonNullable<AttentionItem["resolverAudience"]>> = {}) => ({
+      addresseeAgentId: null, addresseeUserId: null, addresseeName: null, ...extra,
+    }) as NonNullable<AttentionItem["resolverAudience"]>;
+    expect(needsYouSection(card({ resolverAudience: audience({ addresseeAgentId: "agent-2", addresseeName: "Paused role" }) }))).toBe("problems");
+    expect(needsYouSection(card({ resolverAudience: audience({ addresseeUserId: "owner" }) }))).toBe("decisions");
+    expect(needsYouSection(card({ resolverAudience: audience() }))).toBe("decisions");
+  });
 });

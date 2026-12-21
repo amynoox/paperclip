@@ -501,8 +501,15 @@ const ATTENTION_PROBLEM_SOURCE_KINDS: ReadonlySet<AttentionSourceKind> = new Set
 /** STUDIO-0136: why a pending card cannot be answered from the Inbox (see `AttentionItem.notAnswerableReason`). */
 export type AttentionNotAnswerableReason = "unreadable";
 
-export function attentionCardKind(item: Pick<AttentionItem, "sourceKind" | "subject" | "notAnswerableReason">): AttentionCardKind {
+export function attentionCardKind(
+  item: Pick<AttentionItem, "sourceKind" | "subject" | "resolverAudience" | "notAnswerableReason">,
+): AttentionCardKind {
   if (ATTENTION_PROBLEM_SOURCE_KINDS.has(item.sourceKind)) return "problem";
+  // STUDIO-0140: a card addressed to an agent waits for that agent. It reaches a
+  // person's feed only while the agent cannot run (paused, terminated, broken
+  // chain): it stays listed there, under Problems, but no badge counts it and no
+  // phone rings for it.
+  if (item.resolverAudience?.addresseeAgentId) return "problem";
   // STUDIO-0136: a card its task's card list cannot serve is no decision for the
   // reader: the badge does not count it and the Inbox lists it under Problems.
   if (item.notAnswerableReason) return "problem";
