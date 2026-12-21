@@ -29,7 +29,7 @@ import {
   toolApplications,
   toolConnections,
 } from "@paperclipai/db";
-import type { AttentionFeed, AttentionSummary, AttentionTaskIndex, Issue } from "@paperclipai/shared";
+import { attentionCardKind, type AttentionFeed, type AttentionSummary, type AttentionTaskIndex, type Issue } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -410,9 +410,11 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
       externalConversationId: "C-SRO", externalThreadId: "T-SRO", externalLabel: "SRO Slack", state: "waiting",
     });
 
-    // Active question on depth-4 leaf + historical answered question (must be filtered in SQL).
+    // Active question on depth-4 leaf + a historical question (a person commented on the task since) on the same
+    // open task, and one on a closed task (must be filtered in SQL).
     const activeQuestionId = randomUUID();
     const historicalQuestionId = randomUUID();
+    const closedTaskQuestionId = randomUUID();
     await db.insert(issueThreadInteractions).values([
       {
         id: activeQuestionId,
@@ -438,15 +440,27 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
         createdAt: new Date(now - 300_000),
         updatedAt: new Date(now - 300_000),
       },
+      {
+        id: closedTaskQuestionId,
+        companyId,
+        issueId: doneRunIssues[0]!.id,
+        kind: "ask_user_questions",
+        status: "pending",
+        createdByAgentId: workerId,
+        continuationPolicy: "wake_assignee",
+        payload: { version: 1, questions: [{ id: "q0", prompt: "Old?", selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } as never,
+        createdAt: new Date(now - 300_000),
+        updatedAt: new Date(now - 300_000),
+      },
     ]);
-    await db.insert(issueComments).values({
+    await db.insert(issueComments).values([chainIds[4]!, doneRunIssues[0]!.id].map((issueId) => ({
       companyId,
-      issueId: chainIds[4]!,
+      issueId,
       authorUserId: viewerId,
       body: "Answered earlier.",
       createdAt: new Date(now - 120_000),
       updatedAt: new Date(now - 120_000),
-    });
+    })));
 
     // 50 historical exhausted runs on closed issues + 1 active open-issue run + 1 unkeyed run.
     const openRunId = randomUUID();
@@ -767,7 +781,14 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
       // Verify specific edge-case items made it into (or were excluded from) both views.
       const feedSubjectIds = new Set(feed.items.map((item) => item.subject.id));
       expect(feedSubjectIds.has(activeQuestionId)).toBe(true);
-      expect(feedSubjectIds.has(historicalQuestionId)).toBe(false);
+      // STUDIO-0136 (owner rule): a question of an open task stays listed and counted after a person's
+      // comment on the task; the official drop stays for a task that is done or cancelled.
+      expect(feedSubjectIds.has(historicalQuestionId)).toBe(true);
+      expect(feedSubjectIds.has(closedTaskQuestionId)).toBe(false);
+      expect(summary.countsBySourceKind.issue_thread_interaction).toBe(2);
+      expect(feed.items.filter((item) => attentionCardKind(item) === "decision" && item.audience?.kind === "user" && item.audience.userId === viewerId)
+        .map((item) => item.subject.id)).toEqual(expect.arrayContaining([activeQuestionId, historicalQuestionId]));
+      expect(summary.decisionCount).toBe(feed.decisionCount);
       expect(feedSubjectIds.has(archivedReviewId)).toBe(false);
       expect(feedSubjectIds.has(snoozedReviewId)).toBe(false);
       expect(feedSubjectIds.has(idleSlackReviewId)).toBe(false);
