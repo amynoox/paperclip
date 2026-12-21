@@ -1,5 +1,6 @@
 // The mark of a plugin's wake on an issue with unresolved blockers, read by the run-dispatch module (its wake-context
 // re-exports it) and by the service that verifies the wake (services/plugin-blocked-wake.ts).
+import { carriesCoordinationRun } from "./coordination-run-mark.js";
 
 function parseObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -37,7 +38,9 @@ export function readPluginBlockedWake(
  * STUDIO-0093: whether a wake context carries a plugin's blocked-issue mark, whatever its wake reason is by now. Such a
  * wake never merges with another wake: merged, it loses its reason or its requester, and with them its way past the
  * blockers (`readPluginBlockedWake`, services/plugin-blocked-wake.ts).
+ * STUDIO-0191: a requested coordination run is kept apart for the same reason.
  */
 export function carriesPluginBlockedWake(contextSnapshot: unknown): boolean {
-  return readNonEmptyString(parseObject(parseObject(contextSnapshot)[PLUGIN_BLOCKED_WAKE_KEY]).pluginId) !== null;
+  return readNonEmptyString(parseObject(parseObject(contextSnapshot)[PLUGIN_BLOCKED_WAKE_KEY]).pluginId) !== null ||
+    carriesCoordinationRun(contextSnapshot);
 }

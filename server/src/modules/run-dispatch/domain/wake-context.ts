@@ -222,6 +222,8 @@ export function allowsDependencyBlockedWake(
 
 // STUDIO-0086 and STUDIO-0093: the mark of a plugin's wake on a blocked issue, shared with services/plugin-blocked-wake.ts.
 export { PLUGIN_BLOCKED_WAKE_KEY, carriesPluginBlockedWake, readPluginBlockedWake } from "../../../lib/plugin-blocked-wake-mark.js";
+// STUDIO-0191: the mark of a coordination run on a blocked issue, shared with services/coordination-run.ts.
+export { COORDINATION_RUN_KEY, COORDINATION_RUN_WAKE_REASON, readCoordinationRun } from "../../../lib/coordination-run-mark.js";
 
 export function isResolvedInteractionContinuationWakeContext(contextSnapshot: unknown): boolean {
   const context = parseObject(contextSnapshot);
