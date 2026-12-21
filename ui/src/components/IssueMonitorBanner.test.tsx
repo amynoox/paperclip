@@ -248,12 +248,16 @@ it.each(["workspace_busy", "ai_connection_pool_wait"])("keeps the %s retry wait 
 // STUDIO-0079: the machine of an ssh environment can stay away for hours; its wait reads as the scheduled retry it is.
 it("shows the wait for an ssh machine as a scheduled retry with its time, and that of a sandbox provider as before", () => {
   const issue = waitingIssue("environment_provider_wait");
-  const official = render(<IssueMonitorBanner issue={issue} onCheckNow={() => {}} />);
-  expect(official.textContent).toContain("Waiting for the sandbox provider");
+  // The quiet official wait has no banner, only the line above the composer.
+  expect(render(<IssueMonitorBanner issue={issue} onCheckNow={() => {}} />).innerHTML).toBe("");
+  expect(render(<IssueMonitorComposerStrip issue={issue} onCheckNow={() => {}} />).textContent).toContain("Waiting for the sandbox provider");
 
   const ssh = { ...issue, scheduledRetry: { ...issue.scheduledRetry!, waitingForEnvironmentDriver: "ssh" } } as Issue;
   const container = render(<IssueMonitorBanner issue={ssh} onCheckNow={() => {}} />);
   expect(container.textContent).not.toContain("sandbox provider");
   expect(container.textContent).toContain("Agent resumes in");
   expect(container.textContent).toContain("Attempt 1");
+  const strip = render(<IssueMonitorComposerStrip issue={ssh} onCheckNow={() => {}} />);
+  expect(strip.textContent).not.toContain("sandbox provider");
+  expect(strip.textContent).toContain("Resumes in");
 });
