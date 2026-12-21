@@ -234,6 +234,8 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "PUT", path: /^\/api\/issues\/[^/]+\/documents\/[^/]+$/ },
   { method: "POST", path: /^\/api\/issues\/[^/]+\/checkout$/ },
   { method: "POST", path: /^\/api\/issues\/[^/]+\/release$/ },
+  // STUDIO-0191: one bounded run on an issue that waits on a blocker; the controller decides who may ask.
+  { method: "POST", path: /^\/api\/issues\/[^/]+\/coordination-run$/ },
   { method: "PATCH", path: /^\/api\/issues\/[^/]+$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/approvals$/ },
 
