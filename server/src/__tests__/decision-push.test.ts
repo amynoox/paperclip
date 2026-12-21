@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, issueThreadInteractions, issues } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, issueApprovals, issueThreadInteractions, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "./helpers/embedded-postgres.js";
 import { decryptWebPushBody, fabricatedSubscriber, writeVapidKeysFile } from "./helpers/web-push-fixtures.js";
 import { deliverDecisionPush, flushDecisionPushes } from "../services/decision-push.js";
@@ -168,6 +168,12 @@ describeEmbeddedPostgres("decision push", () => {
     const read = (subscriber: typeof ownerPhone) => JSON.parse(decryptWebPushBody(sent.find((entry) => entry.endpoint === subscriber.endpoint)!.body, subscriber).toString());
     expect(read(ownerPhone)).toMatchObject({ title: "BlackBird", tag: `decision-${approval!.id}`, badgeCount: 2 });
     expect(read(otherPhone)).toMatchObject({ title: "BlackBird", tag: `decision-${approval!.id}`, badgeCount: 1 });
+    // STUDIO-0192: the text says it is a hire, and the task's identifier once the approval is linked.
+    expect(read(ownerPhone).body).toBe("Hire agent");
+    await db.insert(issueApprovals).values({ companyId: f.companyId, issueId: f.issueId, approvalId: approval!.id });
+    sent.length = 0;
+    await deliverDecisionPush(db, f.companyId, { sourceKind: "approval", subjectId: approval!.id });
+    expect(read(ownerPhone)).toMatchObject({ body: `${f.prefix}-1 · Hire agent`, url: `/${f.prefix}/approvals/${approval!.id}`, badgeCount: 2 });
   });
 
   it("never fails the creation of the decision when the push service is unreachable", async () => {

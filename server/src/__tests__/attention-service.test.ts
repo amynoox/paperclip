@@ -835,13 +835,13 @@ describeEmbeddedPostgres("attention service", () => {
       { ...base, id: randomUUID(), status: "cancelled", title: "Withdrawn", resolvedAt },
     ] as typeof issueThreadInteractions.$inferInsert[]);
     await db.insert(approvals).values({
-      id: randomUUID(), companyId, type: "hire_agent", status: "pending", payload: { title: "Hire Designer" },
+      id: randomUUID(), companyId, type: "hire_agent", status: "pending", payload: { name: "Designer", title: "Product designer" },
     });
 
     const service = attentionService(db);
     const feed = await service.list(companyId, { userId: "board-user", all: true, allowUnscopedAll: true });
     const decisions = feed.items.filter(isAttentionDecisionForViewer);
-    expect(decisions.map((item) => item.subject.title).sort()).toEqual(["Addressed to nobody", "Addressed to the reader", "Hire Designer"]);
+    expect(decisions.map((item) => item.subject.title).sort()).toEqual(["Addressed to nobody", "Addressed to the reader", "Hire agent · Designer"]);
     const others = feed.items.filter((item) => !isAttentionDecisionForViewer(item));
     // The rows that used to inflate the badge are still in the feed, apart.
     expect(others.map((item) => item.subject.title)).toContain("Addressed to a paused role");
@@ -2223,6 +2223,39 @@ describeEmbeddedPostgres("attention service", () => {
 
     expect(approvalItems).toHaveLength(1);
     expect(approvalItems[0]?.subject.metadata?.issueId).toBe(firstIssueId);
+  });
+
+  it("names a pending hire and cites the task it was asked on (STUDIO-0192)", async () => {
+    const { companyId } = await seedCompany("ATH");
+    const projectId = randomUUID();
+    const issueId = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId, name: "Studio", status: "in_progress" });
+    await insertIssue({ companyId, id: issueId, projectId, identifier: "ATH-1", title: "Create the 3D Artist role", status: "in_progress" });
+    const hire = async (payload: Record<string, unknown>) => (await db.insert(approvals)
+      .values({ companyId, type: "hire_agent", status: "pending", payload }).returning())[0]!.id;
+    const linked = await hire({ name: "* 3D Artist", title: "3D Artist" });
+    const titleOnly = await hire({ title: "Sound Designer" });
+    const bare = await hire({});
+    const board = (await db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending", payload: { title: "Approve rollout" } }).returning())[0]!.id;
+    await db.insert(issueApprovals).values({ companyId, issueId, approvalId: linked });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const row = (id: string) => feed.items.find((item) => item.subject.id === id);
+    expect(row(linked)).toMatchObject({
+      subject: { title: "Hire agent · * 3D Artist" },
+      relatedIssue: { kind: "issue", id: issueId, identifier: "ATH-1", title: "Create the 3D Artist role", href: "/ATH/issues/ATH-1" },
+      project: { id: projectId, name: "Studio" },
+    });
+    expect(row(titleOnly)).toMatchObject({ subject: { title: "Hire agent · Sound Designer" }, relatedIssue: null, project: null });
+    expect(row(bare)?.subject.title).toBe("Hire agent");
+    // Other approval types keep their own title.
+    expect(row(board)?.subject.title).toBe("Approve rollout");
+    expect(feed.countsBySourceKind.approval).toBe(4);
+    expect(feed.decisionCount).toBe(4);
+
+    // The summary feed (badge, notification) reads no payload: no name, but the task is there once.
+    const index = await attentionService(db).taskIndex(companyId, { userId: "board-user" });
+    expect(index).toMatchObject({ taskIds: [issueId], decisionCount: 4 });
   });
 
   it("hides snoozed attention rows until snoozedUntil passes, then returns them unconditionally", async () => {
