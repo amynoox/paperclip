@@ -75,7 +75,8 @@ type EnvironmentFormState = {
   description: string;
   driver: "local" | "ssh" | "sandbox";
   sshNetwork: "direct" | "tailscale";
-  sshUseHostAuth: boolean;
+  /** Undefined for an environment saved before the setting existed; a save then leaves it unset. */
+  sshUseHostAuth: boolean | undefined;
   tailscaleConnectionId: string;
   tailscaleDeviceId: string;
   tailscaleAuthKeySecretId: string;
@@ -135,7 +136,7 @@ function buildEnvironmentPayload(form: EnvironmentFormState) {
     config:
       form.driver === "ssh"
         ? {
-            useHostAuth: form.sshUseHostAuth,
+            ...(form.sshUseHostAuth === undefined ? {} : { useHostAuth: form.sshUseHostAuth }),
             ...(form.sshNetwork === "tailscale" ? { network: "tailscale" as const,
               ...(form.tailscaleConnectionId ? { tailscaleConnectionId: form.tailscaleConnectionId, tailscaleDeviceId: form.tailscaleDeviceId } :
                 { tailscaleAuthKeySecretRef: form.tailscaleAuthKeySecretId ? { type: "secret_ref" as const, secretId: form.tailscaleAuthKeySecretId, version: "latest" as const } : null }),
@@ -203,8 +204,9 @@ function normalizeNonLocalEnvironmentId(
 function readSshConfig(environment: Environment) {
   const config = environment.config ?? {};
   return {
-    // STUDIO-0178: an environment saved before the setting existed shows it off, as the server reads it.
-    useHostAuth: config.useHostAuth === true,
+    // STUDIO-0179: an unset value is a third state. An explicit false makes the agents placed here lose
+    // their saved conversation and moves their HOME, so editing another field must not write one.
+    useHostAuth: typeof config.useHostAuth === "boolean" ? config.useHostAuth : undefined,
     network: config.network === "tailscale" ? "tailscale" as const : "direct" as const,
     tailscaleAuthKeySecretId: typeof (config.tailscaleAuthKeySecretRef as { secretId?: unknown } | null)?.secretId === "string"
       ? (config.tailscaleAuthKeySecretRef as { secretId: string }).secretId : "",
@@ -2455,7 +2457,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                       <ToggleField
                         label="Use authentication configured on the remote machine"
                         hint="Use the remote user's provider login instead of the agent's Paperclip AI account."
-                        checked={environmentForm.sshUseHostAuth}
+                        checked={environmentForm.sshUseHostAuth === true}
                         onChange={(checked) => setEnvironmentForm((current) => ({ ...current, sshUseHostAuth: checked }))}
                       />
                     </div>

@@ -23,8 +23,8 @@ const REVIEWED_READS: Record<string, number> = {
   "server/src/services/heartbeat/execution-configuration.ts": 2,
   // Session fingerprint category.
   "server/src/services/heartbeat/session-fingerprint-inputs.ts": 1,
-  // Payload, the toggle read of a saved environment, and the form state.
-  "ui/src/pages/CompanyEnvironments.tsx": 4,
+  // Payload, the read of a saved environment (absent stays absent, STUDIO-0179), and the form state.
+  "ui/src/pages/CompanyEnvironments.tsx": 5,
 };
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
