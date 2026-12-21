@@ -3,7 +3,6 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, companies, createDb, issueComments, issueRelations, issues, type Db } from "@paperclipai/db";
 import { attentionService } from "../services/attention.js";
-import { recoveryService } from "../services/recovery/service.js";
 import {
   BLOCKER_ATTENTION_ROLE_WOKEN_ACTION, BLOCKER_ATTENTION_WAKE_REASON, wakeRolesForBlockerAttention,
 } from "../services/recovery/blocker-attention-wakes.js";
@@ -424,17 +423,25 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await boardBlockerEntries(f.companyId)).toEqual([]);
   });
 
-  it("runs from the periodic dependency pass of the recovery service, per blocked task", async () => {
-    const f = await fixture("BAR");
-    const blocker = await f.issue({ status: "backlog", assigneeAgentId: f.feedback });
-    const blocked = await f.issue({ status: "blocked", assigneeAgentId: f.dev, blockedTransitionAt: anHourAgo() });
-    await f.blocks(blocker.id, blocked.id);
+  it("gives back its next time worth a pass: the grace period's end, the pacing's end, the next page, a hold", async () => {
+    const f = await fixture("BAD");
+    const minute = 60_000;
+    const at = (task: { blockedTransitionAt: Date | null }, minutes: number) => task.blockedTransitionAt!.getTime() + minutes * minute;
     const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
-    const service = recoveryService(db, { enqueueWakeup: enqueueWakeup as never });
-    await service.reconcileResolvedDependencyWakeBackstop({ companyId: f.companyId, issueId: blocked.id });
-    await settleWakes(f.companyId);
-    await service.reconcileResolvedDependencyWakeBackstop({ companyId: f.companyId, issueId: blocked.id });
-    expect(calls.filter(call => call.input.reason === BLOCKER_ATTENTION_WAKE_REASON).map(call => call.agentId)).toEqual([f.feedback]);
-    expect(await boardBlockerEntries(f.companyId)).toEqual([]);
+    const blocked = await f.issue({ status: "blocked", assigneeAgentId: f.loner, blockedTransitionAt: new Date() });
+    const pacing = { lastEvaluatedAt: new Map<string, number>(), recheckMs: 5 * minute };
+    const pass = (minutes: number, extra: Record<string, unknown> = {}) => wakeRolesForBlockerAttention(db,
+      { enqueueWakeup, isSuppressed: async () => extra.held === true },
+      { companyId: f.companyId, pacing, now: new Date(at(blocked, minutes)), ...extra });
+    expect(await pass(1)).toMatchObject({ fresh: 1, woken: 0, retryAt: at(blocked, 10) });
+    expect(await pass(10, { held: true })).toMatchObject({ woken: 0, deferred: 1, retryAt: at(blocked, 20) });
+    expect(await pass(12)).toMatchObject({ checked: 0, retryAt: at(blocked, 15) });
+    expect(await pass(20)).toMatchObject({ checked: 1, woken: 1, retryAt: null });
+    expect(calls).toHaveLength(1);
+    // A page that is full and evaluated something: the next one at once, then the first again, with nothing left due.
+    await f.issue({ status: "blocked", assigneeAgentId: f.loner, blockedTransitionAt: blocked.blockedTransitionAt });
+    expect(await pass(30, { maxIssues: 1 })).toMatchObject({ retryAt: at(blocked, 30) });
+    expect(await pass(30, { maxIssues: 1 })).toMatchObject({ checked: 0, retryAt: at(blocked, 35) });
+    expect(await pass(30, { maxIssues: 1 })).toMatchObject({ checked: 0, retryAt: at(blocked, 35) });
   });
 });

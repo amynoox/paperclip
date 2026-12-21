@@ -3,7 +3,7 @@ import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
-import { wakeRolesForBlockerAttention, type BlockerAttentionWakeup } from "./blocker-attention-wakes.js";
+import { MAX_ISSUES_PER_COMPANY_PASS, wakeRolesForBlockerAttention, type BlockerAttentionWakeup } from "./blocker-attention-wakes.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
@@ -1120,7 +1120,8 @@ export function recoveryService(
   const treeControlSvc = issueTreeControlService(db);
   const budgets = budgetService(db);
   let resolvedDependencyWakeBackstopCandidateCursor: string | null = null;
-  /** STUDIO-0121: a blocked task's blocker attention is evaluated at most this often (the worker visits it every pass). */
+  /** STUDIO-0121: a blocked task's blocker attention is evaluated at most this often (every recovery notice of the
+   * company starts a review). */
   const blockerAttentionPacing = { lastEvaluatedAt: new Map<string, number>(), recheckMs: 5 * 60_000 };
 
   async function getAgent(agentId: string, database: DbOrTransaction = db) {
@@ -7189,22 +7190,6 @@ export function recoveryService(
       // Counted with the dependency wakes, so the worker retries a failed one.
       result.enqueueFailed += stalls.failed;
       if (stalls.retryAt !== null) opts?.onDeferredDeadline?.(stalls.retryAt);
-      // STUDIO-0121: a blocked task whose blocker needs attention wakes one role per blocking state
-      // (blocker-attention-wakes.ts): the stuck blocker's assignee, else the blocked assignee's manager, else the CEO.
-      // A failure here never fails the dependency wakes above: the next pass evaluates the task again.
-      const attention = await wakeRolesForBlockerAttention(db, {
-        enqueueWakeup: deps.enqueueWakeup as BlockerAttentionWakeup,
-        isSuppressed: (companyId, issueId) => isAutomaticRecoverySuppressedByPauseHold(db, companyId, issueId, treeControlSvc),
-      }, { companyId: opts?.companyId ?? null, issueId: opts?.issueId ?? null, pacing: blockerAttentionPacing })
-        .catch((err: unknown) => {
-          logger.warn({ err, companyId: opts?.companyId ?? null, issueId: opts?.issueId ?? null },
-            "blocker attention role wake pass failed");
-          return null;
-        });
-      if (attention) {
-        result.enqueueFailed += attention.failed;
-        if (attention.retryAt !== null) opts?.onDeferredDeadline?.(attention.retryAt);
-      }
     }
     if (opts?.blockerIssueId) {
       try {
@@ -7217,6 +7202,25 @@ export function recoveryService(
       }
     }
     return result;
+  }
+
+  /** STUDIO-0121: a blocked task whose blocker needs attention wakes one role per blocking state
+   * (blocker-attention-wakes.ts): the stuck blocker's assignee, else the blocked assignee's manager, else the CEO. Run
+   * per company by the blocked-task review: the dependency pass above sees only the tasks whose blockers are all done.
+   * Gives back the next time worth a pass; never fails the review. */
+  async function wakeRolesForBlockedTasks(scope: { companyId: string }): Promise<number | null> {
+    const attention = await wakeRolesForBlockerAttention(db, {
+      enqueueWakeup: deps.enqueueWakeup as BlockerAttentionWakeup,
+      isSuppressed: (companyId, issueId) => isAutomaticRecoverySuppressedByPauseHold(db, companyId, issueId, treeControlSvc),
+    }, { companyId: scope.companyId, maxIssues: MAX_ISSUES_PER_COMPANY_PASS, pacing: blockerAttentionPacing })
+      .catch((err: unknown) => {
+        logger.warn({ err, companyId: scope.companyId }, "blocker attention role wake pass failed");
+        return null;
+      });
+    // A failed pass, or a wake that could not be enqueued, is evaluated again after the interval.
+    const again = attention === null || attention.failed > 0 ? Date.now() + blockerAttentionPacing.recheckMs : null;
+    const retryAt = attention?.retryAt ?? null;
+    return again === null ? retryAt : Math.min(again, retryAt ?? again);
   }
 
   function readRecoveryTimerIntervalMs(raw: unknown, fallback: number) {
@@ -7822,6 +7826,7 @@ export function recoveryService(
     legacyRepairDispatchBlock,
     sweepStaleIssueLocks,
     reconcileResolvedDependencyWakeBackstop,
+    wakeRolesForBlockedTasks,
     readRecoveryTimerIntervalMs,
   };
 }
