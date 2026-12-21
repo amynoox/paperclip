@@ -424,8 +424,11 @@ describePostgres("stranded-work recovery and adapter-declared waits", () => {
     const after = await seed("todo", [{ minutesAgo: 40, errorCode: WAIT }, { minutesAgo: 10, errorCode: "process_lost", retry: true }]);
     const deadlines: number[] = [];
     await heartbeat.reconcileStrandedAssignedIssues({ companyId: after.companyId, onDeferredDeadline: at => deadlines.push(at) });
-    const waitStart = (await runsOf(after)).find(run => run.id === after.runIds[0])!.createdAt.getTime();
+    // STUDIO-0045: the bound runs from the END of the first waiting run, so that is the deadline a wrong pick would give.
+    const waitStart = (await runsOf(after)).find(run => run.id === after.runIds[0])!.finishedAt!.getTime();
     expect(deadlines).not.toContain(waitStart + ADAPTER_DECLARED_WAIT_MAX_MS);
+    // Nor any other bound of a declared wait: they all end hours from now.
+    expect(deadlines.filter(at => at > Date.now() + 60 * 60_000)).toEqual([]);
     expect(await actionsOf(after.issueId)).toHaveLength(0);
     expect((await heartbeat.checkAssignedWorkInvariant({ companyId: after.companyId, issueId: after.issueId }))?.verdict)
       .toMatchObject({ kind: "violation" });
