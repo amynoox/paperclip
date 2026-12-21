@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueThreadInteractions, issues, projects,
+import { activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issueRecoveryActions,
+  issueThreadInteractions, issues, projects,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { updateCompanySchema } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { addresseeWakeTarget, readOwnIssueInteractionWake } from "../services/addressee-wake-issue.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import {
   QUESTION_REDELIVERY_PENDING, QUESTION_REDELIVERY_SOURCE, questionRedeliveryKey, saveQuestionRedelivery,
@@ -609,6 +611,78 @@ describe("a question between roles left without an answer", () => {
       await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
     }
   });
+
+  // The task's own assignee is the one asked: its last delivery meets the task's hold, then the continuation that settles it.
+  it("a saved last delivery to the task's assignee waits behind its held run, then behind the recorded continuation, and is delivered after it", async () => {
+    const f = await seed();
+    await configureProcess(f);
+    await db.update(issues).set({ assigneeAgentId: f.addressee }).where(eq(issues.id, f.issueId));
+    // Asked an hour ago, so the cut run below is the assignee's latest run on the task.
+    const asked = await ask(f);
+    const [card] = await db.update(issueThreadInteractions).set({ createdAt: after(asked, -60) })
+      .where(eq(issueThreadInteractions.id, asked.id)).returning();
+    await completedCardRuns(f, card);
+    expect(await redeliver(f, card)).toMatchObject({ outcome: "saved" });
+    const [saved] = await redeliveryRows(f, card);
+    // A person wrote on the task since: the question stays open and no longer holds the task's continuation.
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: `owner-${f.companyId}`, body: "Go on with the rest.", createdAt: new Date(Date.now() + 1_000) });
+    // The assignee's run was cut: the task is held on that run.
+    const finishedAt = new Date(Date.now() - 60_000);
+    const [cut] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.addressee, invocationSource: "assignment",
+      issueId: f.issueId, runtimeMode: "legacy", status: "failed", errorCode: "process_lost",
+      error: "Process lost -- server may have restarted; retrying once", startedAt: new Date(finishedAt.getTime() - 600_000), finishedAt,
+      createdAt: new Date(finishedAt.getTime() - 660_000), responsibleUserId: `owner-${f.companyId}`,
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_assigned" },
+      runnerProfileJson: { adapterDispatch: { adapterType: "process" } } } as never).returning();
+    const [blocked] = await db.update(issues).set({ status: "blocked", blockedTransitionAt: finishedAt })
+      .where(eq(issues.id, f.issueId)).returning();
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      status: "active", ownerType: "board", returnOwnerAgentId: f.addressee, cause: "legacy_execution_requires_reconciliation",
+      fingerprint: `legacy-execution:${cut.id}`, nextAction: "Reconcile the previous execution before continuing.", maxAttempts: 3,
+      createdAt: finishedAt, evidence: { runId: cut.id, originalFailureCode: "process_lost",
+        nativeFailureBlock: { runId: cut.id, statusVersion: Number(blocked!.statusVersion) } } } as never).returning();
+    const heartbeat = heartbeatService(db);
+    const holdNow = async () => (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id)))[0]!;
+    // Two passes each time: the wait stays on the one receipt; no refused wake is written beside it.
+    const waitsOn = async (gate: string) => {
+      for (let passes = 0; passes < 2; passes += 1) {
+        await heartbeat.resumeQueuedRuns();
+        const rows = await redeliveryRows(f, card);
+        expect(rows).toEqual([expect.objectContaining({ id: saved.id, status: QUESTION_REDELIVERY_PENDING, runId: null, error: gate })]);
+        expect(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+          eq(agentWakeupRequests.status, "skipped")))).toEqual([]);
+      }
+    };
+    try {
+      await waitsOn("execution_blocked:legacy_execution_requires_reconciliation");
+      // The delivery of a question never starts the held run's continuation.
+      expect(await holdNow()).toMatchObject({ status: "active" });
+      await settleUnrecoverableExecutions(db);
+      expect(await holdNow()).toMatchObject({ status: "resolved", evidence: { continuationDelivery: "pending" } });
+      await waitsOn("issue_continuation_pending");
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      const continued = await holdNow();
+      expect(continued.evidence).toMatchObject({ continuationDelivery: "delivered" });
+      await heartbeat.drainActiveRunExecutions();
+      await vi.waitFor(async () => {
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+        expect((await redeliveryRows(f, card))[0]!.runId).toBeTruthy();
+      }, { timeout: 30_000, interval: 500 });
+      const [delivered] = await redeliveryRows(f, card);
+      expect(delivered.id).toBe(saved.id);
+      expect(delivered.runId).not.toBe(continued.evidence.continuationRunId);
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, delivered.runId!));
+      expect(run).toMatchObject({ agentId: f.addressee, contextSnapshot: { issueId: f.issueId, interactionId: card.id,
+        wakeReason: "interaction_pending", source: QUESTION_REDELIVERY_SOURCE } });
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+      await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(and(eq(agentWakeupRequests.id, saved.id),
+        eq(agentWakeupRequests.status, QUESTION_REDELIVERY_PENDING)));
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
+    }
+  }, 90_000);
 
   it.each([
     { label: "its run was refused or failed", prepare: async (f: Fixture, card: Card) => { await firstWake(f, card, "completed");
