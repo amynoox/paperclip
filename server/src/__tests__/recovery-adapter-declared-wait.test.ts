@@ -1749,6 +1749,14 @@ describe("continuation causes and adapter-declared waits", () => {
     expect(strandedHoldContinuesAutomatically(boardHold, strandedRun("codex_transient_upstream"), assigneeId, now)).toBe(true);
   });
 
+  // STUDIO-0079: past the 12-hour wait for the machine of an ssh environment the task rests on its Board action. A
+  // continuation would fail on the same lease. Other setup failures under a Board block still continue.
+  it("never continues a task whose wait for an ssh machine ran out", () => {
+    const code = "environment_provider_unavailable";
+    expect(strandedHoldContinuesAutomatically(boardHold, { ...strandedRun(code), providerFailureProvider: "ssh" }, assigneeId, now)).toBe(false);
+    expect(strandedHoldContinuesAutomatically(boardHold, { ...strandedRun(code), providerFailureProvider: "daytona" }, assigneeId, now)).toBe(true);
+  });
+
   // STUDIO-0007, settled with STUDIO-0059: the adapter's admission cancelled a recovery run before any provider
   // work because a task interaction it requires is pending. Answering wakes the assignee: no lane continues it.
   it("never continues a recovery run cancelled for a pending adapter interaction", () => {
