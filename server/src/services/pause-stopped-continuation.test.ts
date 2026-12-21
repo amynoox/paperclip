@@ -63,7 +63,7 @@ describe("a person's request after a run cut by a pause", () => {
     const environment = await environmentService(db).ensureLocalEnvironment(companyId);
     const provider = options.lease ?? "local";
     await db.insert(environmentLeases).values({ companyId, environmentId: environment.id, heartbeatRunId: cutRunId, issueId,
-      provider, ...(provider === "local" ? {} : { providerLeaseId: `${provider}://worker@mac-03:22/w/${cutRunId}`,
+      provider, ...(provider === "local" ? {} : { providerLeaseId: `${provider}://worker@mac-worker:22/w/${cutRunId}`,
         cleanupStatus: options.cleanupStatus === undefined ? "success" : options.cleanupStatus }),
       status: options.leaseReleased === false ? "active" : "expired", leasePolicy: "ephemeral",
       releasedAt: options.leaseReleased === false ? null : new Date(finishedAt.getTime() + 70_000),

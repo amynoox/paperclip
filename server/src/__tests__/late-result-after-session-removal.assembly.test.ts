@@ -64,7 +64,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
   const FOLDER = "/srv/work/6d499883/63d1cf8b/work";
   const paramsOf = (sessionId: string) => ({ sessionId, cwd: FOLDER,
-    remoteExecution: { transport: "ssh", host: "mac-03", port: 22, username: "worker", remoteCwd: FOLDER } });
+    remoteExecution: { transport: "ssh", host: "mac-worker", port: 22, username: "worker", remoteCwd: FOLDER } });
   const opens = (sessionId: string): AdapterExecutionResult =>
     ({ ...SUCCESS, sessionId, sessionDisplayId: sessionId, sessionParams: paramsOf(sessionId) });
   /** The worker router's failure result: the ordinary session fields, with one of its codes. */

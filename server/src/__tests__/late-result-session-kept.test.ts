@@ -86,7 +86,7 @@ const support = await getEmbeddedPostgresTestSupport();
   afterAll(async () => { await database?.cleanup(); });
 
   const FOLDER = "/srv/work/6d499883/63d1cf8b/work";
-  const MACHINE = { transport: "ssh", host: "mac-03", port: 22, username: "worker", remoteCwd: FOLDER };
+  const MACHINE = { transport: "ssh", host: "mac-worker", port: 22, username: "worker", remoteCwd: FOLDER };
   const paramsOf = (sessionId: string) => ({ sessionId, cwd: FOLDER, remoteExecution: MACHINE });
   /** The worker router's failure result: the ordinary session fields, with one of its four codes. */
   const routerFailure = (errorCode: string, sessionId: string | null, extra: Partial<AdapterExecutionResult> = {}): AdapterExecutionResult => ({
@@ -161,7 +161,7 @@ const support = await getEmbeddedPostgresTestSupport();
     if (lease === "ssh") await db.delete(environmentLeases).where(eq(environmentLeases.heartbeatRunId, runId));
     await db.insert(environmentLeases).values({ companyId: f.companyId, environmentId: environment.id, heartbeatRunId: runId,
       issueId: f.issueId, provider: lease, status: "expired", leasePolicy: "ephemeral", releasedAt: ended,
-      ...(lease === "ssh" ? { providerLeaseId: `ssh://worker@mac-03:22${FOLDER}/${runId}`, cleanupStatus: "success" } : {}),
+      ...(lease === "ssh" ? { providerLeaseId: `ssh://worker@mac-worker:22${FOLDER}/${runId}`, cleanupStatus: "success" } : {}),
       metadata: { agentId: f.agentId, driver: lease } });
   }
   /** What the run says of its late result: the record in its result, and its event. */

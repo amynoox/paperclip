@@ -55,7 +55,7 @@ const support = await getEmbeddedPostgresTestSupport();
   it("accepts a released ssh lease without a failed cleanup, with no delay", async () => {
     const f = await seed("codex_local");
     await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: f.run.id, provider: "ssh",
-      providerLeaseId: `ssh://worker@mac-01:22/w/${f.run.id}`, status: "released", cleanupStatus: "success",
+      providerLeaseId: `ssh://worker@mac-worker:22/w/${f.run.id}`, status: "released", cleanupStatus: "success",
       leasePolicy: "ephemeral", releasedAt: new Date(), metadata: { agentId: f.agentId, driver: "ssh" } });
     expect(await agentExecutionsHaveStopped(db, [f.agentId], { pauseStop: true })).toBe(true);
   });
@@ -80,7 +80,7 @@ const support = await getEmbeddedPostgresTestSupport();
         provider: "daytona", providerLeaseId: `d-${f.run.id}`, status: "released", cleanupStatus: "success",
         leasePolicy: "ephemeral", releasedAt: new Date(), metadata: { agentId: f.agentId } })],
       ["an ssh lease with a failed cleanup", f => db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: f.run.id,
-        provider: "ssh", providerLeaseId: `ssh://worker@mac-01:22/w/${f.run.id}`, status: "released", cleanupStatus: "failed",
+        provider: "ssh", providerLeaseId: `ssh://worker@mac-worker:22/w/${f.run.id}`, status: "released", cleanupStatus: "failed",
         leasePolicy: "ephemeral", releasedAt: new Date(), metadata: { agentId: f.agentId, driver: "ssh" } })],
     ];
     for (const [label, add, run] of cases) {

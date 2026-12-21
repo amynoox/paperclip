@@ -700,7 +700,7 @@ describePostgres("stranded-work recovery and adapter-declared waits", () => {
   // STUDIO-0150: production, 8 Dec 2026, TR-5592. The assignee's machine was lent to a maintenance, other machines
   // were free, and the fork's fixed note said "no worker machine is free". The router (0.30.41) now says which wait
   // it is in `resultJson.routerWait`; the note takes that sentence, and nothing else of the run.
-  const LOAN_SENTENCE = "MAC-02, the machine this ticket reserved, is lent to a maintenance opened by a person since "
+  const LOAN_SENTENCE = "WORKER-B, the machine this ticket reserved, is lent to a maintenance opened by a person since "
     + "2026-12-08 03:10 UTC, for ticket TR-5587; no run of this ticket starts on it while the maintenance lasts, the "
     + "reservation is kept, and the router wakes this ticket when the maintenance ends";
   const sentenceNotes = async (issueId: string) => (await commentsOf(issueId)).filter(row => row.body.startsWith(ROUTER_WAIT_NOTE_PREFIX));
@@ -1799,15 +1799,15 @@ describe("continuation causes and adapter-declared waits", () => {
 // STUDIO-0150: the note's text alone, without a database.
 describe("the worker router's sentence in a declared wait's note", () => {
   const WAIT = "router_waiting_for_resources";
-  const valid = { version: 1, code: WAIT, kind: "loan", sentence: "MAC-02 is lent to a maintenance for ticket TR-5587" };
+  const valid = { version: 1, code: WAIT, kind: "loan", sentence: "WORKER-B is lent to a maintenance for ticket TR-5587" };
 
   it("takes the sentence of routerWait version 1 for the run's own code, trimmed, as one sentence", () => {
-    expect(adapterDeclaredWaitNoteBodyForRun(WAIT, valid)).toBe("Router wait: MAC-02 is lent to a maintenance for ticket TR-5587.");
+    expect(adapterDeclaredWaitNoteBodyForRun(WAIT, valid)).toBe("Router wait: WORKER-B is lent to a maintenance for ticket TR-5587.");
     expect(adapterDeclaredWaitNoteBodyForRun(WAIT, { ...valid, sentence: "  The reservation is set aside.  " })).toBe("Router wait: The reservation is set aside.");
     expect(adapterDeclaredWaitRouterSentence(WAIT, { ...valid, sentence: "z".repeat(600) })).toBe("z".repeat(600));
     // Any other wait code reads its own routerWait the same way.
     expect(adapterDeclaredWaitNoteBodyForRun("router_ticket_blocked", { ...valid, code: "router_ticket_blocked" }))
-      .toBe("Router wait: MAC-02 is lent to a maintenance for ticket TR-5587.");
+      .toBe("Router wait: WORKER-B is lent to a maintenance for ticket TR-5587.");
   });
 
   it("gives the fixed note for anything else", () => {

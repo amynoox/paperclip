@@ -132,7 +132,7 @@ describe("the engine's announcement", () => {
     for (const providerPid of [0, -1, 2.5, "4321", null]) expect(refused(identity(RUN, "codex_owned_v1", { providerPid }))).toBe("invalid_provider_pid");
     for (const providerStartedAt of ["Mon Nov 23 10:00:00 2026", "2026-11-23 10:00:00", "2026-11-23T10:00:00+01:00", "2026-13-45T10:00:00Z", 1_700_000_000, null])
       expect(refused(identity(RUN, "codex_owned_v1", { providerStartedAt }))).toBe("invalid_start_time");
-    expect(refused(identity(RUN, "codex_owned_v1", { machine: "mac 03; rm" }))).toBe("invalid_machine");
+    expect(refused(identity(RUN, "codex_owned_v1", { machine: "worker 03; rm" }))).toBe("invalid_machine");
     for (const providerName of ["Codex", "codex\n", "/usr/bin/codex", "", "x".repeat(61), 7])
       expect(refused(identity(RUN, "codex_owned_v1", { providerName }))).toBe("invalid_provider_name");
   });
