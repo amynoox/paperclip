@@ -30,6 +30,7 @@ import {
   toolProfiles,
   toolRateLimitCounters,
 } from "@paperclipai/db";
+import type { ToolTrustRuleArgumentFilters } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -1796,6 +1797,30 @@ describeEmbeddedPostgres("tool access policy service", () => {
         argumentFilters: { allowAny: true },
       },
     })).rejects.toThrow(/exact reviewed argument hash/);
+  });
+
+  it("rejects a trust-rule promotion that carries an onlyFields condition (STUDIO-0170)", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    await db.insert(toolPolicies).values(reviewSendPolicyRow(company, "Review exact payload sends"));
+    const args = { to: "ops@example.com", body: "same reviewed payload" };
+    const first = await createApprovedToolAction(executedActionInput(db, company, agent, connection, catalogEntry, args));
+    await createApprovedToolAction(executedActionInput(db, company, agent, connection, catalogEntry, args));
+    const promote = (argumentFilters: ToolTrustRuleArgumentFilters) =>
+      toolAccessPolicyService(db).createTrustRuleFromActionRequest({
+        companyId: company.id,
+        actionRequestId: first.actionRequest.id,
+        body: { approvalThreshold: 2, argumentFilters },
+      });
+    const exactHash = first.invocation.argumentsHash!;
+    expect(exactHash).toEqual(expect.any(String));
+
+    // The reviewed hash is given too, so only the onlyFields condition can refuse it.
+    await expect(promote({ exactHash, onlyFields: ["to", "body"] })).rejects.toThrow(
+      "Trust rule promotion only supports the exact reviewed argument hash.",
+    );
+    await expect(promote({ exactHash })).resolves.toMatchObject({ policyType: "trust_rule" });
   });
 
   it("falls back to review when a trusted catalog tool changes", async () => {
