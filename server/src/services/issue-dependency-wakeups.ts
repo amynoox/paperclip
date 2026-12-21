@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, like, ne, or, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agentWakeupRequests, issueRelations, issues } from "@paperclipai/db";
@@ -314,19 +314,24 @@ export const ISSUE_BLOCKERS_RESOLVED_WAKE_DEFERRED_ACTION = "issue.blockers_reso
  * STUDIO-0117: the request row a dependency wake wrote when it started no run,
  * found by its idempotency key (a coalesced execution wait keeps the key it was
  * asked with in `executionWait.requestedIdempotencyKey`). The latest one wins.
+ * A wake counted on the row another producer wrote (a kept wake, or a coalesced
+ * execution wait) left no trace of its own key: that row, which waits for the
+ * same task, says what the wake became.
  */
 export async function readIssueBlockersResolvedWakeRequest(
   db: Db,
-  input: { companyId: string; agentId: string; idempotencyKey: string },
+  input: { companyId: string; agentId: string; dependentIssueId: string; idempotencyKey: string },
 ) {
+  const fields = {
+    id: agentWakeupRequests.id,
+    status: agentWakeupRequests.status,
+    reason: agentWakeupRequests.reason,
+    payload: agentWakeupRequests.payload,
+    createdAt: agentWakeupRequests.createdAt,
+    updatedAt: agentWakeupRequests.updatedAt,
+  };
   const rows = await db
-    .select({
-      id: agentWakeupRequests.id,
-      status: agentWakeupRequests.status,
-      reason: agentWakeupRequests.reason,
-      payload: agentWakeupRequests.payload,
-      createdAt: agentWakeupRequests.createdAt,
-    })
+    .select(fields)
     .from(agentWakeupRequests)
     .where(
       and(
@@ -339,7 +344,34 @@ export async function readIssueBlockersResolvedWakeRequest(
       ),
     );
   const latest = [...rows].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
-  return latest ?? null;
+  if (latest) return latest;
+  const counted = await db
+    .select(fields)
+    .from(agentWakeupRequests)
+    .where(
+      and(
+        eq(agentWakeupRequests.companyId, input.companyId),
+        eq(agentWakeupRequests.agentId, input.agentId),
+        isNull(agentWakeupRequests.runId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${input.dependentIssueId}`,
+        sql`jsonb_typeof(${agentWakeupRequests.payload}->'executionWait') = 'object'`,
+        or(
+          and(
+            eq(agentWakeupRequests.status, "deferred_issue_execution"),
+            eq(agentWakeupRequests.reason, ISSUE_BLOCKERS_RESOLVED_WAKE_REASON),
+          ),
+          // A coalesced diagnostic is written at each wake counted on it; an older one speaks of an earlier wait.
+          and(
+            eq(agentWakeupRequests.status, "skipped"),
+            like(agentWakeupRequests.idempotencyKey, "execution-wait:%"),
+            gte(agentWakeupRequests.updatedAt, new Date(Date.now() - 60_000)),
+          ),
+        ),
+      ),
+    );
+  return counted.find((row) => row.status === "deferred_issue_execution")
+    ?? [...counted].sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())[0]
+    ?? null;
 }
 
 /**
@@ -413,6 +445,7 @@ export async function logIssueBlockersResolvedWakeOutcome(
     ? await readIssueBlockersResolvedWakeRequest(db, {
         companyId: input.companyId,
         agentId: input.agentId,
+        dependentIssueId: input.dependentIssueId,
         idempotencyKey: input.idempotencyKey,
       })
     : null;

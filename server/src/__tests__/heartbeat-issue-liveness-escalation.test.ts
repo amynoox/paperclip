@@ -84,7 +84,9 @@ import { runningProcesses } from "../adapters/index.ts";
 import {
   buildIssueBlockersResolvedWakeStateKey,
   buildIssueBlockersResolvedWakeStateKeyWithoutCycle,
+  logIssueBlockersResolvedWakeOutcome,
 } from "../services/issue-dependency-wakeups.ts";
+import { logActivity } from "../services/activity-log.ts";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ATTENTION_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl
@@ -920,36 +922,70 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
       expect((await heartbeatService(db).reconcileResolvedDependencyWakes()).healed).toBe(0);
     }
     const waits = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
-    expect(waits).toHaveLength(1);
-    expect(waits[0]).toMatchObject({
-      status: "skipped", runId: null, reason: "execution_reconciliation_required", coalescedCount: 8,
+    // STUDIO-0117: the dependency wake of the backstop is kept as a deferred wake behind the hold (its first pass),
+    // which then covers the ready state on the next passes; the other producers stay one coalesced diagnostic.
+    expect(waits).toHaveLength(2);
+    expect(waits.find(row => row.status === "skipped")).toMatchObject({
+      runId: null, reason: "execution_reconciliation_required", coalescedCount: 5,
       payload: { issueId: blockedIssueId, executionWait: { recoveryActionId: action.id } },
+    });
+    expect(waits.find(row => row.status === "deferred_issue_execution")).toMatchObject({
+      runId: null, reason: "issue_blockers_resolved",
+      payload: { issueId: blockedIssueId, executionWait: { recoveryActionId: action.id, reason: "execution_recovery" } },
     });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(0);
     expect(mockAdapterExecute).not.toHaveBeenCalled();
     expect(await db.select().from(activityLog).where(and(
       eq(activityLog.companyId, companyId), eq(activityLog.action, "issue.blockers_resolved_wake_emitted"),
     ))).toHaveLength(0);
-    // STUDIO-0117: the backstop says once, over its three passes, that its wake started no run.
+    // STUDIO-0117: the backstop says once what its wake became.
     const deferredLogs = await db.select().from(activityLog).where(and(
       eq(activityLog.companyId, companyId), eq(activityLog.action, "issue.blockers_resolved_wake_deferred"),
     ));
     expect(deferredLogs).toHaveLength(1);
     expect(deferredLogs[0]).toMatchObject({ actorId: "issue_graph_liveness_backstop", entityId: blockedIssueId,
-      details: { source: "issue_graph_liveness.backstop", blockerIssueIds: [expect.any(String)],
-        idempotencyKey: expect.stringMatching(/^issue_blockers_resolved:state:/) } });
+      details: { status: "deferred_issue_execution", reason: "issue_blockers_resolved",
+        executionWait: { reason: "execution_recovery", cause: "legacy_execution_requires_reconciliation", recoveryActionId: action.id } } });
 
     mockAdapterExecute.mockImplementationOnce(async () => {
       await db.update(issues).set({ status: "done" }).where(eq(issues.id, blockedIssueId));
       return { exitCode: 0, signal: null, timedOut: false, errorMessage: null,
         summary: "Finished the dependency-ready task.", provider: "test", model: "test-model" };
     });
+    // The kept wake still waits while the action holds the task; once the hold is gone, the deferred-receipt
+    // sweep admits it (the backstop has nothing left to heal: the kept wake covers the ready state).
+    await heartbeat.resumeQueuedRuns();
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(0);
     await db.update(issueRecoveryActions).set({ status: "resolved", evidence: {} }).where(eq(issueRecoveryActions.id, action.id));
-    expect((await heartbeat.reconcileResolvedDependencyWakes()).healed).toBe(1);
+    expect((await heartbeat.reconcileResolvedDependencyWakes()).healed).toBe(0);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.resumeQueuedRuns();
     expect((await heartbeat.reconcileResolvedDependencyWakes()).healed).toBe(0);
     await heartbeat.drainActiveRunExecutions();
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(1);
     expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it("says what a dependency wake counted on another producer's diagnostic waits for", async () => {
+    const { companyId, agentId, blockedIssueId, blockerIssueId, action } = await seedExecutionWait("active");
+    // Its blocker is open again: the wake is not kept, it is counted on the diagnostic the other producer wrote.
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, blockerIssueId));
+    const heartbeat = heartbeatService(db);
+    const wake = (reason: string, idempotencyKey: string) => heartbeat.wakeup(agentId, {
+      source: "automation", triggerDetail: "system", reason, requestedByActorType: "system", requestedByActorId: "wait-regression",
+      idempotencyKey, payload: { issueId: blockedIssueId }, contextSnapshot: { issueId: blockedIssueId, wakeReason: reason } });
+    expect(await wake("issue_continuation_needed", "producer-1")).toBeNull();
+    expect(await wake("issue_blockers_resolved", "dependency-1")).toBeNull();
+    const rows = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(rows).toEqual([expect.objectContaining({ status: "skipped", reason: "execution_reconciliation_required", coalescedCount: 1 })]);
+    await logIssueBlockersResolvedWakeOutcome(db, logActivity, { companyId, agentId, dependentIssueId: blockedIssueId,
+      actorId: "issue_update", source: "issue.update", wakeupRunId: null, idempotencyKey: "dependency-1",
+      resolvedBlockerIssueId: blockerIssueId, blockerIssueIds: [blockerIssueId] });
+    const [logged] = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, companyId), eq(activityLog.action, "issue.blockers_resolved_wake_deferred")));
+    expect(logged!.details).toMatchObject({ wakeupRequestId: rows[0]!.id, status: "skipped",
+      reason: "execution_reconciliation_required",
+      executionWait: { reason: "execution_recovery", recoveryActionId: action.id } });
   });
 
   it("rechecks every gate after an execution hold clears", async () => {
