@@ -88,5 +88,6 @@ for (const surface of ["Chat", "Tasks"]) test(`long mobile approval cards scroll
     shell.style.setProperty("--mobile-chat-viewport-height", original);
     return maxHeight;
   });
-  expect(compactHeight).toBe("210px");
+  // STUDIO-0133: 420px less 15rem for the breadcrumb, the input and the bottom bar is under the 12rem floor.
+  expect(compactHeight).toBe("192px");
 });

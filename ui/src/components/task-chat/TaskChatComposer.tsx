@@ -1334,13 +1334,15 @@ export function TaskChatComposer({
             "relative rounded-xl border border-border bg-card shadow-sm",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
             // STUDIO-0133: folded, the card is one thin bar around its reopen
-            // target. Open, the card is the only scroll: nothing inside it
-            // scrolls on its own (no second box for the question context).
+            // target. Open, the card is the only scroll: bounded on a desktop
+            // so the thread stays in view, and on a phone to the height left
+            // by the input and the safe areas. Nothing inside it scrolls on
+            // its own (no second box for the question context).
             takeoverCollapsed
               ? "px-1.5 py-1"
               : cn(
-                  "overflow-y-auto p-(--sz-18px) scrollbar-auto-hide",
-                  mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h)",
+                  "overflow-y-auto overscroll-contain p-(--sz-18px) scrollbar-auto-hide",
+                  mobile ? "tc-takeover-mobile-bounded" : "max-h-(--tc-interaction-card-max-h)",
                 ),
           )}
           ref={takeoverElement}
