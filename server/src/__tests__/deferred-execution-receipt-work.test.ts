@@ -284,6 +284,12 @@ describe("deferred receipt durable dispatch", () => {
   // action told it.
   it.each(["told", "not told"] as const)("starts a dependency wake kept behind a hold once, when the hold settles (queue %s)", async told => {
     const f = await fixture();
+    // As the backlog case below: executor capacity is held while time is accelerated, and the admitted run executes with
+    // fresh workers at PostgreSQL time, which dates its controller lease.
+    const [occupant] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id,
+      status: "running", startedAt: new Date() }).returning();
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0,
+      wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.agent.id));
     await db.update(heartbeatRuns).set({ status: "succeeded", errorCode: null, resultJson: {} }).where(eq(heartbeatRuns.id, f.source.id));
     await db.update(issues).set({ status: "blocked", executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.issue.id));
     const [blocker] = await db.insert(issues).values({ companyId: f.companyId, title: "Completed review",
@@ -306,10 +312,9 @@ describe("deferred receipt durable dispatch", () => {
       .filter(run => run.contextSnapshot?.wakeReason === "issue_blockers_resolved");
     const step = async () => {
       await vi.advanceTimersByTimeAsync(Math.max(1, (coordinator.nextWakeAt() ?? Date.now() + 500) - Date.now()));
-      await Promise.allSettled([...passes]); await immediate(); await heartbeat.drainActiveRunExecutions();
+      await Promise.allSettled([...passes]); await immediate();
     };
     await heartbeat.registerDeferredReceiptWork(coordinator, () => !drain).ready;
-    await heartbeat.registerRunDispatchWork(coordinator, () => !drain).ready;
     // Behind the hold: kept, and always looked at again.
     const from = Date.now();
     await waitForReal(async () => { await step(); expect(Date.now() - from).toBeGreaterThan(65_000); }, { timeout: 40_000 });
@@ -321,8 +326,22 @@ describe("deferred receipt durable dispatch", () => {
     else await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date() })
       .where(eq(issueRecoveryActions.id, hold.id));
     const settledAt = Date.now();
-    await waitForReal(async () => { await step(); expect((await dependencyRuns()).map(run => run.status)).toEqual(["succeeded"]); }, { timeout: 40_000 });
-    expect((await dependencyRuns())[0].createdAt.getTime() - settledAt).toBeLessThan(120_000);
+    await waitForReal(async () => { await step(); expect(await dependencyRuns()).toHaveLength(1); }, { timeout: 40_000 });
+    expect(Date.now() - settledAt).toBeLessThan(60_000);
+    expect((await dependencyRuns())[0].status).toBe("queued");
+    await coordinator.stop();
+    await heartbeat.drainActiveRunExecutions();
+    vi.setSystemTime(vi.getRealSystemTime());
+    heartbeat = heartbeatService(db);
+    coordinator = createCoordinator();
+    await heartbeat.registerDeferredReceiptWork(coordinator, () => !drain).ready;
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, occupant.id));
+    await heartbeat.registerRunDispatchWork(coordinator, () => !drain).ready;
+    await waitForReal(async () => {
+      await Promise.allSettled([...passes]); await heartbeat.drainActiveRunExecutions();
+      const runs = await dependencyRuns();
+      expect(runs.map(run => run.status), JSON.stringify(runs.map(run => [run.errorCode, run.error]))).toEqual(["succeeded"]);
+    }, { timeout: 15_000 });
     await finish(f.issue.id);
     await heartbeat.resumeQueuedRuns();
     expect(await dependencyRuns()).toHaveLength(1);
