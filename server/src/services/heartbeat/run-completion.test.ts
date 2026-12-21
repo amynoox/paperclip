@@ -49,6 +49,7 @@ import { createHeartbeatRunCompletion, type CompleteHeartbeatRunInput, type Fail
 import { createHeartbeatAgentStatus } from "./agent-status.js";
 import { createHeartbeatRetries } from "./retries.js";
 import { prepareNativeHeartbeatRun } from "../native-runtime/prepare-native-run.js";
+import { NativePredecessorRetirementUnprovenError } from "../native-runtime/predecessor-retirement.js";
 import { buildNativeCompletionContract } from "../native-runtime/completion-contracts.js";
 import { readPendingNativeRunStop } from "../native-runtime/native-cancellation-request.js";
 import { reserveRunBudget } from "../budget-reservations.js";
@@ -1074,6 +1075,48 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).toHaveBeenCalledOnce();
     expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }),
       expect.objectContaining({ suppressImmediateRecovery: false }));
+  });
+
+  describe("a predecessor retirement that met the busy restore lock", () => {
+    const fallback = { version: 1 as const, providerWorkStarted: false as const, predecessorRunId: "previous-run", replacedProviderLeaseIds: ["sandbox-a"] };
+    const retirementFixture = async () => {
+      const f = await fixture({ runtimeMode: "native" });
+      f.deps.scheduleBoundedRetryForRun.mockResolvedValue({ outcome: "scheduled", run: { id: "retry" } } as never);
+      const failure = { ...f.failure(new NativePredecessorRetirementUnprovenError("previous-run", "sandbox-a", restoreLockTimeout())),
+        legacyAdapterEntered: false, nativeDispatchMayHaveStarted: false, predecessorRetirementFallback: fallback };
+      const lockEvents = () => db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, f.run.id),
+        eq(heartbeatRunEvents.eventType, WORKSPACE_RESTORE_LOCK_BUSY_EVENT)));
+      return { ...f, failure, lockEvents };
+    };
+
+    it("keeps the prepared uncharged fallback instead of the bounded lock retry", async () => {
+      const f = await retirementFixture();
+      const [issue] = await db.insert(issues).values({ companyId: f.run.companyId, title: "Reused sandbox" }).returning();
+      await db.update(heartbeatRuns).set({ nativeIssueId: issue.id }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.insert(nativeRunFinalizations).values({ runId: f.run.id, companyId: f.run.companyId, issueId: issue.id, phase: "observed", attempt: 1, leaseOwner: "executor-lease" });
+      await f.completion.failRun(f.failure);
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "adapter_failed", resultJson: {
+        failureCause: "native_predecessor_retirement_unproven", predecessorRetirementFallback: fallback,
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledOnce();
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent,
+        { retryReason: "interrupted_preparation" });
+      expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id)))[0])
+        .toMatchObject({ phase: "terminal_failure", failureCode: "native_pre_dispatch_failure", leaseOwner: null });
+      // No copy-back ran, so the run must not claim that one waited.
+      expect(await f.lockEvents()).toEqual([]);
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }),
+        expect.objectContaining({ suppressImmediateRecovery: true }));
+    });
+
+    it("schedules no lock retry when that run was stopped", async () => {
+      const f = await retirementFixture();
+      f.controller.abort(new Error("stopped"));
+      await f.completion.failRun(f.failure);
+      expect(await read(f.run.id)).toMatchObject({ status: "cancelled", errorCode: "adapter_failed" });
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(await f.lockEvents()).toEqual([]);
+    });
   });
 
   it("keeps an ordinary adapter failure on the normal recovery path", async () => {
