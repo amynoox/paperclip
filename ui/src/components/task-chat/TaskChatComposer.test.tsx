@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, StrictMode, useState, type ComponentProps, type ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -3315,8 +3317,8 @@ describe("TaskChatComposer", () => {
         const section = card();
         expect(section.dataset.collapsed).toBe("false");
         expect(section.className).toContain("overflow-y-auto");
-        // The phone bound is the official one (half of the chat viewport).
-        expect(section.className).toContain(mobile ? "max-h-(--tc-mobile-interaction-card-max-h)" : "max-h-(--tc-interaction-card-max-h)");
+        expect(section.className).toContain("overscroll-contain");
+        expect(section.className).toContain(mobile ? "tc-takeover-mobile-bounded" : "max-h-(--tc-interaction-card-max-h)");
         expect(section.className).not.toContain("overflow-visible");
         // The card is the only scroll: nothing inside it scrolls on its own.
         expect(section.querySelectorAll('[class*="overflow-auto"], [class*="overflow-y-auto"], [class*="max-h-"]')).toHaveLength(0);
@@ -3327,6 +3329,13 @@ describe("TaskChatComposer", () => {
         const header = section.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-header"]')!;
         expect(header.className.split(" ")).toEqual(expect.arrayContaining(["sticky", "top-0"]));
         expect(header.contains(collapseButton())).toBe(true);
+      });
+
+      it("gives the open card of a phone the visible chat height less the safe areas and the room of the input", () => {
+        const css = readFileSync(resolve(__dirname, "../../index.css"), "utf8");
+        const rule = css.match(/\.tc-takeover-mobile-bounded \{([^}]*)\}/)?.[1];
+        // The chat shell sets the viewport height, which shrinks with the keyboard; never below 12rem.
+        expect(rule).toContain("max-height: max(12rem, calc(var(--mobile-chat-viewport-height, 100dvh) - var(--sz-safe-top) - var(--sz-safe-bottom) - 15rem))");
       });
 
       it("folds to one bar that names the card, keeps the input usable, and reopens with the choice kept", async () => {
