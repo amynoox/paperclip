@@ -5,6 +5,7 @@
 // independently maintained copy in either file could silently drift out of
 // sync with the other and change only one of the two gates that read it.
 
+import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "../../../lib/environment-provider-wait-reason.js";
 import { WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
 export { WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
 
@@ -29,7 +30,7 @@ export const RUNTIME_UPDATE_WAIT_RETRY_REASON = "runtime_update_wait";
 export const AGENT_DIRECTORY_BUSY_RETRY_REASON = "agent_directory_busy";
 // Studio (STUDIO-0079): the provider wait lane (services/environment-provider-wait.ts) carries an answered question
 // and a person's Retry like the other preparation waits; an ssh outage keeps a task in it for up to 12 h.
-export const ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON = "environment_provider_wait";
+export { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON };
 export const PREPARATION_WAIT_RETRY_REASONS: ReadonlySet<string> = new Set([
   RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON,
   ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
