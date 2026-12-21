@@ -603,13 +603,15 @@ describePostgres("heartbeat retry module database wiring", () => {
 
   // STUDIO-0190: once the plain retry is spent or refused, an answered interaction still gets its own infrastructure retry.
   it("retries an answered interaction's continuation whose copy-back found the restore lock busy", async () => {
-    const { run, agent } = await fixture();
+    const { run, agent, companyId } = await fixture();
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId: agent.id,
+      runId: run.id, source: "automation", status: "failed" }).returning();
     const snapshot = { ...run.contextSnapshot, interactionId: "interaction-1", interactionStatus: "answered", interactionKind: "ask_user_questions",
       mutation: "interaction", wakeReason: "issue_commented" };
-    const [failed] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "workspace_restore_lock_busy", contextSnapshot: snapshot })
+    const [failed] = await db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id, status: "failed", errorCode: "workspace_restore_lock_busy", contextSnapshot: snapshot })
       .where(eq(heartbeatRuns.id, run.id)).returning();
     expect(await boundRetries().retries.scheduleInteractionContinuationInfrastructureRetryIfEligible(failed!, agent))
-      .toMatchObject({ outcome: "scheduled" });
+      .toMatchObject({ outcome: "scheduled", attempt: 1 });
   });
 
   it("keeps an answered interaction through a storage outage wait", async () => {
