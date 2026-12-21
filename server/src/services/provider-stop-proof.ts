@@ -559,8 +559,8 @@ export async function markEngineStopUnproven(db: Db, run: { id: string; companyI
  * The pause concludes all the same. Never throws: the mark decides nothing, and a pause must conclude.
  *
  * "This pause": the runs that ended since the agent was paused (`paused_at`, written when the agent enters
- * `pausing`), the rule the resume uses for the runs it continues (pause-resume-continuation.ts). It is read from the
- * agent's own row: the lifecycle worker's agent does not carry it. `since` replaces it (tests).
+ * `pausing`), the rule the resume uses for the runs it continues (pause-resume-continuation.ts). The lifecycle driver
+ * hands it as `since`, from the agent it claimed; without `since` it is read from the agent's own row.
  */
 export async function markEngineStopsUnprovenAtPause(db: Db, agent: { id: string; companyId: string }, since?: Date | null) {
   let marked = 0;

@@ -10,7 +10,7 @@ import { logger } from "../../../middleware/logger.js";
 import { lifecycleFailureMessage, lifecycleVerificationNeedsRetry } from "../application/failure.js";
 
 const agent: LifecycleAgent = { id: "agent", companyId: "company", lifecycleState: "verifying", lifecycleVersion: 3,
-  lifecycleRequiredPluginIds: null, lifecycleError: null,
+  lifecycleRequiredPluginIds: null, lifecycleError: null, pausedAt: null,
   lifecycleOperation: { id: "operation", hostComplete: false, completedPluginIds: [], attempts: 1 } };
 function fixture() {
   const store = { get: vi.fn(), claim: vi.fn().mockResolvedValue(agent), renew: vi.fn().mockResolvedValue(true),

@@ -402,12 +402,12 @@ const support = await getEmbeddedPostgresTestSupport();
   async function pauseConcludes(f: Fixture, pausedMinutesAgo: number) {
     await db.update(agents).set({ status: "paused", lifecycleState: "pausing", pausedAt: new Date(Date.now() - pausedMinutesAgo * 60_000) })
       .where(eq(agents.id, f.agentId));
-    // The lifecycle worker's agent carries its lifecycle fields only: not the time it was paused.
+    // The lifecycle worker's agent, as its store claims it: its lifecycle fields and the time this pause began.
     const [agent] = await db.select({ id: agents.id, companyId: agents.companyId, lifecycleState: agents.lifecycleState,
       lifecycleVersion: agents.lifecycleVersion, lifecycleHolds: agents.lifecycleHolds,
       lifecycleRequiredPluginIds: agents.lifecycleRequiredPluginIds, lifecycleError: agents.lifecycleError,
-      lifecycleOperation: agents.lifecycleOperation }).from(agents).where(eq(agents.id, f.agentId));
-    const outcome = await createLifecycleDriver(db, {} as never).runHost(agent as never);
+      lifecycleOperation: agents.lifecycleOperation, pausedAt: agents.pausedAt }).from(agents).where(eq(agents.id, f.agentId));
+    const outcome = await createLifecycleDriver(db, {} as never).runHost(agent!);
     await db.update(agents).set({ status: "active", lifecycleState: "ready", pausedAt: null }).where(eq(agents.id, f.agentId));
     return outcome;
   }

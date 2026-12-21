@@ -10,6 +10,8 @@ export interface LifecycleAgent {
   lifecycleRequiredPluginIds: string[] | null;
   lifecycleError: string | null;
   lifecycleOperation: AgentLifecycleOperation | null;
+  /** STUDIO-0097: when the current pause began (`paused_at`); it bounds the runs that pause cut. */
+  pausedAt: Date | null;
 }
 
 export interface LifecycleStore {
