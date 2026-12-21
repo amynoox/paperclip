@@ -14,9 +14,12 @@ import { readVapidKeys, webPushSubscriptionStore, type StoredPushSubscription } 
  * "Waits for the person" is the Inbox badge rule itself (STUDIO-0136): the new
  * row is looked up in that person's For you feed and must be what the feed's
  * `decisionCount` counts, an obligation lead whose card is a decision
- * (`countsAsReaderDecision`); the badge is that same `decisionCount`. A card an
- * agent answers, one for another person, a problem card, or one the person
- * cannot read sends nothing. Without the VAPID file nothing is read or sent.
+ * (`countsAsReaderDecision`); the badge is that same `decisionCount`. A new
+ * decision with no owner sits in the Unassigned view, which no badge counts:
+ * it rings every person who can answer it, each with their own count. A card
+ * addressed to an agent (even one that cannot run), one for another person, a
+ * problem card, or one the person cannot read sends nothing. Without the VAPID
+ * file nothing is read or sent.
  *
  * Fire-and-forget after commit: a failure is logged (counts and status codes
  * only, never keys, endpoints or payloads) and never reaches the request that
@@ -54,12 +57,12 @@ function truncate(value: string, max: number): string {
 
 /**
  * STUDIO-0136: the rule of the attention feed's `decisionCount` for one row of
- * that person's For you feed (view "mine", which already leaves out archived,
+ * one view of that person's feed (each view already leaves out archived,
  * snoozed, personally hidden and automatic cards): counted once, as the lead of
  * its obligation, and only when its card is a decision, not a problem.
  */
-export function countsAsReaderDecision(item: AttentionItem, mine: readonly AttentionItem[]): boolean {
-  const lead = item.obligationLeadId ? mine.find((row) => row.id === item.obligationLeadId) ?? item : item;
+export function countsAsReaderDecision(item: AttentionItem, view: readonly AttentionItem[]): boolean {
+  const lead = item.obligationLeadId ? view.find((row) => row.id === item.obligationLeadId) ?? item : item;
   return lead === item && attentionCardKind(item) === "decision";
 }
 
@@ -95,6 +98,11 @@ export async function boardActorFor(db: Db, companyId: string, userId: string): 
   };
 }
 
+/** A viewer of the company reads its cards and answers none (routes/authz.ts). */
+function canAnswer(actor: AuthorizationActor): boolean {
+  return actor.isInstanceAdmin === true || actor.memberships?.some((membership) => membership.membershipRole !== "viewer") === true;
+}
+
 export async function deliverDecisionPush(
   db: Db,
   companyId: string,
@@ -122,9 +130,13 @@ export async function deliverDecisionPush(
     if (!actor) continue;
     // The full read, not summaryOnly: the official summary read leaves card titles out,
     // and the notification names the card.
-    const feed = await attention.list(companyId, { userId, actor, view: "mine", all: true, allowUnscopedAll: true });
-    const item = feed.items.find((row) => row.sourceKind === ref.sourceKind && row.subject.id === ref.subjectId);
-    if (!item || !countsAsReaderDecision(item, feed.items)) continue;
+    const read = (view: "mine" | "unassigned") => attention.list(companyId, { userId, actor, view, all: true, allowUnscopedAll: true });
+    const isNew = (row: AttentionItem) => row.sourceKind === ref.sourceKind && row.subject.id === ref.subjectId;
+    const feed = await read("mine");
+    let rows = feed.items;
+    if (!rows.some(isNew) && canAnswer(actor)) rows = (await read("unassigned")).items;
+    const item = rows.find(isNew);
+    if (!item || !countsAsReaderDecision(item, rows)) continue;
     outcome.recipients += 1;
     const payload = decisionPushPayload(item, feed.decisionCount ?? 0);
     for (const subscription of subscriptions) {
