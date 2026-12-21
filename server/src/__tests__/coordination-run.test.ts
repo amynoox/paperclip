@@ -6,7 +6,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueRelations,
+  activityLog, agentWakeupRequests, agents, authUsers, automaticRunBrakes, companies, companyMemberships, createDb, heartbeatRuns, issueRelations,
   issueRecoveryActions, issueThreadInteractions, issues, principalPermissionGrants, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -17,6 +17,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
 import { ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
+import { automaticRunBrake } from "../services/recovery/automatic-run-brake.js";
 import { COORDINATION_RUN_REQUESTED_ACTION, verifyCoordinationRunWake } from "../services/coordination-run.js";
 import { COORDINATION_RUN_WAKE_REASON, carriesPluginBlockedWake, readCoordinationRun } from "../modules/run-dispatch/domain/wake-context.js";
 
@@ -304,6 +305,41 @@ vi.setConfig({ testTimeout: 120_000 });
     await heartbeat.resumeQueuedRuns();
     const [, retry] = await settled(f, 2);
     expect(retry!.context).toMatchObject({ dependencyBlockedInteraction: true, coordinationRun: { reason: REASON } });
+    expect(await issueOf(f.followUpId)).toMatchObject({ assigneeAgentId: f.ctoId, checkoutRunId: null });
+  });
+
+  it("while the company's automatic runs are paused, a requested run starts; the server's retry of it waits and is not lost", async () => {
+    const f = await seed();
+    const now = new Date();
+    await db.insert(automaticRunBrakes).values({ companyId: f.companyId, state: "open", openedAt: now, stateChangedAt: now,
+      nextProbeAt: new Date(now.getTime() + 3_600_000) });
+    automaticRunBrake.reset();
+    let lost = true;
+    work.set(f.followUpId, async () => {
+      if (!lost) return;
+      lost = false;
+      return { exitCode: 1, errorCode: "router_provider_stop_unverified", errorMessage: "router provider stop unverified" };
+    });
+    expect((await ask(await agentOnMission(f, f.ctoId), f)).status).toBe(202);
+    await settled(f, 1);
+    const [scheduled] = (await runsOf(f)).filter((run) => run.status === "scheduled_retry");
+    expect(scheduled, JSON.stringify((await runsOf(f)).map((run) => [run.status, run.errorCode]))).toBeDefined();
+    const promote = async () => {
+      await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.now() - 60_000) })
+        .where(and(eq(heartbeatRuns.id, scheduled!.id), eq(heartbeatRuns.status, "scheduled_retry")));
+      await heartbeat.promoteDueScheduledRetries();
+      await heartbeat.resumeQueuedRuns();
+    };
+    await promote();
+    const waiting = (await runsOf(f)).find((run) => run.id === scheduled!.id)!;
+    expect(waiting, JSON.stringify([waiting.status, waiting.errorCode])).toMatchObject({ status: "queued", startedAt: null });
+    expect(launches.filter((entry) => entry.issueId === f.followUpId)).toHaveLength(1);
+    await db.update(automaticRunBrakes).set({ state: "closed", stateChangedAt: new Date(), openedAt: null, nextProbeAt: null })
+      .where(eq(automaticRunBrakes.companyId, f.companyId));
+    automaticRunBrake.reset();
+    await promote();
+    const [, retry] = await settled(f, 2);
+    expect(retry).toMatchObject({ runId: scheduled!.id, context: { dependencyBlockedInteraction: true, coordinationRun: { reason: REASON } } });
     expect(await issueOf(f.followUpId)).toMatchObject({ assigneeAgentId: f.ctoId, checkoutRunId: null });
   });
 
