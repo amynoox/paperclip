@@ -144,6 +144,30 @@ describeEmbeddedPostgres("decision push", () => {
     expect(sent).toEqual([]);
   });
 
+  // STUDIO-0038 accepts a card addressed to a paused agent. The feed then lists it for the person who
+  // created the work, but it waits for the agent: no phone rings and the badge does not count it.
+  it("sends nothing and counts nothing for a card addressed to a paused agent, still listed for the person", async () => {
+    const f = await seed();
+    await writeVapidKeysFile(resolvePaperclipInstanceRoot());
+    await subscribe(f.companyId, f.owner);
+    await db.update(agents).set({ status: "paused", pausedAt: new Date() }).where(eq(agents.id, f.reviewerId));
+    // Its own task: a second question of the worker on the first one would replace the earlier question.
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: f.companyId, identifier: `${f.prefix}-2`, title: "Review the build",
+      status: "in_progress", priority: "medium", assigneeAgentId: f.workerId, createdByUserId: f.owner });
+    const card = await issueThreadInteractionService(db).create({ id: issueId, companyId: f.companyId },
+      { kind: "ask_user_questions", title: "Reviewer, go?", addresseeAgentId: f.reviewerId, payload: questionPayload }, { agentId: f.workerId });
+    await flushDecisionPushes();
+    expect(sent).toEqual([]);
+
+    const actor = { type: "board" as const, userId: f.owner, source: "session" as const };
+    const feed = await attentionService(db).list(f.companyId, { userId: f.owner, actor, view: "mine", all: true, allowUnscopedAll: true });
+    expect(feed.items.find((item) => item.subject.id === card.id)?.resolverAudience?.addresseeAgentId).toBe(f.reviewerId);
+    // Only the earlier question, addressed to the owner.
+    expect(feed.decisionCount).toBe(1);
+    expect((await attentionService(db).summary(f.companyId, { userId: f.owner, actor })).decisionCount).toBe(1);
+  });
+
   it("sends nothing and creates no key without the VAPID file", async () => {
     const f = await seed();
     await subscribe(f.companyId, f.owner);

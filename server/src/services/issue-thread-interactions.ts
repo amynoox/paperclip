@@ -6000,8 +6000,8 @@ export function issueThreadInteractionService(
         usedDeprecatedResolverPolicyAlias,
       });
       // STUDIO-0140: a new card notifies the devices of each person whose Inbox
-      // decision count counts it (decision-push.ts reads that rule; a card an
-      // agent can answer is not in any person's feed, so it rings nobody).
+      // decision count counts it (decision-push.ts reads that rule; a card
+      // addressed to an agent is no person's decision, so it rings nobody).
       queueDecisionPush(db, issue.companyId, { sourceKind: "issue_thread_interaction", subjectId: interaction.id });
       return interaction;
     },
