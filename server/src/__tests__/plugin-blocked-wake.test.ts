@@ -58,7 +58,7 @@ describe("a plugin's wake on a blocked issue: the list, the declaration, the mar
     // Only `true` declares it.
     expect(pluginManifestV1Schema.safeParse({ ...baseManifest, blockedIssueWakeups: false }).success).toBe(false);
     expect(declaresBlockedIssueWakeups({ blockedIssueWakeups: "yes" })).toBe(false);
-    expect(declaresBlockedIssueWakeups(baseManifest)).toBe(false);
+    expect(declaresBlockedIssueWakeups(baseManifest as { blockedIssueWakeups?: unknown })).toBe(false);
     expect(declaresBlockedIssueWakeups(null)).toBe(false);
     // What a host without the field does with a manifest that has one it does not know: it drops it, the plugin loads.
     const unknown = pluginManifestV1Schema.safeParse({ ...baseManifest, aFieldThisHostDoesNotKnow: true });

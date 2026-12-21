@@ -1936,7 +1936,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const { scope, ownerUserId, created } = fixture;
     if (variant === "a native-runtime question card") {
       await db.update(issueThreadInteractions)
-        .set({ payload: { ...(created.payload as Record<string, unknown>), runtimeRequestId: "runtime-request-1" } as never })
+        .set({ payload: { ...(created.payload as unknown as Record<string, unknown>), runtimeRequestId: "runtime-request-1" } as never })
         .where(eq(issueThreadInteractions.id, created.id));
     }
     if (variant === "a card addressed to an agent") {

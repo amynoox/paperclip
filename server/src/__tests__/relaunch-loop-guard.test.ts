@@ -844,7 +844,7 @@ describePostgres("relaunch loop guard on the real run path (TR-2069)", () => {
   ] as const)("a `router_interactive_timeout` of twenty minutes whose engine last wrote live at minute %i %s", async (minute, _name, counted) => {
     const f = await seed();
     await openSession(f);
-    const timedOut = [];
+    const timedOut: Awaited<ReturnType<typeof turn>>[] = [];
     for (let index = 0; index < 3; index += 1) timedOut.push(await turn(f, fail("router_interactive_timeout", { session: "s1", engine: "router_around_output" })));
     await twentyMinutesEach(f);
     expect(await engineLastWroteAt(f, minute)).toBe(3);

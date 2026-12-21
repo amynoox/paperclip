@@ -34,7 +34,7 @@ describe("adapter interaction admission", () => {
     const [responder] = await db.insert(agents).values({ companyId: company.id, name: "Responder", status: "idle", adapterType: "process" }).returning();
     const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Work", status: "in_progress", assigneeAgentId: agent.id, responsibleUserId: userId }).returning();
     const [card] = await db.insert(issueThreadInteractions).values({ companyId: company.id, issueId: issue.id,
-      kind: "request_confirmation", continuationPolicy: "none", payload: {}, effectiveResolverPolicy: "human_only" }).returning();
+      kind: "request_confirmation", continuationPolicy: "none", payload: {} as never, effectiveResolverPolicy: "human_only" }).returning();
     const wait = { kind: "pending_interaction" as const, blockers: [{ issueId: issue.id, interactionId: card.id }] };
     hook.mockResolvedValue(wait);
     const deps = createHeartbeatQueueTestDependencies(db);

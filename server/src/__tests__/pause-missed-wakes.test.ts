@@ -77,7 +77,7 @@ describe("wakes missed during an agent pause", () => {
     await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
     const driver = createLifecycleDriver(db, {} as never);
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
-    await driver.onReady(agent as never);
+    await driver.onReady!(agent as never);
     const replayed = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
       eq(agentWakeupRequests.agentId, f.agentId)))).filter(w => w.reason === PAUSE_MISSED_WAKE_REASON);
     expect(replayed).toHaveLength(1);
