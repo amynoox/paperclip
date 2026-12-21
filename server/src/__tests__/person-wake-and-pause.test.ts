@@ -51,7 +51,7 @@ const ADAPTER = "codex_local";
     await tempDb?.cleanup();
   });
 
-  async function seed(options: { status?: string; assigned?: boolean } = {}) {
+  async function seed(options: { status?: string; assigned?: boolean; slots?: number; createdAt?: Date } = {}) {
     const companyId = randomUUID(), devId = randomUUID(), ctoId = randomUUID(), taskId = randomUUID(), ctoTaskId = randomUUID();
     const devRunId = randomUUID(), ctoRunId = randomUUID();
     const prefix = `W${companyId.replaceAll("-", "").slice(0, 5).toUpperCase()}`;
@@ -60,13 +60,14 @@ const ADAPTER = "codex_local";
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board-user", status: "active", membershipRole: "operator" });
     await db.insert(agents).values([
       { id: devId, companyId, name: "Dev", role: "engineer", status: "idle", adapterType: ADAPTER, adapterConfig: {}, permissions: {},
-        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 2 } } },
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: options.slots ?? 2 } } },
       { id: ctoId, companyId, name: "CTO", role: "cto", status: "running", adapterType: ADAPTER, adapterConfig: {}, permissions: {},
         runtimeConfig: { heartbeat: { wakeOnDemand: true } } },
     ]);
     await db.insert(issues).values([
       { id: taskId, companyId, title: "Dev task", status: options.status ?? "todo", assigneeAgentId: options.assigned === false ? null : devId,
-        issueNumber: 1, identifier: `${prefix}-1`, responsibleUserId: "board-user" },
+        issueNumber: 1, identifier: `${prefix}-1`, responsibleUserId: "board-user",
+        ...(options.createdAt ? { createdAt: options.createdAt, updatedAt: options.createdAt } : {}) },
       { id: ctoTaskId, companyId, title: "CTO task", status: "in_progress", assigneeAgentId: ctoId, issueNumber: 2, identifier: `${prefix}-2`, responsibleUserId: "board-user" },
     ]);
     // Each agent writes from a live run of its own, on another task: the task under test has no run yet.
@@ -124,6 +125,41 @@ const ADAPTER = "codex_local";
       .toEqual([["issue_status_changed", "user"]]);
     await settled(f);
     expect((await firstRunOf(f))!.contextSnapshot).toMatchObject({ issueId: f.taskId, source: "issue.status_change" });
+  });
+
+  // The official assigned-work sweep continues an assigned task that nothing is about to start. It and the person's
+  // wake ask for the same work: whichever comes first, the task gets one run.
+  it.each(["the person's wake first", "the sweep first"] as const)("a person puts a long-assigned task to work and the assigned-work sweep passes, %s: one run", async order => {
+    // The Dev's only slot is taken by its other task: the run of this one stays queued while both ask.
+    const f = await seed({ slots: 1, createdAt: new Date(Date.now() - 3 * 60 * 60_000) });
+    const sweep = () => heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId: f.taskId });
+    const putToWork = async () => {
+      await request(board(f)).patch(`/api/issues/${f.taskId}`).send({ status: "in_progress" }).expect(200);
+      await expect.poll(async () => (await wakesOf(f)).filter(wake => wake.requestedByActorType === "user").map(wake => wake.reason),
+        // Second to ask, its wake joins the queued run of the same assignee.
+        { timeout: 20_000 }).toEqual([order === "the sweep first" ? "issue_execution_same_name" : "issue_status_changed"]);
+      await expect.poll(async () => (await runsOf(f)).map(run => run.status), { timeout: 20_000 }).toEqual(["queued"]);
+    };
+    if (order === "the sweep first") {
+      // Nothing was pending for the task: the sweep starts its continuation.
+      expect(await sweep()).toMatchObject({ outcome: "repaired", verdict: { reason: "no_pending_path" } });
+      expect(await statusOf(f)).toBe("todo");
+    }
+    await putToWork();
+    const [run] = await runsOf(f);
+    // The sweep passes again, twice: the queued run is the task's live run.
+    for (let pass = 0; pass < 2; pass += 1)
+      expect(await sweep()).toMatchObject({ outcome: "ok", verdict: { clause: "live_run", runId: run!.id } });
+    expect((await runsOf(f)).map(row => row.id)).toEqual([run!.id]);
+    const wakes = await wakesOf(f);
+    expect(wakes).toHaveLength(order === "the sweep first" ? 2 : 1);
+    // Every wake of the task is in that run: none is left to start a second one.
+    expect(wakes.map(wake => wake.runId)).toEqual(wakes.map(() => run!.id));
+    expect(wakes.map(wake => wake.status)).not.toContain("deferred_issue_execution");
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.devRunId));
+    await heartbeat.resumeQueuedRuns();
+    await settled(f);
+    expect(await firstRunOf(f)).toMatchObject({ id: run!.id, status: "succeeded" });
   });
 
   it("the assignee puts its own task in progress: it is not woken", async () => {
