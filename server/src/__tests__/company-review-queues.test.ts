@@ -26,6 +26,11 @@ vi.setConfig({ testTimeout: 120_000 });
 
 // Our company reviews run from the recovery work registration, on the notices the product itself writes. Every test
 // here goes through that registration (load, then check): a review called directly would not show that nothing calls it.
+vi.mock("../services/recovery/owner-attention.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/recovery/owner-attention.js")>();
+  return { ...actual, reviewOwnerAttention: vi.fn(actual.reviewOwnerAttention) };
+});
+
 describe("the company reviews of the recovery work", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
@@ -161,6 +166,20 @@ describe("the company reviews of the recovery work", () => {
       await createAgentLifecycle(db).pauseAgent(f.ceo);
       await advance(31_000);
       expect(looks).toHaveBeenCalledTimes(3);
+    });
+
+    it("a pass that fails is run again by the server's own queue, and the CEO's deadline is not lost", async () => {
+      const f = await seed();
+      const task = await f.issue({ assigneeAgentId: f.dev });
+      const card = await issueThreadInteractionService(db).createFromRole({ id: task.id, companyId: f.companyId }, {
+        kind: "request_confirmation", addresseeUserId: f.owner, idempotencyKey: `card/${randomUUID()}`,
+        payload: { version: 1, prompt: "Ship build 3061?", nature: "decision" } } as never, { agentId: f.dev });
+      vi.mocked(reviewOwnerAttention).mockRejectedValueOnce(new Error("owner attention read failed"));
+      await heartbeatService(db).registerIssueStateRecoveryWork(coordinator, () => true).ready;
+      await advance(65_000);
+      expect(errors.splice(0).flatMap(error => (error as AggregateError).errors.map(String))).toEqual(["Error: owner attention read failed"]);
+      const [saved] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id));
+      expect(deadlineOf(DELIVERY_QUEUES.ownerAttention)).toBe(saved!.createdAt.getTime() + HOUR);
     });
   });
 
