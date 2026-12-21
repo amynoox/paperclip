@@ -30,8 +30,9 @@ export const ISSUE_RECOVERY_TASK_QUEUES: readonly DeliveryQueue[] = [DELIVERY_QU
   DELIVERY_QUEUES.assignedWorkInvariant, DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks];
 const TASK_QUEUES = ISSUE_RECOVERY_TASK_QUEUES;
 /** Our own company queues, apart from the shared lists above. Every recovery notice wakes them: their deadlines (the
- * CEO's after a card or a task given to a person, STUDIO-0128) are set by a pass, and nothing else starts one. */
-const REVIEW_QUEUES: readonly DeliveryQueue[] = [DELIVERY_QUEUES.ownerAttention];
+ * CEO's after a card or a task given to a person, STUDIO-0128; the relaunch of a question between roles on a blocked
+ * task, STUDIO-0089) are set by a pass, and nothing else starts one. */
+const REVIEW_QUEUES: readonly DeliveryQueue[] = [DELIVERY_QUEUES.ownerAttention, DELIVERY_QUEUES.blockedTaskReview];
 
 /** Wakes our own company queues. An agent configuration write calls it beside notifyCompanyRecovery. */
 export async function notifyCompanyReviews(transaction: object, companyId?: string) {

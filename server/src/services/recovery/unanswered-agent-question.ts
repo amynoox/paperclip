@@ -31,8 +31,10 @@
 //
 // Once-ness is read from what is stored, with no counter: the relaunch from its line of activity (written under the
 // card's row lock, before the wake), the manager's card from its idempotency key (unique per task).
-// Cadence: the stranded-assignment and resolved-dependency recovery queues (recovery/work.ts) look at each open task
-// that has an assignee (todo, in_progress, in_review; blocked) every 30 s, and at the deadline given back here.
+// Cadence: every open task a role holds is looked at on the recovery notices that touch it and at the deadline given
+// back here: by the stranded-assignment queue (todo, in_progress, in_review), and for a blocked task by the
+// resolved-dependency queue when all its blockers are done, else by the company's blocked-task review
+// (recovery/work.ts, blocked-task-review.ts).
 // The delays live in the company's `interaction_resolver_governance` (`unansweredAgentQuestion`); `enabled: false`
 // switches the piece off for the company.
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, like, notInArray, or, sql } from "drizzle-orm";
@@ -80,6 +82,14 @@ export type UnansweredQuestionOutcome =
   | "not_due" | "too_old" | "not_answerable" | "addressee_held" | "not_read_yet" | "relaunched" | "relaunch_not_sent"
   | "redelivery_pending" | "manager_not_due" | "manager_asked" | "manager_not_asked" | "done" | "withdrawn"
   | "wake_replayed";
+
+/** Whether a task has a card this piece reads (the first read of `relaunchUnansweredAgentQuestions`), as a filter. */
+export const pendingAgentQuestionExists = (now: Date) => sql`exists (select 1 from ${issueThreadInteractions} card
+  where card.company_id = ${issues.companyId} and card.issue_id = ${issues.id} and card.status = 'pending'
+    and card.kind in (${sql.join(CARD_KINDS.map(kind => sql`${kind}`), sql`, `)})
+    and card.addressee_agent_id is not null and card.addressee_user_id is null
+    and (card.created_at >= ${new Date(now.getTime() - UNANSWERED_QUESTION_MAX_AGE_MS).toISOString()}::timestamptz
+      or card.idempotency_key like ${`${UNANSWERED_QUESTION_MANAGER_KEY_PREFIX}%`}) offset 0)`;
 
 /** The company's delays, in milliseconds; null when the company switched the piece off. */
 export function readUnansweredQuestionSettings(governance: unknown): { relaunchAfterMs: number; managerAfterMs: number } | null {

@@ -26,9 +26,11 @@
 // Left alone: an issue with an active recovery action (its owner, the Board for a blocked execution path, decides the
 // continuation; resolving it runs this pass again), and an assignee that is not invocable or over budget (the pass
 // resumes when it is).
-// Cadence: the stranded-assignment and resolved-dependency recovery queues (recovery/work.ts) check each open assigned
-// issue (todo, in_progress, in_review; blocked) at every rebuild, 30 s after the previous complete scan, and on every
-// notifyIssueRecovery (a status or blocker change). A forgotten writer costs at most one rebuild plus the pass.
+// Cadence: every open assigned issue is looked at on the recovery notices that touch it and at the deadline given back
+// here: by the stranded-assignment queue (todo, in_progress, in_review), and for a blocked issue by the
+// resolved-dependency queue when all its blockers are done, else (no blocker, or cancelled ones left) by the company's
+// blocked-task review (recovery/work.ts, blocked-task-review.ts). A forgotten writer costs at most the next notice of
+// the company, or the queues' own hourly full pass.
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { issueService } from "../issues.js";
@@ -40,6 +42,7 @@ import {
   allUnresolvedBlockersCancelled,
   handBackDependentsLeftWithCancelledBlockers,
   hasHoldTraceSince,
+  HELD_DEPENDENCY_TRACE_KEY,
   readHandOverBase,
 } from "../heartbeat/held-dependency-comments.js";
 
@@ -52,6 +55,14 @@ export const HELD_HANDOVER_BACKSTOP_ATTEMPT_REASON = "held_comment_handover_back
 // The attempts are read over a bounded window. A day, not the maximum wait: at the hourly cadence a one-hour window
 // would see no earlier attempt and start the doubling again.
 export const HELD_HANDOVER_BACKSTOP_ATTEMPT_WINDOW_MS = 24 * 60 * 60_000;
+
+/** Whether an issue carries a marked hold trace of any time (held-dependency-comments.ts: hasHoldTraceSince), as a filter. */
+export const heldHandoverTraceExists = sql`(exists (select 1 from ${agentWakeupRequests} held where held.company_id = ${issues.companyId}
+    and (held.payload->>'issueId') = ${issues.id}::text and held.status = 'skipped' and held.reason = 'issue_dependencies_blocked'
+    and held.payload->>${HELD_DEPENDENCY_TRACE_KEY} = 'true' offset 0)
+  or exists (select 1 from ${heartbeatRuns} held where held.company_id = ${issues.companyId}
+    and (held.context_snapshot->>'issueId') = ${issues.id}::text and held.status = 'cancelled'
+    and held.error_code = 'issue_dependencies_blocked' and held.result_json->>${HELD_DEPENDENCY_TRACE_KEY} = 'true' offset 0))`;
 
 /** Wait before the next backstop wake of an issue, after `earlierWakes` of them since its base. */
 export function heldHandoverBackstopWaitMs(earlierWakes: number): number {
@@ -168,12 +179,16 @@ export async function reconcileHeldCommentHandover(db: Db, input: {
     }
   }
   const idempotencyKey = `held-handover-backstop:${issue.id}:${now.toISOString()}`;
-  // Written before the wake, whatever becomes of it.
-  const recordAttempt = () => db.insert(agentWakeupRequests).values({
-    companyId: input.companyId, agentId: assigneeAgentId, source: "automation", triggerDetail: "system",
-    reason: HELD_HANDOVER_BACKSTOP_ATTEMPT_REASON, status: "skipped", payload: { issueId: issue.id },
-    requestedByActorType: "system", requestedByActorId: HELD_HANDOVER_BACKSTOP_ACTOR_ID, requestedAt: now, finishedAt: now,
-  });
+  // Written before the wake, whatever becomes of it. A wake that starts no run (refused at a gate, or lost) sends no
+  // recovery notice: the issue is looked at again once the wait of the next one is over.
+  const recordAttempt = async () => {
+    await db.insert(agentWakeupRequests).values({
+      companyId: input.companyId, agentId: assigneeAgentId, source: "automation", triggerDetail: "system",
+      reason: HELD_HANDOVER_BACKSTOP_ATTEMPT_REASON, status: "skipped", payload: { issueId: issue.id },
+      requestedByActorType: "system", requestedByActorId: HELD_HANDOVER_BACKSTOP_ACTOR_ID, requestedAt: now, finishedAt: now,
+    });
+    input.onDeferredDeadline?.(now.getTime() + heldHandoverBackstopWaitMs(earlier.length + 2));
+  };
   if (onlyCancelledLeft) {
     const [handoff] = await handBackDependentsLeftWithCancelledBlockers(db, {
       companyId: input.companyId, dependentIds: [issue.id], evenIfWoken: true,

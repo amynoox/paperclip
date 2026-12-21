@@ -25,6 +25,8 @@ export const DELIVERY_QUEUES = {
   orphanBlockers: "orphan-blockers",
   // STUDIO-0128: what waits on a person (recovery/owner-attention.ts).
   ownerAttention: "owner-attention",
+  // STUDIO-0089: the blocked tasks the resolved-dependencies queue leaves out (recovery/blocked-task-review.ts).
+  blockedTaskReview: "blocked-task-review",
   activeRecoveryActions: "active-recovery-actions",
   strandedAssignments: "stranded-assignments",
   assignedWorkInvariant: "assigned-work-invariant",
