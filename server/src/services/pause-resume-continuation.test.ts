@@ -104,7 +104,7 @@ describe("the runs a pause cut, when the role resumes", () => {
     const environment = await environmentService(db).ensureLocalEnvironment(f.companyId);
     const provider = options.lease ?? "local";
     await db.insert(environmentLeases).values({ companyId: f.companyId, environmentId: environment.id, heartbeatRunId: cutRunId, issueId,
-      provider, ...(provider === "local" ? {} : { providerLeaseId: `${provider}://worker@mac-03:22/w/${cutRunId}`, cleanupStatus: "success" }),
+      provider, ...(provider === "local" ? {} : { providerLeaseId: `${provider}://worker@mac-worker:22/w/${cutRunId}`, cleanupStatus: "success" }),
       status: options.leaseNotReleased ? "active" : "expired", leasePolicy: "ephemeral",
       releasedAt: options.leaseNotReleased ? null : new Date(finishedAt.getTime() + 70_000),
       metadata: { agentId: f.agentId, driver: provider } });

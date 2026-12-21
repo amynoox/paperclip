@@ -361,7 +361,7 @@ const support = await getEmbeddedPostgresTestSupport();
   };
   const lease = (f: { companyId: string; agentId: string; run: typeof heartbeatRuns.$inferSelect }, values: Partial<typeof environmentLeases.$inferInsert> = {}) =>
     db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: f.run.id, provider: "ssh",
-      providerLeaseId: `ssh://worker@mac-03:22/w/${f.run.id}`, status: "expired", cleanupStatus: "success",
+      providerLeaseId: `ssh://worker@mac-worker:22/w/${f.run.id}`, status: "expired", cleanupStatus: "success",
       leasePolicy: "ephemeral", releasedAt: new Date(), metadata: { agentId: f.agentId, driver: "ssh" }, ...values });
   const markerOf = async (f: { run: typeof heartbeatRuns.$inferSelect }) =>
     ((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id)))[0]!.resultJson as Record<string, unknown> | null)?.preDispatchCancellation;
@@ -443,7 +443,7 @@ const support = await getEmbeddedPostgresTestSupport();
     // Two leases, one of them refused: the run is refused.
     const mixed = await settledWithoutStop();
     await lease(mixed);
-    await lease(mixed, { cleanupStatus: "failed", providerLeaseId: `ssh://worker@mac-03:22/w/${mixed.run.id}-2` });
+    await lease(mixed, { cleanupStatus: "failed", providerLeaseId: `ssh://worker@mac-worker:22/w/${mixed.run.id}-2` });
     expect(await markSettledStopsBeforeProcessLaunch(db, [mixed.agentId])).toBe(0);
     // A cleanup status never written (null) is not a failed cleanup.
     const noCleanupStatus = await settledWithoutStop();
