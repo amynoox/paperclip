@@ -517,9 +517,8 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
   // Independent review of 0035512b: the continuation of an accepted plan was escalated at the exhaustion of the
   // interaction lane; in the outage lane it ended `retry_exhausted` and nobody was told (a role resumes after an
   // approval, and the machine stays cut for more than 12 h). On the provider wait lane the same escalation holds
-  // (retries.ts, reportRetryExhausted). The action it opens is the official one at the end of a provider wait: owned
-  // by the system, with the normal Retry (recovery/service.ts, isEnvironmentProviderWait).
-  it("past 12 h, the continuation of an accepted plan is escalated: the issue is blocked and the plan card says so", async () => {
+  // (retries.ts, reportRetryExhausted).
+  it("past 12 h, the continuation of an accepted plan is escalated: the issue is blocked for the Board and the plan card says so", async () => {
     const f = await seed();
     probe.failure = killedByLocalTimeout;
     const interactionId = randomUUID();
@@ -550,18 +549,18 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(last).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
     expect(isResolvedInteractionContinuationWakeContext(last.contextSnapshot)).toBe(true);
     expect(await scheduledOf(f)).toHaveLength(0);
-    // The exhaustion is escalated, as the interaction lane did: blocked, a recovery action, and the card of the plan.
+    // The exhaustion is escalated, as the interaction lane did: blocked, a Board action, and the card of the plan.
     await expect.poll(async () => (await issueOf(f)).status, { timeout: 30_000 }).toBe("blocked");
-    expect(await actionsOf(f)).toEqual([expect.objectContaining({ status: "active", ownerType: "system" })]);
+    expect(await actionsOf(f)).toEqual([expect.objectContaining({ status: "active", ownerType: "board" })]);
     const [interaction] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
     expect(JSON.stringify(interaction!.result)).toContain("needs_attention");
     expect(JSON.stringify(interaction!.result)).toContain(last.id);
   }, 180_000);
 
   // What the general case becomes past 12 h: the exhausted run ends the wait, and the issue is blocked by the block of
-  // stranded work (escalateStrandedAssignedIssue), the one place STUDIO-0083 wakes the role's direct manager from. The
-  // action is the official one at the end of a provider wait: owned by the system, with the normal Retry.
-  it("past 12 h, a run that carries no answered question ends exhausted and the issue is blocked with the action of stranded work", async () => {
+  // stranded work (escalateStrandedAssignedIssue) with its Board action, the one place STUDIO-0083 wakes the role's
+  // direct manager from. The official action at the end of a provider wait is the system's; that stays for the others.
+  it("past 12 h, a run that carries no answered question ends exhausted and the issue is blocked with the Board action of stranded work", async () => {
     const f = await seed();
     probe.failure = killedByLocalTimeout;
     await start(f);
@@ -574,7 +573,23 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, last.id));
     expect(events.some((event) => String(event.message).includes("Bounded retry exhausted"))).toBe(true);
     await expect.poll(async () => (await issueOf(f)).status, { timeout: 30_000 }).toBe("blocked");
-    expect(await actionsOf(f)).toEqual([expect.objectContaining({ kind: "stranded_assigned_issue", status: "active", ownerType: "system" })]);
+    expect(await actionsOf(f)).toEqual([expect.objectContaining({ kind: "stranded_assigned_issue", status: "active", ownerType: "board",
+      wakePolicy: expect.objectContaining({ type: "board_escalation" }) })]);
+    // The assigned-work sweep, which continues other Board blocks by itself, leaves this one to the person.
+    expect(await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId: f.issueId })).toMatchObject({ outcome: "left_to_hold_owner" });
+    expect((await runsOf(f)).filter((run) => run.status !== "failed")).toEqual([]);
+    // The normal Retry still works: the machine is back, the person's run starts and the task goes on.
+    const presentation = await taskInterruptionPresentation(db, await issueOf(f));
+    expect(presentation).toMatchObject({ state: "failed", canRetry: true, observedRunId: last.id });
+    probe.failure = null;
+    const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "responsible-user",
+      actorSource: "local_implicit", observedRunId: last.id, idempotencyKey: randomUUID() });
+    expect(receipt).toMatchObject({ accepted: true });
+    await heartbeat.resumeTaskRetry(f.companyId, receipt.requestId!);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect((await runsOf(f)).at(-1)).toMatchObject({ status: "succeeded" });
+    expect((await issueOf(f)).status).toBe("done");
   }, 180_000);
 
   // The run keeps the code of STUDIO-0052 instead of a new one. Seven places of the server already know that

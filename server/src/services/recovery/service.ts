@@ -21,6 +21,7 @@ import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAI
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { isSshEnvironmentProviderFailure } from "../environment-provider-wait.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
@@ -528,9 +529,14 @@ function isProviderQuotaRecovery(latestRun: LatestIssueRun) {
  * Lease acquisition failed before any provider work, and its bounded retry
  * budget is spent. Nothing needs inspection or repair by the board: the task
  * rests on a system-owned action and the normal Retry, never on a board one.
+ *
+ * Studio (STUDIO-0079): except the machine of an `ssh` environment. It is ours, nobody else brings it back, and its
+ * wait lasted 12 hours: the task takes the block of stranded work, with its Board action (which also wakes the
+ * role's direct manager, STUDIO-0083) and the same Retry.
  */
 function isPreDispatchEnvironmentProviderFailure(latestRun: LatestIssueRun) {
   if (latestRun?.errorCode !== ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) return false;
+  if (isSshEnvironmentProviderFailure({ resultJson: parseObject(latestRun.resultJson) })) return false;
   const recovery = parseObject(parseObject(latestRun.resultJson).executionRecovery);
   return recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }
@@ -4988,6 +4994,7 @@ export function recoveryService(
           contextSnapshot: (input.latestRun?.contextSnapshot ?? null) as Record<string, unknown> | null,
           runnerProfileJson: input.latestRun?.runnerProfileJson,
           executionRecovery: (parseObject(input.latestRun?.resultJson).executionRecovery ?? null) as StrandedHoldRun["executionRecovery"],
+          providerFailureProvider: readNonEmptyString(parseObject(parseObject(input.latestRun?.resultJson).providerFailure).provider),
         }),
       recoveryOwner:
         recoveryAction.ownerAgentId && recoveryOwner

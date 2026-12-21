@@ -1,4 +1,5 @@
 import { continuesAutomatically, isSetupFailureBeforeProviderWork } from "../continuation-cause.js";
+import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { STALE_BLOCK_MS } from "./assigned-work-invariant.js";
 
 export const STRANDED_CONTINUATION_MAX_AGE_MS = 24 * 60 * 60_000;
@@ -18,6 +19,8 @@ export type StrandedHoldRun = {
   error: string | null;
   finishedAt: Date | null;
   executionRecovery: { kind?: unknown; providerWorkStarted?: unknown } | null;
+  /** `resultJson.providerFailure.provider` of the run. */
+  providerFailureProvider?: string | null;
   retryOfRunId?: string | null;
   scheduledRetryReason?: string | null;
   contextSnapshot?: Record<string, unknown> | null;
@@ -40,8 +43,11 @@ export function strandedHoldContinuesAutomatically(
 
 export function strandedRunCauseIsTemporary(
   run: Pick<StrandedHoldRun, "status" | "errorCode" | "error" | "executionRecovery" | "retryOfRunId" | "scheduledRetryReason"
-    | "contextSnapshot" | "runnerProfileJson">,
+    | "contextSnapshot" | "runnerProfileJson" | "providerFailureProvider">,
 ): boolean {
+  // Studio (STUDIO-0079): the 12-hour wait for this machine is spent. A continuation would only fail on the same lease
+  // and block the task again: the Board action stays until a person's Retry, as the end of any provider wait does.
+  if (run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE && run.providerFailureProvider === "ssh") return false;
   return continuesAutomatically({ status: run.status, errorCode: run.errorCode, error: run.error,
     retryOfRunId: run.retryOfRunId ?? null, scheduledRetryReason: run.scheduledRetryReason ?? null,
     contextSnapshot: run.contextSnapshot ?? null, runnerProfileJson: run.runnerProfileJson,
