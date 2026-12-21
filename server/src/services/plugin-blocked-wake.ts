@@ -26,7 +26,7 @@ import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, heartbeatRuns, plugins } from "@paperclipai/db";
 import { PLUGIN_BLOCKED_ISSUE_WAKE_PLUGIN_KEYS, PLUGIN_BLOCKED_ISSUE_WAKE_REASONS } from "@paperclipai/shared";
-import { readPluginBlockedWake } from "../modules/run-dispatch/domain/wake-context.js";
+import { readPluginBlockedWake } from "../lib/plugin-blocked-wake-mark.js";
 
 /** Whether a manifest declares that its plugin may wake a blocked issue. */
 export function declaresBlockedIssueWakeups(manifest: { blockedIssueWakeups?: unknown } | null | undefined): boolean {
