@@ -96,6 +96,28 @@ describe("one card for each obligation (PAP-749 task 2d)", () => {
     expect(reads).toBeGreaterThan(size);
   });
 
+  it("keeps a decision no agent wrote under an agent filter, and filters every other card (STUDIO-0192)", () => {
+    // 21 Dec 2026: a plugin's card has no author, so any agent filter took it off the page.
+    const authored = (id: string, agent: string, name: string) => item(id, {
+      sourceKind: "decision", originAgentName: name,
+      subject: { ...solo.subject, id, metadata: { createdByAgentId: agent } },
+    });
+    const members = [
+      item("plugin", { sourceKind: "decision" }),
+      item("hire"),
+      authored("ours", "agent-1", "Developer"),
+      authored("theirs", "agent-2", "Designer"),
+      // An author whose id is not on the card is still an author.
+      item("named", { sourceKind: "decision", originAgentName: "Designer" }),
+      item("blocked", { sourceKind: "blocker_attention" }),
+    ];
+    const folded = foldAttentionObligations(members);
+    const under = (agentId: string, agentName: string) => folded.cards
+      .filter((card) => inboxCardMatchesFilters(folded, card, { query: "", agentId, agentName, projectId: "" })).map((card) => card.id);
+    expect(under("agent-1", "Developer")).toEqual(["plugin", "hire", "ours"]);
+    expect(under("agent-2", "Designer")).toEqual(["plugin", "hire", "theirs", "named"]);
+  });
+
   it("names what each evidence card is to its lead", () => {
     const run = item("failed_run:run:r1", { sourceKind: "failed_run" });
     const blocked = item("blocker_attention:blocker:t2", { sourceKind: "blocker_attention" });

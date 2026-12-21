@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { sql } from "drizzle-orm";
+import { inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, approvals, budgetIncidents, budgetPolicies, companies, createDb, decisions, decisionTargetIssues, heartbeatRuns, issueApprovals, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, projects } from "@paperclipai/db";
 import { attentionRoutes } from "../routes/attention.js";
@@ -226,6 +226,18 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(await ids({ issueIds: [issueId] })).not.toContain(withdrawn);
     expect(await service.list(companyId, { ...options, userId: "dotta", limit: 100, handledForMe: true }).then((page) => page.items.map((item) => item.sourceId))).toEqual([withdrawn]);
     expect((await service.list(companyId, { ...options, limit: 100 })).items.find((item) => item.sourceId === withdrawn)?.handledForUserId).toBe("dotta");
+
+    // STUDIO-0192: an answered hire keeps the title of its card, and both halves of it are searchable.
+    const [namedHire, titledHire, bareHire] = [randomUUID(), randomUUID(), randomUUID()];
+    await db.insert(approvals).values([
+      { id: namedHire, companyId, type: "hire_agent", status: "approved", payload: { name: " * 3D Artist ", title: "3D Artist" }, decidedByUserId: "scott", decidedAt: at(20) },
+      { id: titledHire, companyId, type: "hire_agent", status: "rejected", payload: { title: "Sound Designer" }, decidedByUserId: "scott", decidedAt: at(21) },
+      { id: bareHire, companyId, type: "hire_agent", status: "approved", payload: {}, decidedByUserId: "scott", decidedAt: at(22) },
+    ]);
+    expect((await service.list(companyId, { ...options, limit: 100, search: "hire agent" })).items.map((item) => item.title))
+      .toEqual(["Hire agent", "Hire agent · Sound Designer", "Hire agent · * 3D Artist"]);
+    expect(await ids({ search: "3D Artist" })).toEqual([namedHire]);
+    await db.delete(approvals).where(inArray(approvals.id, [namedHire, titledHire, bareHire]));
 
     // One keyset cursor pages through all three sources without gaps.
     const paged: string[] = []; let cursor: string | undefined;

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, issueThreadInteractions, issues } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, issueApprovals, issueThreadInteractions, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "./helpers/embedded-postgres.js";
 import { decryptWebPushBody, fabricatedSubscriber, writeVapidKeysFile } from "./helpers/web-push-fixtures.js";
 import { deliverDecisionPush, flushDecisionPushes } from "../services/decision-push.js";
@@ -185,9 +185,9 @@ describeEmbeddedPostgres("decision push", () => {
     await expect(import("node:fs/promises").then((fs) => fs.stat(webPushVapidKeysPath()))).rejects.toThrow();
   });
 
-  // STUDIO-0140 on the official attention audiences: an ownerless approval sits in the Unassigned pool,
-  // which no badge counts, and rings every person who can answer it, each with their own count. Once the
-  // company has a default decision owner, an approval is that person's and rings only them.
+  // STUDIO-0140 on the official attention audiences: an ownerless approval waits in the Inbox of every
+  // person who can answer it (STUDIO-0192), so it rings and counts for each of them. Once the company has
+  // a default decision owner, an approval is that person's and rings only them.
   it("notifies every person who can answer a new approval, each with their own count, then only its owner", async () => {
     const f = await seed();
     const reader = `reader-${f.companyId}`;
@@ -201,9 +201,9 @@ describeEmbeddedPostgres("decision push", () => {
     const ownerless = await approvalService(db).create(f.companyId, { type: "hire_agent", status: "pending", payload: { name: "Writer" } });
     await flushDecisionPushes();
     expect(sent.map((entry) => entry.endpoint).sort()).toEqual([ownerPhone.endpoint, otherPhone.endpoint].sort());
-    // The count of the Inbox badge: the owner's earlier question, nothing for the other person.
-    expect(read(ownerPhone)).toMatchObject({ title: "BlackBird", tag: `decision-${ownerless!.id}`, badgeCount: 1 });
-    expect(read(otherPhone)).toMatchObject({ title: "BlackBird", tag: `decision-${ownerless!.id}`, badgeCount: 0 });
+    // The count of the Inbox badge: the approval for both, and the earlier question, which is the owner's only.
+    expect(read(ownerPhone)).toMatchObject({ title: "BlackBird", tag: `decision-${ownerless!.id}`, badgeCount: 2 });
+    expect(read(otherPhone)).toMatchObject({ title: "BlackBird", tag: `decision-${ownerless!.id}`, badgeCount: 1 });
     sent.length = 0;
 
     await db.update(companies).set({ defaultDecisionOwnerUserId: f.owner }).where(eq(companies.id, f.companyId));
@@ -212,6 +212,23 @@ describeEmbeddedPostgres("decision push", () => {
     expect(sent.map((entry) => entry.endpoint)).toEqual([ownerPhone.endpoint]);
     // The earlier question and both approvals, now all the owner's.
     expect(read(ownerPhone)).toMatchObject({ title: "BlackBird", tag: `decision-${approval!.id}`, badgeCount: 3 });
+  });
+
+  it("names the hire and cites its task, with the count of the reader's own Inbox list (STUDIO-0192)", async () => {
+    const f = await seed();
+    await writeVapidKeysFile(resolvePaperclipInstanceRoot());
+    const phone = await subscribe(f.companyId, f.owner);
+    const received = () => JSON.parse(decryptWebPushBody(sent.at(-1)!.body, phone).toString());
+    const approval = await approvalService(db).create(f.companyId, { type: "hire_agent", status: "pending", payload: { name: "Designer", title: "Product designer" } });
+    await flushDecisionPushes();
+    expect(received()).toMatchObject({ body: "Hire agent · Designer" });
+
+    await db.insert(issueApprovals).values({ companyId: f.companyId, issueId: f.issueId, approvalId: approval!.id });
+    await deliverDecisionPush(db, f.companyId, { sourceKind: "approval", subjectId: approval!.id });
+    const mine = await attentionService(db).list(f.companyId, { userId: f.owner, view: "mine", actor: { type: "board", source: "session", userId: f.owner,
+      companyIds: [f.companyId], isInstanceAdmin: false, memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }] } });
+    expect(mine.items).toHaveLength(2);
+    expect(received()).toMatchObject({ body: `${f.prefix}-1 · Hire agent · Designer`, url: `/${f.prefix}/approvals/${approval!.id}`, badgeCount: mine.items.length });
   });
 
   it("never fails the creation of the decision when the push service is unreachable", async () => {

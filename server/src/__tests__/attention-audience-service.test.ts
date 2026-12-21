@@ -13,6 +13,7 @@ import {
   companyMemberships,
   createDb,
   inboxDismissals,
+  issueApprovals,
   issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
@@ -305,6 +306,50 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
 
     const dottaMineCleared = await list(companyId, DOTTA, "mine");
     expect(dottaMineCleared.items.some((item) => item.subject.id === ownerlessCard)).toBe(false);
+  });
+
+  it("lists and counts an ownerless approval for every person who can answer it, until it has an owner (STUDIO-0192)", async () => {
+    const { companyId, workerId } = await seedCompany("OWN", true);
+    // A hire a role asked for on a task a role created: no human signal, so no owner.
+    const task = await insertIssue({ companyId, createdByAgentId: workerId, originKind: "manual" });
+    const hire = randomUUID();
+    await db.insert(approvals).values({ id: hire, companyId, type: "hire_agent", status: "pending", requestedByAgentId: workerId, payload: { name: "Designer" } });
+    await db.insert(issueApprovals).values({ companyId, issueId: task, approvalId: hire });
+    const question = await insertConfirmation({ companyId, issueId: task, workerId });
+    const read = (userId: string, view: AttentionFeedView, membershipRole = "operator", now?: Date) => attentionService(db, now ? { now: () => now.getTime() } : {}).list(companyId, {
+      userId, view,
+      actor: { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
+        memberships: [{ companyId, membershipRole, status: "active" }] },
+    });
+    const ids = (feed: { items: Array<{ subject: { id: string } }> }) => feed.items.map((item) => item.subject.id);
+
+    for (const userId of [SCOTT, DOTTA]) {
+      const mine = await read(userId, "mine");
+      expect(ids(mine)).toEqual([hire]);
+      // The list, its tab, the badge and the push count say the same number.
+      expect(mine).toMatchObject({ totalCount: 1, deskBadgeCount: 1, decisionCount: 1, viewCounts: { mine: 1, unassigned: 2 } });
+    }
+    // The official pool keeps it too; an ownerless question stays only there.
+    expect(new Set(ids(await read(SCOTT, "unassigned")))).toEqual(new Set([hire, question]));
+
+    // A viewer cannot answer it, so it is not on the viewer's list or badge.
+    const viewer = await read(SCOTT, "mine", "viewer");
+    expect(ids(viewer)).toEqual([]);
+    expect(viewer).toMatchObject({ deskBadgeCount: 0, decisionCount: 0 });
+
+    // Left alone it moves to Company after a week and still waits in the person's own list.
+    const later = new Date(Date.now() + 9 * 86_400_000);
+    expect(audienceOf((await read(SCOTT, "company", "operator", later)).items, hire)).toMatchObject({ kind: "company", userId: null });
+    const laterMine = await read(SCOTT, "mine", "operator", later);
+    expect(ids(laterMine)).toEqual([hire]);
+    expect(laterMine.decisionCount).toBe(1);
+
+    // Once the company names a default decision owner, it is that person's only.
+    await db.update(companies).set({ defaultDecisionOwnerUserId: DOTTA }).where(eq(companies.id, companyId));
+    expect(ids(await read(DOTTA, "mine"))).toContain(hire);
+    const scott = await read(SCOTT, "mine");
+    expect(ids(scott)).toEqual([]);
+    expect(scott).toMatchObject({ deskBadgeCount: 0, decisionCount: 0 });
   });
 
   it("sends ownerless cards to Unassigned when the default decision owner is no longer an active member", async () => {

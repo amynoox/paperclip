@@ -1,4 +1,4 @@
-import type { AttentionItem } from "@paperclipai/shared";
+import { attentionCardKind, type AttentionItem } from "@paperclipai/shared";
 import { attentionDetailLine, sourceMeta } from "./attention";
 
 /**
@@ -73,7 +73,9 @@ export function inboxCardMatchesFilters(folded: FoldedAttentionObligations, item
   return inboxCardMembers(folded, item).some(member => {
     if (filters.projectId && member.project?.id !== filters.projectId) return false;
     const agentId = member.providerLimit?.agentId ?? member.subject.metadata?.createdByAgentId ?? member.subject.metadata?.originAgentId;
+    // STUDIO-0192: a decision no agent wrote (a plugin's card, a person's request) stays under every agent filter.
     if (filters.agentId && agentId !== filters.agentId
+      && (agentId || member.originAgentName || attentionCardKind(member) !== "decision")
       && (agentId || !filters.agentName || member.originAgentName !== filters.agentName)) return false;
     if (!query) return true;
     return [member.subject.title, member.relatedIssue?.title, member.relatedIssue?.identifier, member.originAgentName,

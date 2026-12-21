@@ -15,8 +15,9 @@ import { readVapidKeys, webPushSubscriptionStore, type StoredPushSubscription } 
  * row is looked up in that person's For you feed and must be what the feed's
  * `decisionCount` counts, an obligation lead whose card is a decision
  * (`countsAsReaderDecision`); the badge is that same `decisionCount`. A new
- * decision with no owner sits in the Unassigned view, which no badge counts:
- * it rings every person who can answer it, each with their own count. A card
+ * question with no owner sits in the Unassigned view, which no badge counts; an
+ * approval with no owner is in the Inbox of every person who can answer it
+ * (STUDIO-0192). Both ring each of those persons, with their own count. A card
  * addressed to an agent (even one that cannot run), one for another person, a
  * problem card, or one the person cannot read sends nothing. Without the VAPID
  * file nothing is read or sent.

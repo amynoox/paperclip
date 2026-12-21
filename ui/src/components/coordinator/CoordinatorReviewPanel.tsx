@@ -7,7 +7,7 @@ import { issuesApi } from "@/api/issues";
 import { buildDocumentAnnotationHash, parseDocumentAnnotationHash, type DocumentAnnotationHashTarget } from "@/lib/document-annotation-hash";
 import { AttentionForOtherGate } from "@/components/AttentionCloseMenu";
 import { queryKeys } from "@/lib/queryKeys";
-import { attentionDetailImages, attentionImageUrl, isInlineResolvable } from "@/lib/attention";
+import { attentionDetailImages, attentionImageUrl, isAnswerableApproval } from "@/lib/attention";
 import { AttentionInteractionResolver } from "@/components/AttentionInteractionResolver";
 import { ApprovalPayloadRenderer } from "@/components/ApprovalPayload";
 import { ApprovalResolver } from "@/components/AttentionQueueRow";
@@ -157,7 +157,7 @@ function CoordinatorReviewPanelContent({ companyId, item, artifact, agentMap, cu
     </button> : null}
     {/* The card's own actions, pinned to the bottom of the artifact. */}
     {/* Only the buttons the card itself offers (UX1). */}
-    {sharedInteractionActions || (item.sourceKind === "approval" && isInlineResolvable(item)) ? <div className="coordinator-review-actions sticky bottom-0 -mx-4 border-t border-border bg-card px-4 py-3">
+    {sharedInteractionActions || isAnswerableApproval(item) ? <div className="coordinator-review-actions sticky bottom-0 -mx-4 border-t border-border bg-card px-4 py-3">
       <AttentionForOtherGate key={`${item.id}:${item.audience?.userId}`} item={item} currentUserId={currentUserId} userLabelMap={userLabelMap}>
       {sharedInteractionActions ? <AttentionInteractionResolver presentation="coordinator-decision" companyId={companyId} issueId={interactionIssueId!} interactionId={item.subject.id} shareReviseDraft
         agentMap={agentMap} currentUserId={currentUserId} userLabelMap={userLabelMap}

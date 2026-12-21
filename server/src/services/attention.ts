@@ -724,6 +724,12 @@ function betterDuplicate(left: AttentionItem, right: AttentionItem) {
 
 export function approvalTitle(type: string, payload: Record<string, unknown>) {
   const title = typeof payload.title === "string" ? payload.title.trim() : "";
+  // STUDIO-0192: a hire says it is one and names the agent; its bare job title
+  // reads like any other row. The summary feed carries no payload, so no name.
+  if (type === "hire_agent") {
+    const subject = (typeof payload.name === "string" ? payload.name.trim() : "") || title;
+    return subject ? `Hire agent · ${subject}` : "Hire agent";
+  }
   if (title) return title;
   const summary = typeof payload.summary === "string" ? payload.summary.trim() : "";
   if (summary) return summary;
@@ -1140,6 +1146,33 @@ export function audienceMatchesView(
       // A critical incident with a personal owner still shows here (Rule 3).
       return audience.kind === "company" || audience.alsoInCompany === true;
   }
+}
+
+/** Whether this reader may answer an approval: a viewer of the company only reads it (routes/authz.ts). */
+function readerAnswersApprovals(companyId: string, options: Pick<AttentionListOptions, "actor" | "userId">): boolean {
+  const { actor, userId } = options;
+  if (!userId || actor?.type !== "board") return false;
+  if (actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
+  return actor.memberships?.some((membership) => membership.companyId === companyId
+    && (membership.status ?? "active") === "active" && membership.membershipRole !== "viewer") === true;
+}
+
+/**
+ * STUDIO-0192: an approval nobody owns waits for every person who can answer
+ * it, so it is in their own list and count too, whatever its age, and not only
+ * under "No owner yet" or Company. Without this, a hire request on a task a role
+ * created is out of the list the Inbox opens by default, and out of the badge,
+ * until the company names a default decision owner. An approval that has an
+ * owner stays that person's only.
+ */
+function matchesReaderView(
+  item: Pick<AttentionItem, "sourceKind" | "audience">,
+  view: Exclude<AttentionFeedView, "waiting">,
+  userId: string | null | undefined,
+  answersApprovals: boolean,
+): boolean {
+  if (audienceMatchesView(item.audience, view, userId)) return true;
+  return view === "mine" && answersApprovals && item.sourceKind === "approval" && !item.audience.userId;
 }
 
 const DAY_MS = 86_400_000;
@@ -1660,8 +1693,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       if (includeApprovals) {
         for (const approval of pendingApprovals) {
           const linkedIssueId = approval.linkedIssueId ?? null;
-          if (linkedIssueId && !getExecutionIssue(linkedIssueId)) continue;
+          const linkedIssue = getExecutionIssue(linkedIssueId);
+          if (linkedIssueId && !linkedIssue) continue;
           const dedupKey = `approval:${approval.id}`;
+          if (!summaryOnly && linkedIssue) contextIssueIdByDedupKey.set(dedupKey, linkedIssue.id);
           const title = approvalTitle(approval.type, approval.payload);
           add(createItem({
             companyId,
@@ -1696,7 +1731,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             activityAt: toIso(approval.updatedAt),
             createdAt: toIso(approval.createdAt),
             updatedAt: toIso(approval.updatedAt),
-            relatedIssue: null,
+            // STUDIO-0192: the row cites the task the approval was asked on.
+            relatedIssue: linkedIssue ? issueSubject(prefix, linkedIssue) : null,
+            ...issueContext(linkedIssue),
             detail: approvalDetail(approval.type, approval.payload),
           }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId }, {
             // `updatedAt` moves only when the request (re)enters pending, e.g. a
@@ -2489,6 +2526,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const waitingForViewer = (item: AttentionItem) => hiddenForViewer(item)
         ? item.dismissal?.kind === "snooze"
         : automatic(item) && (item.audience.kind !== "user" || item.audience.userId === options.userId);
+      const answersApprovals = readerAnswersApprovals(companyId, options);
       const visibleItems = enrichedItems.filter((member) => {
         const item = obligationLeadOf(member);
         if (view === "waiting") {
@@ -2496,7 +2534,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         } else if (view === "archived") {
           if (!hiddenForViewer(item)) return false;
         } else {
-          if (view !== "all" && !audienceMatchesView(item.audience, view, options.userId)) return false;
+          if (view !== "all" && !matchesReaderView(item, view, options.userId, answersApprovals)) return false;
           if (!includeDismissed && (hiddenForViewer(item) || automatic(item))) return false;
         }
         if (options.archived === true ? !item.archivedAt : Boolean(item.archivedAt)) return false;
@@ -2538,9 +2576,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         if (automatic(item)) continue;
         for (const countedView of ATTENTION_PERSONAL_VIEWS) {
           if (countedView === "archived") continue;
-          if (audienceMatchesView(item.audience, countedView, options.userId)) viewCounts[countedView] += 1;
+          if (matchesReaderView(item, countedView, options.userId, answersApprovals)) viewCounts[countedView] += 1;
         }
-        if (audienceMatchesView(item.audience, "mine", options.userId) && attentionCardKind(item) === "decision") decisionCount += 1;
+        if (matchesReaderView(item, "mine", options.userId, answersApprovals) && attentionCardKind(item) === "decision") decisionCount += 1;
       }
 
       const waiting = { ...(waitingCount ? { waitingCount } : {}), ...(nextSnoozeAt ? { nextSnoozeAt } : {}) };
