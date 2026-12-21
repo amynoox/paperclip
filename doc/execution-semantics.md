@@ -659,6 +659,18 @@ stall, including resource-wait retries of its wake, are retried after ten
 minutes, then twenty, and not after the third failed run. The stall stays
 listed on the waiting task, and a new stall wakes it again.
 
+The assignee of an issue that waits on a blocker may have to coordinate, or put a
+decision to a person, before that blocker is done. `POST
+/api/issues/:id/coordination-run` with a `reason` starts one bounded run of the
+assignee on that issue (`issue_coordination_requested`). The caller is the
+assignee itself, a holder of `tasks:unblock` over it, or the Board. The run lifts
+no blocker and changes no status, and a checkout stays refused; a question it
+asks belongs to its own issue, and the answer wakes the assignee there. The
+request is refused when nothing blocks the issue, when a run of the issue is
+live, when the assignee cannot run, and when a card already waits for a person on
+the issue or on one of its open blockers, unless `otherChoiceInteractionIds`
+names each such card as being about another choice.
+
 An unstarted queued turn names an agent setup or verification wait. A failed
 setup that requires explicit Retry shows **Agent setup needs attention**, while
 its saved turn remains queued. Temporary errors with automatic retries still show

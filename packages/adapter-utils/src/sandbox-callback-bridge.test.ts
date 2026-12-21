@@ -1789,6 +1789,7 @@ describe("sandbox callback bridge", () => {
       { method: "PUT", path: "/api/issues/issue-1/documents/plan" },
       { method: "POST", path: "/api/issues/issue-1/checkout" },
       { method: "POST", path: "/api/issues/issue-1/release" },
+      { method: "POST", path: "/api/issues/issue-1/coordination-run" },
       { method: "PATCH", path: "/api/issues/issue-1" },
       { method: "GET", path: "/api/issues/issue-1/approvals" },
       { method: "GET", path: "/api/issues/issue-1/work-products" },
