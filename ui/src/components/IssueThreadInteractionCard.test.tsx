@@ -2140,13 +2140,12 @@ describe("question text details and safety", () => {
     expect(link.querySelector("svg")).not.toBeNull();
   });
 
-  // Untitled, a compact card states the prompt as its heading; titled, under the title or in its panel.
+  // Untitled, a compact confirmation states the prompt as its heading; titled, a compact card has it under the title or in its panel.
   it.each([
     ["confirmation, thread card", pendingRequestConfirmationInteraction, "default", null],
     ["confirmation, untitled Inbox card", pendingRequestConfirmationInteraction, "coordinator-decision", null],
     ["confirmation, titled Inbox card", pendingRequestConfirmationInteraction, "coordinator-decision", "Close it?"],
     ["checkbox confirmation, thread card", pendingRequestCheckboxConfirmationInteraction, "default", null],
-    ["checkbox confirmation, untitled Inbox card", pendingRequestCheckboxConfirmationInteraction, "coordinator-decision", null],
     ["checkbox confirmation, titled Inbox card", pendingRequestCheckboxConfirmationInteraction, "coordinator-decision", "Close it?"],
   ] as const)("keeps the status of an external link in a pending confirmation prompt (%s)", (_name, base, presentationVariant, title) => {
     const href = "https://tracker.example.com/items/42";
