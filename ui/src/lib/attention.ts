@@ -156,13 +156,9 @@ export function attentionStatus(item: AttentionItem): "blocked" | "in_review" {
  * `relatedIssue` wins when both are present: it is the *other* record, so it
  * is the one the subject alone can't tell you about.
  *
- * Returns null for rows genuinely not attached to a task — a hire approval, an
- * agent error — which should show no key rather than a borrowed one.
- *
- * Known gap (server-side, not resolvable here): an approval can carry
- * `subject.metadata.issueId` while `relatedIssue` is null. That is a bare UUID
- * with no key or href, so there is nothing to render; the feed builder has to
- * populate `relatedIssue` for those.
+ * Returns null for rows genuinely not attached to a task — an approval with no
+ * linked task, an agent error — which should show no key rather than a borrowed
+ * one.
  */
 export function attentionTaskRef(item: AttentionItem): { identifier: string; href: string | null } | null {
   const related = item.relatedIssue;

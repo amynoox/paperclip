@@ -17,6 +17,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { coordinatorAttentionQueryKey, COORDINATOR_RECENT_DECISION_MS, recentDecisionReceipts } from "@/lib/coordinator-attention";
 import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
 import { AttentionInteractionResolver } from "@/components/AttentionInteractionResolver";
+import { ApprovalResolver } from "@/components/AttentionQueueRow";
 import { StalledReviewActions } from "@/components/StalledReviewActions";
 import { DecisionResolver } from "@/components/DecisionResolver";
 import { PROPERTIES_PANE_HEADER_SLOT_ID } from "@/components/PropertiesPanel";
@@ -162,7 +163,9 @@ export function CoordinatorNeedsYou() {
   }, [feed.data, settling, settlingIds, recentItems, savedIds]);
   const filtered = useMemo(() => pendingItems.filter((item) => {
     const agentId = String(item.subject.metadata?.createdByAgentId ?? item.subject.metadata?.originAgentId ?? "");
-    if (agentFilter && agentId !== agentFilter && item.originAgentName !== agentMap.get(agentFilter)?.name) return false;
+    // STUDIO-0192: a decision no agent wrote (a plugin's card) stays under every agent filter.
+    const authorless = !agentId && !item.originAgentName && isAttentionDecisionForViewer(item);
+    if (agentFilter && !authorless && agentId !== agentFilter && item.originAgentName !== agentMap.get(agentFilter)?.name) return false;
     if (projectFilter && item.project?.id !== projectFilter) return false;
     return [item.subject.title, item.relatedIssue?.title, item.relatedIssue?.identifier, item.originAgentName, item.project?.name, attentionDetailLine(item)].join(" ").toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   }).sort((a, b) => (sort === "oldest" ? 1 : -1) * (Date.parse(a.activityAt) - Date.parse(b.activityAt))), [pendingItems, agentFilter, projectFilter, query, sort, agentMap]);
@@ -250,6 +253,9 @@ export function CoordinatorNeedsYou() {
       const interaction = item.sourceKind === "issue_thread_interaction" && isInlineResolvable(item) && issueId;
       const decision = item.sourceKind === "decision" && isInlineResolvable(item);
       const stalledReview = item.sourceKind === "review" && item.subject.kind === "issue" && isInlineResolvable(item) && item.subject.metadata?.reviewAttentionState === "stalled";
+      // STUDIO-0192: settled in place like the classic page. A budget stop is settled from the
+      // budget controls, as on its approval page, so it keeps the link only.
+      const approval = item.sourceKind === "approval" && item.subject.metadata?.type !== "budget_override_required";
       const taskRef = item.relatedIssue ?? (item.subject.kind === "issue" ? item.subject : null);
       const taskLink = taskRef?.href ? <button type="button" onClick={() => { if (taskRef.href) navigate(taskRef.href); }} className="flex max-w-full items-center gap-2 text-left text-sm text-muted-foreground hover:text-foreground"><span className="shrink-0">{taskRef.identifier ?? "Open task"}</span><span className="truncate">{taskRef.title}</span><ArrowUpRight className="size-4 shrink-0" /></button> : null;
       const id = `${item.sourceKind}:${item.subject.id}`;
@@ -265,6 +271,10 @@ export function CoordinatorNeedsYou() {
         }} />
           : decision ? <DecisionResolver companyId={selectedCompanyId} decisionId={item.subject.id} originIssue={item.relatedIssue} agentMap={agentMap} onResolved={() => onResolved(item)} />
           : stalledReview ? <><h2 className="text-lg font-medium">Choose how this task continues</h2><p className="text-sm">This task is still in review with no active reviewer or continuation. Return it to work, request changes, or mark the task done.</p><StalledReviewActions footerSlot={taskLink} issueId={item.subject.id} companyId={selectedCompanyId} reviewPolicy={readIssueReviewPolicyMetadata(item.subject.metadata)} approveLabel="Mark task done" onResolved={() => { void feed.refetch(); void recent.refetch(); }} /></>
+          // No onResolved here: decision history has no receipt for an approval, so settling would
+          // keep the row for ever. The resolver reads the feed again and the row leaves with it.
+          : approval ? <><h2 className="text-lg font-medium">{item.subject.title ?? item.whyNow}</h2><p className="text-sm">{attentionDetailLine(item) ?? item.whyNow}</p><ApprovalResolver item={item} companyId={selectedCompanyId}
+            toggle={<Button variant="ghost" size="sm" disabled={!item.subject.href} onClick={() => { if (item.subject.href) navigate(item.subject.href); }}>Open approval<ArrowUpRight className="size-4" /></Button>} /></>
           : <><h2 className="text-lg font-medium">{item.subject.title ?? item.whyNow}</h2><p className="text-sm">{attentionDetailLine(item) ?? item.whyNow}</p><Button disabled={!item.subject.href} onClick={() => { if (item.subject.href) navigate(item.subject.href); }}>Open to review<ArrowUpRight className="size-4" /></Button></>}
         {!interaction && !stalledReview ? taskLink : null}
       </CollapsibleInboxCard>}

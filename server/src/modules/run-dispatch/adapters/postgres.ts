@@ -59,6 +59,7 @@ import { issueService } from "../../../services/issues.js";
 import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
 import { verifyPluginBlockedWake } from "../../../services/plugin-blocked-wake.js";
 import { verifyOwnIssueInteractionWake } from "../../../services/addressee-wake-issue.js";
+import { verifyCoordinationRunWake } from "../../../services/coordination-run.js";
 import {
   issueTreeControlService,
   isVerifiedIssueTreeControlInteractionWake,
@@ -664,8 +665,13 @@ export function createPostgresRunDispatchAdapter(
     const cardWakeAdmitted = readiness && !readiness.isDependencyReady
       && await verifyOwnIssueInteractionWake(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId,
         contextSnapshot: input.contextSnapshot });
+    // STUDIO-0191: and a requested coordination run.
+    const coordinationAdmitted = readiness && !readiness.isDependencyReady
+      && await verifyCoordinationRunWake(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId,
+        contextSnapshot: input.contextSnapshot });
     facts.dependenciesBlocked =
       readiness && !readiness.isDependencyReady && !stallAdmitted && !responseAdmitted && !pluginWakeAdmitted && !cardWakeAdmitted
+      && !coordinationAdmitted
         ? {
             unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
             unresolvedBlockerCount: readiness.unresolvedBlockerCount,

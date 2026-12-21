@@ -1,3 +1,4 @@
+import { requestCoordinationRun, requestCoordinationRunSchema } from "../services/coordination-run.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { wakeDependentsAfterDependencyChange } from "../services/dependency-change-wakes.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../services/agent-interaction-delivery.js";
@@ -1477,6 +1478,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "issue_blocker_stalled",
   "issue_commented",
   "issue_comment_mentioned",
+  "issue_coordination_requested",
   "issue_dependencies_blocked",
   "issue_tree_hold_active",
   "missing_issue_comment",
@@ -10450,6 +10452,24 @@ export function issueRoutes(
       actions: [...(active ? [active] : []), ...retainedHolds
         .filter(action => action.id !== active?.id).map(issueRecoveryActionReadModel)],
     });
+  });
+
+  // STUDIO-0191: one bounded run of the assignee on its issue while a blocker is open, to put a decision to a person.
+  router.post("/issues/:id/coordination-run", validate(requestCoordinationRunSchema), async (req, res) => {
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    const isAssignee = req.actor.type === "agent" && Boolean(req.actor.agentId) && req.actor.agentId === issue.assigneeAgentId;
+    if (!isAssignee) {
+      await assertBoardOrUnblock(req, issue,
+        "Only the issue's assignee, a holder of tasks:unblock over it, or the Board can ask for a coordination run");
+    }
+    if (isAssignee || req.actor.type !== "agent") {
+      const decision = await decideIssueAccess(req, issue, "issue:mutate");
+      if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    }
+    const actor = getActorInfo(req);
+    res.status(202).json(await requestCoordinationRun({ db, issue, ...req.body, wakeup: (agentId, options) => heartbeat.wakeup(agentId, options),
+      actor: { actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId ?? null, runId: actor.runId ?? null } }));
   });
 
   router.post("/issues/:id/retry", validate(taskRetrySchema), async (req, res) => {

@@ -15,6 +15,7 @@ import type { Agent, AttentionDetailImage, AttentionItem } from "@paperclipai/sh
 import { Link } from "@/lib/router";
 import { accessApi } from "../api/access";
 import { approvalsApi } from "../api/approvals";
+import { describeError } from "../api/errors";
 import { issuesApi } from "../api/issues";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -828,13 +829,16 @@ function ResolverFooter({ toggle, children }: { toggle: ReactNode; children: Rea
   );
 }
 
-function ApprovalResolver({ item, companyId, toggle }: { item: AttentionItem; companyId: string; toggle: ReactNode }) {
+/** STUDIO-0192: shared with the coordinator Inbox (`CoordinatorNeedsYou`). */
+export function ApprovalResolver({ item, companyId, toggle }: { item: AttentionItem; companyId: string; toggle: ReactNode }) {
   const queryClient = useQueryClient();
   const [note, setNote] = useState("");
-  const invalidate = () => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
-    queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(companyId) });
-  };
+  // Awaited by the mutation, so the verbs stay disabled until the feed is read
+  // again and the settled row has left it.
+  const invalidate = () => Promise.all([
+    queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) }),
+    queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(companyId) }),
+  ]);
   const approve = useMutation({
     mutationFn: () => approvalsApi.approve(item.subject.id, note.trim() || undefined),
     onSuccess: invalidate,
@@ -848,6 +852,9 @@ function ApprovalResolver({ item, companyId, toggle }: { item: AttentionItem; co
     onSuccess: invalidate,
   });
   const pending = approve.isPending || reject.isPending || revise.isPending;
+  const failed = pending ? undefined : [approve, reject, revise]
+    .filter((mutation) => mutation.isError)
+    .sort((a, b) => b.submittedAt - a.submittedAt)[0];
 
   // Verb order matches the collapsed row exactly (revise → reject → approve),
   // so expanding never moves the button the operator was already aiming at.
@@ -859,6 +866,11 @@ function ApprovalResolver({ item, companyId, toggle }: { item: AttentionItem; co
         placeholder="Optional decision note…"
         className="min-h-16 text-sm"
       />
+      {failed && (
+        <p role="alert" className="text-sm text-destructive">
+          {describeError(failed.error).body}
+        </p>
+      )}
       <ResolverFooter toggle={toggle}>
         <Button size="sm" variant="outline" onClick={() => revise.mutate()} disabled={pending}>
           {revise.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}

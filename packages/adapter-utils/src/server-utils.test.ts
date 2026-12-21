@@ -3036,6 +3036,31 @@ describe("renderPaperclipWakePrompt", () => {
     expect(prompt).toMatch(/block this issue/i);
   });
 
+  it("bounds a coordination run on a blocked issue to the coordination it was asked for", () => {
+    const coordinationRun = { requestId: "request-1", reason: "Choose how the character sits", requestedByAssignee: true,
+      pendingInteractions: [{ interactionId: "card-1", issueIdentifier: "CHA-8", issueId: "mission-1", kind: "ask_user_questions" }] };
+    const payload = {
+      reason: "issue_coordination_requested",
+      issue: { id: "follow-up-1", identifier: "CHA-5", title: "Integrate the mission", status: "blocked", priority: "medium" },
+      dependencyBlockedInteraction: true,
+      unresolvedBlockerSummaries: [{ id: "mission-1", identifier: "CHA-8", title: "The mission", status: "in_progress" }],
+      coordinationRun,
+    };
+    expect(JSON.parse(stringifyPaperclipWakePayload(payload) ?? "{}")).toMatchObject({ coordinationRun: { requestId: "request-1",
+      reason: "Choose how the character sits", pendingInteractions: [{ interactionId: "card-1", issue: "CHA-8" }] } });
+    const prompt = renderPaperclipWakePrompt(payload);
+    expect(prompt).toContain("## Coordination run");
+    expect(prompt).toContain("- execution scope: the coordination described below only");
+    expect(prompt).not.toContain("respond or triage the human comment");
+    expect(prompt).toContain("What you asked it for:");
+    expect(prompt).toContain("Choose how the character sits");
+    expect(prompt).toContain("- interaction card-1 on CHA-8");
+    expect(prompt).toContain("CHA-8 The mission (in_progress)");
+    expect(renderPaperclipWakePrompt({ ...payload, coordinationRun: { ...coordinationRun, requestedByAssignee: false } }))
+      .toContain("written by another member of the company");
+    expect(renderPaperclipWakePrompt({ ...payload, coordinationRun: null })).toContain("respond or triage the human comment");
+  });
+
   it("includes continuation and child issue summaries in structured wake context", () => {
     const payload = {
       reason: "issue_children_completed",
