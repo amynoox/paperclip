@@ -192,7 +192,7 @@ describe("the company reviews of the recovery work", () => {
     const wakes = (wake: ReturnType<typeof review>["wake"]) => wake.mock.calls.map(call => [call[0], call[1].reason]);
 
     it.each([["no blocker", false], ["a blocker nobody finished", true]])(
-      "with %s: the question a role asks on it is relaunched at its delay", async (_name, withBlocker) => {
+      "with %s: the question a role asks on it is relaunched at its delay, then goes to the manager at the next one", async (_name, withBlocker) => {
         const f = await seed();
         const task = await f.issue({ status: "blocked", assigneeAgentId: f.dev });
         if (withBlocker) await f.blocks((await f.issue({ status: "todo", assigneeAgentId: f.manager })).id, task.id);
@@ -205,6 +205,13 @@ describe("the company reviews of the recovery work", () => {
         expect(pieces.wake).not.toHaveBeenCalled();
         await advance(card.createdAt.getTime() + 5 * MINUTE + 1_500 - Date.now());
         expect(wakes(pieces.wake)).toEqual([[f.manager, UNANSWERED_QUESTION_RELAUNCH_REASON]]);
+        const cards = () => db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, task.id));
+        await advance(9 * MINUTE);
+        expect(await cards()).toHaveLength(1);
+        await advance(MINUTE + 31_000);
+        expect((await cards()).filter(row => row.id !== card.id)).toEqual([
+          expect.objectContaining({ addresseeAgentId: f.ceo, idempotencyKey: unansweredQuestionManagerKey(card.id), status: "pending" })]);
+        expect(wakes(pieces.wake).slice(1)).toEqual([[f.ceo, "interaction_pending"]]);
       });
 
     it("with only cancelled blockers left: its held comment is handed over, and it is looked at again if that starts no run", async () => {
