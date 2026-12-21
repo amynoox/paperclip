@@ -194,6 +194,7 @@ import { conflict, forbidden, HttpError, notFound, unprocessable } from "../erro
 import { isForeignKeyViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
+import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import {
   activeWakeupRequestStatusCondition,
   hydrateSuccessfulRunHandoffLiveness,
@@ -2096,6 +2097,7 @@ type IssueScheduledRetryRow = {
   scheduledRetryAt: Date | null;
   scheduledRetryAttempt: number;
   scheduledRetryReason: string | null;
+  waitingForEnvironmentDriver?: string | null;
   retryExhaustedReason?: string | null;
   error?: string | null;
   errorCode?: string | null;
@@ -6994,6 +6996,9 @@ export function issueService(db: Db) {
         scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
         scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
         scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+        // Studio (STUDIO-0079): only the wait of an ssh environment saves its own ceiling (environment-provider-wait.ts).
+        waitingForEnvironmentDriver: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
+          and ${heartbeatRuns.contextSnapshot} -> ${ENVIRONMENT_PROVIDER_WAIT_KEY} ? 'ceilingMs' then 'ssh' end`,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
       })
@@ -7032,7 +7037,8 @@ export function issueService(db: Db) {
         status !== "running"
       )
         continue;
-      currentByIssueId.set(row.issueId, { ...row, status });
+      const { waitingForEnvironmentDriver, ...retry } = row;
+      currentByIssueId.set(row.issueId, { ...retry, status, ...(waitingForEnvironmentDriver ? { waitingForEnvironmentDriver } : {}) });
     }
     return currentByIssueId;
   }

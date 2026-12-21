@@ -737,6 +737,20 @@ describe("automatic scheduled retry", () => {
       }
     });
 
+  // STUDIO-0079: the wait for an ssh machine is a scheduled retry people can bring forward; other providers wait quietly.
+  it("shows the wait for an ssh environment with its next try and a Retry, and that of another provider as working", () => {
+    const wait = (provider: string) => ({ ...scheduled, scheduledRetryReason: "environment_provider_wait", environmentProviderWaitName: "Infra server",
+      resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider, phase: "startup", category: "timeout",
+        message: "The provider for \"Infra server\" was temporarily unavailable.", retryability: "transient" } } });
+    const project = (provider: string, dueAt = now + 60_000) => projectTaskInterruption(issue, { run: { ...wait(provider), scheduledRetryAt: new Date(dueAt) },
+      agent, paused: false, approval: false }, now);
+    expect(project("ssh")).toMatchObject({ state: "retry_scheduled", responsibility: "system", canRetry: true,
+      nextRetryAt: new Date(now + 60_000).toISOString(), providerFailure: { provider: "ssh", message: expect.stringContaining("Infra server") } });
+    expect(project("ssh")).not.toHaveProperty("retryWait");
+    expect(project("ssh", now - 1_000)).toMatchObject({ state: "working", canRetry: false });
+    expect(project("daytona")).toMatchObject({ state: "working", canRetry: false, retryWait: { reason: "environment_provider_wait" } });
+  });
+
   it("offers Retry once the scheduled retry is past due with nothing else pending", () => {
     expect(projectTaskInterruption(issue, { run: { ...scheduled, scheduledRetryAt: new Date(now - 10 * 60_000) }, agent,
       paused: false, approval: false }, now)).toMatchObject({ state: "failed", canRetry: true });
