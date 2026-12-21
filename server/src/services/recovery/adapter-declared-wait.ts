@@ -23,11 +23,11 @@
 //   router's periodic pass.
 // STUDIO-0059: refusals the worker router returns BEFORE any reservation (no
 // machine contacted, no engine launched, no dispatch created). Asking again
-// cannot succeed (router contract,
-// drafts/routeur-deux-moteurs/refus-sans-relance-pour-serveur.md), so none of
-// them is retried. Production 15-16 Nov 2026: TR-1261 (three refused runs,
-// then blocked), TR-1318 (`in_review`, refused `_ended` then `_closed`, then
-// blocked by recovery). What follows a refusal depends on the code:
+// cannot succeed (worker router contract: refusals before any reservation are
+// never retried), so none of them is retried. Production 15-16 Nov 2026:
+// TR-1261 (three refused runs, then blocked), TR-1318 (`in_review`, refused
+// `_ended` then `_closed`, then blocked by recovery). What follows a refusal
+// depends on the code:
 // - router_group_participant_reserved (router 0.30.14): a listed participant
 //   already holds its own reservation; only replacing it lets the group pass.
 // - router_group_participant_mismatch: another participant is not a child of
