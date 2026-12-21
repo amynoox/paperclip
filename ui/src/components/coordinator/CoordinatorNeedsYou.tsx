@@ -518,7 +518,7 @@ export function CoordinatorNeedsYou() {
         <DecisionNotificationsControl companyId={selectedCompanyId} badgeCount={feed.data ? coordinatorDecisionCount(feed.data) : undefined} />
         <DropdownMenu>
           <DropdownMenuTrigger asChild><Button variant="ghost" size="sm" data-attention-view-menu>View<ChevronDown className="size-4" /></Button></DropdownMenuTrigger>
-          <DropdownMenuContent align="end" collisionPadding={8} className="w-(--sz-260px)">
+          <DropdownMenuContent align="end" collisionPadding={8} stayBelow className="w-(--sz-260px)">
             <DropdownMenuLabel>View</DropdownMenuLabel>
             <DropdownMenuItem onSelect={() => setView("archived")}>Archived{viewCounts.archived ? ` · ${viewCounts.archived}` : ""}</DropdownMenuItem>
             <DropdownMenuItem onSelect={showHistory}>Decision history</DropdownMenuItem>

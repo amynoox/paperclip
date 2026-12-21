@@ -77,7 +77,7 @@ export function DecisionsToolbar({
             <ListFilter className="h-3.5 w-3.5" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-64 p-0">
+        <PopoverContent align="end" stayBelow className="w-64 p-0">
           <FilterMenu options={filterOptions} filters={filters} onChange={onFiltersChange} />
         </PopoverContent>
       </Popover>
@@ -96,7 +96,7 @@ export function DecisionsToolbar({
             <Layers className="h-3.5 w-3.5" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-40 p-2">
+        <PopoverContent align="end" stayBelow className="w-40 p-2">
           <div className="space-y-0.5">
             {ATTENTION_GROUP_BY_OPTIONS.map(([value, label]) => (
               <button
@@ -129,7 +129,7 @@ export function DecisionsToolbar({
             <ArrowUpDown className="h-3.5 w-3.5" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-44 p-2">
+        <PopoverContent align="end" stayBelow className="w-44 p-2">
           <div className="space-y-0.5">
             {ATTENTION_SORT_OPTIONS.map(([value, label]) => (
               <button

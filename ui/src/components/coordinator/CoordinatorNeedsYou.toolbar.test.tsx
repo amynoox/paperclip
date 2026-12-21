@@ -150,6 +150,18 @@ describe("Needs You keeps its toolbar between visits", () => {
     expect(listedViews()).toEqual(["mine"]);
   });
 
+  // STUDIO-0176: like the other toolbar menus, bounded to the room below its button on a short screen
+  // (the placement itself: ui/stay-below.test.tsx).
+  it("keeps the View menu below its button", async () => {
+    fixture.boardAccess = member("admin");
+    await visit("/decisions");
+    const items = await menuItems(container.querySelector<HTMLButtonElement>("button[data-attention-view-menu]")!);
+    expect(items.map((item) => item.textContent)).toContain("Decision history");
+    const menu = items[0]!.closest<HTMLElement>('[data-slot="dropdown-menu-content"]')!;
+    expect(menu.getAttribute("data-side")).toBe("bottom");
+    expect(menu.className).toContain("max-w-(--radix-dropdown-menu-content-available-width)");
+  });
+
   it("reopens one person's cards, and a link's own view wins without replacing the kept choice", async () => {
     fixture.boardAccess = member("admin");
     fixture.byView = { all: [card("ours", 1), card("dottas", 2, { userId: "dotta" })], company: [card("alert", 3, { userId: "dotta" })] };
