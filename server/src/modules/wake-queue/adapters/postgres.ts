@@ -26,7 +26,8 @@ import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
-import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
+import { freshContinuationIsolatesRun, pendingTaskDecision } from "../../../services/fresh-continuation-fallback.js";
+import { undeliveredContinuation } from "../../../services/fresh-continuation-retry-fold.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
@@ -1706,8 +1707,15 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
+        // STUDIO-0075 (F26): a held run with an open card waits for the card, also once its hold became a recorded
+        // continuation (the same check as admission, heartbeat/queue.ts).
+        const decisionHeldAgentId = issueRow.assigneeAgentId &&
+          await undeliveredContinuation(tx, { companyId: issueRow.companyId, issueId: issueRow.id }) &&
+          await pendingTaskDecision(tx, issueRow.companyId, issueRow.id) ? issueRow.assigneeAgentId : undefined;
+
         const locked: LockedIssueExecution = { primaryIssue: toIssueSnapshot(issueRow), run: runSnapshot,
-          recoveryOnly: recoveryOnly && !handoffAssigneeAgentId, ...(handoffAssigneeAgentId ? { handoffAssigneeAgentId } : {}) };
+          recoveryOnly: recoveryOnly && !handoffAssigneeAgentId, ...(handoffAssigneeAgentId ? { handoffAssigneeAgentId } : {}),
+          ...(decisionHeldAgentId ? { decisionHeldAgentId } : {}) };
         const result = await fn(locked, { host: buildHost(tx, deps), transaction: buildTransaction(tx, deps, db, run) });
         // Explicit retry admission requires the exact source's task claim.
         // Preserve it only when the existing queue-first recovery policy

@@ -206,6 +206,11 @@ async function runReleaseDrain(
       continue;
     }
 
+    if (locked.decisionHeldAgentId === candidate.agentId) {
+      preservedWakeIds.push(candidate.id);
+      continue;
+    }
+
     // STUDIO-0006: comments saved from a question run that the start gate cancelled (its card was answered, or the
     // task changed hands) are not promoted by that cancelled run's own release: beside an assignee's run that is
     // already queued they would become a second run. The deferred-receipt sweep (heartbeat/queue.ts) redelivers

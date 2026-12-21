@@ -22,6 +22,12 @@ export type LockedIssueExecution = {
    * work stays put and no recovery is planned for it.
    */
   handoffAssigneeAgentId?: string;
+  /**
+   * STUDIO-0075 (F26): the task's recorded continuation waits for an open card
+   * or approval. The saved wakes of this agent, the task's assignee, wait too:
+   * the first one promoted would be that continuation.
+   */
+  decisionHeldAgentId?: string;
   primaryIssue: IssueSnapshot;
   run: RunSnapshot;
 };

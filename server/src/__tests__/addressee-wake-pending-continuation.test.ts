@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns,
+  agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments,
   issueRecoveryActions, issueThreadInteractions, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -197,6 +197,68 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(replayed).toMatchObject({ requestedByActorType: "system", reason: "issue_wakes_missed_during_pause",
       payload: expect.objectContaining({ mutation: "interaction", interactionId: card!.id }) });
     await expectAnswerThenOneContinuation(f, card!.id);
+  });
+
+  /** A card on the task that waits for a person, as a role leaves it. */
+  async function openCard(f: Fixture, addresseeAgentId: string | null = null) {
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee", createdByAgentId: f.responder,
+      requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone", title: "Keep the reservation?", addresseeAgentId,
+      payload: { version: 1, prompt: "Keep the reservation or organize verification?" } }).returning();
+    return card!.id;
+  }
+  /** A comment on the task and the wake it sends to `agentId`, as the comment route does. */
+  async function commentWake(f: Fixture, agentId: string, by: "person" | "role") {
+    const commentId = randomUUID();
+    const author = by === "person" ? { authorType: "user" as const, authorUserId: "responsible-user" }
+      : { authorType: "agent" as const, authorAgentId: f.responder };
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId, ...author, body: "Go on from here." });
+    const run = await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId, mutation: "comment" }, requestedByActorType: by === "person" ? "user" : "agent",
+      requestedByActorId: by === "person" ? "responsible-user" : f.responder,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId, wakeCommentId: commentId, wakeReason: "issue_commented", source: "issue.comment" } });
+    return { commentId, run };
+  }
+
+  it.each(["person", "role"] as const)("a comment of a %s while a card is open: the assignee does not start, and after the answer the continuation runs once with it", async (by) => {
+    const f = await seed();
+    const cardId = await openCard(f);
+    const { commentId, run } = await commentWake(f, f.assignee, by);
+    expect(run, await trace(f)).toBeNull();
+    expect((await wakesOf(f, f.assignee)).map(wake => [wake.status, (wake.payload?.executionWait as { reason?: string } | undefined)?.reason]))
+      .toEqual([["deferred_issue_execution", "decision_pending"]]);
+    // Nor by the passes that look at saved messages and at recorded continuations, as long as the card is open.
+    await heartbeat.resumeQueuedRuns();
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await heartbeat.resumeQueuedRuns();
+    expect(await runsOf(f, f.assignee), await trace(f)).toHaveLength(0);
+    expect(executionsOf(f.assignee)).toHaveLength(0);
+    const record = await continuationRecord(f);
+    expect(record!.evidence).toMatchObject({ continuationDelivery: "pending" });
+    await db.update(issueThreadInteractions).set({ status: "accepted", resolvedAt: new Date() }).where(eq(issueThreadInteractions.id, cardId));
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    await heartbeat.resumeQueuedRuns();
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    const continued = (await runsOf(f, f.assignee)).filter(row => row.contextSnapshot?.wakeReason !== "issue_disposition_repair");
+    expect(continued, await trace(f)).toHaveLength(1);
+    expect(continued[0]!.contextSnapshot).toMatchObject({ recoveryActionId: record!.id, previousRunId: f.sourceRunId });
+    expect(continued[0]!.contextSnapshot?.wakeCommentIds).toContain(commentId);
+    expect((await continuationRecord(f))!.evidence).toMatchObject({ continuationDelivery: "delivered", continuationRunId: continued[0]!.id });
+  });
+
+  it("a card of a person to another role while the continuation is pending: that role answers it, and the continuation is still the assignee's", async () => {
+    const f = await seed();
+    const cardId = await openCard(f, f.responder);
+    // A message for the assignee meanwhile: the end of the other role's run does not start it either.
+    expect((await commentWake(f, f.assignee, "person")).run).toBeNull();
+    const run = await heartbeat.wakeup(f.responder, { source: "automation", triggerDetail: "system", reason: "interaction_pending",
+      payload: { issueId: f.issueId, interactionId: cardId, mutation: "interaction" }, requestedByActorType: "user",
+      requestedByActorId: "responsible-user", contextSnapshot: { issueId: f.issueId, taskId: f.issueId, interactionId: cardId,
+        interactionKind: "request_confirmation", interactionStatus: "pending", wakeReason: "interaction_pending", source: "issue.interaction" } });
+    expect(run, await trace(f)).not.toBeNull();
+    await expectAnswerThenOneContinuation(f, cardId);
   });
 
   it("a system wake of the assignee itself is still coalesced into the pending continuation", async () => {
