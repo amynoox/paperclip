@@ -679,6 +679,10 @@ export const REMOTE_ENGINE_STOP_UNPROVEN = "remote_engine_stop_unproven";
  * - Proven: the server's own observation of that engine (hasEngineStopProof). For a run of the role's own ssh
  *   environment that neither announced an engine nor was steered, also a termination receipt on each of its ssh
  *   leases: the proof a person's message needs after such a run (explicit-native-continuation.ts).
+ * - Without a way to the proof today: a run the worker router dispatched, steered or on the classic launch. The server
+ *   observes a machine only for a steered run that a pause cut and that holds a lease other than `local`
+ *   (steeredRunCutByPause); such a run holds a `local` lease alone, and on the classic launch it announces no engine
+ *   to look for either. Nothing records its proof, so its task waits for a person.
  *
  * Null for any other run: the official fallback is left as it is. A pause cut does not reach the fallback (the
  * official fallback leaves `agent_paused` to a person); its own rule is above (decideUnprovenContinuation).

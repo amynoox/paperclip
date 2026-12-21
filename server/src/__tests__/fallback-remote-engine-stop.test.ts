@@ -3,7 +3,7 @@ import { and, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentTaskSessions, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, environmentLeases, environments,
-  heartbeatRuns, issueRecoveryActions, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
@@ -17,8 +17,8 @@ import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
 import { continueHeldExecutions, ensureFreshContinuation, resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
 import {
-  PROVIDER_STOP_OBSERVATION_RECORDED, REMOTE_ENGINE_STOP_UNPROVEN, hasEngineStopProof, recordProviderIdentityAnnouncement,
-  remoteEngineStopOf,
+  PROVIDER_STOP_OBSERVATION_RECORDED, REMOTE_ENGINE_STOP_UNPROVEN, hasEngineStopProof, observeProviderStop,
+  recordProviderIdentityAnnouncement, remoteEngineStopOf,
 } from "../services/provider-stop-proof.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 
@@ -39,6 +39,8 @@ vi.mock("../adapters/index.ts", async () => {
 // fresh run at once, and its engine could still be working on the worker machine. Ours comes first: no continuation
 // starts until that engine's stop is proven; once it is, one continuation goes on in the task's folder and in the
 // session the cut run kept. A pause cut does not reach the fallback (agent_paused is left to a person).
+// Nothing records that proof today for a run the worker router dispatched, steered or on the classic launch
+// (remoteEngineStopOf): its task waits for a person.
 const ENGINE_PID = 4321;
 const STARTED = "2026-12-01T10:00:00Z";
 const CUT_SESSION = "thread-cut";
@@ -180,6 +182,14 @@ const support = await getEmbeddedPostgresTestSupport();
     return asked;
   }
 
+  /** The server, asked to look at the machine of a run the worker router dispatched, does not: no proof can come from it. */
+  async function expectNoObservation(f: Fixture) {
+    expect(await observeProviderStop(db, { companyId: f.companyId, runId: f.sourceRunId }, { force: true })).toBe(false);
+    expect(await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, f.sourceRunId),
+      eq(heartbeatRunEvents.eventType, PROVIDER_STOP_OBSERVATION_RECORDED)))).toHaveLength(0);
+    expect(await hasEngineStopProof(db, f.companyId, f.sourceRunId)).toBe(false);
+  }
+
   /** The server's own observation of the machine: the announced engine is absent and nothing was born since it started. */
   const recordEngineStopProof = (f: Fixture) => appendHeartbeatRunEvent(db, { companyId: f.companyId, runId: f.sourceRunId,
     agentId: f.agentId, eventType: PROVIDER_STOP_OBSERVATION_RECORDED, stream: "system", level: "info", message: "observed",
@@ -194,21 +204,21 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await runsAfter(f), await trace(f)).toHaveLength(0);
     expect(executions(f)).toHaveLength(0);
     expect(await continuationRecords(f)).toHaveLength(0);
+    await expectNoObservation(f);
   });
 
-  it("a routed run on the classic launch, neither steered nor announced: no continuation until the proof, then one", async () => {
+  it("a routed run on the classic launch, neither steered nor announced: no continuation, the task waits for a person", async () => {
     const f = await seed("routed_classic");
     const before = await trace(f);
     expect(await askTheFallbackEveryWay(f), before).toEqual({ kind: "person_owned", reason: REMOTE_ENGINE_STOP_UNPROVEN });
     expect(await runsAfter(f), await trace(f)).toHaveLength(0);
     expect(executions(f)).toHaveLength(0);
     expect(await continuationRecords(f)).toHaveLength(0);
-    await announceEngine(f);
-    await recordEngineStopProof(f);
-    expect(await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.sourceRunId, trigger: "recovery_refused" }))
-      .toMatchObject({ kind: "continued", delivery: "recorded", isolation: "writer_ended" });
-    const [record] = await continuationRecords(f);
-    expect(record!.evidence.freshContinuation).toMatchObject({ isolation: "writer_ended", engineStopProvenSessionKept: true });
+    // Asked again after the server was asked to look at the machine: the same answer.
+    await expectNoObservation(f);
+    expect(await askTheFallbackEveryWay(f)).toEqual({ kind: "person_owned", reason: REMOTE_ENGINE_STOP_UNPROVEN });
+    expect(await runsAfter(f), await trace(f)).toHaveLength(0);
+    expect(await continuationRecords(f)).toHaveLength(0);
   });
 
   it("a run on the role's own ssh environment, released without a termination receipt: nothing starts either", async () => {
@@ -225,7 +235,8 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await remoteEngineStopOf(db, run!)).toEqual({ proven: true });
   });
 
-  it("after the proof: one continuation, in the task's folder and in the session the cut run kept", async () => {
+  // The other side of the gate. The proof is written by hand: the server records none for a routed run today.
+  it("were the proof recorded: one continuation, in the task's folder and in the session the cut run kept", async () => {
     const f = await seed("routed");
     expect(await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.sourceRunId, trigger: "recovery_refused" }))
       .toEqual({ kind: "person_owned", reason: REMOTE_ENGINE_STOP_UNPROVEN });
