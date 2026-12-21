@@ -77,18 +77,19 @@ function failedEnvironment(run: WaitRun): { environmentId: string; environmentNa
     environmentName: typeof provider.environmentName === "string" && provider.environmentName.trim() ? provider.environmentName : null };
 }
 
-export function environmentProviderWaitFor(run: WaitRun, now: Date): EnvironmentProviderWait | null {
+/** `outageStartedAt`: when the outage of a run without a saved wait began, for an `ssh` one (heartbeat/ssh-lease-outage-start.ts). */
+export function environmentProviderWaitFor(run: WaitRun, now: Date, outageStartedAt: Date = now): EnvironmentProviderWait | null {
   const environment = failedEnvironment(run);
   if (!environment) return null;
   const saved = run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
     ? readEnvironmentProviderWait(run.contextSnapshot) : null;
-  const waitingSince = saved && saved.environmentId === environment.environmentId ? saved.waitingSince : now.toISOString();
+  const waitingSince = saved && saved.environmentId === environment.environmentId ? saved.waitingSince : outageStartedAt.toISOString();
   return { ...environment, waitingSince,
     ...(isSshEnvironmentProviderFailure(run) ? { ceilingMs: SSH_ENVIRONMENT_PROVIDER_WAIT.ceilingMs } : {}) };
 }
 
-export function environmentProviderWaitRetry(run: WaitRun, now: Date) {
-  const wait = environmentProviderWaitFor(run, now);
+export function environmentProviderWaitRetry(run: WaitRun, now: Date, outageStartedAt?: Date) {
+  const wait = environmentProviderWaitFor(run, now, outageStartedAt);
   if (!wait) return null;
   const consumed = run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON ? run.scheduledRetryAttempt ?? 0 : 0;
   const remainingMs = Date.parse(wait.waitingSince) + environmentProviderWaitCeilingMs(wait) - now.getTime();

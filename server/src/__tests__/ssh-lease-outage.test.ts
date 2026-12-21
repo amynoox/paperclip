@@ -35,6 +35,7 @@ import {
   readEnvironmentProviderWait,
 } from "../services/environment-provider-wait.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { readSshLeaseOutageStart } from "../services/heartbeat/ssh-lease-outage-start.js";
 import { isTransientWorkspacePreparationCode } from "../services/heartbeat/retries.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
@@ -314,6 +315,39 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(await scheduledOf(f)).toHaveLength(0);
   }, 300_000);
 
+  it("a run woken by something else during the outage does not restart the clock", async () => {
+    const f = await seed();
+    probe.failure = killedByLocalTimeout;
+    const first = await start(f);
+    // The waiting retry is cancelled before it starts (a gate).
+    const cancelWaitingRetry = async () => {
+      await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "issue_waiting_for_response", finishedAt: new Date() })
+        .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "scheduled_retry")));
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null, executionAgentNameKey: null }).where(eq(issues.id, f.issueId));
+    };
+    await cancelWaitingRetry();
+    // A run that had started and was cancelled (a pause) sits in the middle: it says nothing about the link.
+    const cancelledAt = new Date();
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", triggerDetail: "system",
+      status: "cancelled", errorCode: "agent_paused", createdAt: cancelledAt, startedAt: cancelledAt, finishedAt: cancelledAt,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId } });
+    // Six hours later a comment wakes the role: a new run, not a retry of the first one. It fails on the lease too, and
+    // its wait counts from the first failure.
+    await age(f, 6 * 60);
+    const woken = await start(f, "issue_commented");
+    expect(woken).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable", retryOfRunId: null });
+    const outageStart = async () => (await heartbeat.getRun(first.id))!.finishedAt!;
+    const wait = readEnvironmentProviderWait((await expectWaitStarted(f)).contextSnapshot)!;
+    expect(wait.waitingSince).toBe((await outageStart()).toISOString());
+    // Again 12 h 05 after the first failure: same outage, so nothing more is queued.
+    await cancelWaitingRetry();
+    await age(f, 6 * 60 + 5);
+    const late = await start(f, "issue_commented");
+    expect(late).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable", retryOfRunId: null });
+    expect((await readSshLeaseOutageStart(db, late)).getTime()).toBe((await outageStart()).getTime());
+    expect(await scheduledOf(f)).toHaveLength(0);
+  }, 180_000);
+
   it("while it waits, the task shows a retry scheduled by the system, with the ssh failure, and no hold", async () => {
     const f = await seed();
     probe.failure = killedByLocalTimeout;
@@ -586,6 +620,37 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(JSON.stringify(notices.map((row) => [row.body, row.presentation]))).toContain("Environment provider was temporarily unavailable");
     expect(JSON.stringify(notices.map((row) => [row.body, row.presentation]))).toContain("kept retrying automatically for 12 hours");
   }, 240_000);
+
+  it("an old outage of the role on another issue does not shorten this one", async () => {
+    const f = await seed();
+    const [other] = await db.insert(issues).values({ companyId: f.companyId, title: "Another infra task", status: "in_progress",
+      assigneeAgentId: f.agentId, issueNumber: 2 }).returning();
+    const longAgo = new Date(Date.now() - 13 * 60 * MINUTE);
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", triggerDetail: "system",
+      status: "failed", errorCode: "environment_provider_unavailable", createdAt: longAgo, startedAt: longAgo, finishedAt: longAgo,
+      resultJson: { providerFailure: { provider: "ssh" }, executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      contextSnapshot: { issueId: other!.id, taskId: other!.id } });
+    probe.failure = killedByLocalTimeout;
+    const first = await start(f);
+    expect((await readSshLeaseOutageStart(db, first)).getTime()).toBe(first.finishedAt!.getTime());
+    expect((await expectWaitStarted(f)).retryOfRunId).toBe(first.id);
+  }, 180_000);
+
+  it("a run that got its lease ends the outage: the next one has its own 12 h", async () => {
+    const f = await seed();
+    probe.failure = killedByLocalTimeout;
+    await start(f);
+    probe.failure = null;
+    const worked = await promote(f);
+    expect(worked.status).toBe("succeeded");
+    await age(f, 13 * 60);
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    probe.failure = killedByLocalTimeout;
+    const again = await start(f, "issue_commented");
+    expect(again).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
+    expect((await readSshLeaseOutageStart(db, again)).getTime()).toBe(again.finishedAt!.getTime());
+    expect((await expectWaitStarted(f)).retryOfRunId).toBe(again.id);
+  }, 180_000);
 
   it("an old failure of another provider under the same code is not part of the ssh outage", async () => {
     const f = await seed();
