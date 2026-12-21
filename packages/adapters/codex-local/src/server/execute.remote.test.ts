@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
   runChildProcess,
@@ -1158,6 +1158,191 @@ describe("codex remote execution", () => {
       const other = await nextRun({ cwd: FOLDER, remoteExecution: { ...SAVED, port: "ssh" } });
       expect(other.args).not.toContain("resume");
       expect(other.logs).toMatch(NOT_RESUMED);
+    });
+  });
+
+  // STUDIO-0179: an SSH target that says nothing of useHostAuth, as the worker router sends it and as an SSH environment
+  // saved before the setting existed gives it, with an AI account. Its Codex home stays beside the work, so the
+  // conversation is there at the next call, and HOME stays the remote user's (the tools of the machine read it). The
+  // commands run in a real shell on temporary folders. Every credential here is FABRICATED.
+  describe("an SSH run with an AI account and without useHostAuth", () => {
+    const XDG_KEYS = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"];
+    const PRIVATE_ROOT = /^\/tmp\/paperclip-ssh-runtime\.[A-Za-z0-9]+$/;
+    type Call = { args: string[]; env: Record<string, string>; home: string };
+    type Provider = (call: Call) => Promise<void>;
+
+    const credential = (marker: string, lastRefresh: string) => JSON.stringify({ tokens: {
+      account_id: "selected", access_token: `fixture-access-${marker}`, refresh_token: `fixture-refresh-${marker}`, id_token: `fixture-id-${marker}`,
+    }, last_refresh: lastRefresh });
+
+    async function machine(options: { useHostAuth?: boolean; mode?: "in_place" | "copy" } = {}) {
+      const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-codex-ssh-in-place-"));
+      cleanupDirs.push(root);
+      const machineRoot = path.join(root, "machine"), work = path.join(machineRoot, "TICKET-1", "1", "work");
+      const userHome = path.join(root, "remote-user"), account = path.join(root, "account"), controller = path.join(root, "controller");
+      for (const dir of [work, path.join(userHome, ".codex"), account, controller]) await mkdir(dir, { recursive: true });
+      await writeFile(path.join(userHome, ".codex", "auth.json"), "fixture-remote-login");
+      await writeFile(path.join(account, "auth.json"), credential("before", "2000-01-01T00:00:00Z"));
+      const privateRoots: string[] = [];
+      const env: NodeJS.ProcessEnv = { ...process.env, HOME: userHome };
+      delete env.CODEX_HOME;
+      runSshCommand.mockImplementation(async (_spec, command) => {
+        const result = await promisify(execFile)("sh", ["-c", command!], { env });
+        if (command!.includes("mktemp -d")) {
+          privateRoots.push(result.stdout.trim());
+          cleanupDirs.push(result.stdout.trim());
+        }
+        return result;
+      });
+      syncDirectoryToSsh.mockImplementation(async input => { await cp(input!.localDir, input!.remoteDir, { recursive: true, dereference: true }); });
+      const calls: Call[] = [];
+      const answer = (thread: string) => ({ exitCode: 0, signal: null, timedOut: false, stderr: "", pid: 123, startedAt: new Date().toISOString(),
+        stdout: `${JSON.stringify({ type: "thread.started", thread_id: thread })}\n{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n` });
+      const note = async (args: string[], processEnv: Record<string, string>, provider?: Provider) => {
+        const call = { args, env: processEnv, home: processEnv.CODEX_HOME! };
+        calls.push(call);
+        await provider?.(call);
+      };
+      const run = (runId: string, saved: Record<string, unknown> | null, provider?: Provider, extra: Record<string, unknown> = {}) => {
+        runChildProcess.mockImplementation((async (...args: unknown[]) => {
+          await note(args[2] as string[], (args[3] as { env: Record<string, string> }).env, provider);
+          return answer("ssh-thread");
+        }) as never);
+        const { config, ...context } = extra;
+        return execute({
+          runId, agent: { id: "agent-1", companyId: "company-1", name: "Selected agent", adapterType: "codex_local", adapterConfig: {} },
+          runtime: { sessionId: (saved?.sessionId as string) ?? null, sessionParams: saved, sessionDisplayId: (saved?.sessionId as string) ?? null, taskKey: "task-one" },
+          config: { engine: "cli", command: "codex", managedAiConnection: { identity: `generation-${runId}`, sessionIdentity: "selected-account", provider: "openai", method: "subscription" },
+            env: { CODEX_HOME: account, OPENAI_API_KEY: "" }, ...(config as Record<string, unknown> | undefined) },
+          context: { paperclipWorkspace: { cwd: controller, source: "project_primary" } },
+          executionTarget: { kind: "remote", transport: "ssh", remoteCwd: work,
+            spec: { ...(options.useHostAuth === undefined ? {} : { useHostAuth: options.useHostAuth }), host: "127.0.0.1", port: 2222, username: "fixture",
+              remoteCwd: work, remoteWorkspacePath: machineRoot, privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+            workspaceRealization: { mode: options.mode ?? "in_place", authoritativeRoot: work, pathAliases: [], outboundRestorePaths: [] } },
+          onLog: async () => {}, ...context,
+        } as never);
+      };
+      /** What the server stores between two calls: the session parameters through the adapter's own codec. */
+      const stored = (params: Record<string, unknown> | null | undefined) =>
+        sessionCodec.deserialize(JSON.parse(JSON.stringify(sessionCodec.serialize(params!))))!;
+      return { machineRoot, work, account, userHome, privateRoots, calls, note, run, stored, home: path.join(work, ".paperclip-runtime", "codex", "home"),
+        conversations: path.join(machineRoot, ".paperclip-runtime", "codex", "conversations") };
+    }
+
+    let originalRun: ReturnType<typeof runChildProcess.getMockImplementation>;
+    beforeEach(() => { originalRun = runChildProcess.getMockImplementation(); });
+    afterEach(() => {
+      runChildProcess.mockImplementation(originalRun!);
+      runSshCommand.mockReset().mockResolvedValue({ stdout: Buffer.from("{}").toString("base64"), stderr: "" });
+      syncDirectoryToSsh.mockReset().mockResolvedValue(undefined);
+    });
+
+    it("keeps its conversation beside the work across phases and wakes, without moving HOME", async () => {
+      const m = await machine();
+      const refreshed = credential("after", new Date().toISOString());
+      const first = await m.run("run-one", null, async ({ home }) => {
+        expect(JSON.parse(await readFile(path.join(home, "auth.json"), "utf8")).tokens.access_token).toBe("fixture-access-before");
+        await mkdir(path.join(home, "sessions"));
+        await writeFile(path.join(home, "sessions", "rollout.jsonl"), "phase 0\n");
+        await writeFile(path.join(home, "state_5.sqlite"), "fixture native index");
+        await writeFile(path.join(home, "auth.json"), refreshed);
+      });
+      expect(first.sessionId).toBe("ssh-thread");
+      expect(first.sessionParams!.remoteExecution).toEqual({ transport: "ssh", host: "127.0.0.1", port: 2222, username: "fixture", remoteCwd: m.work });
+      expect(m.calls[0]!.args).not.toContain("resume");
+      // The login the engine refreshed on the machine went back to the account.
+      expect(await readFile(path.join(m.account, "auth.json"), "utf8")).toBe(refreshed);
+
+      // Phase 1 is a second call of the same run with what the first one returned; the next wake is another run.
+      const phase = await m.run("run-one", first.sessionParams!, async call => {
+        expect(await readFile(path.join(call.home, "sessions", "rollout.jsonl"), "utf8")).toBe("phase 0\n");
+        await writeFile(path.join(call.home, "sessions", "rollout.jsonl"), "phase 0\nphase 1\n");
+      });
+      const saved = m.stored(phase.sessionParams);
+      const wake = await m.run("run-two", saved, async call => {
+        expect(await readFile(path.join(call.home, "auth.json"), "utf8")).toBe(refreshed);
+        expect(await readFile(path.join(call.home, "sessions", "rollout.jsonl"), "utf8")).toBe("phase 0\nphase 1\n");
+        expect(await readFile(path.join(call.home, "state_5.sqlite"), "utf8")).toBe("fixture native index");
+      });
+      expect(wake.sessionId).toBe("ssh-thread");
+      expect(wake.resultJson).not.toHaveProperty("sessionReset");
+      expect(m.calls).toHaveLength(3);
+      for (const call of m.calls) {
+        expect(call.home).toBe(m.home);
+        for (const key of ["HOME", ...XDG_KEYS]) expect(call.env).not.toHaveProperty(key);
+      }
+      for (const call of m.calls.slice(1)) expect(call.args.slice(call.args.indexOf("resume"))).toEqual(["resume", "ssh-thread", "-"]);
+      for (const result of [first, phase, wake]) {
+        expect(result.sessionParams).not.toHaveProperty("sshCodexConversationId");
+        expect(result.sessionParams).not.toHaveProperty("sshCodexAccountScope");
+      }
+      // Nothing is made outside the folder of the work, and the home stays there as a whole, its login included.
+      expect(m.privateRoots).toEqual([]);
+      await expect(stat(m.conversations)).rejects.toThrow("ENOENT");
+      expect(await readdir(m.home)).toEqual(expect.arrayContaining(["auth.json", "sessions", "state_5.sqlite"]));
+      expect(await readFile(path.join(m.userHome, ".codex", "auth.json"), "utf8")).toBe("fixture-remote-login");
+    });
+
+    it("resumes after a run cut without a stop proof, from the reduced session kept for it", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const m = await machine();
+      const first = await m.run("run-one", null, async ({ home }) => {
+        await mkdir(path.join(home, "sessions"));
+        await writeFile(path.join(home, "sessions", "rollout.jsonl"), "first turn\n");
+      });
+      const controller = new AbortController();
+      await expect(m.run("run-two", m.stored(first.sessionParams), undefined, {
+        config: { experimentalLiveSteering: true }, registerInteractiveControl: () => () => {}, signal: controller.signal,
+        codexPreparedProcess: async (prepared: { args: string[]; options: { env: Record<string, string> } }) => {
+          await m.note(prepared.args, prepared.options.env, async call => {
+            await writeFile(path.join(call.home, "sessions", "rollout.jsonl"), "first turn\ncut turn\n");
+          });
+          controller.abort(new Error("operator cancel"));
+          throw new Error("router_cancelled");
+        },
+      })).rejects.toThrow(/router_cancelled/);
+
+      // The router's session for a cut run: the thread, the folder and the machine, nothing else (STUDIO-0075).
+      const reduced = { sessionId: "ssh-thread", cwd: m.work,
+        remoteExecution: { transport: "ssh", host: "127.0.0.1", port: 2222, username: "fixture", remoteCwd: m.work } };
+      const next = await m.run("run-three", m.stored(reduced), async call => {
+        expect(await readFile(path.join(call.home, "sessions", "rollout.jsonl"), "utf8")).toBe("first turn\ncut turn\n");
+      });
+      expect(next.sessionId).toBe("ssh-thread");
+      for (const call of m.calls.slice(1)) expect(call).toMatchObject({ home: m.home, args: expect.arrayContaining(["resume", "ssh-thread"]) });
+      expect(m.privateRoots).toEqual([]);
+    });
+
+    it("moves HOME and XDG only for an explicit useHostAuth false, as before", async () => {
+      const m = await machine({ useHostAuth: false });
+      const result = await m.run("run-one", null);
+      const { env, home } = m.calls[0]!;
+      expect(home.startsWith(`${m.conversations}/`)).toBe(true);
+      expect(env.HOME).toMatch(PRIVATE_ROOT);
+      for (const key of XDG_KEYS) expect(env[key]!.startsWith(`${env.HOME}/`)).toBe(true);
+      expect(result.sessionParams).toHaveProperty("sshCodexConversationId");
+    });
+
+    it("runs in the remote user's own Codex home on an explicit useHostAuth true, as before", async () => {
+      const m = await machine({ useHostAuth: true });
+      // As the server prepares it: with the remote login, no account is bound to the run.
+      const result = await m.run("run-one", null, undefined, { config: { managedAiConnection: undefined, env: {} } });
+      expect(m.calls[0]!.home).toBe(path.join(m.userHome, ".codex"));
+      for (const key of ["HOME", ...XDG_KEYS]) expect(m.calls[0]!.env).not.toHaveProperty(key);
+      expect(await readFile(path.join(m.userHome, ".codex", "auth.json"), "utf8")).toBe("fixture-remote-login");
+      expect(result.sessionParams).not.toHaveProperty("sshCodexConversationId");
+      await expect(stat(m.conversations)).rejects.toThrow("ENOENT");
+    });
+
+    it("keeps the Codex home in the run's own copy when the work is copied, and removes it with the copy", async () => {
+      const m = await machine({ mode: "copy" });
+      const result = await m.run("run-one", null);
+      const { env, home } = m.calls[0]!;
+      expect(home).toBe(path.join(m.work, ".paperclip-runtime", "runs", "run-one", "workspace", ".paperclip-runtime", "codex", "home"));
+      for (const key of ["HOME", ...XDG_KEYS]) expect(env).not.toHaveProperty(key);
+      expect(m.privateRoots).toEqual([]);
+      expect(result.sessionParams).not.toHaveProperty("sshCodexConversationId");
+      await expect(stat(home)).rejects.toThrow("ENOENT");
     });
   });
 });

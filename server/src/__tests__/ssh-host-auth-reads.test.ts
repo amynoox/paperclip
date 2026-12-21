@@ -15,8 +15,8 @@ const REVIEWED_READS: Record<string, number> = {
   "server/src/routes/agents.ts": 5,
   // Schema, and the false written on create only.
   "server/src/services/environment-config.ts": 3,
-  // The spec the adapters read.
-  "server/src/services/environment-execution-target.ts": 2,
+  // The spec the adapters read: absent stays absent (STUDIO-0179), any other value is an explicit true or false.
+  "server/src/services/environment-execution-target.ts": 3,
   // Run admission, before account routing and the usage-limit wait.
   "server/src/services/heartbeat/environment-selection.ts": 1,
   // Run preparation: account drop and the refusal of an explicit false without an account.
