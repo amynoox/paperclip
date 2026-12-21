@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setImmediate as immediate } from "node:timers/promises";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments,
   issueRelations, issueThreadInteractions, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
@@ -14,7 +14,8 @@ import { HELD_DEPENDENCY_TRACE_KEY } from "../services/heartbeat/held-dependency
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { issueService } from "../services/issues.js";
 import { listBlockedTasksToReview, reviewBlockedTasks } from "../services/recovery/blocked-task-review.js";
-import { reconcileHeldCommentHandover } from "../services/recovery/held-comment-handover-backstop.js";
+import { HELD_HANDOVER_BACKSTOP_ATTEMPT_REASON, HELD_HANDOVER_BACKSTOP_FIRST_WAIT_MS, reconcileHeldCommentHandover,
+} from "../services/recovery/held-comment-handover-backstop.js";
 import { reviewOwnerAttention } from "../services/recovery/owner-attention.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { relaunchUnansweredAgentQuestions, UNANSWERED_QUESTION_RELAUNCH_REASON, unansweredQuestionManagerKey,
@@ -34,9 +35,14 @@ describe("the company reviews of the recovery work", () => {
   const deadlines = new Map<DeliveryQueue, () => number | null>();
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("company-review-queues-");
-    db = createDb(database.connectionString);
+    db = createDb(database.connectionString, { maxConnections: 10, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
+    // The driver opens a connection on a timer: fill the pool on the real clock, before the tests fake it.
+    await Promise.all(Array.from({ length: 10 }, () => db.execute(sql`select pg_sleep(0.1)`)));
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  beforeEach(() => {
+  beforeEach(async () => {
+    // The first pass of every queue takes all the companies: none may be left from the test before.
+    await db.execute(sql`truncate companies cascade`);
+    await db.execute(sql`alter table issue_thread_interactions alter column created_at set default now()`);
     errors.length = 0; deadlines.clear();
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, canReconcile: () => true,
@@ -210,6 +216,8 @@ describe("the company reviews of the recovery work", () => {
         const cards = () => db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, task.id));
         await advance(9 * MINUTE);
         expect(await cards()).toHaveLength(1);
+        // The database keeps the real clock: date the manager's card on the test's, or it is relaunched as an old one.
+        await db.execute(sql.raw(`alter table issue_thread_interactions alter column created_at set default '${new Date().toISOString()}'`));
         await advance(MINUTE + 31_000);
         expect((await cards()).filter(row => row.id !== card.id)).toEqual([
           expect.objectContaining({ addresseeAgentId: f.ceo, idempotencyKey: unansweredQuestionManagerKey(card.id), status: "pending" })]);
@@ -226,10 +234,15 @@ describe("the company reviews of the recovery work", () => {
       await start({ blockedTasks: pieces.blockedTasks });
       expect(pieces.wake).not.toHaveBeenCalled();
       await issueService(db).update(blocker.id, { status: "cancelled" });
-      await advance(31_000);
+      await advance(5_000);
       expect(wakes(pieces.wake)).toEqual([[f.dev, "issue_commented"]]);
       expect(pieces.wake.mock.calls[0]![1].payload).toMatchObject({ issueId: task.id, cancelledBlockerIssueId: blocker.id });
-      expect(deadlineOf(DELIVERY_QUEUES.blockedTaskReview)).toBeGreaterThan(Date.now());
+      // The wake started no run: the wait before the next one, and that one at its end.
+      const [attempt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.reason, HELD_HANDOVER_BACKSTOP_ATTEMPT_REASON));
+      const next = attempt!.requestedAt.getTime() + HELD_HANDOVER_BACKSTOP_FIRST_WAIT_MS;
+      expect(deadlineOf(DELIVERY_QUEUES.blockedTaskReview)).toBe(next);
+      await advance(next + 1_500 - Date.now());
+      expect(wakes(pieces.wake)).toEqual([[f.dev, "issue_commented"], [f.dev, "issue_commented"]]);
     });
 
     it("reads only the blocked tasks a piece can act on, and none of the dependency queue's", async () => {
