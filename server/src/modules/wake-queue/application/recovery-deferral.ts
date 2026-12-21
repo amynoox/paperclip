@@ -33,8 +33,8 @@ export function createWakeRecoveryDeferral<Publication>(
     coalesce: boolean;
     publications: Publication[];
     /**
-     * STUDIO-0066: tried instead of the skipped diagnostic when the wake carries no saved work (no receipt, comment,
-     * card or status intent). It returns true when it kept the wake itself, as a deferred wake a sweep re-admits.
+     * STUDIO-0066, STUDIO-0117: tried instead of the skipped diagnostic when the wake carries no saved work (no receipt,
+     * comment, card or status intent). It returns true when it kept the wake itself, as a deferred wake a sweep re-admits.
      */
     keepWake?: (condition: DeferralCondition) => Promise<boolean>;
   }): Promise<{ kind: "deferred"; admitted?: true }> {

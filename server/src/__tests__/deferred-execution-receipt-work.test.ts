@@ -15,7 +15,7 @@ import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, authUsers, chatActions, environmentLeases, nativeRunFinalizations, chatEndpoints, toolApplications, toolConnections, companies, companyMemberships, costEvents, createDb, projects, reconcileDatabaseWork, heartbeatRuns, issueComments, issueRelations, issues } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, chatActions, environmentLeases, nativeRunFinalizations, chatEndpoints, toolApplications, toolConnections, companies, companyMemberships, costEvents, createDb, projects, reconcileDatabaseWork, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
@@ -24,6 +24,7 @@ import { registerDeferredReceiptWork } from "../services/heartbeat/deferred-rece
 import { heartbeatService, startTaskDrain, stopTaskDrain } from "../services/heartbeat.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { issueService } from "../services/issues.js";
+import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { environmentService } from "../services/environments.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 
@@ -276,6 +277,57 @@ describe("deferred receipt durable dispatch", () => {
     expect(after.find(run => run.id === f.source.id)?.status).toBe("succeeded");
     expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0])
       .toMatchObject({ status: "done", executionRunId: null, checkoutRunId: null });
+    await quiet();
+  });
+  // STUDIO-0117: the blockers of a task are resolved while a recovery action holds it. The resolved-dependency backstop
+  // counts the kept wake as delivered, so this queue alone starts the role, whether or not the write that settled the
+  // action told it.
+  it.each(["told", "not told"] as const)("starts a dependency wake kept behind a hold once, when the hold settles (queue %s)", async told => {
+    const f = await fixture();
+    await db.update(heartbeatRuns).set({ status: "succeeded", errorCode: null, resultJson: {} }).where(eq(heartbeatRuns.id, f.source.id));
+    await db.update(issues).set({ status: "blocked", executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.issue.id));
+    const [blocker] = await db.insert(issues).values({ companyId: f.companyId, title: "Completed review",
+      status: "done", completedAt: new Date() }).returning();
+    await db.insert(issueRelations).values({ companyId: f.companyId, issueId: blocker.id, relatedIssueId: f.issue.id, type: "blocks" });
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issue.id,
+      kind: "active_run_watchdog", status: "active", ownerType: "board", returnOwnerAgentId: f.agent.id,
+      cause: "legacy_execution_requires_reconciliation", fingerprint: randomUUID(), evidence: {},
+      nextAction: "Automatic recovery stopped. Recorded work is preserved." }).returning();
+    const dependencyWake = () => heartbeat.wakeup(f.agent.id, { source: "automation", triggerDetail: "system",
+      reason: "issue_blockers_resolved", idempotencyKey: "blockers-resolved", requestedByActorType: "system", requestedByActorId: "issue_update",
+      payload: { issueId: f.issue.id, resolvedBlockerIssueId: blocker.id, blockerIssueIds: [blocker.id] },
+      contextSnapshot: { issueId: f.issue.id, taskId: f.issue.id, wakeReason: "issue_blockers_resolved", blockerIssueIds: [blocker.id] } });
+    expect(await dependencyWake()).toBeNull();
+    // A second one is counted on the kept wake.
+    expect(await dependencyWake()).toBeNull();
+    const kept = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+    expect(kept).toEqual([expect.objectContaining({ status: "deferred_issue_execution", reason: "issue_blockers_resolved", coalescedCount: 1 })]);
+    const dependencyRuns = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+      .filter(run => run.contextSnapshot?.wakeReason === "issue_blockers_resolved");
+    const step = async () => {
+      await vi.advanceTimersByTimeAsync(Math.max(1, (coordinator.nextWakeAt() ?? Date.now() + 500) - Date.now()));
+      await Promise.allSettled([...passes]); await immediate(); await heartbeat.drainActiveRunExecutions();
+    };
+    await heartbeat.registerDeferredReceiptWork(coordinator, () => !drain).ready;
+    await heartbeat.registerRunDispatchWork(coordinator, () => !drain).ready;
+    // Behind the hold: kept, and always looked at again.
+    const from = Date.now();
+    await waitForReal(async () => { await step(); expect(Date.now() - from).toBeGreaterThan(65_000); }, { timeout: 40_000 });
+    expect(await dependencyRuns()).toHaveLength(0);
+    expect(coordinator.nextWakeAt()).not.toBeNull();
+    // The hold settles.
+    if (told === "told") await issueRecoveryActionService(db).resolveActiveForIssue({ companyId: f.companyId,
+      sourceIssueId: f.issue.id, actionId: hold.id, status: "resolved", outcome: "restored" });
+    else await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date() })
+      .where(eq(issueRecoveryActions.id, hold.id));
+    const settledAt = Date.now();
+    await waitForReal(async () => { await step(); expect((await dependencyRuns()).map(run => run.status)).toEqual(["succeeded"]); }, { timeout: 40_000 });
+    expect((await dependencyRuns())[0].createdAt.getTime() - settledAt).toBeLessThan(120_000);
+    await finish(f.issue.id);
+    await heartbeat.resumeQueuedRuns();
+    expect(await dependencyRuns()).toHaveLength(1);
+    expect(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution")))).toHaveLength(0);
     await quiet();
   });
   it.each(["paused", "cleanup", "cancelled"] as const)("keeps the %s gate when recovering a dependency wake", async gate => {

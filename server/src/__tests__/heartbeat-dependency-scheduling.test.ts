@@ -543,9 +543,8 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
 
   // STUDIO-0117: production, 29 Nov 2026 (TR-3243). Its blocker TR-4096 went done while a recovery action
   // (legacy_execution_requires_reconciliation, from a run a Board pause cut) held the task. The dependency wake was
-  // written `skipped` as a diagnostic, nothing replayed it, and the task stayed blocked. On this version the
-  // resolved-dependency backstop wakes the task again once the hold settles (official behaviour the sort kept).
-  it("wakes a task whose dependency wake a legacy reconciliation hold refused once the hold settles", async () => {
+  // written `skipped` as a diagnostic, nothing replayed it, and the task stayed blocked.
+  it("keeps a dependency wake behind a legacy reconciliation hold deferred and admits it once the hold settles", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), blockerId = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Paperclip",
       issuePrefix: `H${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`, requireBoardApprovalForNewAgents: false });
@@ -573,15 +572,19 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     expect(wake).toBeNull();
     const requests = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
     const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
-    expect(await requests()).toEqual([expect.objectContaining({ status: "skipped", runId: null,
-      payload: expect.objectContaining({ issueId, executionWait: expect.objectContaining({ recoveryActionId: hold!.id }) }) })]);
+    expect(await requests()).toEqual([expect.objectContaining({
+      status: "deferred_issue_execution", runId: null, reason: "issue_blockers_resolved", idempotencyKey,
+      payload: expect.objectContaining({ issueId, executionWait: expect.objectContaining({
+        reason: "execution_recovery", cause: "legacy_execution_requires_reconciliation", recoveryActionId: hold!.id }) }),
+    })]);
 
-    // While the hold is active, nothing starts the task.
+    // While the hold is active, the sweep keeps the wake, and the backstop leaves the task to it.
     await heartbeat.resumeQueuedRuns();
     expect((await heartbeat.reconcileResolvedDependencyWakes()).healed).toBe(0);
     expect(await runs()).toHaveLength(0);
+    expect((await requests())[0]).toMatchObject({ status: "deferred_issue_execution", runId: null });
 
-    // The Board settles the hold: the backstop wakes the task through ordinary admission. The woken run finishes
+    // The Board settles the hold: the sweep admits the kept wake through ordinary admission. The woken run finishes
     // the task, so no disposition repair follows it.
     mockAdapterExecute.mockImplementationOnce(async () => {
       await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
@@ -590,7 +593,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     });
     await db.update(issueRecoveryActions).set({ status: "resolved", resolvedAt: new Date() })
       .where(eq(issueRecoveryActions.id, hold!.id));
-    expect((await heartbeat.reconcileResolvedDependencyWakes()).healed).toBe(1);
+    await heartbeat.resumeQueuedRuns();
     expect(await waitForCondition(async () => (await runs()).length === 1)).toBe(true);
     const [run] = await runs();
     expect(run.contextSnapshot).toMatchObject({ issueId, wakeReason: "issue_blockers_resolved" });
