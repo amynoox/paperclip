@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { setImmediate as immediate } from "node:timers/promises";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueRelations,
-  issueThreadInteractions, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments,
+  issueRelations, issueThreadInteractions, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { agentService } from "../services/agents.js";
@@ -16,6 +16,7 @@ import { issueService } from "../services/issues.js";
 import { listBlockedTasksToReview, reviewBlockedTasks } from "../services/recovery/blocked-task-review.js";
 import { reconcileHeldCommentHandover } from "../services/recovery/held-comment-handover-backstop.js";
 import { reviewOwnerAttention } from "../services/recovery/owner-attention.js";
+import { recoveryService } from "../services/recovery/service.js";
 import { relaunchUnansweredAgentQuestions, UNANSWERED_QUESTION_RELAUNCH_REASON, unansweredQuestionManagerKey,
 } from "../services/recovery/unanswered-agent-question.js";
 import { registerIssueRecoveryWork } from "../services/recovery/work.js";
@@ -169,7 +170,8 @@ describe("the company reviews of the recovery work", () => {
         (scope: { companyId: string; issueId: string; onDeferredDeadline: (at: number) => void }) =>
           relaunchUnansweredAgentQuestions(db, { ...scope, wake: wake as never }),
       ];
-      return { wake, blockedTasks: (scope: { companyId: string }) => reviewBlockedTasks(db, { tasks }, scope) };
+      return { wake, blockedTasks: (scope: { companyId: string }) => 
+        reviewBlockedTasks(db, { tasks, company: async () => null }, scope) };
     };
     /** The Dev asks the CTO on its own task; the CTO was woken for it, its run succeeded, and it did not answer. */
     async function ask(f: Fixture, issueId: string) {
@@ -270,6 +272,73 @@ describe("the company reviews of the recovery work", () => {
       await advance(1_500);
       const [after] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, own.id));
       expect(after!.status).not.toBe("pending");
+    });
+  });
+
+  // Production, 29 Nov 2026: ten tasks behind one left in backlog for 60 hours. The official dependency queue holds only
+  // the tasks whose blockers are all done: none of these reaches it.
+  describe("a blocked task whose blocker nothing moves (STUDIO-0121)", () => {
+    const MINUTE = 60_000;
+    /** The review as the server runs it, over a queue that writes each wake request in the state given. */
+    const review = (companyId: string, status: "queued" | "skipped") => {
+      const wake = vi.fn(async (agentId: string, input: Record<string, any>) => {
+        const [row] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: input.source,
+          triggerDetail: input.triggerDetail, reason: input.reason, payload: input.payload, idempotencyKey: input.idempotencyKey,
+          status, requestedAt: new Date() }).returning();
+        return status === "queued" ? { id: randomUUID(), wakeupRequestId: row!.id } : null;
+      });
+      const recovery = recoveryService(db, { enqueueWakeup: wake as never });
+      return { wake, blockedTasks: (scope: { companyId: string }) =>
+        reviewBlockedTasks(db, { tasks: [], company: recovery.wakeRolesForBlockedTasks }, scope) };
+    };
+    const wakes = (wake: ReturnType<typeof review>["wake"]) => wake.mock.calls.map(call => [call[0], call[1].payload.issueId, call[1].payload.rule]);
+    const deadline = () => deadlineOf(DELIVERY_QUEUES.blockedTaskReview);
+
+    it("left in backlog: its assignee is woken once, and nothing polls the task after that", async () => {
+      const f = await seed();
+      const blocker = await f.issue({ status: "backlog", assigneeAgentId: f.manager });
+      const blocked = await f.issue({ status: "blocked", assigneeAgentId: f.dev, blockedTransitionAt: new Date(Date.now() - 60 * MINUTE) });
+      await f.blocks(blocker.id, blocked.id);
+      const pieces = review(f.companyId, "queued");
+      await start({ blockedTasks: pieces.blockedTasks });
+      expect(wakes(pieces.wake)).toEqual([[f.manager, blocker.id, "blocker_assignee"]]);
+      // Its run ends and the blocker still sits in backlog: the same state, not woken twice.
+      await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.companyId, f.companyId));
+      await issueService(db).update(blocked.id, { title: "Still blocked" });
+      await advance(12 * MINUTE);
+      expect(wakes(pieces.wake)).toHaveLength(1);
+      expect(deadline()).toBeNull();
+    });
+
+    it.each([["no blocker", null], ["a cancelled blocker only", "cancelled"]])(
+      "with %s: the assignee's manager is woken at the end of the grace period, with no other notice", async (_name, status) => {
+        const f = await seed();
+        const blocked = await f.issue({ status: "blocked", assigneeAgentId: f.dev, blockedTransitionAt: new Date() });
+        if (status) await f.blocks((await f.issue({ status, assigneeAgentId: f.manager })).id, blocked.id);
+        const pieces = review(f.companyId, "queued");
+        await start({ blockedTasks: pieces.blockedTasks });
+        expect(deadline()).toBe(blocked.blockedTransitionAt!.getTime() + 10 * MINUTE);
+        expect(pieces.wake).not.toHaveBeenCalled();
+        await advance(10 * MINUTE);
+        expect(wakes(pieces.wake)).toEqual([[f.manager, blocked.id, "assignee_manager"]]);
+      });
+
+    // STUDIO-0124: production, TR-4654, 1 Dec 2026: the same notice was written at each attempt of a refused wake.
+    it("a refused wake is tried three times on its own deadlines, under one notice", async () => {
+      const f = await seed();
+      await db.update(agents).set({ reportsTo: null }).where(eq(agents.id, f.dev));
+      const blocked = await f.issue({ status: "blocked", assigneeAgentId: f.dev, blockedTransitionAt: new Date(Date.now() - 60 * MINUTE) });
+      const pieces = review(f.companyId, "skipped");
+      await start({ blockedTasks: pieces.blockedTasks });
+      expect(pieces.wake).toHaveBeenCalledTimes(1);
+      await advance(45 * MINUTE);
+      expect(wakes(pieces.wake)).toEqual(Array.from({ length: 3 }, () => [f.ceo, blocked.id, "ceo"]));
+      const notices = await db.select().from(issueComments).where(eq(issueComments.issueId, blocked.id));
+      expect(notices).toHaveLength(1);
+      expect(notices[0]!.body).toContain("CEO, you are woken once");
+      expect(new Set(pieces.wake.mock.calls.map(call => call[1].payload.commentId))).toEqual(new Set([notices[0]!.id]));
+      // Given up after the third attempt: the Board entry stays, nothing polls the task.
+      expect(deadline()).toBeNull();
     });
   });
 });

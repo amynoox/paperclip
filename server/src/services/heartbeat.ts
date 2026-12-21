@@ -1960,10 +1960,11 @@ export function heartbeatService(
     return result.retryAt;
   }
 
-  // STUDIO-0089: the blocked tasks the official dependency queue leaves out (recovery/blocked-task-review.ts). Run per
-  // company by its recovery queue.
+  // STUDIO-0089, STUDIO-0121: the blocked tasks the official dependency queue leaves out
+  // (recovery/blocked-task-review.ts). Run per company by its recovery queue.
   function reviewCompanyBlockedTasks(scope: { companyId: string }) {
-    return reviewBlockedTasks(db, { tasks: [reconcileHeldCommentHandover, relaunchUnansweredAgentQuestions] }, scope);
+    return reviewBlockedTasks(db, { tasks: [reconcileHeldCommentHandover, relaunchUnansweredAgentQuestions],
+      company: recovery.wakeRolesForBlockedTasks }, scope);
   }
 
   // Await every background heartbeat execution that is currently in flight. A

@@ -8,8 +8,8 @@
  * (production, 29 Nov 2026: about ten tasks of the CTO and the Quality Manager behind a Feedback Manager task left
  * in backlog for 60+ hours).
  *
- * The periodic dependency pass (recovery/service.ts, reconcileResolvedDependencyWakeBackstop, run per blocked issue
- * by the issue recovery worker) now wakes ONE role per blocking state, in this order:
+ * The company's blocked-task review (recovery/blocked-task-review.ts, its own recovery queue) now wakes ONE role per
+ * blocking state, in this order:
  *   1. `blocker_assignee`: the assignee agent of the blocker that does not move (the terminal blocker), when that
  *      blocker is still open and its agent is invokable and takes wakes: that role can move the chain;
  *   2. `assignee_manager`: the direct manager (`reportsTo`) of the blocked issue's assignee agent;
@@ -36,8 +36,9 @@
  * STUDIO-0127: one wake per role per pass, and only the roots of chains. Production, 30 Nov 2026: the first pass
  * alone would have woken up to 20 roles at once, one wake and one notice per blocked task (the CEO once per task it
  * was the fallback for), and every task of a chain (A blocks B blocks C) was handled, not only the one nothing moves.
- * - The pass is company-wide: a visit of one blocked task by the recovery worker evaluates every blocked task of its
- *   company together (the pacing then holds the others back), so that the tasks of one role meet in one pass.
+ * - The pass is company-wide: every blocked task of the company is evaluated together, so that the tasks of one role
+ *   meet in one pass. The pacing (`pacing.recheckMs`) keeps it to one evaluation per company and interval, however many
+ *   notices come; a task seen too early, or blocked for less than the grace period, gives back its own deadline.
  * - Chains: a blocked task blocked by another blocked task that itself needs attention is behind it; only the root
  *   of the chain (the one whose blocker nothing moves) wakes a role, the tasks behind it are named in that root's
  *   notice ("also waiting behind it") and wake nobody on their own (blockerAttentionChainRoots). The Board hides a
@@ -85,7 +86,7 @@ const COMMENT_WAKE_REASON = "issue_commented";
 export const BLOCKER_ATTENTION_WAKE_GRACE_MS = 10 * 60_000;
 /** A refused wake (agent paused meanwhile, wake-on-demand off) is tried again, but not more often than this. */
 const REFUSED_WAKE_RETRY_MS = 10 * 60_000;
-/** Blocked tasks evaluated per company-wide pass; a cursor resumes the rest. */
+/** Blocked tasks read per pass to find the companies due for an evaluation; a cursor resumes the rest. */
 const MAX_ISSUES_PER_PASS = 50;
 const DELIVERED_OR_PENDING_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed", "coalesced", "completed"];
 /** Wake requests of one state that did not hold (refused, failed, cancelled) before it is left to the Board. */
@@ -388,7 +389,7 @@ function byIdentifier(a: { identifier: string | null; id: string }, b: { identif
 }
 
 /** Blocked tasks evaluated together in one company pass (a role's tasks meet in it). */
-const MAX_ISSUES_PER_COMPANY_PASS = 500;
+export const MAX_ISSUES_PER_COMPANY_PASS = 500;
 /** Pieces of blocked work and tasks named in full in one notice; the wake still covers all of them. */
 const NOTICE_MAX_ITEMS = 18;
 const NOTICE_MAX_BEHIND = 10;
@@ -426,12 +427,16 @@ export async function wakeRolesForBlockerAttention(db: Db, deps: {
   const maxIssues = opts.maxIssues ?? MAX_ISSUES_PER_PASS;
   const cursorKey = opts.companyId ?? "*";
   const cursor = opts.issueId ? null : companyCursors.get(cursorKey) ?? null;
-  let rows: BlockedIssueRow[] = await db.select(issueFields).from(issues).where(and(
+  const readRows = async (after: string | null) => await db.select(issueFields).from(issues).where(and(
     eq(issues.status, "blocked"), isNull(issues.hiddenAt),
     opts.companyId ? eq(issues.companyId, opts.companyId) : undefined,
     opts.issueId ? eq(issues.id, opts.issueId) : undefined,
-    cursor ? gt(issues.id, cursor) : undefined,
+    after ? gt(issues.id, after) : undefined,
   )).orderBy(asc(issues.id)).limit(maxIssues) as BlockedIssueRow[];
+  let rows = await readRows(cursor);
+  // The previous page ended on the last task: this pass starts again from the first one, it is not an empty pass.
+  if (cursor && rows.length === 0) rows = await readRows(null);
+  const pageFull = rows.length >= maxIssues;
   if (!opts.issueId) {
     if (rows.length >= maxIssues) companyCursors.set(cursorKey, rows.at(-1)!.id);
     else companyCursors.delete(cursorKey);
@@ -440,19 +445,22 @@ export async function wakeRolesForBlockerAttention(db: Db, deps: {
     const { lastEvaluatedAt, recheckMs } = opts.pacing;
     rows = rows.filter(row => {
       const last = lastEvaluatedAt.get(row.id);
-      // No deadline is reported for a paced or fresh task: the recovery worker visits every blocked task again on
-      // its own reconstruction pass, and a deadline would keep its queue busy for tasks that need nothing.
-      if (last !== undefined && now.getTime() - last < recheckMs) return false;
-      return true;
+      if (last === undefined || now.getTime() - last >= recheckMs) return true;
+      // What this pass came for may be a change since that evaluation: nothing else visits the task again (a change of
+      // its blocker comes with one notice), so the evaluation is due once its interval is over.
+      retryAt(last + recheckMs);
+      return false;
     });
   }
   // Too fresh: the blocker may be set up by the same run. Checked again after the grace period. A task with no
   // recorded blocked transition (older rows) counts from its last change.
-  const isFresh = (row: BlockedIssueRow) => now.getTime() - (row.blockedTransitionAt ?? row.updatedAt).getTime() < graceMs;
+  const graceEnd = (row: BlockedIssueRow) => (row.blockedTransitionAt ?? row.updatedAt).getTime() + graceMs;
+  const isFresh = (row: BlockedIssueRow) => now.getTime() < graceEnd(row);
   // STUDIO-0127: a task due for evaluation opens the pass of its whole company.
   const triggers = new Map<string, BlockedIssueRow[]>();
   for (const row of rows) if (!isFresh(row)) triggers.set(row.companyId, [...triggers.get(row.companyId) ?? [], row]);
-  result.fresh += rows.filter(row => isFresh(row) && !triggers.has(row.companyId)).length;
+  for (const row of rows) if (isFresh(row) && !triggers.has(row.companyId)) { result.fresh += 1; retryAt(graceEnd(row)); }
+  if (pageFull && triggers.size > 0 && !opts.issueId) retryAt(now.getTime());
   const issuesSvc = issueService(db);
   const access = authorizationService(db);
   const canRead = async (agent: CompanyAgent, onBehalfOfUserId: string | null,
@@ -472,7 +480,7 @@ export async function wakeRolesForBlockerAttention(db: Db, deps: {
     for (const row of triggerRows) if (!companyRowsById.has(row.id)) companyRowsById.set(row.id, row);
     const companyRows = [...companyRowsById.values()];
     const live = companyRows.filter(row => !isFresh(row));
-    result.fresh += companyRows.length - live.length;
+    for (const row of companyRows) if (isFresh(row)) { result.fresh += 1; retryAt(graceEnd(row)); }
     result.checked += live.length;
     for (const row of live) opts.pacing?.lastEvaluatedAt.set(row.id, now.getTime());
     // Fresh tasks take part in the chains (a task behind a fresh one waits for it) but wake nobody themselves.
@@ -516,7 +524,12 @@ export async function wakeRolesForBlockerAttention(db: Db, deps: {
         retryAt(lastAttemptAt + REFUSED_WAKE_RETRY_MS);
         continue;
       }
-      if (deps.isSuppressed && await deps.isSuppressed(companyId, root.id)) { result.deferred += 1; continue; }
+      if (deps.isSuppressed && await deps.isSuppressed(companyId, root.id)) {
+        // The end of a pause hold is not a change of the task: it is looked for.
+        result.deferred += 1;
+        retryAt(now.getTime() + REFUSED_WAKE_RETRY_MS);
+        continue;
+      }
       let unit = units.get(state.key);
       if (!unit) {
         const { candidates, skipped } = chooseCandidates(root, state, companyAgents);
@@ -740,7 +753,8 @@ export async function wakeRolesForBlockerAttention(db: Db, deps: {
       }
       if (unit.outcome === "failed") continue;
       result.deferred += unit.roots.length;
-      // A refused wake is tried again once its pause ends; with no candidate, the worker's next visit reads again.
+      // A refused wake is tried again once its pause ends; with no candidate, the notice of a role that takes wakes
+      // again (its status or its configuration) starts the next pass.
       if (unit.candidates.length > 0) {
         refusedAt.set(unit.key, now.getTime());
         retryAt(now.getTime() + REFUSED_WAKE_RETRY_MS);
