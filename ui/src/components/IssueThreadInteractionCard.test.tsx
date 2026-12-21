@@ -2117,6 +2117,29 @@ describe("question text details and safety", () => {
     expect(block.textContent).toContain("clic");
   });
 
+  // The Inbox card states its only question as its heading, several in its panel; the thread card always in place.
+  it.each([
+    ["thread card", "default", 2, '[id$="-prompt"]'],
+    ["Inbox card with several questions", "coordinator-decision", 2, '[id$="-prompt"]'],
+    ["Inbox card with one question", "coordinator-decision", 1, "[data-decision-prompt]"],
+  ] as const)("keeps the look of its place and the status of an external link in a pending question (%s)", (_name, presentationVariant, count, place) => {
+    const href = "https://tracker.example.com/items/42";
+    const base = pendingAskUserQuestionsInteraction;
+    const [first] = base.payload.questions;
+    const node = renderCard({
+      presentationVariant,
+      interaction: { ...base, title: null, payload: { ...base.payload, title: undefined, questionSet: undefined,
+        questions: Array.from({ length: count }, (_, index) => ({ ...first!, id: `question-${index}`, prompt: `Close [the report](${href}) ${index}?`, helpText: null })) } } as never,
+      externalReferences: { [href]: { providerKey: "tracker", objectType: "item", displayKey: "ITEM-42", statusCategory: "open", statusLabel: "Open", liveness: "fresh" } },
+    });
+    const text = node.querySelector<HTMLElement>(`${place} .paperclip-markdown`)!;
+    expect(text.classList.contains("paperclip-markdown-inherit")).toBe(true);
+    expect(text.classList.contains("paperclip-markdown-on-accent")).toBe(false);
+    const link = text.querySelector<HTMLAnchorElement>(`a[href="${href}"]`)!;
+    expect(link.dataset.externalStatus).toBe("open");
+    expect(link.querySelector("svg")).not.toBeNull();
+  });
+
   it("renders a one-line prompt as a single paragraph", () => {
     const block = promptBlock(cardWith("Que fait-on de la PR ?"));
     expect(block.querySelectorAll("p")).toHaveLength(1);
