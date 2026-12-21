@@ -7,6 +7,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IssueScheduledRetry } from "@paperclipai/shared";
 import { createIssue } from "../../storybook/fixtures/paperclipData";
+import { ThemeProvider } from "../context/ThemeContext";
 import { ToastProvider } from "../context/ToastContext";
 import { IssueScheduledRetryCard } from "./IssueScheduledRetryCard";
 import { IssueProperties } from "./issue-properties/IssueProperties";
@@ -37,7 +38,7 @@ describe("the scheduled retry of a wait for an ssh machine (STUDIO-0079)", () =>
   let client: QueryClient;
   const wait = (patch: Partial<IssueScheduledRetry> = {}): IssueScheduledRetry => ({
     runId: "run-00000000", status: "scheduled_retry", agentId: "agent-1", agentName: "Infra", retryOfRunId: "run-prev-1234567",
-    scheduledRetryAt: new Date(Date.now() + 15 * 60_000).toISOString(), scheduledRetryAttempt: 4,
+    scheduledRetryAt: new Date(Date.now() + 15 * 60_000 + 30_000).toISOString(), scheduledRetryAttempt: 4,
     scheduledRetryReason: "environment_provider_wait", ...patch,
   });
   const card = () => container.querySelector('[data-testid="issue-scheduled-retry-card"]');
@@ -45,13 +46,16 @@ describe("the scheduled retry of a wait for an ssh machine (STUDIO-0079)", () =>
   async function render(ui: ReactNode) {
     await act(async () => root.render(
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={["/PAP/issues/PAP-1"]}><ToastProvider><TooltipProvider>{ui}</TooltipProvider></ToastProvider></MemoryRouter>
+        <MemoryRouter initialEntries={["/PAP/issues/PAP-1"]}><ThemeProvider><ToastProvider><TooltipProvider>{ui}</TooltipProvider></ToastProvider></ThemeProvider></MemoryRouter>
       </QueryClientProvider>,
     ));
   }
 
   beforeEach(() => {
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json([])));
+    // The task has no plan: with one, the panel opens on its Plan tab instead of the properties.
+    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => String(url).includes("/documents/plan")
+      ? Response.json({ error: "Document not found" }, { status: 404 })
+      : Response.json([])));
     retryNowMock.mockReset();
     client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
     container = document.createElement("div");
