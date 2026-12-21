@@ -332,6 +332,18 @@ describe("the runs a pause cut, when the role resumes", () => {
       await expectContinued(f);
     });
 
+    it("more suppressed repairs than one read takes, all newer than the cut run, do not hide it", async () => {
+      // A long pause: the stranded-work repair of the held task is suppressed again and again before any dispatch.
+      const f = await fixture();
+      await db.insert(heartbeatRuns).values(Array.from({ length: 25 }, (_, index) => ({ companyId: f.companyId, agentId: f.agentId,
+        issueId: f.issueId, scopeKind: "issue" as const, invocationSource: "automation", triggerDetail: "system", status: "cancelled",
+        runtimeMode: "legacy" as const, errorCode: "legacy_disposition_repair_suppressed", contextSnapshot: { issueId: f.issueId },
+        createdAt: new Date(f.cut.createdAt.getTime() + (index + 1) * 1_000),
+        finishedAt: new Date(f.cut.createdAt.getTime() + (index + 1) * 1_000) })));
+      await roleResumes(f);
+      await expectContinued(f);
+    });
+
     it("a run retired before it started, after the cut run ended, stays the latest: nothing is continued", async () => {
       const f = await fixture();
       const cutEnded = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.cut.id)))[0]!;

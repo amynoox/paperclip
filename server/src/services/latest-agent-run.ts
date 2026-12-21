@@ -1,12 +1,12 @@
-import { and, desc, eq, getTableColumns, or, sql } from "drizzle-orm";
+import { and, desc, eq, or, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 
-/** How many of the agent's latest runs on a task are read to find its latest work. */
-const LATEST_RUNS_READ = 20;
+/** How many of the agent's latest attempts on a task are read to find its latest work. */
+const LATEST_ATTEMPTS_READ = 20;
 
 /**
  * STUDIO-0141: a run cancelled before it ever started, by anything but a pause, that ended no later than an older run
@@ -41,15 +41,15 @@ export async function latestAgentWorkRunOnTask(db: Db, input: { companyId: strin
  * before it started names that run (STUDIO-0110), the resume of a pause names the run the pause cut (STUDIO-0141).
  */
 export async function latestAgentRunsOnTask(db: Db, input: { companyId: string; agentId: string; issueId: string }) {
-  const rows = await db.select({ ...getTableColumns(heartbeatRuns), attempt: sql<boolean>`${taskAttemptCondition()}` })
-    .from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
-      or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
-        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`)))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(LATEST_RUNS_READ);
-  const runs = rows.map(({ attempt, ...run }) => ({ run: run as Run, attempt }));
-  const latest: Run | undefined = runs[0]?.run;
-  const attempts = runs.filter((row) => row.attempt).map((row) => row.run);
+  const onTask = and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`));
+  // The database leaves out the runs that are no attempt before the bound applies: a long pause can suppress more
+  // repairs than the bound, and they must not hide the run it cut.
+  const attempts: Run[] = await db.select().from(heartbeatRuns).where(and(onTask, taskAttemptCondition()))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(LATEST_ATTEMPTS_READ);
+  const [latest]: Array<Run | undefined> = await db.select().from(heartbeatRuns).where(onTask)
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   let passedOverEndedAt = Number.NEGATIVE_INFINITY;
   for (const run of attempts) {
     if (retiredBeforeStart(run)) {
