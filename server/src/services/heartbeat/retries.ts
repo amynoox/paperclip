@@ -50,6 +50,7 @@ import { WORKSPACE_RESTORE_LOCK_BUSY_CODE } from "../workspace-restore-lock-busy
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitFor, environmentProviderWaitRetry,
   isSshEnvironmentProviderFailure } from "../environment-provider-wait.js";
+import { readSshLeaseOutageStart } from "./ssh-lease-outage-start.js";
 import { randomUUID } from "node:crypto";
 import {
   and,
@@ -571,6 +572,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!opts?.retryReason && run.errorCode === RUNNER_REVISION_MISMATCH_CODE) opts = { ...RUNNER_REVISION_MISMATCH_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === STORAGE_UNAVAILABLE_CODE) opts = { ...STORAGE_UNAVAILABLE_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE) opts = { ...WORKSPACE_RUNTIME_UPDATING_RETRY, ...opts };
+    // Studio (STUDIO-0079): a run woken by something else during an ssh outage carries no saved wait; it belongs to the
+    // outage under way, whose 12 hours it does not start again.
+    const sshOutageStartedAt = run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE && isSshEnvironmentProviderFailure(run)
+      ? await readSshLeaseOutageStart(db, run) : undefined;
     if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
@@ -578,7 +583,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           // run: it spends none of the two fast retries, which stay whole for the run's own failures, and the
           // continuation of an answered question stays known as that continuation.
           || isSshEnvironmentProviderFailure(run))) {
-      const providerWait = environmentProviderWaitRetry(run, opts?.now ?? new Date());
+      const providerWait = environmentProviderWaitRetry(run, opts?.now ?? new Date(), sshOutageStartedAt);
       if (providerWait) opts = { ...providerWait, ...opts };
     }
     if (await hasCaseHandoffForRun(run)) return { outcome: "not_scheduled" as const,
@@ -884,7 +889,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(opts?.forceFreshSession ? { forceFreshSession: true } : {}),
         ...(interactionRunnerWait ? { mutation: "interaction" } : {}),
         ...(retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
-          ? { [ENVIRONMENT_PROVIDER_WAIT_KEY]: environmentProviderWaitFor(run, now) }
+          ? { [ENVIRONMENT_PROVIDER_WAIT_KEY]: environmentProviderWaitFor(run, now, sshOutageStartedAt) }
           : {}),
         ...(retryReason === WORKSPACE_BUSY_RETRY_REASON
           ? {
