@@ -581,7 +581,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // STUDIO-0097, OWNER DECISION K: a legacy run whose engine ran on another machine (an ssh lease, a run the worker
   // router dispatched) is continued only once that engine's stop is proven (provider-stop-proof.ts). Until then
   // nothing starts, fresh, isolated or on a new epoch: the task waits, as it did before this fallback, for a person or
-  // for the proof. With the proof the continuation keeps the task's folder and the cut run's session (below).
+  // for the proof. For a run the worker router dispatched, only a person ends that wait today: the server records no
+  // proof for it (remoteEngineStopOf). With the proof the continuation keeps the task's folder and the cut run's
+  // session (below).
   const remoteEngine = await remoteEngineStopOf(tx, run);
   if (remoteEngine && !remoteEngine.proven) return { kind: "person_owned", reason: REMOTE_ENGINE_STOP_UNPROVEN };
 
