@@ -206,6 +206,16 @@ async function runReleaseDrain(
       continue;
     }
 
+    // STUDIO-0006: comments saved from a question run that the start gate cancelled (its card was answered, or the
+    // task changed hands) are not promoted by that cancelled run's own release: beside an assignee's run that is
+    // already queued they would become a second run. The deferred-receipt sweep (heartbeat/queue.ts) redelivers
+    // them to the assignee of that moment, without the deleted ones, into its queued run when there is one.
+    if (run.status === "cancelled" && run.errorCode === "issue_assignee_changed" &&
+        readNonEmptyString(candidate.deferredContextSeed.requeuedFromRunId)) {
+      preservedWakeIds.push(candidate.id);
+      continue;
+    }
+
     // An earlier reply in this conversation already reported this wake's
     // outcome. Settle it here so a duplicate report never becomes a run.
     if (await ports.transaction.skipAlreadyReportedChatWake({ companyId: run.companyId, issueId: issue.id, wake: candidate, now: input.now })) {
