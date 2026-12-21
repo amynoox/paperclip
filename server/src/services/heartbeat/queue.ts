@@ -5083,8 +5083,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
             return { kind: "skipped" as const };
           }
-          const continuationToDeliver = !systemWake && !executionReconciliationWake && !executionBlocker
+          // STUDIO-0075 (F26): only the assignee's wake is that continuation. Another role's (a person's card to
+          // it) runs beside it and leaves it pending.
+          const continuationToDeliver = !systemWake && !executionReconciliationWake && !executionBlocker && agentId === issue.assigneeAgentId
             ? await undeliveredContinuation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }) : null;
+          // A held run with an open card waits for the card, whoever asks for the task meanwhile (a person's message or
+          // Retry, a comment of another role): the wake is saved as behind the hold and the continuation stays pending.
+          if (continuationToDeliver && await pendingTaskDecision(tx as unknown as Db, issue.companyId, issue.id)) {
+            continuationWait = { reason: "decision_pending", message: "A pending approval or question must be resolved before this message can start." };
+            return deferBlockedExecution(continuationHold());
+          }
           if (continuationToDeliver)
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
           const busyRecovery = await recovery.checkBusyAdmission();
