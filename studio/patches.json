@@ -5450,6 +5450,100 @@
       ],
       "commits": ["ee672eef86fc404696a9a130160b99a05409cbcf"],
       "origin": "Order of 18 Dec 2026 after eleven runs lost in eighteen days to the 30-second wait on the restore lock (runs failed with adapter_failed, issues left blocked)."
+    },
+    {
+      "id": "STUDIO-0191",
+      "title": "A role can put a decision to a person on an issue whose blocker is still open",
+      "status": "implemented-not-deployed",
+      "problem": "A question to a person must be asked from a run of its own issue (sourceRunId must belong to the same issue), and no ordinary wake starts a run on an issue with an unresolved blocker. The role responsible for a follow-up that waits on a long mission therefore had no supported way to ask the decision the follow-up needs: it could only release the blocker, wait for the mission, or ask on another issue, where the answer wakes the wrong work.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "The request and its check: server/src/services/coordination-run.ts; the mark in the wake context: server/src/modules/run-dispatch/domain/wake-context.ts; the three dependency doors: server/src/services/heartbeat/queue.ts (admission, claim) and server/src/modules/run-dispatch/adapters/postgres.ts (scheduled retry); the route: server/src/routes/issues.ts; what the run reads: packages/adapter-utils/src/server-utils.ts.",
+      "paths": [
+        "doc/execution-semantics.md",
+        "packages/adapter-utils/src/sandbox-callback-bridge.test.ts",
+        "packages/adapter-utils/src/sandbox-callback-bridge.ts",
+        "packages/adapter-utils/src/server-utils.test.ts",
+        "packages/adapter-utils/src/server-utils.ts",
+        "server/src/__tests__/coordination-run.test.ts",
+        "server/src/modules/run-dispatch/adapters/postgres.ts",
+        "server/src/modules/run-dispatch/domain/wake-context.ts",
+        "server/src/routes/issues.ts",
+        "server/src/routes/openapi.ts",
+        "server/src/services/coordination-run.ts",
+        "server/src/services/heartbeat/queue.ts",
+        "server/src/services/heartbeat/run-preparation.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-21",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"coordination run blocked issue\"",
+          "gh search prs --repo paperclipai/paperclip \"sourceRunId must belong to the same issue\"",
+          "gh search prs --repo paperclipai/paperclip \"interaction on blocked issue assignee\"",
+          "gh search prs --repo paperclipai/paperclip \"dependency blocked interaction wake\""
+        ],
+        "details": "Two open PRs are near and neither covers this. PR 23254 (deliver a comment sent with a reassignment past an open blocker) is about one reassignment comment. PR 9721 (blocked mention-wake execution lock handling) is about the lock of a mention wake. Nothing found for a run an assignee can ask for on its blocked issue."
+      },
+      "validation": "21 Dec 2026, Linux, vitest on the lot 40 sources with this change. server: coordination-run 12/12 (new), plugin-blocked-wake and not-coalesced 34/34, addressee and blocked-comment wakes 84/84, dependency scheduling 26/26, blocker stall wakeups 22/22, and the unblock-grant, openapi, wake-diagnostics, wake-queue and run-dispatch suites 246/247 (the red one, openapi-routes on comments/by-client-request, is red on the base too). adapter-utils: 244/244 across server-utils and the callback bridge. Control pass (new suite, one dependency door neutralised at a time): admission 6 of 12 red, claim 6 of 12 red, scheduled retry 1 of 12 red. Typecheck: adapter-utils clean; server 309 errors, as on the base, none in a changed file. No production run.",
+      "migration": "None. The request is an activity row (issue.coordination_run_requested) and the mark is a key of the run's context snapshot.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. A coordination run still queued at that moment is cancelled by the older server as blocked by dependencies; questions already asked stay on their issue and their answers wake the assignee as before.",
+      "retireWhen": "The base lets the assignee of a blocked issue get one bounded, traced run on it to ask a person a decision.",
+      "upgradeDecisions": [
+        "The wake reason admits nothing by itself: the three doors read the activity row again, for this issue and its current assignee. A request id replayed by the same assignee gives only what that assignee may already ask for.",
+        "The run is the bounded one of a blocked issue: no blocker lifted, no status, assignee or workspace change, checkout still refused.",
+        "Callers: the assignee, a holder of tasks:unblock over it, or the Board. No new permission.",
+        "Refused while a card already waits for a person on the issue or on an open blocker, unless the caller names each such card as being about another choice."
+      ],
+      "commits": [
+        "839c7c846d410fedcf320843ecd15c63dadf3864"
+      ],
+      "origin": "Need of 21 Dec 2026 (TR-7965): a follow-up blocked by an open mission needed a decision, and its assignee had no run of its own issue to ask it from."
+    },
+    {
+      "id": "STUDIO-0192",
+      "title": "A pending approval is recognisable in the coordinator Inbox and answered there",
+      "status": "implemented-not-deployed",
+      "problem": "A pending hire was listed in the coordinator Inbox under its bare job title, with no word about a hire, no link to the task it was asked on and one Open to review button, so it waited for days unrecognised; the classic page already answered approvals in the row. The notification of a new hire read only 'hire agent'. An open Inbox did not read the feed again when an approval was created or changed. Any agent filter hid the decisions no agent wrote, such as a plugin's card.",
+      "observedOnUpstream": "2026.1110.0",
+      "owner": "Attention feed: server/src/services/attention.ts (approvalTitle, the approval rows). Inbox page: ui/src/components/coordinator/CoordinatorNeedsYou.tsx, with ApprovalResolver of ui/src/components/AttentionQueueRow.tsx. Live refresh: ui/src/context/LiveUpdatesProvider.tsx.",
+      "paths": [
+        "server/src/__tests__/attention-service.test.ts",
+        "server/src/__tests__/decision-push.test.ts",
+        "server/src/services/attention.ts",
+        "ui/src/components/AttentionQueueRow.tsx",
+        "ui/src/components/coordinator/CoordinatorNeedsYou.test.tsx",
+        "ui/src/components/coordinator/CoordinatorNeedsYou.tsx",
+        "ui/src/context/LiveUpdatesProvider.test.ts",
+        "ui/src/context/LiveUpdatesProvider.tsx",
+        "ui/src/lib/attention.ts"
+      ],
+      "upstreamSearch": {
+        "date": "2026-12-21",
+        "repository": "paperclipai/paperclip",
+        "queries": [
+          "gh search prs --repo paperclipai/paperclip \"ApprovalResolver\"",
+          "gh search prs --repo paperclipai/paperclip \"attention approval\"",
+          "gh search prs --repo paperclipai/paperclip \"approval relatedIssue attention\"",
+          "gh search prs --repo paperclipai/paperclip \"hire approval title attention feed\"",
+          "gh api repos/paperclipai/paperclip/contents/server/src/services/attention.ts and ui/src/components/coordinator/CoordinatorNeedsYou.tsx (default branch)"
+        ],
+        "details": "The default branch answers an approval on the Inbox card with the same ApprovalResolver, inside the rebuilt Inbox (PR 20961, merged 12 Nov 2026, after the pinned base, 85 files of new cards and views): the idea is kept, its code is not taken. Its feed still titles a hire with the bare job title and leaves relatedIssue empty. PR 20268 (open) filters the feed to actionable rows; not needed here. Nothing found for the hire title or the linked task."
+      },
+      "validation": "21 Dec 2026, Linux, vitest, on the lot 40 sources with this change. Server 88 of 88 (attention service 48, approval queue seeding 28, decision queue routes 7, decision push 5); interface 294 of 294. Control pass on the base sources: the 3 changed server cases and the 11 new interface cases are red. Typecheck: server 309 errors and interface 9 errors, the same lists as on the base, none new. The narrow phone layout of the row was checked from the code only.",
+      "migration": "None. No schema change; the attention feed keeps its shape.",
+      "rollback": "Restore the previous tested application payload using the deployment procedure. Nothing is stored by this change.",
+      "retireWhen": "The base is upgraded to an Inbox that answers approvals on the card, and its feed says a hire is a hire and cites the linked task. The title and relatedIssue part may have to be kept alone.",
+      "upgradeDecisions": [
+        "No receipt: decision history has none for an approval, so the row does not go through the settling state of the cards. The verbs stay disabled until the feed is read again, and the row leaves with it.",
+        "A budget stop keeps its link only: approving it does not resume the budget, as on its approval page.",
+        "The summary feed (badge, notification) still reads no payload: a notification says 'Hire agent' without the name, with the task's identifier when the approval is already linked.",
+        "Under an agent filter only the reader's decisions without an author stay; alerts without an author are filtered as before.",
+        "The error text and the awaited refresh live in ApprovalResolver, so the classic page has them too."
+      ],
+      "commits": [
+        "a6adec3c3cca96b9537de40525057b5dbb29e0b6"
+      ],
+      "origin": "Need of 21 Dec 2026: a hire approval of 18 Dec 2026 still waited in the list, not recognised, after the person had already agreed to the hire on a card."
     }
   ]
 }
