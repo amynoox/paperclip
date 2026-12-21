@@ -61,9 +61,10 @@ function Location() { return <output data-location>{useLocation().search}</outpu
 
 const member = (membershipRole: string) => ({ userId: "reviewer", source: "session", isInstanceAdmin: false, companyIds: ["company"],
   memberships: [{ companyId: "company", membershipRole, status: "active" }] });
+// STUDIO-0192: a decision no agent wrote stays under every agent filter, so each card here has an author.
 const card = (id: string, minutesAgo: number, extra: { userId?: string; agentId?: string; project?: { id: string; name: string } } = {}) => ({
   id, sourceKind: "issue_thread_interaction", inlineResolvable: true,
-  subject: { id, kind: "interaction", title: `Card ${id}`, metadata: { issueId: `task-${id}`, ...(extra.agentId ? { createdByAgentId: extra.agentId } : {}) } },
+  subject: { id, kind: "interaction", title: `Card ${id}`, metadata: { issueId: `task-${id}`, createdByAgentId: extra.agentId ?? "agent-other" } },
   relatedIssue: { id: `task-${id}`, identifier: `PAP-${id}`, title: `Task ${id}`, href: `/PAP/issues/PAP-${id}` },
   project: extra.project ?? null, originAgentName: null, activityAt: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
   audience: { kind: "user", userId: extra.userId ?? "reviewer", reason: "addressee" },
@@ -318,7 +319,7 @@ describe("Needs You keeps its toolbar between visits", () => {
   it("keeps a decision link's card in view when the agent list loads after it", async () => {
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, writable: true, value: vi.fn() });
     fixture.boardAccess = member("admin");
-    const linked = { ...card("linked", 3), sourceKind: "decision", subject: { id: "target", kind: "decision", title: "Linked decision" } } as unknown as AttentionItem;
+    const linked = { ...card("linked", 3), sourceKind: "decision", subject: { id: "target", kind: "decision", title: "Linked decision", metadata: { originAgentId: "agent-other" } } } as unknown as AttentionItem;
     fixture.byView = { mine: [card("ours", 1, { agentId: "agent-cos" }), linked] };
     await visit("/decisions");
     await vi.waitFor(() => expect(cards()).toEqual(["ours", "linked"]));
