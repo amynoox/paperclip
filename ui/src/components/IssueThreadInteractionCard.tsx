@@ -1373,7 +1373,8 @@ function AskUserQuestionsCard({
             : `${questions.length} questions`}
         </span>
       </div> : interaction.status === "pending" ? <div className="space-y-3">
-        <CompactDecisionAsk><PromptText>{compactAsk}</PromptText></CompactDecisionAsk>
+        {/* STUDIO-0054: a pending question keeps the size, line height and colour of its place, and its links their status. */}
+        <CompactDecisionAsk><PromptText className="paperclip-markdown-inherit" externalReferences={externalReferences}>{compactAsk}</PromptText></CompactDecisionAsk>
         <CompactDecisionNote note={compactDecisionNote(interaction, [compactAsk, questionSet?.description, ...questions.flatMap(entry => [entry.prompt, entry.helpText])])} />
       </div> : null}
 
@@ -1426,7 +1427,7 @@ function AskUserQuestionsCard({
             <div key={question.id} className="flex flex-col gap-1.5">
               <div className={cn("text-(length:--text-compact) leading-5", promptStated && "sr-only")}>
                 <div id={`${interaction.id}-${question.id}-prompt`} className="font-medium text-foreground">
-                  {questions.length > 1 ? `${index + 1}. ` : ""}<PromptText>{question.prompt}</PromptText>
+                  {questions.length > 1 ? `${index + 1}. ` : ""}<PromptText className="paperclip-markdown-inherit" externalReferences={externalReferences}>{question.prompt}</PromptText>
                 </div>
                 <span aria-hidden className="text-muted-foreground"> · {question.required ? "Required" : "Optional"}</span>
               </div>
@@ -1502,7 +1503,7 @@ function AskUserQuestionsCard({
                     id={`${interaction.id}-${question.id}-prompt`}
                     className="mt-1 text-sm font-semibold text-foreground"
                   >
-                    <PromptText>{question.prompt}</PromptText>
+                    <PromptText className="paperclip-markdown-inherit" externalReferences={externalReferences}>{question.prompt}</PromptText>
                   </div>
                   {question.helpText ? (
                     <div className="mt-1 text-sm leading-6 text-muted-foreground">
