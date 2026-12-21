@@ -141,4 +141,24 @@ describeEmbeddedPostgres("issue list route phase timing", () => {
     expect(String(res.headers["server-timing"] ?? "")).toMatch(/issues_query;dur=/);
     expect(calls()[0]).toMatchObject({ search: false, rows: 2 });
   });
+
+  it("logs only its own phases for a list served from the cache", async () => {
+    const companyId = await seedCompany();
+    const calls = phaseLogCalls();
+    const app = createApp(companyId);
+    const read = () => request(app).get(`/api/companies/${companyId}/issues`).query({ view: "compact", limit: "20" });
+
+    const built = await read();
+    expect(built.status, JSON.stringify(built.body)).toBe(200);
+    const cached = await read();
+    expect(cached.status).toBe(200);
+    expect(cached.body).toEqual(built.body);
+
+    const logged = calls();
+    expect(logged.map((line) => line.cacheStatus)).toEqual(["miss", "hit"]);
+    expect(logged[0]!.phases).toMatchObject({ access: expect.any(Number), query: expect.any(Number) });
+    // The body of the second list comes from the first read; that read's
+    // phases are not work this request did.
+    expect(logged[1]!.phases).toEqual({ access: expect.any(Number) });
+  });
 });
