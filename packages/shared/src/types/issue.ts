@@ -715,6 +715,8 @@ export interface IssueScheduledRetry {
   scheduledRetryAt: Date | string | null;
   scheduledRetryAttempt: number;
   scheduledRetryReason: string | null;
+  /** Studio (STUDIO-0079): `ssh` while the retry waits for the machine of an `ssh` environment to answer again. */
+  waitingForEnvironmentDriver?: string | null;
   retryExhaustedReason?: string | null;
   error?: string | null;
   errorCode?: string | null;

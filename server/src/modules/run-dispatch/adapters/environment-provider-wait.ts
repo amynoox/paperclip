@@ -20,6 +20,10 @@ export async function parkEnvironmentProviderWaitInTx(tx: Db, run: HeartbeatRun,
   if (!wait) return false;
   // Studio (STUDIO-0079): the saved wait's own ceiling (12 h for an ssh environment).
   if (Date.parse(wait.waitingSince) + environmentProviderWaitCeilingMs(wait) <= now.getTime()) return false;
+  // Studio (STUDIO-0079): a person's Retry during an ssh wait asks the machine at once, even behind an earlier waiter.
+  // The request moves the due time to its own time (heartbeat/retries.ts, retryScheduledRetryNow).
+  const requestedAt = run.contextSnapshot?.retryNowRequestedAt;
+  if (wait.ceilingMs !== undefined && typeof requestedAt === "string" && requestedAt === run.contextSnapshot?.scheduledRetryAt) return false;
   const [recovered] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, run.companyId),
     eq(environmentLeases.environmentId, wait.environmentId),

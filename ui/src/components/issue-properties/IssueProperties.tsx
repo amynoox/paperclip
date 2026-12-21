@@ -2756,7 +2756,9 @@ export function IssueProperties({
           <PropertyRow label="Workspace">
             <span className="text-sm text-muted-foreground">Waiting for workspace</span>
           </PropertyRow>
-        ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "environment_provider_wait" ? (
+        ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "environment_provider_wait"
+          // Studio (STUDIO-0079): the wait for an ssh machine keeps the scheduled-retry row below.
+          && scheduledRetry.waitingForEnvironmentDriver !== "ssh" ? (
           <PropertyRow label="Sandbox">
             <span className="text-sm text-muted-foreground">Waiting for the provider</span>
           </PropertyRow>

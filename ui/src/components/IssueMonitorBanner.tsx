@@ -87,6 +87,7 @@ export function buildMonitorSurfaceCopy(
   pendingPullRequestReviews = 0,
   issueStatus?: string,
   hasActiveRun = false,
+  waitingForEnvironmentDriver?: string | null,
 ): MonitorSurfaceCopy | null {
   if (!isWaitingMonitorState(derived.state) || !derived.nextCheckAt) return null;
   if (derived.source === "monitor" && hasActiveRun) return null;
@@ -106,7 +107,8 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
-  if (derived.source === "scheduled-retry" && scheduledRetryReason === "environment_provider_wait") {
+  // Studio (STUDIO-0079): the wait for an ssh machine reads as the ordinary scheduled retry below, with its time.
+  if (derived.source === "scheduled-retry" && scheduledRetryReason === "environment_provider_wait" && waitingForEnvironmentDriver !== "ssh") {
     return {
       bannerTitle: "Waiting for the sandbox provider",
       stripTitle: "Waiting for the sandbox provider",
@@ -207,7 +209,8 @@ function useMonitorSurfaceCopy(issue: Issue, pendingPullRequestReviews: number, 
     return derived.source === "monitor" && areAutomaticMonitorChecksPaused(issue) ? null : derived.nextCheckAt;
   }, [issue]);
   const now = useMonitorCountdown(nextCheckAt);
-  return useMemo(() => buildMonitorSurfaceCopy(deriveMonitorState(issue, now), now, issue.scheduledRetry?.scheduledRetryReason, pendingPullRequestReviews, issue.status, hasActiveRun), [issue, now, pendingPullRequestReviews, hasActiveRun]);
+  return useMemo(() => buildMonitorSurfaceCopy(deriveMonitorState(issue, now), now, issue.scheduledRetry?.scheduledRetryReason, pendingPullRequestReviews, issue.status, hasActiveRun,
+    issue.scheduledRetry?.waitingForEnvironmentDriver), [issue, now, pendingPullRequestReviews, hasActiveRun]);
 }
 
 function CheckNowButton({
