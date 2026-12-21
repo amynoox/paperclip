@@ -219,36 +219,8 @@ export function allowsDependencyBlockedWake(
   );
 }
 
-/**
- * STUDIO-0086: the mark of a plugin's wake let through on an issue with unresolved blockers,
- * `pluginBlockedWake: { pluginId, reason }`, read when its reason is one of the closed list and is the reason of the
- * wake. A retry the server creates keeps the context but not the wake reason (`serverRetry`). The mark alone admits
- * nothing: the caller verifies the requester and the plugin against server state (services/plugin-blocked-wake.ts).
- */
-export const PLUGIN_BLOCKED_WAKE_KEY = "pluginBlockedWake";
-
-export function readPluginBlockedWake(
-  contextSnapshot: unknown,
-  allowedReasons: readonly string[],
-): { pluginId: string; reason: string; serverRetry: boolean } | null {
-  const context = parseObject(contextSnapshot);
-  const mark = parseObject(context[PLUGIN_BLOCKED_WAKE_KEY]);
-  const pluginId = readNonEmptyString(mark.pluginId);
-  const reason = readNonEmptyString(mark.reason);
-  if (!pluginId || !reason || !allowedReasons.includes(reason)) return null;
-  const serverRetry = readNonEmptyString(context.retryOfRunId) !== null;
-  if (!serverRetry && readNonEmptyString(context.wakeReason) !== reason) return null;
-  return { pluginId, reason, serverRetry };
-}
-
-/**
- * STUDIO-0093: whether a wake context carries a plugin's blocked-issue mark, whatever its wake reason is by now. Such a
- * wake never merges with another wake: merged, it loses its reason or its requester, and with them its way past the
- * blockers (`readPluginBlockedWake`, services/plugin-blocked-wake.ts).
- */
-export function carriesPluginBlockedWake(contextSnapshot: unknown): boolean {
-  return readNonEmptyString(parseObject(parseObject(contextSnapshot)[PLUGIN_BLOCKED_WAKE_KEY]).pluginId) !== null;
-}
+// STUDIO-0086 and STUDIO-0093: the mark of a plugin's wake on a blocked issue, shared with services/plugin-blocked-wake.ts.
+export { PLUGIN_BLOCKED_WAKE_KEY, carriesPluginBlockedWake, readPluginBlockedWake } from "../../../lib/plugin-blocked-wake-mark.js";
 
 export function isResolvedInteractionContinuationWakeContext(contextSnapshot: unknown): boolean {
   const context = parseObject(contextSnapshot);
