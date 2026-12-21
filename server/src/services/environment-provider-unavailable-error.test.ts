@@ -87,7 +87,7 @@ describe("readTransientEnvironmentProviderFailure", () => {
       code: 255, stderr: "ssh: connect to host 203.0.113.10 port 22: Connection timed out\n" }));
     expect(readTransientEnvironmentProviderFailure(probe)).toEqual({ errorCode: "ETIMEDOUT" });
     const denied = withSshConnectFailureCause(Object.assign(new Error("Command failed: ssh ..."), {
-      code: 255, stderr: "codex@host: Permission denied (publickey).\n" }));
+      code: 255, stderr: "worker@host: Permission denied (publickey).\n" }));
     expect(readTransientEnvironmentProviderFailure(denied)).toBeNull();
   });
 

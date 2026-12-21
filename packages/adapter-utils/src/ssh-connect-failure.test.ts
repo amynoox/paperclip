@@ -25,7 +25,7 @@ describe("sshConnectFailureCode", () => {
   });
 
   it.each([
-    "codex@203.0.113.10: Permission denied (publickey).",
+    "worker@203.0.113.10: Permission denied (publickey).",
     "Host key verification failed.",
     "ssh: Could not resolve hostname worker-b: Name or service not known",
     // A session that was open and then closed is not a connection that never happened.
@@ -37,7 +37,7 @@ describe("sshConnectFailureCode", () => {
   });
 
   it("never maps a failure after the remote command printed something", () => {
-    const ran = Object.assign(failure("ssh: connect to host h port 22: Connection timed out"), { stdout: "/Users/codex/paperclip-workspace\n" });
+    const ran = Object.assign(failure("ssh: connect to host h port 22: Connection timed out"), { stdout: "/home/worker/workspace\n" });
     expect(sshConnectFailureCode(ran)).toBeNull();
     expect(sshConnectFailureCode(Object.assign(failure("ssh: connect to host h port 22: Connection timed out"), { stdout: "" }))).toBe("ETIMEDOUT");
   });
