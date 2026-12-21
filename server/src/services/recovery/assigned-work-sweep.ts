@@ -128,6 +128,9 @@ export type AssignedWorkDeps = {
   /** Studio (STUDIO-0042): the end of the bound of an adapter-declared wait
    * the assignee's latest run on the task ended in, or null. */
   adapterDeclaredWaitUntil?: (scope: { companyId: string; issueId: string; agentId: string }) => Promise<Date | null>;
+  /** Studio (STUDIO-0083): a blocked task stays blocked because its automatic
+   * continuation could not start, or its allowance is used up. */
+  blockedTaskNotContinued?: (scope: { companyId: string; issueId: string }) => Promise<unknown>;
   /** Shared owner proof, injectable for tests. */
   proveOwner?: (stamp: LocalOwnerStamp) => Promise<OwnerProof>;
   now?: () => Date;
@@ -785,6 +788,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       ? await automaticRunCreationHeldUntil(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
     if (heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: heldUntil };
     const claimed = await claimContinuation(issue, at);
+    if (claimed.kind === "capped" && issue.status === "blocked") await deps.blockedTaskNotContinued?.({ companyId: issue.companyId, issueId: issue.id });
     if (claimed.kind !== "claimed") return { verdict, outcome: claimed.kind === "capped" ? "deferred_cap" : claimed.kind === "changed" ? "changed" : "deferred_rate_limit",
       retryAt: claimed.kind === "changed" ? null : claimed.retryAt };
     repairTimes.push(at.getTime());
@@ -831,10 +835,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // stuck one, or a refused wake, stays a violation spaced by the claim; a block lifted for it is put back.
     const continued = !run && !continuedBefore && await wakeBecameFreshContinuation(db, issue.companyId, issue.id);
     if (!run) await release();
-    if (!run && !continued && claimed.restoredTo) await revertRestoredBlock(issue, claimed);
+    const blockedAgain = !run && !continued && claimed.restoredTo ? await revertRestoredBlock(issue, claimed) : false;
     await settleContinuationActivity(claimed, claimed.reason, run || continued ? "queued" : "not_started", continued
       ? { continuedFromSavedWork: "true" }
       : { ...(fresh?.kind === "person_owned" ? { waitingFor: fresh.reason } : {}), ...(run ? {} : refusal) });
+    if (blockedAgain) await deps.blockedTaskNotContinued?.({ companyId: issue.companyId, issueId: issue.id });
     return { verdict: claimed.verdict, outcome: run || continued ? "repaired" : "enqueue_refused", retryAt: claimed.nextCheckAt };
   }
 
@@ -1038,24 +1043,26 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   }
 
   /** Put back a block lifted for a continuation that admission refused, when
-   * nothing changed the task since: same status version, nothing pending. */
-  async function revertRestoredBlock(issue: IssueRow, claimed: Claimed) {
-    await db.transaction(async tx => {
+   * nothing changed the task since: same status version, nothing pending.
+   * Returns whether the task is blocked again. */
+  async function revertRestoredBlock(issue: IssueRow, claimed: Claimed): Promise<boolean> {
+    return db.transaction(async tx => {
       const [current] = await tx.select(issueColumns).from(issues)
         .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
-      if (!current || current.status !== claimed.restoredTo || current.statusVersion !== claimed.restoredStatusVersion) return;
+      if (!current || current.status !== claimed.restoredTo || current.statusVersion !== claimed.restoredStatusVersion) return false;
       const [pendingWake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, issue.companyId), inArray(agentWakeupRequests.status, PENDING_WAKE_STATUSES),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(1);
       const [activeRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`)).limit(1);
-      if (pendingWake || activeRun) return;
+      if (pendingWake || activeRun) return false;
       await issueService(tx as unknown as Db).update(issue.id, { status: "blocked" }, tx);
       // Keep the original block record: its time (the stale window counts
       // from it), its declared unblock action, and that its owner was told.
       await tx.update(issues).set({ blockedTransitionAt: claimed.blockedTransitionAt, unblockDescriptor: claimed.unblockDescriptor,
         blockedOwnerNotifiedAt: claimed.blockedOwnerNotifiedAt }).where(eq(issues.id, issue.id));
+      return true;
     });
   }
 

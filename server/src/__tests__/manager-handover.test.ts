@@ -35,6 +35,10 @@ import {
   handIssueToManager,
   wakeManagerOfBlockedIssue,
 } from "../services/recovery/manager-handover.js";
+import { recoveryService } from "../services/recovery/service.js";
+import { ASSIGNED_WORK_CONTINUED_ACTION, STRANDED_TRANSIENT_CONTINUED_OUTCOME } from "../services/recovery/assigned-work-sweep.js";
+import { CONTINUATION_CAP } from "../services/recovery/assigned-work-invariant.js";
+import { STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS } from "../services/recovery/stranded-hold-continuation.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -800,5 +804,160 @@ describePostgres("a ticket the worker router refuses goes to the role's direct m
       expect(await db.select().from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.companyId, g.companyId), eq(agentWakeupRequests.reason, BOARD_WAKE)))).toHaveLength(0);
     }, 180_000);
+
+    // The server continues some Board holds by itself, when their cause is temporary (stranded-hold-continuation.ts).
+    // The Board is not needed then: nobody is woken. The manager is woken, once, when that continuation does not succeed
+    // and the ticket stays blocked.
+    describe("a hold the server continues by itself", () => {
+      const NOT_CONTINUED = "This ticket of Dev Unity was blocked (`stranded_assigned_issue`) and the server was to continue it by itself. "
+        + "That automatic continuation did not succeed and the ticket is still blocked for the Board. "
+        + "CTO, its direct manager, is woken once to look at it: settle the recovery action if the way forward is clear, or tell the operator. "
+        + "The ticket stays blocked and stays assigned as it is.";
+      // The queue, reduced to its rows. `admitRole` false: the relaunch of the role is refused.
+      const service = (admitRole = true) => recoveryService(db, {
+        enqueueWakeup: async (agentId, opts) => {
+          const reason = opts?.reason ?? null;
+          if (reason !== BOARD_WAKE && !admitRole) return null;
+          const [companyOfAgent] = await db.select({ companyId: agents.companyId }).from(agents).where(eq(agents.id, agentId));
+          const [wake] = await db.insert(agentWakeupRequests).values({
+            companyId: companyOfAgent!.companyId, agentId, source: "automation", triggerDetail: "system", reason,
+            payload: opts?.payload ?? null, idempotencyKey: opts?.idempotencyKey ?? null, status: "queued",
+          }).returning();
+          // The manager's run is not the subject here: its wake is not left pending on the ticket.
+          if (reason === BOARD_WAKE) await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.id, wake!.id));
+          return { id: wake!.id } as never;
+        },
+        scheduleRecoveryRetry: async () => null,
+      });
+      /** A workspace setup that failed before any provider work: the server tries again by itself. */
+      const TEMPORARY = "setup_failed";
+      async function block(f: Fixture, run: PriorRun) {
+        const runId = await priorRun(f, run);
+        const [latestRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        const issue = await issueOf(f.issueId);
+        await service().escalateStrandedAssignedIssue({
+          issue, previousStatus: issue.status as "todo" | "in_progress", latestRun: latestRun!, comment: "It could not start.",
+        });
+        expect(await issueOf(f.issueId)).toMatchObject({ status: "blocked", assigneeAgentId: f.agentId });
+        const active = (await actionsOf(f.issueId)).filter((action) => action.status === "active");
+        expect(active).toHaveLength(1);
+        expect(active[0]).toMatchObject({ kind: "stranded_assigned_issue", ownerType: "board", evidence: { latestRunId: runId } });
+        return { runId, actionId: active[0]!.id };
+      }
+      /** The assigned-work sweep on the ticket, past the spacing between two continuations. */
+      async function continueTicket(f: Fixture, admitRole = true) {
+        const result = await service(admitRole).assignedWork.checkIssue({ companyId: f.companyId, issueId: f.issueId });
+        await db.update(activityLog).set({ createdAt: new Date(Date.now() - 2 * 60 * 60_000) })
+          .where(and(eq(activityLog.entityId, f.issueId), eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION)));
+        await db.update(agentWakeupRequests).set({ status: "completed" })
+          .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "queued")));
+        return result?.outcome;
+      }
+      const boardWakes = (f: Fixture) => wakesOf(f.companyId, f.managerId, BOARD_WAKE);
+      async function expectNobodyWoken(f: Fixture) {
+        expect(await boardWakes(f)).toHaveLength(0);
+        expect(await managerNotices(f.issueId)).toHaveLength(0);
+      }
+      async function expectWokenOnce(f: Fixture, actionId: string) {
+        const wakes = await boardWakes(f);
+        expect(wakes.map((wake) => wake.idempotencyKey)).toEqual([`board-recovery-manager-wake:${actionId}`]);
+        const notices = await managerNotices(f.issueId);
+        expect(notices.map((notice) => notice.body)).toEqual([NOT_CONTINUED]);
+        expect(wakes[0]!.payload).toMatchObject({ issueId: f.issueId, commentId: notices[0]!.id, recoveryActionId: actionId });
+      }
+
+      it("wakes no manager and writes no notice: the server continues the ticket", async () => {
+        const f = await seed("in_progress", []);
+        const { actionId } = await block(f, { minutesAgo: 10, errorCode: TEMPORARY });
+        await expectNobodyWoken(f);
+        // The pass over the active holds leaves it too, and comes back when the hold would be too old to be continued.
+        const [run] = await runsOf(f.companyId, f.agentId);
+        expect(await service().reconcileActiveRecoveryActions({ companyId: f.companyId }))
+          .toMatchObject({ blockerStallRetryAt: run!.finishedAt!.getTime() + STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS + 1_000 });
+        await expectNobodyWoken(f);
+        expect(await continueTicket(f)).toBe("repaired");
+        expect(await issueOf(f.issueId)).toMatchObject({ status: "in_progress", assigneeAgentId: f.agentId });
+        expect((await actionsOf(f.issueId))[0]).toMatchObject({ id: actionId, status: "resolved", resolutionNote: STRANDED_TRANSIENT_CONTINUED_OUTCOME });
+        await expectNobodyWoken(f);
+      }, 180_000);
+
+      it("whose relaunch cannot start wakes the manager once, and not at the next refusals", async () => {
+        const f = await seed("in_progress", []);
+        const { actionId } = await block(f, { minutesAgo: 10, errorCode: TEMPORARY });
+        expect(await continueTicket(f, false)).toBe("enqueue_refused");
+        expect((await issueOf(f.issueId)).status).toBe("blocked");
+        await expectWokenOnce(f, actionId);
+        expect(await continueTicket(f, false)).toBe("enqueue_refused");
+        await service().reconcileActiveRecoveryActions({ companyId: f.companyId });
+        expect((await issueOf(f.issueId)).status).toBe("blocked");
+        await expectWokenOnce(f, actionId);
+      }, 180_000);
+
+      it("whose allowance of continuations is used up wakes the manager once", async () => {
+        const f = await seed("in_progress", []);
+        const { actionId } = await block(f, { minutesAgo: 10, errorCode: TEMPORARY });
+        for (let index = 0; index < CONTINUATION_CAP; index += 1) {
+          await db.insert(activityLog).values({
+            companyId: f.companyId, actorType: "system", actorId: "system", action: ASSIGNED_WORK_CONTINUED_ACTION,
+            entityType: "issue", entityId: f.issueId, details: { outcome: "queued" }, createdAt: new Date(Date.now() - (50 - index) * 60_000),
+          });
+        }
+        const check = () => service().assignedWork.checkIssue({ companyId: f.companyId, issueId: f.issueId });
+        expect(await check()).toMatchObject({ outcome: "deferred_cap" });
+        await expectWokenOnce(f, actionId);
+        expect(await check()).toMatchObject({ outcome: "deferred_cap" });
+        expect((await issueOf(f.issueId)).status).toBe("blocked");
+        await expectWokenOnce(f, actionId);
+      }, 180_000);
+
+      it("whose relaunch fails and blocks the ticket again wakes the manager at that block, once until a run succeeds", async () => {
+        const f = await seed("in_progress", []);
+        await block(f, { minutesAgo: 50, errorCode: TEMPORARY });
+        expect(await continueTicket(f)).toBe("repaired");
+        await expectNobodyWoken(f);
+        const second = await block(f, { minutesAgo: 40, errorCode: TEMPORARY });
+        await expectWokenOnce(f, second.actionId);
+        // Continued and blocked again: the manager already looks at it.
+        expect(await continueTicket(f)).toBe("repaired");
+        await block(f, { minutesAgo: 30, errorCode: TEMPORARY });
+        await expectWokenOnce(f, second.actionId);
+        // The relaunch works. A later temporary failure is a new one: nobody is woken for it.
+        expect(await continueTicket(f)).toBe("repaired");
+        await priorRun(f, { minutesAgo: 0, errorCode: null, status: "succeeded", durationMinutes: 0 });
+        await block(f, { minutesAgo: 10, errorCode: TEMPORARY });
+        await expectWokenOnce(f, second.actionId);
+      }, 180_000);
+
+      it("that grew too old to be continued wakes the manager once", async () => {
+        const f = await seed("in_progress", []);
+        const { runId, actionId } = await block(f, { minutesAgo: 10, errorCode: TEMPORARY });
+        const pass = () => service().reconcileActiveRecoveryActions({ companyId: f.companyId });
+        await pass();
+        await expectNobodyWoken(f);
+        await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS - 60_000) })
+          .where(eq(heartbeatRuns.id, runId));
+        expect(await pass()).toMatchObject({ blockerStallRetryAt: null });
+        await expectWokenOnce(f, actionId);
+        await pass(); await pass();
+        await expectWokenOnce(f, actionId);
+      }, 180_000);
+
+      it("is told apart from a hold only the Board can settle, which wakes the manager at once, also after a continuation", async () => {
+        const f = await seed("in_progress", []);
+        const boardOnly = { errorCode: "claude_auth_required" };
+        const first = await block(f, { minutesAgo: 60, ...boardOnly });
+        const notice = "This ticket of Dev Unity was blocked with a recovery action only the Board can settle (`stranded_assigned_issue`). ";
+        expect((await managerNotices(f.issueId)).map((row) => row.body.startsWith(notice))).toEqual([true]);
+        expect((await boardWakes(f)).map((wake) => wake.idempotencyKey)).toEqual([`board-recovery-manager-wake:${first.actionId}`]);
+        const g = await seed("in_progress", []);
+        await block(g, { minutesAgo: 50, errorCode: TEMPORARY });
+        expect(await continueTicket(g)).toBe("repaired");
+        await expectNobodyWoken(g);
+        const second = await block(g, { minutesAgo: 40, ...boardOnly });
+        expect((await managerNotices(g.issueId)).map((row) => row.body.startsWith(notice))).toEqual([true]);
+        await service().reconcileActiveRecoveryActions({ companyId: g.companyId });
+        expect((await boardWakes(g)).map((wake) => wake.idempotencyKey)).toEqual([`board-recovery-manager-wake:${second.actionId}`]);
+      }, 180_000);
+    });
   });
 });

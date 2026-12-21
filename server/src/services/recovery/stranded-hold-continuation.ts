@@ -27,6 +27,14 @@ export type StrandedHoldRun = {
   runnerProfileJson?: unknown;
 };
 
+/** When a hold on this run grows too old for the server to continue it. */
+export function strandedHoldAgesOutAt(run: Pick<StrandedHoldRun, "errorCode" | "executionRecovery" | "finishedAt">): Date | null {
+  if (!run.finishedAt) return null;
+  const maxAge = isSetupFailureBeforeProviderWork({ errorCode: run.errorCode, resultJson: { executionRecovery: run.executionRecovery } })
+    ? STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS : STRANDED_CONTINUATION_MAX_AGE_MS;
+  return new Date(run.finishedAt.getTime() + maxAge);
+}
+
 export function strandedHoldContinuesAutomatically(
   hold: { kind: string; ownerType: string },
   run: StrandedHoldRun | null,
@@ -35,9 +43,7 @@ export function strandedHoldContinuesAutomatically(
 ): boolean {
   if (hold.kind !== STRANDED_KIND || hold.ownerType !== "board") return false;
   if (!run || !assigneeAgentId || run.agentId !== assigneeAgentId || !run.finishedAt) return false;
-  const maxAge = isSetupFailureBeforeProviderWork({ errorCode: run.errorCode, resultJson: { executionRecovery: run.executionRecovery } })
-    ? STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS : STRANDED_CONTINUATION_MAX_AGE_MS;
-  if (now.getTime() - run.finishedAt.getTime() > maxAge) return false;
+  if (now.getTime() > strandedHoldAgesOutAt(run)!.getTime()) return false;
   return strandedRunCauseIsTemporary(run);
 }
 

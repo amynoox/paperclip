@@ -316,6 +316,8 @@ export const BOARD_BLOCK_MANAGER_NOTICE_TITLE = "Blocked for the Board: the mana
  * the manager, and wakes it on that comment, as a person's comment would.
  * Not woken: a role without a manager (the CEO), a manager that is not invokable, and a manager whose own run is the
  * one that led to the block.
+ * A hold the server continues by itself wakes nobody (board-hold-manager-wake.ts); `afterContinuation` says that this
+ * continuation did not succeed and that the ticket is still blocked.
  */
 export async function wakeManagerOfBlockedIssue(
   db: Db,
@@ -325,6 +327,7 @@ export async function wakeManagerOfBlockedIssue(
     recoveryActionId: string;
     cause: string;
     sourceRun: { id: string; agentId: string | null; errorCode?: string | null } | null;
+    afterContinuation?: boolean;
   },
 ): Promise<{ woken: true; managerAgentId: string } | { woken: false; reason: "no_assignee" | "no_manager" | "manager_not_invokable" | "manager_is_the_cause" }> {
   if (!input.issue.assigneeAgentId) return { woken: false, reason: "no_assignee" };
@@ -338,7 +341,9 @@ export async function wakeManagerOfBlockedIssue(
   if (!(await evaluateAgentInvokabilityFromDb(db, manager)).invokable) return { woken: false, reason: "manager_not_invokable" };
   const comment = await issueService(db).addComment(
     input.issue.id,
-    `This ticket of ${role.name} was blocked with a recovery action only the Board can settle (\`${input.cause}\`). `
+    (input.afterContinuation
+      ? `This ticket of ${role.name} was blocked (\`${input.cause}\`) and the server was to continue it by itself. That automatic continuation did not succeed and the ticket is still blocked for the Board. `
+      : `This ticket of ${role.name} was blocked with a recovery action only the Board can settle (\`${input.cause}\`). `)
       + `${manager.name}, its direct manager, is woken once to look at it: settle the recovery action if the way forward is clear, or tell the operator. `
       + "The ticket stays blocked and stays assigned as it is.",
     {},

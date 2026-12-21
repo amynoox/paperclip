@@ -43,6 +43,7 @@ import {
   routerRefusalText,
 } from "./adapter-declared-wait.js";
 import { handIssueToManager, readLatestManagerHandoverAt, wakeManagerOfBlockedIssue } from "./manager-handover.js";
+import { decideManagerWakeAtBlock, wakeManagerAfterFailedContinuation, wakeManagersOfHoldsNoLongerContinued } from "./board-hold-manager-wake.js";
 import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
 import {
   CLAUDE_CODE_VERSION_FAILURE,
@@ -4366,9 +4367,12 @@ export function recoveryService(
     }
     // A child or blocker stalled on a board-owned action: tell whoever waits on it, once per stall.
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
+    // STUDIO-0083: a hold the server was to continue and no longer does is the Board's: its manager's wake is due.
+    const uncontinued = await wakeManagersOfHoldsNoLongerContinued(db, { enqueueWakeup: deps.enqueueWakeup }, { companyId: opts?.companyId })
+      .catch(error => { logger.warn({ err: error }, "Manager wakes of uncontinued holds deferred to the next sweep"); return null; });
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
-    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
+    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt, uncontinued?.retryAt].filter((at): at is number => typeof at === "number");
     return { ...result, blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed,
       blockerStallRetryAt: retryAts.length ? Math.min(...retryAts) : null };
   }
@@ -4764,7 +4768,7 @@ export function recoveryService(
     if (handed) return handed;
     const publications: ActivityPublication[] = [];
     const postCommitActions: IssuePostCommitAction[] = [];
-    const boardAction: { created?: { id: string; cause: string } } = {};
+    const boardAction: { created?: { id: string; cause: string; afterContinuation: boolean } } = {};
     const updated = await db.transaction(async (tx) => {
       // Recovery observes candidates before asynchronous policy checks. Serialize
       // its effects with operator decisions; a stale observation grants no new
@@ -4817,13 +4821,15 @@ export function recoveryService(
       for (const publication of publications) publishActivity(publication);
       await executeIssuePostCommitActions(db, postCommitActions);
       // STUDIO-0083 (L16): a block with an action only the Board can settle woke nobody. The direct manager of the
-      // role is woken once per action. A failure here never undoes the block.
+      // role is woken once per action, unless the server continues the hold by itself (board-hold-manager-wake.ts).
+      // A failure here never undoes the block.
       if (boardAction.created) {
         await wakeManagerOfBlockedIssue(db, { enqueueWakeup: deps.enqueueWakeup }, {
           issue: input.issue,
           recoveryActionId: boardAction.created.id,
           cause: boardAction.created.cause,
           sourceRun: input.latestRun,
+          afterContinuation: boardAction.created.afterContinuation,
         }).catch((error: unknown) => {
           logger.warn({ err: error, issueId: input.issue.id, recoveryActionId: boardAction.created?.id },
             "could not wake the manager of a role whose issue was blocked for the Board");
@@ -4866,7 +4872,7 @@ export function recoveryService(
     tx: DbTransaction,
     publications: ActivityPublication[],
     postCommitActions: IssuePostCommitAction[],
-    boardAction?: { created?: { id: string; cause: string } },
+    boardAction?: { created?: { id: string; cause: string; afterContinuation: boolean } },
   ) {
     // Bind implicit settings and policy reads to the held connection as well.
     const transactionIssuesSvc = issueService(tx as unknown as Db);
@@ -4920,9 +4926,9 @@ export function recoveryService(
     }, tx, publications, postCommitActions);
     if (!updated) return null;
     if (isProviderQuotaWait) return updated;
-    if (boardAction && recoveryAction.ownerType === "board" && recoveryAction.attemptCount === 1) {
-      boardAction.created = { id: recoveryAction.id, cause: recoveryCause };
-    }
+    const managerWake = boardAction
+      ? await decideManagerWakeAtBlock(tx, { hold: recoveryAction, assigneeAgentId: input.issue.assigneeAgentId }) : null;
+    if (boardAction && managerWake) boardAction.created = { id: recoveryAction.id, cause: recoveryCause, ...managerWake };
     await recordStrandedLegacyCancellationBlock(tx, recoveryAction, input.issue, input.previousStatus);
     const sourceAssigneePreserved =
       updated.assigneeAgentId === input.issue.assigneeAgentId &&
@@ -7816,6 +7822,8 @@ export function recoveryService(
     startSavedWorkRecovery: deps.startSavedWorkRecovery,
     cancelStalledQueuedRun: deps.cancelStalledQueuedRun,
     adapterDeclaredWaitUntil: readAdapterDeclaredWaitUntil,
+    blockedTaskNotContinued: scope => wakeManagerAfterFailedContinuation(db, { enqueueWakeup: deps.enqueueWakeup }, scope)
+      .catch(error => { logger.warn({ err: error, issueId: scope.issueId }, "Manager wake of an uncontinued task was not decided"); }),
   });
 
   return {
