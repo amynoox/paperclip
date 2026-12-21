@@ -48,18 +48,19 @@ export async function callRunTaskTool(input: {
   if (!runTaskToolDefinitions(input.workMode).some(tool => tool.name === input.name)) {
     throw forbidden("Task tool is unavailable in this mode");
   }
-  const args = input.name === "read_task_document" ? documentArgs.parse(input.arguments)
-    : isRunTaskWriteTool(input.name) ? responseArgs.parse(input.arguments) : taskArgs.parse(input.arguments);
+  const document = input.name === "read_task_document" ? documentArgs.parse(input.arguments) : null;
+  const answer = isRunTaskWriteTool(input.name) ? responseArgs.parse(input.arguments) : null;
+  const args = document ?? answer ?? taskArgs.parse(input.arguments);
   const taskId = taskRef.parse(args.taskId ?? input.issueId);
   let path = `/issues/${encodeURIComponent(taskId)}`;
   let key: string = "task";
   let body: unknown;
   if (input.name === "list_task_documents") { path += "/documents"; key = "documents"; }
-  else if (input.name === "read_task_document" && "key" in args) { path += `/documents/${encodeURIComponent(args.key)}`; key = "document"; }
+  else if (document) { path += `/documents/${encodeURIComponent(document.key)}`; key = "document"; }
   else if (input.name === "list_task_interactions") { path += "/interactions"; key = "interactions"; }
-  else if (isRunTaskWriteTool(input.name) && "interactionId" in args) {
-    path += `/interactions/${encodeURIComponent(args.interactionId)}/respond`;
-    key = "interaction"; body = args.response;
+  else if (answer) {
+    path += `/interactions/${encodeURIComponent(answer.interactionId)}/respond`;
+    key = "interaction"; body = answer.response;
   } else if (input.name !== "get_task") throw badRequest("Unknown task tool");
   const signal = AbortSignal.any([AbortSignal.timeout(60_000), ...(input.signal ? [input.signal] : [])]);
   signal.throwIfAborted();
