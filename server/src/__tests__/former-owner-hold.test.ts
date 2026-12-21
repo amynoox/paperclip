@@ -9,7 +9,9 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { runningProcesses, type AdapterExecutionContext, type AdapterExecutionResult } from "../adapters/index.ts";
 import { heartbeatService } from "../services/heartbeat.ts";
-import { getExecutionBlocker, legacyHoldReleasedForNewOwnerPredicate } from "../services/execution-blocker.js";
+import {
+  getExecutionBlocker, legacyHoldReleasedForNewOwnerPredicate, restoreHoldReleasedForCurrentOwnerPredicate,
+} from "../services/execution-blocker.js";
 import { listExecutionHolds } from "../services/execution-hold.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
@@ -204,6 +206,40 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await released(await seed({ lease: { status: "pending_cleanup" } }))).toBe(false);
     expect(await released(await seed({ lease: { cleanupStatus: "failed" } }))).toBe(false);
     expect(await released(await seed({ assignee: "cto" }))).toBe(false);
+  });
+
+  // Production, 6 Dec 2026: the rule compared `stopped.id::text`, so each reading went through every run of the company
+  // and unpacked each run's result_json (about 7 GB of reads, 69 s for one held task), for every held task of every
+  // task list. The stopped run is read by its key; a malformed id releases nothing and raises nothing.
+  it("the rule reads the stopped run by its key, through runId or sourceRunId", async () => {
+    const released = async (f: Fixture) => (await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.id, f.actionId), legacyHoldReleasedForNewOwnerPredicate()))).length === 1;
+    const bySource = await seed();
+    await db.update(issueRecoveryActions).set({ evidence: { sourceRunId: bySource.ctoRunId, automaticRecovery: { replay: "blocked" } } })
+      .where(eq(issueRecoveryActions.id, bySource.actionId));
+    expect(await released(bySource)).toBe(true);
+    const malformed = await seed({ evidence: { runId: "not-a-run" } });
+    expect(await released(malformed)).toBe(false);
+    const upper = await seed();
+    await db.update(issueRecoveryActions).set({ evidence: { runId: upper.ctoRunId.toUpperCase(), automaticRecovery: { replay: "blocked" } } })
+      .where(eq(issueRecoveryActions.id, upper.actionId));
+    expect(await released(upper)).toBe(false);
+
+    // A company with many runs, as in production, so the planner weighs the key against the company's indexes.
+    await db.insert(heartbeatRuns).values(Array.from({ length: 3000 }, () => ({ companyId: bySource.companyId,
+      agentId: bySource.cto, runtimeMode: "legacy", invocationSource: "assignment", status: "cancelled",
+      finishedAt: new Date(), resultJson: { reassignmentStopConfirmed: true } })));
+    await db.execute(sql`analyze heartbeat_runs`);
+    const plan = await db.transaction(async tx => {
+      await tx.execute(sql`set local enable_seqscan = off`);
+      const query = tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.id, bySource.actionId), legacyHoldReleasedForNewOwnerPredicate(),
+        sql`not ${restoreHoldReleasedForCurrentOwnerPredicate()}`));
+      const rows = await tx.execute(sql`explain (costs off) ${query}`);
+      return (Array.from(rows as Iterable<Record<string, string>>)).map(row => Object.values(row)[0]).join(String.fromCharCode(10));
+    });
+    expect(plan).not.toMatch(/Seq Scan on heartbeat_runs stopped/);
+    expect(plan.match(/Index Scan using heartbeat_runs_pkey on heartbeat_runs stopped/g)?.length).toBe(2);
   });
 
   it("still holds the task when the cut run's agent is the participant a pending review waits on", async () => {
