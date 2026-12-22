@@ -5142,6 +5142,16 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/comments/by-client-request/{clientRequestId}",
+  tags: ["issues"],
+  summary: "Check whether the caller's own comment was recorded",
+  description: "Read-back for a comment write whose response was lost. Finds only a comment the caller authored under this clientRequestId; 404 with outcome not_recorded otherwise.",
+  request: { params: z.object({ id: z.string(), clientRequestId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
   method: "post",
   path: "/api/issues/{id}/comments",
   tags: ["issues"],
