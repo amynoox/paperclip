@@ -64,7 +64,7 @@ import { verifyIssueMonitorWake } from "../../../services/issue-monitors.js";
 import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
 import { verifyPluginBlockedWake } from "../../../services/plugin-blocked-wake.js";
 import { verifyOwnIssueInteractionWake } from "../../../services/addressee-wake-issue.js";
-import { verifyCoordinationRunWake } from "../../../services/coordination-run.js";
+import { isBoundedCoordinationRunWake, verifyCoordinationRunWake } from "../../../services/coordination-run.js";
 import {
   issueTreeControlService,
   isVerifiedIssueTreeControlInteractionWake,
@@ -615,6 +615,10 @@ export function createPostgresRunDispatchAdapter(
     facts.issueStatus = issue.status;
     facts.continuesNoWorkRunOnBlockedTask = retryReasonKind === "native_safe_replacement" && issue.status === "blocked"
       && await continuesNoWorkRunOnBlockedTask(dbOrTx as unknown as Db, { companyId: input.companyId, runId: input.runId });
+    // STUDIO-0191: a coordination run was asked for on the blocked task; its replacement is not a run the block overtook.
+    facts.replacesCoordinationRunOnBlockedTask = retryReasonKind === "native_safe_replacement" && issue.status === "blocked"
+      && await isBoundedCoordinationRunWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId, agentId: input.agentId,
+        contextSnapshot: input.contextSnapshot });
     facts.issueAssigneeAgentId = issue.assigneeAgentId;
     facts.issueExecutionRunId = issue.executionRunId;
     facts.issueCheckoutRunId = issue.checkoutRunId;
@@ -904,7 +908,11 @@ export function createPostgresRunDispatchAdapter(
     const replacementReadiness = issue && retryReasonKind === "native_safe_replacement"
       ? (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)
       : null;
+    // STUDIO-0191: a requested coordination run passes here as at the scheduled-retry gate, blocked status included.
+    const replacesCoordinationRun = Boolean(replacementReadiness && !replacementReadiness.isDependencyReady
+      && await verifyCoordinationRunWake(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context }));
     const readiness = replacementReadiness && !replacementReadiness.isDependencyReady && (
+      replacesCoordinationRun ||
       (context.blockerStall && await verifyBlockerStallWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId,
         contextSnapshot: context, requestedByActorType: null })) ||
       await verifyIssueMonitorWake(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context })
@@ -918,6 +926,7 @@ export function createPostgresRunDispatchAdapter(
       issueId,
       retryReasonKind,
       continuesNoWorkRunOnBlockedTask: continuesNoWorkRun,
+      replacesCoordinationRunOnBlockedTask: replacesCoordinationRun,
       dependenciesBlocked: readiness && !readiness.isDependencyReady && !continuesNoWorkRun ? {
         unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
         unresolvedBlockerCount: readiness.unresolvedBlockerCount,
