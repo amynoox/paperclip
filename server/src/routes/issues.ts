@@ -4660,6 +4660,9 @@ export function issueRoutes(
           errorCode: "scheduled_retry_superseded",
           eventMessage: "run cancelled because a comment superseded the scheduled retry",
           eventPayload: { issueId: input.issue.id },
+          // STUDIO-0073: the comment that supersedes this retry wakes the assignee itself. An automatic continuation
+          // filed here would work on the message first, and the message would then get a second run of its own.
+          suppressImmediateRecovery: true,
         },
       );
       if (cancelled?.status !== "cancelled") return null;
