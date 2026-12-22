@@ -317,6 +317,10 @@ export type CancelRunOptions = {
     terminationGraceMs?: number;
     /** Caller is immediately scheduling an explicit successor path. */
     suppressImmediateRecovery?: boolean;
+    /** STUDIO-0066: the request that cancels this run comes from the run itself
+     * (an agent handing its task over, or cancelling it). Close the run at once, but
+     * let its provider receive the answer and end its turn: no signal, no abort. */
+    requestedByOwnTurn?: boolean;
     /** Settle a durable Stop. Only a fresh executor that exited before dispatch
      * can acknowledge it without waiting for another controller. */
     nativeStopRecovery?: { exitedBeforeDispatch: boolean };
@@ -1550,12 +1554,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         throw pendingProcessCancellation.error;
       return getRun(run.id);
     }
-    const running = runningProcesses.get(run.id);
     const stopOwnership =
       run.runtimeMode !== "native"
         ? captureAdapterStopOwnership(run.id)
         : undefined;
     const control = stopOwnership?.control;
+    // STUDIO-0066: a legacy run that gives its own task away is waiting for the
+    // answer of that very request. Its process is left alone: it stays
+    // registered, still holds the task (the new assignee's wake is kept until it
+    // is gone), and no stop receipt is written for it. An adapter that owns its
+    // cancellation keeps its own Stop.
+    const finishesOwnTurn = options.requestedByOwnTurn === true && run.runtimeMode === "legacy" && !control;
+    const running = finishesOwnTurn ? undefined : runningProcesses.get(run.id);
     // Capture the existing adapter owner before waiting on the run lock. Then
     // atomically fence preparation and refresh the selected runtime, so Stop
     // cannot miss a native handoff that won after its first read.
@@ -1857,7 +1867,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }
       })();
       let cancelled = cancellation.run;
-      if (cancelled?.status === "cancelled") {
+      // The steered session of a run that ends its own turn is closed by the
+      // controller lease, whose next renewal is refused for a cancelled run.
+      if (cancelled?.status === "cancelled" && !finishesOwnTurn) {
         abortRunPreparation(run.id, reason);
       }
       // STUDIO-0053: the server ended a stopped legacy run that had launched no process. A failure here must
@@ -1874,7 +1886,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }
       }
       // STUDIO-0159: the same record for a legacy run stopped before the dispatch gate without any adapter control yet.
-      if (cancelled && !control && !running && cancelled.status === "cancelled" && cancelled.runtimeMode === "legacy" &&
+      // Never for a run that made the request itself: its process exists.
+      if (cancelled && !control && !running && !finishesOwnTurn && cancelled.status === "cancelled" && cancelled.runtimeMode === "legacy" &&
           cancelled.executionStage === "preparing") {
         try {
           if (await markStopsBeforeDispatchGate(db, { runId: run.id })) {
