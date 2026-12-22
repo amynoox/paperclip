@@ -124,8 +124,8 @@ import {
   agentConfigurationDoc as openclawGatewayAgentConfigurationDoc,
   models as openclawGatewayModels,
 } from "@paperclipai/adapter-openclaw-gateway";
-import { listCodexModels, refreshCodexModels } from "./codex-models.js";
-import { listClaudeModels, refreshClaudeModels } from "./claude-models.js";
+import { listCodexModels, publishedCodexModels, refreshCodexModels } from "./codex-models.js";
+import { listClaudeModels, publishedClaudeModels, refreshClaudeModels } from "./claude-models.js";
 import { listCursorModels } from "./cursor-models.js";
 import {
   execute as piExecute,
@@ -1237,24 +1237,34 @@ export function canRefreshAdapterModels(type: string): boolean {
   return Boolean(adapter?.refreshModels || adapter?.listModels);
 }
 
-export async function listAdapterModels(type: string): Promise<{ id: string; label: string }[]> {
-  const declaredModels = declaredModelsForAdapter(type);
-  if (declaredModels) return declaredModels;
-  const adapter = findActiveServerAdapter(type);
-  if (!adapter) return [];
-  if (adapter.listModels) {
-    const discovered = await adapter.listModels();
-    if (discovered.length > 0) return discovered;
-  }
-  return adapter.models ?? [];
+// STUDIO-0168: the public lists live in this server, out of reach of an external adapter that takes
+// the place of a built-in engine. That adapter keeps running the agents. When it finds no model
+// beyond its own fixed list, the public list a refresh brought back is served in its place; an
+// adapter that discovers models itself keeps its own answer.
+const publicModelCatalogs = new Map<string, {
+  refresh: () => Promise<unknown>;
+  published: () => Promise<{ id: string; label: string }[] | null>;
+}>([
+  ["claude_local", { refresh: refreshClaudeModels, published: publishedClaudeModels }],
+  ["codex_local", { refresh: refreshCodexModels, published: publishedCodexModels }],
+]);
+
+async function publishedModelsBehindOverride(
+  type: string,
+  adapter: ServerAdapterModule,
+  own: { id: string }[],
+  refresh: boolean,
+): Promise<{ id: string; label: string }[] | null> {
+  const catalog = hasActiveAdapterOverride(type) ? publicModelCatalogs.get(type) : undefined;
+  if (!catalog) return null;
+  const fixedIds = new Set((adapter.models ?? []).map((model) => model.id));
+  if (own.some((model) => !fixedIds.has(model.id))) return null;
+  if (refresh) await catalog.refresh();
+  return catalog.published();
 }
 
-export async function refreshAdapterModels(type: string): Promise<{ id: string; label: string }[]> {
-  const declaredModels = declaredModelsForAdapter(type);
-  if (declaredModels) return declaredModels;
-  const adapter = findActiveServerAdapter(type);
-  if (!adapter) return [];
-  if (adapter.refreshModels) {
+async function modelsOfAdapter(adapter: ServerAdapterModule, refresh: boolean): Promise<{ id: string; label: string }[]> {
+  if (refresh && adapter.refreshModels) {
     const refreshed = await adapter.refreshModels();
     if (refreshed.length > 0) return refreshed;
   }
@@ -1263,6 +1273,23 @@ export async function refreshAdapterModels(type: string): Promise<{ id: string; 
     if (discovered.length > 0) return discovered;
   }
   return adapter.models ?? [];
+}
+
+async function modelsForType(type: string, refresh: boolean): Promise<{ id: string; label: string }[]> {
+  const declaredModels = declaredModelsForAdapter(type);
+  if (declaredModels) return declaredModels;
+  const adapter = findActiveServerAdapter(type);
+  if (!adapter) return [];
+  const own = await modelsOfAdapter(adapter, refresh);
+  return (await publishedModelsBehindOverride(type, adapter, own, refresh)) ?? own;
+}
+
+export async function listAdapterModels(type: string): Promise<{ id: string; label: string }[]> {
+  return modelsForType(type, false);
+}
+
+export async function refreshAdapterModels(type: string): Promise<{ id: string; label: string }[]> {
+  return modelsForType(type, true);
 }
 
 export function listServerAdapters(): ServerAdapterModule[] {

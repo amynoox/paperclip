@@ -98,6 +98,12 @@ function currentModels(): AdapterModel[] {
   return current.models.map((model) => ({ id: model.id, label: model.label }));
 }
 
+/** The list the last refresh brought back; null when none did. */
+export async function publishedCodexModels(): Promise<AdapterModel[] | null> {
+  await ensureLoaded();
+  return current ? currentModels() : null;
+}
+
 export async function listCodexModels(): Promise<AdapterModel[]> {
   await ensureLoaded();
   return currentModels();

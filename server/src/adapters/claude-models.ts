@@ -71,6 +71,13 @@ function currentModels(): AdapterModel[] {
   return current.models.map((model) => ({ id: model.id, label: model.label }));
 }
 
+/** The list the last refresh brought back; null when none did, or on Bedrock, which has its own. */
+export async function publishedClaudeModels(): Promise<AdapterModel[] | null> {
+  if (isBedrockEnv()) return null;
+  await ensureLoaded();
+  return current ? currentModels() : null;
+}
+
 export async function listClaudeModels(): Promise<AdapterModel[]> {
   if (isBedrockEnv()) return listBedrockAwareClaudeModels();
   await ensureLoaded();
