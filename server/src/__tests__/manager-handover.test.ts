@@ -25,6 +25,7 @@ import { registerServerAdapter, unregisterServerAdapter } from "../adapters/inde
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { ROUTER_REFUSAL_ERROR_CODES, routerRefusalHandoverNote, routerRefusalOutcome } from "../services/recovery/adapter-declared-wait.js";
 import {
@@ -38,7 +39,7 @@ import {
 import { recoveryService } from "../services/recovery/service.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, STRANDED_TRANSIENT_CONTINUED_OUTCOME } from "../services/recovery/assigned-work-sweep.js";
 import { CONTINUATION_CAP } from "../services/recovery/assigned-work-invariant.js";
-import { STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS } from "../services/recovery/stranded-hold-continuation.js";
+import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS } from "../services/recovery/stranded-hold-continuation.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -988,6 +989,45 @@ describePostgres("a ticket the worker router refuses goes to the role's direct m
         const f = await seed("in_progress", []);
         await db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(agents.id, f.agentId));
         await block(f, { minutesAgo: 10, errorCode: "process_lost", retry: true });
+        await service().reconcileActiveRecoveryActions({ companyId: f.companyId });
+        await expectNobodyWoken(f);
+      }, 180_000);
+
+      // The sweep settled the hold, found the interrupted run still being recovered, and put the block back to wait.
+      it.each([
+        ["grew too old to be continued", (f: Fixture, runId: string) => db.update(heartbeatRuns)
+          .set({ finishedAt: new Date(Date.now() - STRANDED_CONTINUATION_MAX_AGE_MS - 60_000) }).where(eq(heartbeatRuns.id, runId))],
+        ["changed assignee", async (f: Fixture) => {
+          const [role] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+          const [other] = await db.insert(agents).values({ ...role!, id: randomUUID() }).returning();
+          await db.update(issues).set({ assigneeAgentId: other!.id }).where(eq(issues.id, f.issueId));
+        }],
+      ])("whose block was put back to wait for a recovery, then %s, wakes the manager once", async (_name, stop) => {
+        const f = await seed("in_progress", []);
+        const { runId, actionId } = await block(f, { minutesAgo: 5, errorCode: "process_lost", retry: true });
+        await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() + 60 * 60_000) }).where(eq(heartbeatRuns.id, runId));
+        expect(await continueTicket(f)).toBe("waiting_on_recovery");
+        expect((await issueOf(f.issueId)).status).toBe("blocked");
+        expect((await actionsOf(f.issueId))[0]).toMatchObject({ id: actionId, status: "resolved", ownerType: "system", evidence: { managerWake: "owed" } });
+        // It is a timed wait: nobody is woken, and the pass comes back when the hold would be too old.
+        const [run] = await runsOf(f.companyId, f.agentId);
+        const pass = () => service().reconcileActiveRecoveryActions({ companyId: f.companyId });
+        expect(await pass()).toMatchObject({ blockerStallRetryAt: run!.finishedAt!.getTime() + STRANDED_CONTINUATION_MAX_AGE_MS + 1_000 });
+        await expectNobodyWoken(f);
+        await stop(f, runId);
+        await pass();
+        await expectWokenOnce(f, actionId, "process_lost");
+        await pass(); await pass();
+        await expectWokenOnce(f, actionId, "process_lost");
+      }, 180_000);
+
+      it("continued, then blocked again for another reason, is no longer followed", async () => {
+        const f = await seed("in_progress", []);
+        const { runId } = await block(f, { minutesAgo: 10, errorCode: TEMPORARY });
+        expect(await continueTicket(f)).toBe("repaired");
+        await issueService(db).update(f.issueId, { status: "blocked" });
+        await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS - 60_000) })
+          .where(eq(heartbeatRuns.id, runId));
         await service().reconcileActiveRecoveryActions({ companyId: f.companyId });
         await expectNobodyWoken(f);
       }, 180_000);
