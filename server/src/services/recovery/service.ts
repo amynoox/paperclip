@@ -5822,6 +5822,14 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
+      // STUDIO-0090: read again once the pending cards are read: a card leaves "pending" in the transaction that
+      // writes its delivery, so a card resolved since the first read above is seen here.
+      const owedSincePendingCards = await owedConnectionWakeDeadline(db, issue.companyId, issue.id);
+      if (owedSincePendingCards !== null) {
+        opts?.onDeferredDeadline?.(owedSincePendingCards);
+        result.skipped += 1;
+        continue;
+      }
 
       // A board-owned recovery action is already the durable, human-owned
       // continuation path. Generic stranded-work recovery must not race that
