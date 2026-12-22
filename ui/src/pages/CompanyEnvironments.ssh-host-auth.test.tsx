@@ -174,13 +174,18 @@ describe("CompanyEnvironments SSH authentication setting", () => {
     expect(mockEnvironmentsApi.update.mock.calls[0]![1].config.useHostAuth).toBe(useHostAuth);
   });
 
-  it("creates a new environment with the setting explicitly off", async () => {
+  it.each([false, true])("creates a new environment with the setting unset unless it is switched (switched: %s)", async (switched) => {
     await render("create");
+    expect(hostAuthToggle().getAttribute("aria-checked")).toBe("false");
+    if (switched) await click(hostAuthToggle());
     await type("Name", "New worker");
     await type("Host", "203.0.113.11");
     await type("Username", "worker");
     await type("Remote workspace path", "/srv/work");
     await save("Create environment");
-    expect(mockEnvironmentsApi.create.mock.calls[0]![1].config).toMatchObject({ useHostAuth: false, network: "direct" });
+    const { config } = mockEnvironmentsApi.create.mock.calls[0]![1];
+    expect(config).toMatchObject({ network: "direct" });
+    if (switched) expect(config.useHostAuth).toBe(true);
+    else expect(config).not.toHaveProperty("useHostAuth");
   });
 });

@@ -13,8 +13,8 @@ import { describe, expect, it } from "vitest";
 const REVIEWED_READS: Record<string, number> = {
   // validateManagedAgentBinding probe skip, Test binding drop and promotion, Runner home of the Test.
   "server/src/routes/agents.ts": 5,
-  // Schema, and the false written on create only.
-  "server/src/services/environment-config.ts": 3,
+  // Schema only: a value that is not given is stored absent, on create too (STUDIO-0179).
+  "server/src/services/environment-config.ts": 1,
   // The spec the adapters read: absent stays absent (STUDIO-0179), any other value is an explicit true or false.
   "server/src/services/environment-execution-target.ts": 3,
   // Run admission, before account routing and the usage-limit wait.
