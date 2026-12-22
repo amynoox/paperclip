@@ -47,6 +47,7 @@ async function readHoldRun(db: Pick<Db, "select">, companyId: string, evidence: 
     scheduledRetryReason: heartbeatRuns.scheduledRetryReason, contextSnapshot: heartbeatRuns.contextSnapshot,
     runnerProfileJson: heartbeatRuns.runnerProfileJson,
     executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'`,
+    providerFailureProvider: sql<string | null>`${heartbeatRuns.resultJson}->'providerFailure'->>'provider'`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
   return run ?? null;
 }

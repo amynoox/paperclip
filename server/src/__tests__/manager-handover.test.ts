@@ -119,7 +119,7 @@ describePostgres("a ticket the worker router refuses goes to the role's direct m
     if (home) await rm(home, { recursive: true, force: true });
   });
 
-  type PriorRun = { minutesAgo: number; errorCode: string | null; status?: string; error?: string; durationMinutes?: number; retry?: boolean };
+  type PriorRun = { minutesAgo: number; errorCode: string | null; status?: string; error?: string; durationMinutes?: number; retry?: boolean; failedProvider?: string };
   type Fixture = { companyId: string; userId: string; ceoId: string; managerId: string; agentId: string; issueId: string; runIds: string[] };
 
   /** CEO, then CTO (the manager), then the role the ticket is assigned to. */
@@ -171,7 +171,10 @@ describePostgres("a ticket the worker router refuses goes to the role's direct m
       status: run.status ?? "failed", errorCode: run.errorCode,
       error: run.error ?? (run.errorCode ? REFUSAL_MESSAGE : null),
       createdAt, startedAt: createdAt, updatedAt: end, finishedAt: end,
-      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        ...(run.failedProvider ? { providerFailure: { provider: run.failedProvider } } : {}),
+      },
       contextSnapshot: {
         issueId: f.issueId, taskId: f.issueId,
         wakeReason: run.retry ? "issue_assignment_recovery" : "issue_assigned",
@@ -966,6 +969,22 @@ describePostgres("a ticket the worker router refuses goes to the role's direct m
           await service().reconcileStrandedAssignedIssues({ companyId: f.companyId });
           expect(await continueTicket(f)).not.toBe("repaired");
         }
+        expect((await issueOf(f.issueId)).status).toBe("blocked");
+        await expectImmediate();
+      }, 180_000);
+
+      // STUDIO-0079: the server waited 12 hours for the role's ssh machine. The sweep never continues that block.
+      it("whose wait for its ssh machine is spent is not one: it wakes the manager at once, and not at the next sweeps", async () => {
+        const f = await seed("in_progress", []);
+        const { actionId } = await block(f, { minutesAgo: 10, errorCode: "environment_provider_unavailable", failedProvider: "ssh" });
+        const notice = "This ticket of Dev Unity was blocked with a recovery action only the Board can settle (";
+        const expectImmediate = async () => {
+          expect((await boardWakes(f)).map((wake) => wake.idempotencyKey)).toEqual([`board-recovery-manager-wake:${actionId}`]);
+          expect((await managerNotices(f.issueId)).map((row) => row.body.startsWith(notice))).toEqual([true]);
+        };
+        await expectImmediate();
+        expect(await service().reconcileActiveRecoveryActions({ companyId: f.companyId })).toMatchObject({ blockerStallRetryAt: null });
+        expect(await continueTicket(f)).not.toBe("repaired");
         expect((await issueOf(f.issueId)).status).toBe("blocked");
         await expectImmediate();
       }, 180_000);
