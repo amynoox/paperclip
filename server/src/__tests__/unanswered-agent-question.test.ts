@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issueRecoveryActions,
   issueThreadInteractions, issues, projects,
@@ -8,7 +8,7 @@ import { updateCompanySchema } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { addresseeWakeTarget, readOwnIssueInteractionWake } from "../services/addressee-wake-issue.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { deliverReconciledExecutions, markExecutionReconciliation, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import {
   QUESTION_REDELIVERY_PENDING, QUESTION_REDELIVERY_SOURCE, questionRedeliveryKey, saveQuestionRedelivery,
@@ -614,13 +614,14 @@ describe("a question between roles left without an answer", () => {
   });
 
   // The task's own assignee is the one asked: its last delivery meets the task's hold, then the continuation that settles it.
-  it("a saved last delivery to the task's assignee waits behind its held run, then behind the recorded continuation, and is delivered after it", async () => {
+  async function heldAssigneeRedelivery(opts: { askedBy?: "person" } = {}) {
     const f = await seed();
     await configureProcess(f);
     await db.update(issues).set({ assigneeAgentId: f.addressee }).where(eq(issues.id, f.issueId));
     // Asked an hour ago, so the cut run below is the assignee's latest run on the task.
     const asked = await ask(f);
-    const [card] = await db.update(issueThreadInteractions).set({ createdAt: after(asked, -60) })
+    const [card] = await db.update(issueThreadInteractions).set({ createdAt: after(asked, -60),
+      ...(opts.askedBy ? { createdByAgentId: null, createdByUserId: `owner-${f.companyId}` } : {}) })
       .where(eq(issueThreadInteractions.id, asked.id)).returning();
     await completedCardRuns(f, card);
     expect(await redeliver(f, card)).toMatchObject({ outcome: "saved" });
@@ -655,6 +656,44 @@ describe("a question between roles left without an answer", () => {
           eq(agentWakeupRequests.status, "skipped")))).toEqual([]);
       }
     };
+    const deliveries = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+      .filter(run => run.contextSnapshot?.source === QUESTION_REDELIVERY_SOURCE);
+    // Passes until the question is delivered, then three more: it is delivered once, on its one receipt.
+    const expectDeliveredOnce = async () => {
+      const passOnce = async () => {
+        await settleUnrecoverableExecutions(db);
+        await deliverReconciledExecutions(db, heartbeat.wakeup);
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+      };
+      await vi.waitFor(async () => {
+        await passOnce();
+        const rows = await redeliveryRows(f, card);
+        expect(rows[0]!.runId, rows[0]!.error ?? "").toBeTruthy();
+      }, { timeout: 30_000, interval: 500 });
+      for (let passes = 0; passes < 3; passes += 1) await passOnce();
+      const [run, ...others] = await deliveries();
+      expect(others).toEqual([]);
+      expect(await redeliveryRows(f, card)).toEqual([expect.objectContaining({ id: saved.id, runId: run!.id })]);
+      expect(run).toMatchObject({ status: "succeeded", agentId: f.addressee, contextSnapshot: { issueId: f.issueId,
+        interactionId: card.id, wakeReason: "interaction_pending" } });
+      return run!;
+    };
+    const engine = (script: string) => db.update(agents).set({ adapterConfig: { command: process.execPath,
+      args: ["-e", script], cwd: process.cwd() } }).where(eq(agents.id, f.addressee));
+    const continuationRun = async () => (await db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, (await holdNow()).evidence.continuationRunId as string)))[0]!;
+    const close = async () => {
+      await heartbeat.drainActiveRunExecutions();
+      await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(and(eq(agentWakeupRequests.id, saved.id),
+        eq(agentWakeupRequests.status, QUESTION_REDELIVERY_PENDING)));
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
+    };
+    return { f, saved, heartbeat, holdNow, waitsOn, expectDeliveredOnce, engine, continuationRun, close };
+  }
+
+  it("a saved last delivery to the task's assignee waits behind its held run, then behind the recorded continuation, and is delivered after it", async () => {
+    const { saved, heartbeat, holdNow, waitsOn, expectDeliveredOnce, close } = await heldAssigneeRedelivery();
     try {
       await waitsOn("execution_blocked:legacy_execution_requires_reconciliation");
       // The delivery of a question never starts the held run's continuation.
@@ -665,24 +704,79 @@ describe("a question between roles left without an answer", () => {
       await deliverReconciledExecutions(db, heartbeat.wakeup);
       const continued = await holdNow();
       expect(continued.evidence).toMatchObject({ continuationDelivery: "delivered" });
+      const run = await expectDeliveredOnce();
+      expect(run.wakeupRequestId).toBe(saved.id);
+      expect(run.id).not.toBe(continued.evidence.continuationRunId);
+    } finally { await close(); }
+  }, 90_000);
+
+  it("the continuation it waited behind fails: the last delivery waits behind the new hold and is still made, once", async () => {
+    const { heartbeat, waitsOn, expectDeliveredOnce, engine, continuationRun, close } = await heldAssigneeRedelivery();
+    try {
+      await settleUnrecoverableExecutions(db);
+      await waitsOn("issue_continuation_pending");
+      await engine("process.exit(1)");
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      await vi.waitFor(async () => expect((await continuationRun()).status).toBe("failed"), { timeout: 40_000, interval: 100 });
       await heartbeat.drainActiveRunExecutions();
-      await vi.waitFor(async () => {
-        await heartbeat.resumeQueuedRuns();
-        await heartbeat.drainActiveRunExecutions();
-        expect((await redeliveryRows(f, card))[0]!.runId).toBeTruthy();
-      }, { timeout: 30_000, interval: 500 });
-      const [delivered] = await redeliveryRows(f, card);
-      expect(delivered.id).toBe(saved.id);
-      expect(delivered.runId).not.toBe(continued.evidence.continuationRunId);
-      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, delivered.runId!));
-      expect(run).toMatchObject({ agentId: f.addressee, contextSnapshot: { issueId: f.issueId, interactionId: card.id,
-        wakeReason: "interaction_pending", source: QUESTION_REDELIVERY_SOURCE } });
-    } finally {
+      await engine("process.exit(0)");
+      await expectDeliveredOnce();
+    } finally { await close(); }
+  }, 90_000);
+
+  it("a person stops the continuation it waited behind: the last delivery waits for that person, and is made once the task goes on", async () => {
+    const { f, heartbeat, waitsOn, expectDeliveredOnce, engine, continuationRun, close } = await heldAssigneeRedelivery();
+    try {
+      await settleUnrecoverableExecutions(db);
+      await waitsOn("issue_continuation_pending");
+      await engine("setTimeout(() => {}, 60000)");
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      await vi.waitFor(async () => expect((await continuationRun()).processPid).toBeTruthy(), { timeout: 15_000, interval: 100 });
+      await engine("process.exit(0)");
+      const person = `owner-${f.companyId}`;
+      await heartbeat.cancelRun((await continuationRun()).id, "Cancelled by a board operator", {
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: person } });
+      expect((await continuationRun()).status).toBe("cancelled");
+      // Their Stop is not undone: the question stays saved, on its one receipt.
       await heartbeat.drainActiveRunExecutions();
-      await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(and(eq(agentWakeupRequests.id, saved.id),
-        eq(agentWakeupRequests.status, QUESTION_REDELIVERY_PENDING)));
-      await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
-    }
+      await settleUnrecoverableExecutions(db);
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      await waitsOn("execution_blocked:legacy_execution_requires_reconciliation");
+      // That person says the stopped run did nothing to repeat, and lets the task go on.
+      const stopped = await continuationRun();
+      const [stop] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
+        sql`${issueRecoveryActions.evidence}->>'runId' = ${stopped.id}`));
+      await markExecutionReconciliation(db, stop!, { runId: stopped.id, providerStopped: true, actionOutcome: "not_performed",
+        outcomeEvidence: "The stopped run only waited." }, person);
+      await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date() })
+        .where(eq(issueRecoveryActions.id, stop!.id));
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+      await expectDeliveredOnce();
+    } finally { await close(); }
+  }, 90_000);
+
+  it("the task goes to another role while the continuation is pending: the continuation is dropped and the last delivery is made, once", async () => {
+    const { f, heartbeat, holdNow, waitsOn, expectDeliveredOnce, close } = await heldAssigneeRedelivery();
+    try {
+      await settleUnrecoverableExecutions(db);
+      await waitsOn("issue_continuation_pending");
+      await db.update(issues).set({ assigneeAgentId: f.asker }).where(eq(issues.id, f.issueId));
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      expect((await holdNow()).evidence).toMatchObject({ continuationDelivery: "invalidated" });
+      await expectDeliveredOnce();
+    } finally { await close(); }
+  }, 90_000);
+
+  it("a person asked the question: its last delivery and the pending continuation are each made, once", async () => {
+    const { f, holdNow, expectDeliveredOnce, close } = await heldAssigneeRedelivery({ askedBy: "person" });
+    try {
+      await settleUnrecoverableExecutions(db);
+      await expectDeliveredOnce();
+      const { evidence } = await holdNow();
+      expect(evidence).toMatchObject({ continuationDelivery: "delivered" });
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+        .filter(run => run.contextSnapshot?.recoveryActionId)).toHaveLength(1);
+    } finally { await close(); }
   }, 90_000);
 
   it.each([
