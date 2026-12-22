@@ -1032,6 +1032,21 @@ describePostgres("a ticket the worker router refuses goes to the role's direct m
         await expectNobodyWoken(f);
       }, 180_000);
 
+      // The first hold's wake is still owed when the ticket got past it. The new block has no hold of its own.
+      it.each([["succeeded", true], ["did not succeed", false]] as const)(
+        "whose continuation %s, then blocked without a hold and refused a relaunch, wakes the manager only for a failure", async (_name, succeeded) => {
+          const f = await seed("in_progress", []);
+          const { actionId } = await block(f, { minutesAgo: 30, errorCode: TEMPORARY });
+          expect(await continueTicket(f)).toBe("repaired");
+          // Continued twenty minutes ago: the run that followed is over for long enough to be judged.
+          await db.update(issueRecoveryActions).set({ resolvedAt: new Date(Date.now() - 20 * 60_000) }).where(eq(issueRecoveryActions.id, actionId));
+          await priorRun(f, { minutesAgo: 10, ...(succeeded ? { errorCode: null, status: "succeeded" } : { errorCode: TEMPORARY }) });
+          await issueService(db).update(f.issueId, { status: "blocked" });
+          expect(await continueTicket(f, false)).toBe("enqueue_refused");
+          expect((await issueOf(f.issueId)).status).toBe("blocked");
+          if (succeeded) await expectNobodyWoken(f); else await expectWokenOnce(f, actionId);
+        }, 180_000);
+
       it("is told apart from a hold only the Board can settle, which wakes the manager at once, also after a continuation", async () => {
         const f = await seed("in_progress", []);
         const boardOnly = { errorCode: "claude_auth_required" };

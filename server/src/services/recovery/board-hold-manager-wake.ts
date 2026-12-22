@@ -89,6 +89,16 @@ export async function decideManagerWakeAtBlock(tx: Pick<Db, "select" | "update" 
   return failed === "owed" ? { afterContinuation: true } : null;
 }
 
+/** Whether a run of the ticket succeeded since its hold was settled: that hold is over, and says nothing of a new block. */
+async function ticketSucceededSince(db: Pick<Db, "select">, companyId: string, issueId: string, since: Date): Promise<boolean> {
+  const [succeeded] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "succeeded"),
+    or(eq(heartbeatRuns.issueId, issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
+    sql`${heartbeatRuns.createdAt} >= ${since.toISOString()}::timestamptz`,
+  )).limit(1);
+  return Boolean(succeeded);
+}
+
 /**
  * What the manager was told of the ticket's previous hold, when the server continued the ticket from that hold and no
  * run of the ticket succeeded since: the new block is the failure of that continuation.
@@ -105,26 +115,26 @@ async function failedContinuationBefore(tx: Pick<Db, "select">, hold: { id: stri
   // A hold the server settled to continue the ticket is resolved and handed to the system.
   if (previous?.status !== "resolved" || previous.ownerType !== "system" || !previous.resolvedAt) return null;
   if (previous.managerWake !== "owed" && previous.managerWake !== "given") return null;
-  const [succeeded] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, hold.companyId), eq(heartbeatRuns.status, "succeeded"),
-    or(eq(heartbeatRuns.issueId, hold.sourceIssueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${hold.sourceIssueId}`),
-    sql`${heartbeatRuns.createdAt} >= ${previous.resolvedAt.toISOString()}::timestamptz`,
-  )).limit(1);
-  return succeeded ? null : previous.managerWake;
+  return await ticketSucceededSince(tx, hold.companyId, hold.sourceIssueId, previous.resolvedAt) ? null : previous.managerWake;
 }
 
-/** Gives the wake owed on the ticket's latest hold, once, if the ticket is still blocked. */
+/**
+ * Gives the wake owed on the ticket's latest hold, once, if the ticket is still blocked. A settled hold the ticket got
+ * past owes nothing any more: a later block is another matter, and its notice would name a cause that is gone.
+ */
 export async function wakeManagerAfterFailedContinuation(db: Db, deps: { enqueueWakeup: ManagerHandoverWakeup },
   scope: { companyId: string; issueId: string }): Promise<boolean> {
   const taken = await db.transaction(async (tx) => {
     const [issue] = await tx.select({ id: issues.id, companyId: issues.companyId, status: issues.status, assigneeAgentId: issues.assigneeAgentId })
       .from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))).for("update");
     if (issue?.status !== "blocked") return null;
-    const [hold] = await tx.select({ id: issueRecoveryActions.id, cause: issueRecoveryActions.cause, evidence: issueRecoveryActions.evidence })
+    const [hold] = await tx.select({ id: issueRecoveryActions.id, cause: issueRecoveryActions.cause, evidence: issueRecoveryActions.evidence,
+      resolvedAt: issueRecoveryActions.resolvedAt })
       .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, scope.companyId),
         eq(issueRecoveryActions.sourceIssueId, scope.issueId), eq(issueRecoveryActions.kind, STRANDED_KIND)))
       .orderBy(desc(issueRecoveryActions.createdAt), desc(issueRecoveryActions.id)).limit(1);
-    if (!hold || !await writeManagerWake(tx, hold.id, "given", "owed")) return null;
+    if (!hold || (hold.resolvedAt && await ticketSucceededSince(tx, scope.companyId, scope.issueId, hold.resolvedAt))) return null;
+    if (!await writeManagerWake(tx, hold.id, "given", "owed")) return null;
     return { issue, hold, run: await readHoldRun(tx, scope.companyId, hold.evidence) };
   });
   if (!taken) return false;
