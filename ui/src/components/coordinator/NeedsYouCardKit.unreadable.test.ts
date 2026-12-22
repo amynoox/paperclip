@@ -19,6 +19,12 @@ describe("needsYouSection for a card its task cannot serve", () => {
     expect(needsYouSection(card({ notAnswerableReason: "unreadable" }))).toBe("problems");
   });
 
+  // STUDIO-0136: "Choose how this task continues" is counted by the badge, so the Inbox lists it under Decisions.
+  it("lists a review with no one left to carry it under Decisions", () => {
+    expect(needsYouSection(card({ sourceKind: "review",
+      subject: { ...card().subject, kind: "issue", metadata: { reviewAttentionState: "stalled" } } }))).toBe("decisions");
+  });
+
   // STUDIO-0140: such a card is listed only while its agent cannot run; the agent answers it, not the reader.
   it("lists a card addressed to an agent under Problems and one addressed to a person or to nobody under Decisions", () => {
     const audience = (extra: Partial<NonNullable<AttentionItem["resolverAudience"]>> = {}) => ({

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { attentionCardType, type AttentionItem } from "./index.js";
+import { attentionCardKind, attentionCardType, type AttentionItem } from "./index.js";
 
 const card = (sourceKind: AttentionItem["sourceKind"], metadata: Record<string, unknown> = {}) =>
   ({ sourceKind, subject: { kind: "issue", id: "x", companyId: "c", title: null, identifier: null, status: null, href: null, metadata } }) as Pick<AttentionItem, "sourceKind" | "subject">;
@@ -25,5 +25,20 @@ describe("attentionCardType (PAP-775)", () => {
     expect(attentionCardType(card("budget_alert"))).toBe("budget_stop");
     expect(attentionCardType(card("recovery_action"))).toBe("recovery");
     expect(attentionCardType(card("decision"))).toBe("make_choice");
+  });
+});
+
+// STUDIO-0136: "Choose how this task continues" is answered by the reader, so it counts in the badge.
+describe("attentionCardKind of a review", () => {
+  it("reads a stalled review as a decision, with the design of a stuck task", () => {
+    const stalled = card("review", { reviewAttentionState: "stalled" });
+    expect(attentionCardKind(stalled)).toBe("decision");
+    expect(attentionCardType(stalled)).toBe("blocked_task");
+  });
+
+  it("keeps failures, blocked work and recovery as problems", () => {
+    for (const sourceKind of ["failed_run", "agent_error_alert", "budget_alert", "blocker_attention", "recovery_action"] as const) {
+      expect(attentionCardKind(card(sourceKind))).toBe("problem");
+    }
   });
 });

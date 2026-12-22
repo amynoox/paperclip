@@ -513,8 +513,10 @@ export function attentionCardKind(
   // STUDIO-0136: a card its task's card list cannot serve is no decision for the
   // reader: the badge does not count it and the Inbox lists it under Problems.
   if (item.notAnswerableReason) return "problem";
-  // A review with no reviewer and no way forward is a stuck task.
-  if (item.sourceKind === "review" && item.subject.metadata?.reviewAttentionState === "stalled") return "problem";
+  // STUDIO-0136: a review with no one left to carry it (stalled) is a decision:
+  // its card asks the reader to choose how the task continues and is answered in
+  // the row, so the badge counts it and the Inbox lists it under Decisions. It
+  // keeps the design of a stuck task (`attentionCardType`).
   return "decision";
 }
 

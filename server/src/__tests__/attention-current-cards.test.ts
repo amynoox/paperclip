@@ -512,6 +512,20 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     expect((await attentionService(db).summary(companyId, { userId: SCOTT })).decisionCount).toBe(1);
   });
 
+  // A task in review with no one left to carry it asks its owner to choose how it continues: the answer
+  // is in the row, so it is a decision, in the badge count as in the Decisions section.
+  it("counts a review with no one left to carry it as a decision (STUDIO-0136)", async () => {
+    const { companyId, workerId } = await seedCompany();
+    const stalled = await insertIssue({ companyId, status: "in_review", createdByUserId: SCOTT, assigneeAgentId: workerId });
+
+    const feed = await attentionService(db).list(companyId, { userId: SCOTT, view: "mine" });
+    const card = feed.items.find((item) => item.sourceKind === "review" && item.subject.id === stalled);
+    expect(card?.subject.metadata?.reviewAttentionState).toBe("stalled");
+    expect(attentionCardKind(card!)).toBe("decision");
+    expect(feed.decisionCount).toBe(1);
+    expect((await attentionService(db).summary(companyId, { userId: SCOTT })).decisionCount).toBe(1);
+  });
+
   it("counts a historical or deferred question of an open task as a decision, and drops one of a closed task (STUDIO-0136)", async () => {
     const { companyId, workerId } = await seedCompany();
     const openTask = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
