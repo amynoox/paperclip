@@ -134,7 +134,7 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
-import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import { canContinueRecoveryRunAutomatically, continuationCauseIsSystemOwned, isRecoveryRun } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
@@ -1446,6 +1446,46 @@ export function recoveryService(
       if (latestFinishedAt === null) latestFinishedAt = row.finishedAt ?? null;
     }
     return { consecutive, latestFinishedAt };
+  }
+
+  /**
+   * Studio (STUDIO-0083): whether a failed run may be left to the assigned-work sweep without a word. The sweep starts
+   * the ticket again for as long as its cause is not a person's, so a role that fails every time would keep its ticket
+   * at work with no Board action, and its manager would never be told. From the third failure in a row the ticket is
+   * blocked with its Board action, as it was before that sweep existed. The sweep still continues that hold by itself
+   * (stranded-hold-continuation.ts), and the manager is woken once if this does not succeed (board-hold-manager-wake.ts).
+   */
+  async function sweepContinuesFailedRunSilently(
+    issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "assigneeUserId">,
+    latestRun: LatestIssueRun,
+    agentId: string,
+  ) {
+    return assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)
+      && !(await failedInARow(issue.companyId, issue.id, agentId, latestRun));
+  }
+
+  /** The series starts at the last run that was not an automatic one, or after the last run that did not fail by a cause
+   * of the system. A cancelled run did not fail: it neither counts nor ends the series. */
+  async function failedInARow(companyId: string, issueId: string, agentId: string, latestRun: LatestIssueRun) {
+    if (!latestRun || latestRun.status === "cancelled") return false;
+    const rows = await db.select({
+      status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
+      retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+      contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
+    }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+    )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(20);
+    let failures = 0;
+    for (const row of rows) {
+      if (row.status !== "cancelled") {
+        if (!continuationCauseIsSystemOwned(row)) return false;
+        failures += 1;
+        if (failures >= CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS) return true;
+      }
+      if (!isRecoveryRun(row)) return false;
+    }
+    return false;
   }
 
   /** When a terminal legacy run's executor is still finishing it, the time to
@@ -6511,7 +6551,7 @@ export function recoveryService(
         }
 
         if (didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
-          if (assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)) {
+          if (await sweepContinuesFailedRunSilently(issue, latestRun, agentId)) {
             result.skipped += 1;
             continue;
           }
@@ -6553,7 +6593,7 @@ export function recoveryService(
           result.issueIds.push(issue.id);
         } else if (
           dispatchOutcome.retryExhausted &&
-          !assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId) &&
+          !(await sweepContinuesFailedRunSilently(issue, latestRun, agentId)) &&
           !(await hasActiveExecutionPath(issue.companyId, issue.id, null))
         ) {
           // Same exhaustion as the in_progress lane: the lost dispatch's
@@ -6767,7 +6807,7 @@ export function recoveryService(
         // escalates it as before.
         preparationRetry = latestRun!.agentId === agentId
           && await failedRunOwnsPreparationRetry(issue.companyId, latestRun!.id);
-        const sweepOwnsFailure = !preparationRetry && assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)
+        const sweepOwnsFailure = !preparationRetry && await sweepContinuesFailedRunSilently(issue, latestRun, agentId)
           && !(await failedRunWorkspaceHoldRefusesStart(db, { ...latestRun!, companyId: issue.companyId }));
         if (classification.kind === "non_retryable" && sweepOwnsFailure) {
           result.skipped += 1;
@@ -6855,7 +6895,7 @@ export function recoveryService(
         result.issueIds.push(issue.id);
       } else if (
         (recoveryOutcome.retryExhausted || recoveryOutcome.continuationRefused || preparationRetry) &&
-        !assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId) &&
+        !(await sweepContinuesFailedRunSilently(issue, latestRun, agentId)) &&
         !(await hasActiveExecutionPath(issue.companyId, issue.id, null))
       ) {
         // The failed run's bounded transient retries are all spent, so no

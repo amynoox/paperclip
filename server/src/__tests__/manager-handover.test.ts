@@ -818,7 +818,8 @@ describePostgres("a ticket the worker router refuses goes to the role's direct m
         + "CTO, its direct manager, is woken once to look at it: settle the recovery action if the way forward is clear, or tell the operator. "
         + "The ticket stays blocked and stays assigned as it is.";
       // The queue, reduced to its rows. `admitRole` false: the relaunch of the role is refused.
-      const service = (admitRole = true) => recoveryService(db, {
+      // `retriesSpent`: the bounded retries of a failed run are used up.
+      const service = (admitRole = true, retriesSpent = false) => recoveryService(db, {
         enqueueWakeup: async (agentId, opts) => {
           const reason = opts?.reason ?? null;
           if (reason !== BOARD_WAKE && !admitRole) return null;
@@ -831,7 +832,10 @@ describePostgres("a ticket the worker router refuses goes to the role's direct m
           if (reason === BOARD_WAKE) await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.id, wake!.id));
           return { id: wake!.id } as never;
         },
-        scheduleRecoveryRetry: async () => null,
+        scheduleRecoveryRetry: async (_runId, outcome) => {
+          if (retriesSpent && outcome) outcome.retryExhausted = true;
+          return null;
+        },
       });
       /** A workspace setup that failed before any provider work: the server tries again by itself. */
       const TEMPORARY = "setup_failed";
@@ -930,6 +934,52 @@ describePostgres("a ticket the worker router refuses goes to the role's direct m
         await priorRun(f, { minutesAgo: 0, errorCode: null, status: "succeeded", durationMinutes: 0 });
         await block(f, { minutesAgo: 10, errorCode: TEMPORARY });
         await expectWokenOnce(f, second.actionId);
+      }, 180_000);
+
+      /** The engine of the role crashes: a cause of the system, that the server may continue by itself. */
+      const CRASH = "codex_harness_crash";
+      const strandedPass = (f: Fixture) => service(true, true).reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
+
+      it.each(["in_progress", "todo"] as const)("is opened at the third failure in a row of a ticket %s, continued, then given to the manager", async (status) => {
+        const f = await seed(status, [
+          { minutesAgo: 12, errorCode: CRASH },
+          { minutesAgo: 9, errorCode: CRASH, retry: true },
+          { minutesAgo: 6, errorCode: CRASH, retry: true },
+        ]);
+        await strandedPass(f);
+        expect(await issueOf(f.issueId)).toMatchObject({ status: "blocked", assigneeAgentId: f.agentId });
+        expect((await actionsOf(f.issueId)).map((action) => [action.kind, action.status, action.ownerType]))
+          .toEqual([["stranded_assigned_issue", "active", "board"]]);
+        await expectNobodyWoken(f);
+        // Nothing is taken from the server's own continuation: it takes the ticket out of that hold.
+        expect(await continueTicket(f)).toBe("repaired");
+        expect((await issueOf(f.issueId)).status).toBe(status);
+        await priorRun(f, { minutesAgo: 3, errorCode: CRASH, retry: true });
+        await strandedPass(f);
+        expect((await issueOf(f.issueId)).status).toBe("blocked");
+        const active = (await actionsOf(f.issueId)).filter((action) => action.status === "active");
+        expect(active).toHaveLength(1);
+        await expectWokenOnce(f, active[0]!.id);
+      }, 180_000);
+
+      it.each([
+        ["the second failure in a row", []],
+        ["two failures after a run that succeeded", [
+          { minutesAgo: 20, errorCode: CRASH }, { minutesAgo: 17, errorCode: CRASH, retry: true },
+          { minutesAgo: 14, errorCode: null, status: "succeeded", retry: true },
+        ]],
+        ["two failures of a ticket a person started again", [
+          { minutesAgo: 20, errorCode: CRASH }, { minutesAgo: 17, errorCode: CRASH, retry: true },
+        ]],
+      ] as Array<[string, PriorRun[]]>)("is not opened at %s: the server continues the ticket at work", async (_name, before) => {
+        const f = await seed("in_progress", [
+          ...before, { minutesAgo: 9, errorCode: CRASH }, { minutesAgo: 6, errorCode: CRASH, retry: true },
+        ]);
+        await strandedPass(f);
+        expect((await issueOf(f.issueId)).status).toBe("in_progress");
+        expect(await actionsOf(f.issueId)).toHaveLength(0);
+        await expectNobodyWoken(f);
+        expect(await continueTicket(f)).toBe("repaired");
       }, 180_000);
 
       it("that grew too old to be continued wakes the manager once", async () => {
