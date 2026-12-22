@@ -383,11 +383,18 @@ vi.setConfig({ testTimeout: 120_000 });
     await heartbeat.wakeup(f.ctoId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", payload: { issueId: f.followUpId },
       requestedByActorType: "system", requestedByActorId: "test", contextSnapshot: { issueId: f.followUpId, wakeReason: "issue_assigned" } });
     expect(launches.filter((entry) => entry.issueId === f.followUpId)).toHaveLength(1);
-    // The blocker is done: the continuation starts, once, as itself.
+    // The blocker is done: the continuation starts, once, as itself, by the delivery pass or as a person's wake.
     await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.missionId));
-    await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - 'continuationDeliveryRetryAt'` })
-      .where(eq(issueRecoveryActions.id, (await continuation()).id));
-    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    if (byBoard) {
+      await heartbeat.wakeup(f.ctoId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented", payload: { issueId: f.followUpId },
+        requestedByActorType: "user", requestedByActorId: "responsible-user",
+        contextSnapshot: { issueId: f.followUpId, taskId: f.followUpId, wakeReason: "issue_commented" } });
+      expect((await continuation()).evidence).toMatchObject({ continuationDeliveredByPersonRun: true });
+    } else {
+      await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - 'continuationDeliveryRetryAt'` })
+        .where(eq(issueRecoveryActions.id, (await continuation()).id));
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+    }
     const record = await continuation();
     expect(record.evidence, JSON.stringify(record.evidence)).toMatchObject({ continuationDelivery: "delivered" });
     const continued = (await runsOf(f)).filter((run) => (run.contextSnapshot as Record<string, unknown>).recoveryActionId === record.id);
