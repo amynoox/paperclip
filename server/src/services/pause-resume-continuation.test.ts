@@ -17,6 +17,7 @@ import { heartbeatService } from "./heartbeat.js";
 import { persistHeartbeatRunProcessMetadata } from "./heartbeat/run-lifecycle.js";
 import { recordedLocalExecutionStopped } from "./native-local-process-stop.js";
 import { environmentService } from "./environments.js";
+import { taskInterruptionPresentation } from "./task-interruption-presentation.js";
 import { PAUSE_CUT_WORK_CONTINUED, PAUSE_CUT_WORK_KEPT, PAUSE_CUT_WORK_NOT_CONTINUED, PAUSE_CUT_WORK_REQUEST_FILED,
   continueRunsCutByPause, pauseLiftedOf } from "./pause-resume-continuation.js";
 
@@ -698,6 +699,44 @@ describe("the runs a pause cut, when the role resumes", () => {
       for (let look = 0; look < 2; look += 1) await keptRequestsAreLookedAtAgain(f);
       expect(await systemNotes(f)).toHaveLength(0);
       expect(await traceList(f)).not.toContain(`${PAUSE_CUT_WORK_KEPT}:still_waiting_for_stop_proof`);
+    });
+
+    // A person who presses Retry goes past a question the task had asked. Nobody pressed this one: the question holds it.
+    it.each([
+      ["a question the cut run asked", "ask_user_questions", 0],
+      ["a question older than the cut run", "ask_user_questions", 20 * HOUR],
+      ["a confirmation older than the cut run", "request_confirmation", 20 * HOUR],
+    ] as const)("%s is pending: nothing starts before the answer, then one run goes on", async (_name, kind, age) => {
+      const f = await fixture();
+      await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
+      const [card] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind,
+        continuationPolicy: "wake_assignee", createdByAgentId: f.agentId, sourceRunId: f.cut.id, createdAt: new Date(Date.now() - age),
+        payload: kind === "ask_user_questions" ? { version: 1, questions: [{ id: "q1", prompt: "Which one?", selectionMode: "single",
+          required: true, options: [{ id: "o1", label: "This one" }] }] } : {} } as never).returning();
+      await roleResumes(f);
+      await expectKept(f, "waiting_for_person", "decision_pending");
+      await keptRequestsAreLookedAtAgain(f);
+      expect(await continuations(f)).toHaveLength(0);
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(JSON.stringify(await taskInterruptionPresentation(db, task as never))).toContain(
+        kind === "ask_user_questions" ? '"userAction":"question"' : "waiting for a pending approval or question");
+      // The person answers: the card's own wake, then the next look at the kept request.
+      await db.update(issueThreadInteractions).set({ status: kind === "ask_user_questions" ? "answered" : "accepted",
+        resolvedByUserId: "board", resolvedAt: new Date(), result: kind === "ask_user_questions"
+          ? { version: 1, answers: [{ questionId: "q1", optionIds: ["o1"] }] } : { version: 1, outcome: "accepted" } } as never)
+        .where(eq(issueThreadInteractions.id, card!.id));
+      await heartbeatService(db).wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: "board",
+        payload: { issueId: f.issueId, mutation: "interaction", interactionId: card!.id, interactionKind: kind, sourceRunId: f.cut.id },
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_commented", interactionId: card!.id,
+          interactionKind: kind, sourceRunId: f.cut.id } });
+      await keptRequestsAreLookedAtAgain(f);
+      await heartbeatService(db).resumeQueuedRuns();
+      const onTask = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+        .filter(run => run.contextSnapshot?.issueId === f.issueId && run.id !== f.cut.id);
+      expect(onTask.map(run => run.status), JSON.stringify((await wakes(f)).map(wake => ({ reason: wake.reason, status: wake.status,
+        error: wake.error, wait: wake.payload?.executionWait })))).toEqual(["queued"]);
+      expect(await continuations(f)).toHaveLength(1);
     });
 
     it("a kept request whose task its owner then blocks: nothing starts while it is blocked, and the task says so once", async () => {

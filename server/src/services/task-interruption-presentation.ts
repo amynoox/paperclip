@@ -504,6 +504,7 @@ async function loadInterruptionWave2(params: {
     issueId: string;
     requestedByActorId: string | null;
     sourceRunId: string | null;
+    idempotencyKey: string | null;
     executionWaitReason: string | null;
   }>;
   retryIssueIds: readonly string[];
@@ -630,7 +631,7 @@ export async function taskInterruptionPresentations(
     // A new message must not hide an existing Retry's admission explanation.
     // Literal status/kind predicates keep partial indexes eligible under generic plans.
     observe("wave1_waits", () => db.selectDistinctOn([wakeIssue, isRetryWait], { issueId: wakeIssue, id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
-      requestedByActorId: agentWakeupRequests.requestedByActorId,
+      requestedByActorId: agentWakeupRequests.requestedByActorId, idempotencyKey: agentWakeupRequests.idempotencyKey,
       sourceRunId: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}'`, 160),
       executionWaitReason: boundedJsonString(sql`to_jsonb(${unpricedUsageWait(sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
         sql`${agentWakeupRequests.payload}#>>'{executionWait,message}'`)})`, 80),

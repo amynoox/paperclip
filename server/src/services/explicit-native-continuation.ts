@@ -6,6 +6,7 @@ import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { canSelectFreshWorkspace, freshReadinessSchema, retainedIssueWorkspaceForRetry, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { readTaskRetryIntent, retireTaskRetriesContinuedBy } from "./task-retry.js";
+import { PAUSE_RESUME_RETRY_KEY_PREFIX } from "./pause-resume-continuation.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import { isSuppressedScheduledRetryVerified } from "./suppressed-scheduled-retry.js";
 import { isPauseCancelledBeforeLaunchVerified } from "./pause-cancelled-before-launch.js";
@@ -161,6 +162,11 @@ function continuationDecisionHolds(companyId: string, wait: { issueId: SQL; acto
       where ${issueApprovals.companyId} = ${companyId} and ${issueApprovals.issueId} = ${wait.issueId}
         and ${approvals.status} in ('pending', 'revision_requested')))`;
 }
+
+/** The run whose Retry a pending card may let through: a person who presses Retry chose to go on despite the question.
+ * STUDIO-0074: nobody pressed the Retry a role's resume files, so every pending card and approval holds that one. */
+export const retrySourceForDecision = (sourceRunId: string | null | undefined, idempotencyKey: string | null | undefined) =>
+  idempotencyKey?.startsWith(PAUSE_RESUME_RETRY_KEY_PREFIX) ? null : sourceRunId ?? null;
 
 export async function hasPendingContinuationDecision(db: Db, input: {
   companyId: string; issueId: string; actorId: string; taskRetrySourceRunId?: string | null;
@@ -371,7 +377,7 @@ export async function admitExplicitNativeContinuation(input: {
   if (!sourceChecks.length && !nativeQueuedSend) return null;
   if (blocker && blocker.recoveryActionId === null) return null;
   if (await hasPendingContinuationDecision(db, { companyId, issueId, actorId,
-    taskRetrySourceRunId: taskRetry?.sourceRunId ?? null }))
+    taskRetrySourceRunId: retrySourceForDecision(taskRetry?.sourceRunId, retryWake?.idempotencyKey) }))
     return blocked("decision_pending", "A pending approval or question must be resolved before this message can start.");
   if (!sourceChecks.length) return null;
 

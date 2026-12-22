@@ -638,16 +638,18 @@ export async function clearUnheldDecisionWaits(
     issueId: string;
     requestedByActorId: string | null;
     sourceRunId: string | null;
+    idempotencyKey: string | null;
     executionWaitReason: string | null;
   }>,
 ): Promise<void> {
   if (!decisionWaits.length) return;
-  const { pendingContinuationDecisionWaits } = await import("./explicit-native-continuation.js");
+  const { pendingContinuationDecisionWaits, retrySourceForDecision } = await import("./explicit-native-continuation.js");
   const held = await pendingContinuationDecisionWaits(
     db,
     companyId,
     decisionWaits.flatMap((wait) => (wait.requestedByActorId
-      ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId, taskRetrySourceRunId: wait.sourceRunId }]
+      ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId,
+        taskRetrySourceRunId: retrySourceForDecision(wait.sourceRunId, wait.idempotencyKey) }]
       : [])),
   );
   for (const wait of decisionWaits) {
