@@ -114,6 +114,7 @@ import {
   activityLog,
   chatConversations,
   caseHandoffs,
+  connectionIntentDeliveries,
   companies,
   budgetPolicies,
   heartbeatRunWatchdogDecisions,
@@ -849,6 +850,32 @@ export async function hasPendingWakeInteraction(db: Db, companyId: string, issue
     )
     .limit(1)
     .then((rows) => Boolean(rows[0]));
+}
+
+// STUDIO-0090: a connection card that was just answered, or retired because its account works again, is no longer
+// pending, yet its wake is still owed: a delivery row, written with the card's outcome, sends it a moment later.
+// Blocking the task in between loses that wake, because the delivery never wakes a task another cause blocked.
+// Bounded, so that a delivery that cannot leave does not hide a stranded task.
+const CONNECTION_WAKE_GRACE_MS = 5 * 60_000;
+
+/** Until when a resolved connection card of this task still owes its wake; null when none does. */
+export async function owedConnectionWakeDeadline(db: Db, companyId: string, issueId: string, now = new Date()) {
+  const [owed] = await db
+    .select({ createdAt: connectionIntentDeliveries.createdAt })
+    .from(connectionIntentDeliveries)
+    .innerJoin(issueThreadInteractions, eq(issueThreadInteractions.id, connectionIntentDeliveries.interactionId))
+    .where(
+      and(
+        eq(connectionIntentDeliveries.companyId, companyId),
+        isNull(connectionIntentDeliveries.deliveredAt),
+        gt(connectionIntentDeliveries.createdAt, new Date(now.getTime() - CONNECTION_WAKE_GRACE_MS)),
+        eq(issueThreadInteractions.companyId, companyId),
+        eq(issueThreadInteractions.issueId, issueId),
+      ),
+    )
+    .orderBy(desc(connectionIntentDeliveries.createdAt))
+    .limit(1);
+  return owed ? owed.createdAt.getTime() + CONNECTION_WAKE_GRACE_MS : null;
 }
 
 export function classifyContinuationFailure(
@@ -5672,6 +5699,13 @@ export function recoveryService(
       // (an agent in error, for example): the answer wakes the assignee once it is back, and that wake only starts
       // on a task in progress, so escalating to blocked here would lose it.
       if (issue.status !== "in_review" && !agentInvokable && await hasPendingWakeInteraction(db, issue.companyId, issue.id)) {
+        result.skipped += 1;
+        continue;
+      }
+      // STUDIO-0090: the wake of a connection card resolved a moment ago is on its way.
+      const owedConnectionWake = await owedConnectionWakeDeadline(db, issue.companyId, issue.id);
+      if (owedConnectionWake !== null) {
+        opts?.onDeferredDeadline?.(owedConnectionWake);
         result.skipped += 1;
         continue;
       }

@@ -4,7 +4,7 @@ import { enqueueTerminalIssueInteractionChatPublications } from "./chat-interact
 import { connectionManagementService } from "./connection-management.js";
 import { chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
 import { and, asc, desc, eq, gt, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
-import { approvals, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, heartbeatRuns, toolConnections, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { approvals, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, heartbeatRuns, toolConnections, companyMemberships, connectionGrants, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { connectionIntentPayloadSchema } from "@paperclipai/shared";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { chatCredentialRotationId, connectionIntentService } from "./connection-intents.js";
@@ -183,6 +183,27 @@ export async function connectionContinuationPendingResponse(db: Db, task: Task, 
   return approval ? "approval" : null;
 }
 
+/**
+ * STUDIO-0090: when a repair card stays for the person although its account looks usable, so that a dead sign-in
+ * never restarts a task in a loop:
+ * - one automatic restart in a row: the run a retired card started failed on the account again;
+ * - the provider refused this very account, and nothing put it back in service since (its grant did not move).
+ * A run stopped before the engine (`configuration_incomplete`) keeps the first bound only: what was missing is there.
+ */
+async function repairWaitsForPerson(db: Db, intent: Pick<Intent, "companyId"> & { sourceRunId: string | null }, connectionId: string) {
+  if (!intent.sourceRunId) return false;
+  const [source] = await db.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, intent.sourceRunId), eq(heartbeatRuns.companyId, intent.companyId)));
+  if (!source) return false;
+  if (source.contextSnapshot?.connectionIntentResolution === "existing_connection") return true;
+  const refused = source.contextSnapshot?.aiConnection as { connectionId?: unknown; grantId?: unknown } | null | undefined;
+  if (isAiConnectionConfigurationFailure(source) || refused?.connectionId !== connectionId || typeof refused.grantId !== "string") return false;
+  const [restored] = await db.select({ id: connectionGrants.id }).from(connectionGrants).where(and(
+    eq(connectionGrants.id, refused.grantId), eq(connectionGrants.companyId, intent.companyId),
+    eq(connectionGrants.status, "active"), gt(connectionGrants.updatedAt, source.finishedAt ?? source.updatedAt)));
+  return !restored;
+}
+
 export function satisfiedConnectionIntentService(db: Db) {
   let afterId: string | null = null;
   return {
@@ -222,6 +243,7 @@ export function satisfiedConnectionIntentService(db: Db) {
             const connection = continues ? await findSatisfiedConnection(txDb, task, intent)
               : ["done", "cancelled"].includes(task.status) ? null : await findAvailableConnection(txDb, task, intent);
             if (!connection) return false;
+            if (aiRepair && await repairWaitsForPerson(txDb, intent, connection.id)) return false;
             await notifyIssueReviewState(tx, candidate);
             const now = new Date();
             // Retire the obsolete request without inventing a human approval.
