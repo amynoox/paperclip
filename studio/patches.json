@@ -2059,11 +2059,18 @@
           "date": "2026-12-21",
           "decision": "adapt",
           "reason": "Official #18907 only loads the pending card into the prompt; the recovery hold still refuses the responder's wake at enqueue, claim and dispatch. Our exemption must be placed in the three new locations."
+        },
+        {
+          "target": "v2026.1214.0",
+          "date": "2026-12-22",
+          "decision": "adapt",
+          "reason": "TARGET proves the stop of a local engine and then leaves no hold. A question addressed to another role is still delivered in that case."
         }
       ],
       "commits": [
         "cdf62fae09a4d6365336f80f6958605a7bf96e97",
-        "870ec957cd695c2972d57ab31291c20146a2b239"
+        "870ec957cd695c2972d57ab31291c20146a2b239",
+        "42e5e82a5fc781fec82a87b631b0d3199f77e1b3"
       ],
       "firstVersion": "2026.1110.0-studio.14",
       "statusNote": "Part of the source of 2026.1110.0-studio.60 (release reference 29f5eac219); firstVersion is read from the content list of the version that first carried it.",
@@ -3478,13 +3485,16 @@
       "paths": [
         "server/src/__tests__/former-owner-hold.test.ts",
         "server/src/__tests__/handover-wake-while-process-stops.test.ts",
+        "server/src/__tests__/issue-agent-mutation-ownership-routes.test.ts",
         "server/src/modules/wake-queue/application/recovery-deferral.ts",
         "server/src/modules/wake-queue/application/use-cases.ts",
+        "server/src/routes/issues.ts",
         "server/src/services/conversation-continuation.ts",
         "server/src/services/execution-blocker.ts",
         "server/src/services/explicit-native-continuation.ts",
         "server/src/services/heartbeat/execution-owner-stall-notice.ts",
-        "server/src/services/heartbeat/queue.ts"
+        "server/src/services/heartbeat/queue.ts",
+        "server/src/services/heartbeat/run-control.ts"
       ],
       "upstreamSearch": {
         "date": "2026-11-17",
@@ -3503,6 +3513,12 @@
           "date": "2026-12-21",
           "decision": "adapt",
           "reason": "TARGET records a hand-over wake without comment as skipped while the previous run holds the task. The sweep rescues todo and in_progress but not in_review."
+        },
+        {
+          "target": "v2026.1214.0",
+          "date": "2026-12-22",
+          "decision": "adapt",
+          "reason": "TARGET closes the run that hands its own ticket over, or cancels it, and stops its process before the answer to that request arrives. The run is still closed at once, but its process now gets no signal when the request comes from the run itself. The ticket waits for the end of that process before the next agent starts, as in BASE."
         }
       ],
       "commits": [
@@ -3513,7 +3529,8 @@
         "e45ca5b38501b226c48233186dcabbbf64385b72",
         "e91f8d28474bfbe04770dbf15ff5b910f4ee9a36",
         "df59c216f1d6e2f2feddc0389034febbf0b58125",
-        "e06851a2f03cb10a2fdf825907e40cabaa558b37"
+        "e06851a2f03cb10a2fdf825907e40cabaa558b37",
+        "167c7827e039561cda8c717e619bbd90b0ef7f8f"
       ],
       "origin": "What. (1) Admission (queue.ts, deferBlockedExecution). When the blocker is execution_owner_active without a recovery action, held by the previous run's own process or environment lease (the two next actions exported by conversation-continuation.ts), and the wake is for the task's current assignee, the wake is no longer written as a skipped receipt: it is kept as deferred_issue_execution with executionWait {reason: execution_recovery, recoveryActionId: null} and the payload mark ownershipHandoverWake. One kept wake per assignee and task: a later one of the same kind is counted on it (coalescedCount), without touching updatedAt, from which the deferred-receipt worker counts its next check. Not kept: a wake of an agent that is not the assignee (the sweep re-admits the assignee's wakes only), and a wake whose key starts with chat-inbound:, stale-addressee-requeue:, task-retry: or chat-completion: (the sweep leaves those to their own path). (2) Who re-evaluates: the sweep of STUDIO-0041, in resumeDeferredExecutionReceipts (queue.ts). It is called by resumeQueuedRuns at each heartbeat pass and by the deferred-receipt worker (heartbeat/deferred-receipt-work.ts), which re-reads every deferred wake that carries an executionWait every 30 s at most. The exact condition: the wake is deferred without a run, its executionWait reason is execution_recovery with a null recoveryActionId, the task is assigned to the wake's agent, has no execution run and no queued or running run, the agent is not paused, and getExecutionBlocker returns nothing. The kept copy is then retired as skipped and re-admitted through ordinary admission, which applies every gate again. (3) Bounded exit (execution-owner-stall-notice.ts). When a hold still keeps the wake waiting ten minutes after it was asked for, the sweep writes one system note in the thread, once per hold (a marker carries the run id and, for a recovery action, its id; under a lock on the issue row). The hold is the previous owner's own process or lease, or, for a kept hand-over wake, any other hold: a stopped run can leave a reconciliation action open, and the wake must not wait behind it in silence (found by the independent review of 72c6df40). The wake stays kept and starts as soon as the hold is gone. The note wakes nobody. (4) Release drain (wake-queue use-cases.ts, runReleaseDrain). A kept hand-over wake carries nothing a run must read. When the run that releases the task is the same agent's, on this task, and succeeded, it served the hand-over: the kept copy is cancelled with that reason instead of being promoted into a second run (four of the nine production cases were served within seconds by another wake). (5) A kept wake of a former assignee (found by the independent review of 72c6df40). If the task is handed on again before the owner lets go, the first assignee's kept wake is no longer re-admitted by the sweep, and the drain, which reads the oldest deferred wake of the task whatever its agent, would promote it at the next release: a former assignee would run on a task that is no longer its own. Two rules retire it: the drain cancels a kept hand-over wake whose agent is not the task's assignee, and admission, when it keeps a wake for the current assignee, cancels the kept hand-over wakes of the other agents on the task. No code was found that cancels earlier deferred wakes on a reassignment (routes/issues.ts was read for it). Why: see problem. Not changed, as asked by the pilot: a hold that carries a recovery action, and the hold by a remote workspace that has not confirmed its stop (the same cause execution_owner_active, another next action). A wake without a comment or a card is still written as a skipped receipt behind those two; nothing was measured there. Still lost: a wake of an agent that is not the assignee, without a comment or a card, behind the previous owner. Noted by the independent review, not changed. The scope is wider than a hand-over: any wake of the current assignee without a comment or a card is kept behind the hold, also behind its own dying run; a later wake of another reason is counted on the first one and its reason is lost. 'Served by' exists for a succeeded run only: if the new assignee's run fails, the kept wake is promoted into another run, which can add to the retry of the failure. Present since STUDIO-0041: a server stop between the retirement of the kept row and its re-admission leaves it skipped without a run; the sweep reads 50 rows at most, sorted by updatedAt, and rows that stay held do not move, so they can hide newer ones. A kept wake whose task turns done or cancelled stays deferred. Tests still missing: the PATCH route, a served run that fails, a task done or cancelled while a wake is kept, a restart during the re-admission, heartbeat-process-recovery.test.ts. To install alone on studio.22: only the server package changes (four source files, no schema change, no migration, no change in packages/db, packages/shared, the adapters or the UI); the router's pinned adapter files are not touched. Origin: the idea of paperclipai/paperclip#18510 (head 4fe6a94b95), adapted to the sweep of STUDIO-0041; the bounded note, the single kept wake per assignee and task, the two release-drain rules and the retirement of a former assignee's kept wake are studio additions. To re-apply: keep the branch of deferBlockedExecution (with its retirement of other agents' kept wakes), isPreviousOwnerHold and its two exported next actions, the note call in the sweep, execution-owner-stall-notice.ts and the two rules in runReleaseDrain; run handover-wake-while-process-stops.test.ts and ownership-hold-readmission.test.ts.",
       "firstVersion": "2026.1110.0-studio.23",
@@ -3858,6 +3875,8 @@
       "observedOnUpstream": "2026.1110.0",
       "owner": "explicit user continuation (explicit-native-continuation.ts) and agent stop proof (agent-execution-stop.ts)",
       "paths": [
+        "server/src/__tests__/scheduled-retry-comment-single-run.test.ts",
+        "server/src/routes/issues.ts",
         "server/src/services/agent-execution-stop.ts",
         "server/src/services/explicit-native-continuation.ts",
         "server/src/services/pause-stopped-continuation.test.ts"
@@ -3878,10 +3897,17 @@
           "date": "2026-12-21",
           "decision": "keep",
           "reason": "A person's request on a run a pause cut over ssh still waits for a termination receipt that the ssh driver never writes. The official line is word for word the one we patch in BASE."
+        },
+        {
+          "target": "v2026.1214.0",
+          "date": "2026-12-22",
+          "decision": "adapt",
+          "reason": "Also needed on TARGET: a message on a task that waits for an automatic retry cancelled that retry, whose cancellation started its own continuation beside the message's run. The message now starts the only run."
         }
       ],
       "commits": [
-        "555611b9015ae68c372a4cc72d2871642add2f66"
+        "555611b9015ae68c372a4cc72d2871642add2f66",
+        "37edd84dca8f19c87e81f5c8eff8b02c3c1957f6"
       ],
       "origin": "What. (1) agent-execution-stop.ts: sshClientStopProvesPause, the rule a pause accepts for a cancelled legacy run over ssh leases (STUDIO-0043), moves from inside agentExecutionsHaveStopped to the module and is exported, unchanged; the helper 'absent' moves with it. (2) explicit-native-continuation.ts, remote branch of the stop proofs: when a lease has no termination receipt, the request is still admitted if the run is a governance pause stop (isGovernancePauseStop), the agent's lifecycle state is not 'pausing', and sshClientStopProvesPause holds for the run and its leases. Why: see problem. Not changed: the hold and its creation; the local branch of the stop proofs (the lived run of 19 Nov, already open); agents' comments, which stay behind the hold; the automatic continuation after a resume (not coded). Origin: studio change; no upstream source. To re-apply: keep the exported rule and the condition in the remote branch (search STUDIO-0073); run pause-stopped-continuation.test.ts and pause-pre-dispatch-cancellation.test.ts in the server package.",
       "firstVersion": "2026.1110.0-studio.24",
@@ -3916,7 +3942,9 @@
         "server/src/services/explicit-native-continuation.ts",
         "server/src/services/heartbeat/run-control.ts",
         "server/src/services/pause-resume-continuation.test.ts",
-        "server/src/services/pause-resume-continuation.ts"
+        "server/src/services/pause-resume-continuation.ts",
+        "server/src/services/task-interruption-loaders.ts",
+        "server/src/services/task-interruption-presentation.ts"
       ],
       "upstreamSearch": {
         "date": "2026-11-20",
@@ -3934,6 +3962,12 @@
           "date": "2026-12-21",
           "decision": "adapt",
           "reason": "TARGET still continues only the work a budget pause cut. The new official fresh-continuation fallback looks like our service, but it refuses on purpose any run whose error code says a person paused it, which is the code of our cut runs. The store of the lifecycle operation that our patch extends has changed."
+        },
+        {
+          "target": "v2026.1214.0",
+          "date": "2026-12-22",
+          "decision": "adapt",
+          "reason": "The Retry filed when a role is resumed is not a person's decision on the pending question: it no longer lifts the wait for the answer."
         }
       ],
       "commits": [
@@ -3955,7 +3989,8 @@
         "27468a87321a383892d9cd46b97164bc3a3d7ef1",
         "58291219829a7b307dd21f3c9a2d41694c071a52",
         "4fe9327d36d3fa1f191daa658e5134ce1c72a45b",
-        "217f7d25524a150f0e0c04eaa5481cc798a4f20d"
+        "217f7d25524a150f0e0c04eaa5481cc798a4f20d",
+        "9b02129c18b680d72d3e37e2af0c95b85422f008"
       ],
       "origin": "What. (1) modules/agent-lifecycle (postgres.ts, ports.ts, index.ts): resumeAgent takes the requester (user and sign-in source); the store saves it on the lifecycle operation in the resume command's transaction (resumeRequestedBy), also when the resume does not change the state yet. The latest resume command decides: one that names nobody leaves nobody. In the branch where the state does not change, a pause asked again, a hold a reconcile adds, or a resume that names nobody remove the requester on record; a new pause starts without one. The operation that makes the agent ready after 'resuming' carries pauseLifted: when that pause started and who asked. (2) routes/agents.ts: the resume route passes the requester for a person, nobody for an agent. (3) agent-lifecycle-driver.ts: onReady calls continueRunsCutByPause last, only when pauseLifted is there. (4) pause-resume-continuation.ts, new: reads the agent's runs cancelled by a governance pause stop that no budget caused, since the lifted pause started, and the tasks whose filed request that pause cancelled (its error is a pause stop reason; a request cancelled any other way is never filed again); for each open task of the agent whose latest run of that agent is such a run, it refuses when no person asked, when the sign-in source is not one the Retry accepts, when nothing holds the task or another hold does, when the task is blocked or has an unresolved blocker (issueService.getDependencyReadiness), or when a person's request already waits; otherwise it files requestTaskRetry in the requester's name (idempotency key pause-resume:<run>:<ready operation>) and its request_filed entry in one transaction, dispatches it (heartbeat.resumeTaskRetry), and records 'kept' with the gate's wait when nothing started. One evaluation per cut run and per ready operation; one not_continued or kept entry per cut run and per reason. Failures are logged as errors and thrown after the other tasks. (5) heartbeat/run-control.ts, resumeTaskRetry, for the requests of this file only: before the run is queued, pauseCutWorkRequestMayStart keeps the request back while the task is blocked or waits for a blocker (kept entry with the reason); when the run is created, recordPauseCutWorkContinued writes the continued entry (at once or later). (6) agent-cross-tenant-authz-routes.test.ts: its stand-in for getActorInfo returns the sign-in source, and two expectations name the command the route sends. Entries on the task: agent.pause_cut_work_not_continued (reason), agent.pause_cut_work_request_filed, agent.pause_cut_work_kept (reason), agent.pause_cut_work_continued; each carries interruptedRunId, readyOperationId, resumedByUserId and actorSource. Why: see problem and reason. The first head read the person from the agent.resumed activity entry, which the route writes after the resume is committed and which an older resume could supply; the second kept a person on record across a later pause on an already paused agent. Not changed: the hold and its creation; the continuation gate and its stop proofs, but for one use added by the fourth head (below); agents' wakes, which stay behind the hold; the budget continuation; the agent.resumed entry; a Retry a person files. Origin: studio change, modelled on budget-resume-continuation.ts (#20144); no upstream source. To re-apply: keep the new file, the requester in the lifecycle store and its three callers, the call in onReady and the two calls in resumeTaskRetry (search STUDIO-0074); run pause-resume-continuation.test.ts, the lifecycle module's tests, pause-stopped-continuation.test.ts and agent-cross-tenant-authz-routes.test.ts in the server package. Fourth head. What: explicit-native-continuation.ts, the local stop proof asks recordedLocalExecutionStopped when the recorded number is still in use (a process, or a group leader, born later than the recorded engine is another program); pause-resume-continuation.ts, notePauseCutWorkStillWaiting and PAUSE_CUT_WORK_STILL_WAITING_AFTER_MS; heartbeat/run-control.ts, its call in resumeTaskRetry when a request of this patch did not start. Why: the review of 79ad9262 (a reused number held the request with no end and no word on the task). To re-apply: keep those three additions (search STUDIO-0074) and run pause-resume-continuation.test.ts and explicit-native-continuation.test.ts.",
       "firstVersion": "2026.1110.0-studio.25",
@@ -4688,6 +4723,12 @@
           "date": "2026-12-21",
           "decision": "adapt",
           "reason": "TARGET escalates refused tickets to a board-owned action and never uses the manager. #22103 concerns workspace writer holds, an unrelated service."
+        },
+        {
+          "target": "v2026.1214.0",
+          "date": "2026-12-22",
+          "decision": "adapt",
+          "reason": "TARGET continues a failed run by itself, up to six times an hour, and tells no one, so a ticket whose agent failed three times in a row stayed silent. From the third failure in a row the ticket is now blocked with its Board action. The automatic continuation of TARGET still takes it up from there, and the manager is woken once when that one fails too. The first and second failures keep the silent continuation; cancelled runs neither count nor end the series."
         }
       ],
       "commits": [
@@ -4703,7 +4744,8 @@
         "278499dccd700ca347505d26f557af00be1572b9",
         "e064a061bff5aa4d429cd126febf3986af5d6250",
         "d5da99ac2a5f26e80d70ad630c648703532cf144",
-        "102b0a151ea1ba285bc831d086ca283d9802bdf1"
+        "102b0a151ea1ba285bc831d086ca283d9802bdf1",
+        "947b3fc8ab032dde8ad18bffea79ba830fadbbc2"
       ],
       "origin": "What: server/src/services/recovery/manager-handover.ts (handIssueToManager, wakeManagerOfBlockedIssue, readLatestManagerHandoverAt); in recovery/service.ts, handRouterRefusalToManager called at the top of escalateStrandedAssignedIssue, the manager's wake after its commit (the action noted by applyStrandedAssignedIssueEscalation), and the hand-over time added to readBoardReturnAt; in recovery/adapter-declared-wait.ts, four codes in ROUTER_REFUSAL_ERROR_CODES and routerRefusalOutcome, their texts, and routerRefusalHandoverNote; in routes/issues.ts, recoverySettlementCapacity and the trace after a resolution. Why: TR-2030 and its like, a blocked ticket only the operator could settle, with nobody woken. Origin: studio fork only. To re-apply after an upstream update: keep the module; call the hand-over where a router refusal is escalated, before the Board action is created; keep the wake after the commit of the escalation; keep the eight codes together; run manager-handover.test.ts and recovery-adapter-declared-wait.test.ts. Two upstream test files stated that a block with a Board action wakes nobody and writes one comment (issue-recovery-actions.test.ts, case-handoffs.test.ts): they are aligned, the manager's wake and its notice set aside in those assertions. The rows of the two notices of this patch never use the label 'Recovery action': the server finds the escalation notice of an action by that label (noticeMetadataReferencesRecoveryAction).",
       "firstVersion": "2026.1110.0-studio.25",
@@ -5130,16 +5172,18 @@
     {
       "id": "STUDIO-0090",
       "title": "After an AI account is put back in service, the repair cards that waited for it are retired by the system and their tasks start again once",
-      "status": "retired",
+      "status": "implemented-locally-validated-not-deployed",
       "problem": "Production, 22 Nov 2026: the roles' shared AI account lost its sign-in from 09:09 to 09:12 UTC. Four runs failed (refresh_token_reused on TR-2419 and TR-2330, configuration_incomplete / ai_connection_unavailable on TR-2454). Each task got its own connection_intent repair card, addressed to the responsible person. The person signed in again and closed cards: TR-2330 and TR-2454 started again, each through its own card (source connection_intent.resolved). TR-2419 did not: its card stayed pending, its role in error, no live run, until a person's comment at 09:22. Only the addressed person closes a card, one card at a time (routes/connection-intents.ts), and the reconciliation of pending connection cards left provider authentication out (satisfied-connection-intents.ts).",
       "reason": "Ordered for lot 26 as piece R13 by the studio (22 Nov 2026, 09:27 UTC), design page conception-R13.md granted at 10:11 UTC for its parts A and A bis, with its bounds: only the plain repair card of the AI account, once, never in a loop, never from one company to another, no human answer invented.",
       "observedOnUpstream": "2026.1110.0",
       "owner": "connection intents: the reconciliation of pending cards (server/src/services/satisfied-connection-intents.ts) and their delivery (server/src/services/connection-intent-delivery.ts)",
       "paths": [
-        "server/src/services/satisfied-connection-intents.ts",
-        "server/src/services/connection-intent-delivery.ts",
+        "server/src/__tests__/ai-repair-card-reconciled.test.ts",
+        "server/src/__tests__/heartbeat-process-recovery.helper.ts",
         "server/src/services/ai-connections.ts",
-        "server/src/__tests__/ai-repair-card-reconciled.test.ts"
+        "server/src/services/connection-intent-delivery.ts",
+        "server/src/services/recovery/service.ts",
+        "server/src/services/satisfied-connection-intents.ts"
       ],
       "upstreamSearch": {
         "date": "2026-11-22",
@@ -5156,9 +5200,18 @@
           "date": "2026-12-21",
           "decision": "drop because upstream fixes it",
           "reason": "TARGET retires repair cards and restarts blocked tasks once an AI account is back in service."
+        },
+        {
+          "target": "v2026.1214.0",
+          "date": "2026-12-22",
+          "decision": "adapt",
+          "reason": "The drop was wrong. TARGET retires the cards, but its recovery could block the task between the card's outcome and its wake, the wake was then dropped, and a run that failed again on the same account could start one wake after another. Recovery now leaves the task alone while that wake is owed, five minutes at most, and the card stays when the account was refused again."
         }
       ],
-      "commits": [],
+      "commits": [
+        "20cb4db8d3aa46e571c5d4a0b4b91c430cd87e85",
+        "2c0decec40309c9680f779f9decc059a597eb6f5"
+      ],
       "origin": "What: in server/src/services/satisfied-connection-intents.ts, isPlainAiRepairPayload and findAiRepairConnection, an optional last argument (AiRepairCheck: 'retire' or 'retired') on findAvailableToolConnection and findSatisfiedToolConnection, passed as 'retire' by sweepPending (whose candidates now include blocked tasks) and as 'retired' by connectionContinuationPendingResponse for a retired card; in server/src/services/connection-intent-delivery.ts, 'retired' passed to the recheck of a retired card, and restoreAiBlockedTask also called for a retired AI card, with a bySystem argument (no actor on the status change, system actor on its activity line); in server/src/services/ai-connections.ts, one notifyDeliveryWork of the connection queue at a reconnection. Why: production, 22 Nov 2026, TR-2419. To re-apply after an upstream update: search STUDIO-0090 in the three files and run ai-repair-card-reconciled.test.ts; if upstream merged #21355, drop this patch.",
       "firstVersion": "2026.1110.0-studio.26",
       "statusNote": "Part of the source of 2026.1110.0-studio.60 (release reference 29f5eac219); firstVersion is read from the content list of the version that first carried it.",
@@ -6168,15 +6221,17 @@
     {
       "id": "STUDIO-0109",
       "title": "The interruption list projection does not read the run result of a done or cancelled task",
-      "status": "retired",
+      "status": "implemented-locally-validated-not-deployed",
       "problem": "GET /api/companies/:id/issues outside the index view calls taskInterruptionPresentations, whose run query builds resultJson and providerFailureRunId with about twenty heartbeat_runs.result_json->'...' accesses per task. result_json carries the run's whole stdout (539 kB on average, up to 12 MB, for the latest runs of the 100 latest done tasks on 27 Nov 2026), and every access decompresses the whole value: twenty accesses on 100 runs took 6.76 s (EXPLAIN ANALYZE), so a list of 100 done tasks took 7.2 s against 0.83 s for the index view, and a work-machine tool reading 100 recent tasks was cut by the callback bridge's 10 s limit (TR-3732, TR-3758).",
       "reason": "A done or cancelled task presents only its latest run's id: projectTaskInterruption returns its base presentation before any read of resultJson. The run query now receives the page's finished task ids and wraps the two result_json expressions in a case that returns null (resultJson) or the run's own id (providerFailureRunId) for them; Postgres does not evaluate the discarded branch, so nothing is decompressed for those tasks. Open tasks are unchanged. The resultJson column gets a stable alias (interruption_result_json) since its default name changed with the case.",
       "observedOnUpstream": "2026.1110.0",
       "owner": "server/src/services/task-interruption-presentation.ts (taskInterruptionPresentations)",
       "paths": [
-        "server/src/services/task-interruption-presentation.ts",
+        "server/src/__tests__/task-interruption-finished-result.test.ts",
+        "server/src/__tests__/task-interruption-query.test.ts",
         "server/src/__tests__/task-interruption-terminal-result.test.ts",
-        "server/src/__tests__/task-interruption-query.test.ts"
+        "server/src/services/task-interruption-loaders.ts",
+        "server/src/services/task-interruption-presentation.ts"
       ],
       "upstreamSearch": {
         "date": "2026-11-27",
@@ -6193,9 +6248,18 @@
           "date": "2026-12-21",
           "decision": "drop because upstream fixes it",
           "reason": "Official #23942 rewrote the projection: result_json is read in one jsonb_to_record pass and only for failed, cancelled, timed_out, interrupted, scheduled_retry or blocked runs. The latest run of a done task is normally succeeded and is no longer read at all; a non-succeeded one is read once instead of about twenty times. That removes the 7 s list and the 10 s bridge cut of our scenario."
+        },
+        {
+          "target": "v2026.1214.0",
+          "date": "2026-12-22",
+          "decision": "adapt",
+          "reason": "The drop was wrong. TARGET reads the result under `status in (...) or liveness_state = 'blocked'` joined by `and` to jsonb_typeof: liveness_state can be null, and `null and x` still evaluates x, so the result of every finished run without a liveness state was read whole. The two conditions are now nested."
         }
       ],
-      "commits": [],
+      "commits": [
+        "d0fb858dc4c2ea77126c517cbd6562992ea22c81",
+        "66f088d65f3b352826718710bba3e05c1f088e6f"
+      ],
       "origin": "What: the run query of taskInterruptionPresentations skips its two result_json expressions for done and cancelled tasks, one test file, and the existing query test reads the aliased column. Why: a list of 100 done tasks took 7.2 s on 27 Nov 2026, twenty decompressions of a stdout-heavy result_json per task, for values those tasks never present. Origin: the studio (no upstream change), written on the line in service (studio/lot-26-candidate-8, 94045d42).",
       "firstVersion": "2026.1110.0-studio.34",
       "statusNote": "Part of the source of 2026.1110.0-studio.60 (release reference 29f5eac219); firstVersion is read from the content list of the version that first carried it.",
@@ -7731,10 +7795,12 @@
       "observedOnUpstream": "2026.1110.0",
       "owner": "The attention feed service (summary counts) and the Coordinator Inbox page and navigation badge.",
       "paths": [
+        "packages/shared/src/attention-card-type.test.ts",
         "packages/shared/src/index.ts",
         "packages/shared/src/types/attention.ts",
         "packages/shared/src/types/index.ts",
         "server/scripts/create-web-push-keys.mjs",
+        "server/src/__tests__/attention-audience-service.test.ts",
         "server/src/__tests__/attention-current-cards.test.ts",
         "server/src/__tests__/attention-obligations.test.ts",
         "server/src/__tests__/attention-service-blockers-and-feed.test.ts",
@@ -7791,6 +7857,12 @@
           "date": "2026-12-21",
           "decision": "adapt",
           "reason": "TARGET rebuilt the attention model: one badge count (deskBadgeCount) equal to the For you list, repeated reviews folded into one obligation, decisions listed before problems. So the badge now matches the page, but it counts problems addressed to the owner too, not decisions only. Cards on tasks with no human in the chain go to Unassigned until a default decision owner is set. Old pending cards on closed tasks still count, with an 'issue closed' label."
+        },
+        {
+          "target": "v2026.1214.0",
+          "date": "2026-12-22",
+          "decision": "adapt",
+          "reason": "Two gaps against BASE were closed: a review with no one left to carry it is a decision again, and a failed run that nobody owns is in the list the Inbox opens by default, not only in the full one."
         }
       ],
       "commits": [
@@ -7800,7 +7872,9 @@
         "b25156491b797eff73e4ca5065d7c5f3a7e91ec9",
         "10bef7cd2c727122065cebb8f528c6764a71d6c3",
         "21ab35507531bc783d44965239a36948c371daad",
-        "488912257535d54965786e4840e5967b7f94137f"
+        "488912257535d54965786e4840e5967b7f94137f",
+        "0a11cd75ade22e18d25c92ce0af65a1513ae4541",
+        "22bca4d1107daa236b714de34f27b6a235cb96a3"
       ],
       "origin": "The owner's report of 3 Dec 2026 (badge 6, two decisions waiting). Branch studio/inbox-count-matches-list-41, on studio.40 (01f9e80a).",
       "firstVersion": "2026.1110.0-studio.41",
@@ -9267,11 +9341,13 @@
       "observedOnUpstream": "2026.1110.0",
       "owner": "Legacy execution recovery (server): the classifier and the settlement of legacy-execution-recovery.ts, the stop paths that write the pre-dispatch marker (heartbeat/run-control.ts, agent-execution-stop.ts), and the server start (index.ts).",
       "paths": [
+        "server/src/__tests__/manager-handover.test.ts",
         "server/src/index.ts",
         "server/src/services/agent-execution-stop.ts",
         "server/src/services/heartbeat/run-control.ts",
         "server/src/services/legacy-execution-recovery.ts",
-        "server/src/services/pre-dispatch-cancellation-hold.test.ts"
+        "server/src/services/pre-dispatch-cancellation-hold.test.ts",
+        "server/src/services/recovery/service.ts"
       ],
       "upstreamSearch": {
         "date": "2026-12-11",
@@ -9298,11 +9374,18 @@
           "date": "2026-12-21",
           "decision": "adapt",
           "reason": "TARGET settles a cancelled legacy preparation only from the executor path, and for a non-local lease only with a remote termination receipt, which an ssh lease never has. The hold of an ssh legacy run a pause cut while preparing therefore stays. TARGET's settleCancelledLegacyPreparation body changed (operator-stop branch), so our refactor must be redone on it."
+        },
+        {
+          "target": "v2026.1214.0",
+          "date": "2026-12-22",
+          "decision": "adapt",
+          "reason": "One more path of TARGET, the search for abandoned work, took a run cut by a pause before its engine started for lost work and blocked the ticket."
         }
       ],
       "commits": [
         "cf4f215cb67aaf6655f4ee51e24d253c5aab608d",
-        "a53b19953d8eb2cbff6c1977680289883417f4cd"
+        "a53b19953d8eb2cbff6c1977680289883417f4cd",
+        "a7b3ae6bc1eb19974fc75698fcb8680bd2231bf5"
       ],
       "origin": "Production 10 Dec 2026 (TR-6138, TR-6135); holds resolved by the Board on 11 Dec 2026; blocking ticket TR-6162.",
       "firstVersion": "2026.1110.0-studio.57",
@@ -10557,23 +10640,38 @@
       "retireWhen": "The official adapter keeps the conversation of a managed account on an SSH target without moving HOME.",
       "upgradeDecisions": [
         "new",
-        "The key is passed on only when the environment has it: remoteExecutionSessionMatches compares it exactly. A run cut without a proof that its engine stopped keeps its credentials file in its Codex home until the next call cleans it, as before the upgrade. A task moved to another machine starts a new conversation."
+        "The key is passed on only when the environment has it: remoteExecutionSessionMatches compares it exactly. A run cut without a proof that its engine stopped keeps its credentials file in its Codex home until the next call cleans it, as before the upgrade. A task moved to another machine starts a new conversation.",
+        {
+          "target": "v2026.1214.0",
+          "date": "2026-12-22",
+          "decision": "new",
+          "reason": "TARGET blanks three more credential names for a managed account, which changed the fingerprint of every saved conversation. A conversation saved before that is accepted with the former list. Runtime files stay beside the work, as the home does, when the environment does not carry the key."
+        }
       ],
       "origin": "Difference found while porting to 2026.1214.0; made under the owner's order that the upgrade keeps every behavior in use.",
       "commits": [
         "114135de9225de6d5bf7d8feaec3ae31d21ff34c",
         "d3c26906602bcae561717c65249130409f6b4e69",
         "e6f8d5b20e48fab0bff27e614dca57d7d37bf3bb",
-        "ae51b71fe40b53aabaa63776fae710cd01d18501"
+        "ae51b71fe40b53aabaa63776fae710cd01d18501",
+        "1786d22f6de8d41278b82ada4a7f0175ed1bd7cb",
+        "e4a527d42bdc78610082cbb398b2c085b257d39d"
       ],
       "paths": [
+        "packages/adapters/claude-local/src/server/execute.remote.test.ts",
+        "packages/adapters/claude-local/src/server/execute.ts",
         "packages/adapters/codex-local/src/server/execute.remote.test.ts",
         "packages/adapters/codex-local/src/server/execute.ts",
+        "packages/adapters/codex-local/src/server/test.remote.test.ts",
+        "packages/adapters/codex-local/src/server/test.ts",
         "server/src/__tests__/environment-execution-target.test.ts",
         "server/src/__tests__/environment-routes.test.ts",
         "server/src/__tests__/ssh-host-auth-reads.test.ts",
         "server/src/services/environment-config.ts",
         "server/src/services/environment-execution-target.ts",
+        "server/src/services/heartbeat/session-fingerprint-inputs.test.ts",
+        "server/src/services/heartbeat/session-fingerprint-inputs.ts",
+        "server/src/services/heartbeat/session-preparation.ts",
         "ui/src/pages/CompanyEnvironments.ssh-host-auth.test.tsx",
         "ui/src/pages/CompanyEnvironments.tsx"
       ]
