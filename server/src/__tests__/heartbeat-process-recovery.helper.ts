@@ -107,6 +107,7 @@ import {
   issuePlanDecompositions,
   issueRecoveryActions,
   issueRelations,
+  connectionIntentDeliveries,
   issueThreadInteractions,
   issueTreeHoldMembers,
   issueTreeHolds,
@@ -13540,6 +13541,50 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         await waitForRunToSettle(heartbeat, row.id);
       }
     }
+  });
+
+  it("leaves a task to the undelivered answer of its connection card, then recovers it once the delivery is overdue", async () => {
+    const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "failed",
+      runErrorCode: "claude_auth_required",
+      retryReason: "issue_continuation_needed",
+      runError: "Claude run failed: Not logged in",
+    });
+    const interactionId = randomUUID();
+    const connectionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId,
+      companyId,
+      issueId,
+      kind: "connection_intent",
+      status: "expired",
+      continuationPolicy: "wake_assignee",
+      sourceRunId: runId,
+      addresseeUserId: "responsible-user",
+      payload: { version: 1, purpose: "ai", serviceSlug: "claude", requestingAgentId: agentId } as never,
+      result: { version: 1, outcome: "expired", connectionId } as never,
+      resolvedAt: new Date(),
+    });
+    const createdAt = new Date();
+    await db.insert(connectionIntentDeliveries).values({ interactionId, companyId, createdAt });
+    const heartbeat = heartbeatService(db);
+    const deadlines: number[] = [];
+    const recover = () => heartbeat.reconcileStrandedAssignedIssues({ onDeferredDeadline: (at) => deadlines.push(at) });
+
+    const waiting = await recover();
+    expect(waiting).toMatchObject({ escalated: 0, continuationRequeued: 0 });
+    expect((await selectRecoveryIssueById(issueId))?.status).toBe("in_progress");
+    expect(await selectRecoveryActionsForIssue(issueId)).toEqual([]);
+    expect(await selectRecoveryCommentsForIssue(issueId)).toEqual([]);
+    expect(await selectRecoveryRunsByAgent(agentId)).toHaveLength(1);
+    expect(deadlines).toEqual([createdAt.getTime() + 5 * 60_000]);
+
+    await db.update(connectionIntentDeliveries).set({ createdAt: new Date(Date.now() - 6 * 60_000) })
+      .where(eq(connectionIntentDeliveries.interactionId, interactionId));
+    const overdue = await recover();
+    expect(overdue.escalated).toBe(1);
+    expect((await selectRecoveryIssueById(issueId))?.status).toBe("blocked");
   });
 
   it("does not recover a finished native chat while its response publication is pending", async () => {

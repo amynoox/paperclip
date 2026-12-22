@@ -123,6 +123,7 @@ import {
   issueApprovals,
   issueRecoveryActions,
   issueRelations,
+  connectionIntentDeliveries,
   issueThreadInteractions,
   issues,
   nativeRunFinalizations,
@@ -849,6 +850,30 @@ export async function hasPendingWakeInteraction(db: Db, companyId: string, issue
     )
     .limit(1)
     .then((rows) => Boolean(rows[0]));
+}
+
+// STUDIO-0090: a resolved connection card and its delivery are written together, and the delivery alone starts the
+// task again. Until it is handed over, the task has a continuation although no card is pending and no run exists.
+// Bounded: a delivery that cannot be made leaves the task to ordinary recovery.
+const CONNECTION_ANSWER_DELIVERY_GRACE_MS = 5 * 60_000;
+
+export async function connectionAnswerDeliveryDeadline(db: Db, companyId: string, issueId: string, now = new Date()) {
+  const [delivery] = await db
+    .select({ createdAt: connectionIntentDeliveries.createdAt })
+    .from(connectionIntentDeliveries)
+    .innerJoin(issueThreadInteractions, eq(issueThreadInteractions.id, connectionIntentDeliveries.interactionId))
+    .where(
+      and(
+        eq(connectionIntentDeliveries.companyId, companyId),
+        eq(issueThreadInteractions.companyId, companyId),
+        eq(issueThreadInteractions.issueId, issueId),
+        isNull(connectionIntentDeliveries.deliveredAt),
+        gt(connectionIntentDeliveries.createdAt, new Date(now.getTime() - CONNECTION_ANSWER_DELIVERY_GRACE_MS)),
+      ),
+    )
+    .orderBy(desc(connectionIntentDeliveries.createdAt))
+    .limit(1);
+  return delivery ? delivery.createdAt.getTime() + CONNECTION_ANSWER_DELIVERY_GRACE_MS : null;
 }
 
 export function classifyContinuationFailure(
@@ -5745,6 +5770,13 @@ export function recoveryService(
       }
 
       if (await hasPendingWakeInteraction(db, issue.companyId, issue.id)) {
+        result.skipped += 1;
+        continue;
+      }
+      // Read after the pending cards: the card leaves "pending" in the transaction that writes its delivery.
+      const connectionAnswerDeadline = await connectionAnswerDeliveryDeadline(db, issue.companyId, issue.id);
+      if (connectionAnswerDeadline !== null) {
+        opts?.onDeferredDeadline?.(connectionAnswerDeadline);
         result.skipped += 1;
         continue;
       }
