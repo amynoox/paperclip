@@ -19,7 +19,7 @@ import type { Db } from "@paperclipai/db";
 import { activityLog, agents, heartbeatRuns, issueThreadInteractions, issues } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { conflict, unprocessable } from "../errors.js";
-import { COORDINATION_RUN_KEY, COORDINATION_RUN_WAKE_REASON, readCoordinationRun } from "../modules/run-dispatch/domain/wake-context.js";
+import { COORDINATION_RUN_KEY, COORDINATION_RUN_WAKE_REASON, readCoordinationRun } from "../lib/coordination-run-mark.js";
 import { logActivity } from "./activity-log.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import type { WakeupOptions } from "./heartbeat/run-preparation.js";

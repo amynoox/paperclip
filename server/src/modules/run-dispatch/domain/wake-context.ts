@@ -7,6 +7,9 @@
 
 import { WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
 export { WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
+import { carriesCoordinationRun } from "../../../lib/coordination-run-mark.js";
+// STUDIO-0191: the mark of a coordination run on a blocked issue, shared with services/coordination-run.ts.
+export { COORDINATION_RUN_KEY, COORDINATION_RUN_WAKE_REASON, readCoordinationRun } from "../../../lib/coordination-run-mark.js";
 
 function parseObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -250,24 +253,7 @@ export function readPluginBlockedWake(
 export function carriesPluginBlockedWake(contextSnapshot: unknown): boolean {
   const context = parseObject(contextSnapshot);
   return readNonEmptyString(parseObject(context[PLUGIN_BLOCKED_WAKE_KEY]).pluginId) !== null ||
-    readNonEmptyString(parseObject(context[COORDINATION_RUN_KEY]).requestId) !== null;
-}
-
-/**
- * STUDIO-0191: the mark of a coordination run asked for on an issue with unresolved blockers, `coordinationRun:
- * { requestId, … }`, read when the wake is for it, or is a retry the server made of it (it keeps the context, not the
- * wake reason). The mark alone admits nothing: the caller verifies the request (services/coordination-run.ts).
- */
-export const COORDINATION_RUN_KEY = "coordinationRun";
-export const COORDINATION_RUN_WAKE_REASON = "issue_coordination_requested";
-
-export function readCoordinationRun(contextSnapshot: unknown): { requestId: string } | null {
-  const context = parseObject(contextSnapshot);
-  const requestId = readNonEmptyString(parseObject(context[COORDINATION_RUN_KEY]).requestId);
-  if (!requestId) return null;
-  if (readNonEmptyString(context.retryOfRunId) === null &&
-    readNonEmptyString(context.wakeReason) !== COORDINATION_RUN_WAKE_REASON) return null;
-  return { requestId };
+    carriesCoordinationRun(context);
 }
 
 export function isResolvedInteractionContinuationWakeContext(contextSnapshot: unknown): boolean {
