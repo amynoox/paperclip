@@ -4,6 +4,7 @@ import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_COD
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
 import { aiFallbackRetryDecision, isAiFallbackLimitStop } from "../ai-fallback-chain.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
+import { isAccountLimitWait } from "../pre-dispatch-execution-evidence.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
@@ -950,8 +951,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
     if (moveFromStep !== null) retryContextSnapshot[FALLBACK_MOVE_FROM_KEY] = moveFromStep;
-    // The hold of a move made at dispatch: the step it left no longer counts.
-    else if (run.errorCode === "ai_fallback_move") delete retryContextSnapshot[FALLBACK_MOVE_FROM_KEY];
+    // A wait for the chain, or the hold of a move made at dispatch: the step it was to leave no longer counts.
+    else if (fallback?.kind === "full" || isAccountLimitWait(run)) delete retryContextSnapshot[FALLBACK_MOVE_FROM_KEY];
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,
@@ -1280,7 +1281,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           }
           const continuation = issueId && (retryReason === "transient_failure" || retryReason === SERVER_RESTART_RETRY_REASON
             || retryReason === INTERRUPTED_PREPARATION_RETRY_REASON || isPreparationWaitRetryReason(retryReason)
-            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON)
+            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON
+            // STUDIO-0138: the account wait of a person's reply or Retry, after its run reached a usage limit with a chain
+            // to follow, and after dispatch held it for its account.
+            || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON && (Boolean(fallback) || isAccountLimitWait(run)))
             ? await admitExplicitContinuationRetry({
             db: tx as unknown as Db, companyId: run.companyId, issueId, agentId: run.agentId,
             parentRunId: run.id, successorRunId: scheduledRunId, now,

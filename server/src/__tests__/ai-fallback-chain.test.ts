@@ -1,10 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueRecoveryActions, issues, toolApplications, toolConnections } from "@paperclipai/db";
+import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues, toolApplications, toolConnections } from "@paperclipai/db";
 import {
   aiFallbackChainSchema, aiFallbackCurrentStep, aiFallbackHasUsableStep, applyAiFallbackOnSave, applyAiFallbackStep, classifyUsageLimit, describeAiFallbackUsage,
   earliestChainReset, planAiFallback, recordPaidCreditsRun, settleAiChainOnSave,
@@ -594,6 +594,79 @@ describePostgres("AI fallback chain", () => {
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(issue!.executionRunId).toBe(retry!.id);
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual([]);
+  }, 60_000);
+
+  // A person replied on a task whose run was held: the run that carries the reply reached a usage limit.
+  async function limitedReply(f: { companyId: string; agentId: string }, connection: Record<string, unknown>, resetInHours: number) {
+    const userId = `fallback-user-${f.companyId}`, issueId = randomUUID(), commentId = randomUUID(), body = "Please continue.";
+    await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Work", status: "in_progress", assigneeAgentId: f.agentId,
+      responsibleUserId: userId, issueNumber: 1 });
+    const [source] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation",
+      status: "failed", createdAt: new Date("2020-01-01T00:00:00Z"), startedAt: new Date("2020-01-01T00:00:00Z"),
+      finishedAt: new Date("2020-01-01T00:01:00Z"), contextSnapshot: { issueId } }).returning();
+    const [comment] = await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId, authorType: "user",
+      authorUserId: userId, body }).returning();
+    const reply = { previousRunId: source!.id, commentId };
+    const run = await limitRun(f, connection, "You've hit your weekly limit · resets Dec 8 at 6am", resetInHours);
+    const contextSnapshot = { aiConnection: connection, issueId, taskId: issueId, wakeReason: "issue_commented", wakeCommentId: commentId,
+      previousRunId: source!.id, explicitUserContinuation: reply };
+    await db.update(heartbeatRuns).set({ contextSnapshot, responsibleUserId: userId }).where(eq(heartbeatRuns.id, run.id));
+    await db.update(issues).set({ executionRunId: run.id, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+      cause: "legacy_execution_requires_reconciliation", fingerprint: source!.id, status: "resolved", outcome: "cancelled",
+      nextAction: "User continued.", evidence: { explicitUserContinuation: { runId: run.id, ...reply, actorId: userId,
+        recordedAt: new Date().toISOString(), commentUpdatedAt: comment!.updatedAt.toISOString(),
+        commentBodyHash: createHash("sha256").update(body).digest("hex") } } });
+    return { run, issueId, commentId };
+  }
+  const retryOf = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId)))[0];
+  const lockOf = async (issueId: string) => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.executionRunId;
+
+  it("waits for the chain's reset when a person's reply meets a full chain, and keeps the reply", async () => {
+    const heartbeat = heartbeatService(db);
+    const f = await seed(defaultSteps);
+    const beforeWork = { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } };
+    await limitRun(f, { provider: "anthropic", connectionId: C2, grantId: G2 }, "You've hit your weekly limit · resets Dec 8 at 6am", 72, 20, beforeWork);
+    await limitRun(f, { provider: "openai", connectionId: OPENAI }, "You’ve hit your usage limit. Try again later.", 60, 10, beforeWork);
+    const { run, issueId, commentId } = await limitedReply(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, 48);
+    expect(await heartbeat.scheduleBoundedRetry(run.id)).toMatchObject({ outcome: "scheduled" });
+    const retry = await retryOf(run.id);
+    expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "ai_connection_pool_wait",
+      contextSnapshot: { wakeCommentId: commentId, explicitUserContinuation: { previousRunId: run.id, commentId } } });
+    expect(retry!.contextSnapshot).not.toHaveProperty("aiFallbackMoveFrom");
+    const wait = retry!.scheduledRetryAt!.getTime() - Date.now();
+    expect(wait).toBeGreaterThan(47 * 60 * 60_000);
+    expect(wait).toBeLessThan(49 * 60 * 60_000);
+    expect(await lockOf(issueId)).toBe(retry!.id);
+  }, 60_000);
+
+  it("carries a person's reply through the move to the next account", async () => {
+    const heartbeat = heartbeatService(db);
+    const f = await seed(defaultSteps);
+    const { run, issueId, commentId } = await limitedReply(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, 48);
+    expect(await heartbeat.scheduleBoundedRetry(run.id)).toMatchObject({ outcome: "scheduled" });
+    const first = await retryOf(run.id);
+    expect(first!.scheduledRetryAt!.getTime() - Date.now()).toBeLessThanOrEqual(2_000);
+
+    await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 5_000));
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect((await agentOf(f.agentId)).runtimeConfig.aiConnection).toEqual(claudeBinding(C2, G2));
+    const held = await retryOf(run.id);
+    expect(held).toMatchObject({ id: first!.id, status: "cancelled", errorCode: "ai_fallback_move" });
+    const second = await retryOf(held!.id);
+    expect(second).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "ai_connection_pool_wait",
+      contextSnapshot: { wakeCommentId: commentId, explicitUserContinuation: { previousRunId: held!.id, commentId } } });
+    expect(await lockOf(issueId)).toBe(second!.id);
+  }, 60_000);
+
+  it("does not start a person's reply again once the reply was edited", async () => {
+    const heartbeat = heartbeatService(db);
+    const f = await seed(defaultSteps);
+    const { run, commentId } = await limitedReply(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, 48);
+    await db.update(issueComments).set({ body: "Something else.", updatedAt: new Date() }).where(eq(issueComments.id, commentId));
+    expect(await heartbeat.scheduleBoundedRetry(run.id)).toMatchObject({ outcome: "not_scheduled", errorCode: "continuation_user_authorization_missing" });
+    expect(await retryOf(run.id)).toBeUndefined();
   }, 60_000);
 
   const dispatchDeps = () => ({

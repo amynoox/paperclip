@@ -36,6 +36,29 @@ export function agentDirectoryPreparationWaitPredicate() {
     and ${heartbeatRuns.resultJson}#>'{cancellation,expected}' = 'true'::jsonb)`;
 }
 
+/**
+ * STUDIO-0138: dispatch held this run for its account, before any provider work: the agent moved along its AI fallback
+ * chain (`ai_fallback_move`), or its account is at its usage limit (`provider_limit_wait`).
+ */
+export function isAccountLimitWait(run: Pick<typeof heartbeatRuns.$inferSelect,
+  "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
+  const evidence = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
+  const cancellation = run.resultJson?.cancellation as Record<string, unknown> | undefined;
+  return run.runtimeMode === "legacy" && run.status === "cancelled"
+    && ["ai_fallback_move", "provider_limit_wait"].includes(run.errorCode ?? "")
+    && evidence?.kind === "ai_connection_wait" && evidence.providerWorkStarted === false
+    && cancellation?.source === "control_plane" && cancellation.expected === true;
+}
+
+export function accountLimitWaitPredicate() {
+  return sql`(${heartbeatRuns.runtimeMode} = 'legacy' and ${heartbeatRuns.status} = 'cancelled'
+    and ${heartbeatRuns.errorCode} in ('ai_fallback_move', 'provider_limit_wait')
+    and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'ai_connection_wait'
+    and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb
+    and ${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'
+    and ${heartbeatRuns.resultJson}#>'{cancellation,expected}' = 'true'::jsonb)`;
+}
+
 /** The control plane cancels a run that is still waiting, for example a
  * scheduled retry superseded by a task change. This row check only selects a
  * candidate cheaply; `unclaimedControlPlaneCancellationPredicate` (with the
