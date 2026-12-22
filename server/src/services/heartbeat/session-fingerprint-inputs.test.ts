@@ -5,11 +5,14 @@ import { resolvePaperclipRunnerNativeProviderInput, resolvePaperclipRunnerProvid
 import { resolveHeartbeatNativeLifecyclePolicy } from "./native-lifecycle.js";
 import { CONFIG_REVISION_FIELDS } from "../../lib/agent-records.js";
 import { ENVIRONMENT_CONFIG_SCHEMA_KEYS } from "../environment-config.js";
+import { AI_AUTH_ENV_KEYS } from "../ai-connection-runtime.js";
 import {
   AGENT_REVISION_FIELD_SESSION_INPUTS,
   AGENT_RUNTIME_CONFIG_SESSION_INPUTS,
   ENVIRONMENT_CONFIG_SESSION_INPUTS,
   ENVIRONMENT_SELECTION_SESSION_INPUTS,
+  LATER_BLANKED_AI_ENV_KEYS,
+  legacySessionInputs,
   PAPERCLIP_RUNNER_ADAPTER_CONFIG_SESSION_INPUTS,
   SELECTED_ENVIRONMENT_SESSION_INPUTS,
 } from "./session-fingerprint-inputs.js";
@@ -244,5 +247,47 @@ describe("legacy session fingerprints", () => {
     });
     expect((await decide({})).reset).toBe(false);
     expect((await decide({ agentConfigRevision: { id: "revision-2", changedKeys: ["adapterConfig"], configRevisionAt: "2099-01-02T00:00:00.000Z" } })).reset).toBe(true);
+  });
+
+  describe("saved before three more credential names were blanked for managed AI runs", () => {
+    const withEnv = (env: Record<string, unknown>, model = "model-a"): MetadataInput => ({
+      ...baseInput, adapterType: "codex_local", effectiveAdapterConfig: { model, env },
+    });
+    const savedEnv = { CODEX_HOME: "/managed", OPENAI_API_KEY: "" };
+    const blanks = Object.fromEntries(LATER_BLANKED_AI_ENV_KEYS.map(key => [key, ""]));
+    const reset = async (saved: MetadataInput, current: MetadataInput, managedAi = true) => {
+      const stored = await buildEffectiveRunSessionConfigMetadata({ ...saved, legacyComposition: true });
+      return resolveTaskSessionConfigFreshness({
+        hasTaskSession: true, configuredModel: "model-a",
+        configMetadata: await buildEffectiveRunSessionConfigMetadata(current),
+        compatibleConfigMetadata: await Promise.all(
+          legacySessionInputs([current], managedAi).map(input => buildEffectiveRunSessionConfigMetadata(input)),
+        ),
+        taskSessionParams: {
+          __paperclipConfiguredModel: "model-a", __paperclipConfigFingerprint: stored.fingerprint,
+          __paperclipConfigFingerprintVersion: stored.version, __paperclipConfigCategoryFingerprints: stored.categoryFingerprints,
+        },
+      }).reset;
+    };
+
+    it("names only credentials the managed AI environment blanks", () => {
+      expect(LATER_BLANKED_AI_ENV_KEYS.filter(key => !(AI_AUTH_ENV_KEYS as readonly string[]).includes(key))).toEqual([]);
+    });
+
+    it("keeps the session whether it was saved without or with the blanks", async () => {
+      expect(await reset(withEnv(savedEnv), withEnv({ ...savedEnv, ...blanks }))).toBe(false);
+      expect(await reset(withEnv({ ...savedEnv, ...blanks }), withEnv({ ...savedEnv, ...blanks }))).toBe(false);
+    });
+
+    it("resets when a name held a value, or holds one now", async () => {
+      expect(await reset(withEnv({ ...savedEnv, GROQ_API_KEY: "value" }), withEnv({ ...savedEnv, ...blanks }))).toBe(true);
+      expect(await reset(withEnv(savedEnv), withEnv({ ...savedEnv, ...blanks, GROQ_API_KEY: "value" }))).toBe(true);
+    });
+
+    it("resets for any other change, and for a run without a managed account", async () => {
+      expect(await reset(withEnv(savedEnv), withEnv({ ...savedEnv, ...blanks, CODEX_HOME: "/other" }))).toBe(true);
+      expect(await reset(withEnv(savedEnv), withEnv({ ...savedEnv, ...blanks }, "model-b"))).toBe(true);
+      expect(await reset(withEnv(savedEnv), withEnv({ ...savedEnv, ...blanks }), false)).toBe(true);
+    });
   });
 });

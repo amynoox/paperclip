@@ -5,6 +5,7 @@ import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclip
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { legacySessionInputs } from "./session-fingerprint-inputs.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
@@ -179,7 +180,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     ]));
   }
   const legacyInputs = storedFingerprintDiffers
-    ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
+    ? legacySessionInputs([sessionConfigMetadataInput, ...compatibleInputs], Boolean(managedAiRuntime))
     : [];
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
     [...compatibleInputs, ...legacyInputs].map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),

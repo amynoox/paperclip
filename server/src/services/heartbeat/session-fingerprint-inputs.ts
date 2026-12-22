@@ -137,6 +137,28 @@ function omitKeys(value: Record<string, unknown>, keys: Iterable<string>): Recor
   return result;
 }
 
+// The managed AI environment blanks every provider credential name it knows. These names joined that list after
+// sessions had already been saved, so a saved legacy fingerprint has no trace of them.
+export const LATER_BLANKED_AI_ENV_KEYS = ["GOOGLE_GENERATIVE_AI_API_KEY", "GROQ_API_KEY", "OPENCODE_API_KEY"] as const;
+
+/**
+ * The inputs whose legacy fingerprint a saved session may carry. A managed AI run also gets each input without the
+ * blanks above. Only an exact blank is dropped: a name that holds a value was saved with that value.
+ */
+export function legacySessionInputs<T extends { effectiveAdapterConfig: Record<string, unknown> }>(
+  candidates: readonly T[],
+  managedAi: boolean,
+): Array<T & { legacyComposition: true }> {
+  return candidates.flatMap(candidate => {
+    const legacy = { ...candidate, legacyComposition: true as const };
+    const env = candidate.effectiveAdapterConfig.env;
+    const blanks = managedAi && isRecord(env) ? LATER_BLANKED_AI_ENV_KEYS.filter(key => env[key] === "") : [];
+    if (!isRecord(env) || blanks.length === 0) return [legacy];
+    const effectiveAdapterConfig = { ...candidate.effectiveAdapterConfig, env: omitKeys(env, blanks) };
+    return [legacy, { ...legacy, effectiveAdapterConfig }];
+  });
+}
+
 export function paperclipRunnerSessionAdapterConfig(config: Record<string, unknown>): Record<string, unknown> {
   const result = omitKeys(config, RUNNER_EXCLUDED_KEYS);
   const provider = config.provider ?? "codex";
