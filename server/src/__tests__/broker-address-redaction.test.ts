@@ -13,8 +13,8 @@ const TOKEN = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
 const OTHER_TOKEN = "aa11bb22cc33dd44ee55ff6677889900";
 const HEAD = "http://127.0.0.1:52431/p/a1b2c3d4/t/";
 const ADDRESS = `${HEAD}${TOKEN}/`;
-const MAC_PATH = "/Users/studio/Projects/Game/Assets/Scenes/Solo.unity";
-const PC_PATH = "C:\\Users\\studio\\Projects\\Game\\Assets\\Scenes\\Solo.unity";
+const MAC_PATH = "/Users/studio/Projects/Game/Assets/Scenes/Level.unity";
+const PC_PATH = "C:\\Users\\studio\\Projects\\Game\\Assets\\Scenes\\Level.unity";
 
 // The line the Codex engine writes on its output when a tool call of its MCP client fails.
 function codexFailedToolCall(address: string, scenePath: string) {
