@@ -18,6 +18,7 @@ import {
   resetLocalGitIndexToHead,
 } from "./git-workspace-sync.js";
 import type { RunProcessResult } from "./server-utils.js";
+import { isSshEngineRunId, readSshEngineProbeAnswer, sshEngineProbeScript, sshEngineRecordStep, type SshEngineAnswer } from "./ssh-engine-record.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
 
 import { mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
@@ -1361,11 +1362,34 @@ export async function runSshCommand(
   }
 }
 
+/**
+ * Asks a machine, over a connection of its own, which of these runs have no program left on it, and which left no
+ * record there. Null when the machine did not give a complete answer (silent, refused, cut): nothing is proven then.
+ * Never throws, never sends a signal.
+ */
+export async function readSshEngines(
+  config: SshConnectionConfig,
+  runIds: readonly string[],
+  options: { timeoutMs?: number } = {},
+): Promise<SshEngineAnswer | null> {
+  try {
+    const { stdout } = await runSshCommand(config, sshEngineProbeScript(runIds), { timeoutMs: options.timeoutMs });
+    return readSshEngineProbeAnswer(stdout, runIds);
+  } catch {
+    return null;
+  }
+}
+
 export async function buildSshSpawnTarget(input: {
   spec: SshRemoteExecutionSpec;
   command: string;
   args: string[];
   env: Record<string, string>;
+  /**
+   * The run this program works for: its pid is then kept on the machine, so its end can be observed later. A caller
+   * that does not name it is still recorded when the program's own environment does (PAPERCLIP_RUN_ID).
+   */
+  runId?: string;
 }): Promise<{
   command: string;
   args: string[];
@@ -1377,6 +1401,7 @@ export async function buildSshSpawnTarget(input: {
       throw new Error(`Invalid SSH environment variable key: ${key}`);
     }
   }
+  const recordedRunId = [input.runId, input.env.PAPERCLIP_RUN_ID].find(isSshEngineRunId);
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [...auth.args];
   const envArgs = Object.entries(input.env)
@@ -1397,6 +1422,8 @@ export async function buildSshSpawnTarget(input: {
   const remoteScript = [
     ...LOGIN_PROFILE_SOURCE_LINES,
     `cd ${shellQuote(input.spec.remoteCwd)}`,
+    // Last before the exec, which keeps the pid of this shell.
+    ...(recordedRunId ? [sshEngineRecordStep(recordedRunId)] : []),
     envArgs.length > 0
       ? `exec env ${envArgs.join(" ")} ${remoteCommandParts}`
       : `exec ${remoteCommandParts}`,

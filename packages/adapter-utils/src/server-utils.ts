@@ -3939,6 +3939,7 @@ async function resolveSpawnTarget(
     remoteExecution?: RemoteExecutionSpec | null;
     remoteEnv?: Record<string, string> | null;
     localProcessSandbox?: LocalProcessSandboxOptions | null;
+    runId?: string;
   } = {},
 ): Promise<SpawnTarget> {
   const remote = options.remoteExecution ?? null;
@@ -3956,6 +3957,7 @@ async function resolveSpawnTarget(
           (entry): entry is [string, string] => typeof entry[1] === "string",
         ),
       ),
+      runId: options.runId,
     });
     return {
       command: sshResolved,
@@ -5085,6 +5087,7 @@ export async function runChildProcess(
       remoteExecution: opts.remoteExecution ?? null,
       remoteEnv: opts.remoteExecution ? opts.env : null,
       localProcessSandbox: opts.localProcessSandbox ?? null,
+      runId,
     })
       .then((target) => {
         const processStdin = target.stdinPrefix ? target.stdinPrefix + (opts.stdin ?? "") : opts.stdin;

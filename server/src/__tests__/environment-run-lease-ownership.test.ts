@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
@@ -168,6 +168,26 @@ suite("environment_run_lease_active on the shared ownership path", () => {
     expect(released.releasedAt).not.toBeNull();
     // Nothing remote was observed: no remote termination receipt is granted.
     expect(released.metadata?.remoteExecutionTermination).toBeUndefined();
+  });
+
+  it("releases an orphaned ssh lease of a cancelled run without waiting for its machine, and owes the task the proof of its stop", async () => {
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Orphaned over ssh" });
+    const finishedAt = new Date();
+    const cancelled = await run("cancelled", { runtimeMode: "legacy", processPid: await exitedPid(), finishedAt });
+    const failed = await run("failed", { runtimeMode: "legacy", processPid: await exitedPid(), finishedAt });
+    const leases = [await sshLease(cancelled, await deadHolder()), await sshLease(failed, await deadHolder())];
+    await db.update(environmentLeases).set({ issueId }).where(inArray(environmentLeases.id, leases));
+    await runOwnershipReconciliationPass(db, { state: createOwnershipReportState() });
+    await heartbeatService(db).sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
+    const [ofCancelled, ofFailed] = [await row(leases[0]!), await row(leases[1]!)];
+    expect(ofCancelled).toMatchObject({ status: "expired", cleanupStatus: "success", releasedAt: expect.any(Date) });
+    expect(ofCancelled.metadata?.sshEngineStop).toEqual({ state: "awaited", since: finishedAt.toISOString(),
+      holdUntilMs: finishedAt.getTime() + 2 * 60 * 60_000 });
+    expect(ofFailed).toMatchObject({ status: "expired", cleanupStatus: "success" });
+    expect(ofFailed.metadata?.sshEngineStop).toBeUndefined();
+    await db.update(environmentLeases).set({ issueId: null }).where(inArray(environmentLeases.id, leases));
+    await db.delete(issues).where(eq(issues.id, issueId));
   });
 
   it("keeps an orphaned ssh lease pending while its run's ssh client lives", async () => {

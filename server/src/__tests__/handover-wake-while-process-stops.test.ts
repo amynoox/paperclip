@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, like } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, environmentLeases, heartbeatRuns,
+  agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRuns,
   issueComments, issueRecoveryActions, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -12,6 +12,27 @@ import { runningProcesses, type AdapterExecutionContext, type AdapterExecutionRe
 import { heartbeatService } from "../services/heartbeat.ts";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { readProcessStartedAt } from "../services/hot-restart.js";
+import { getConversationOwnershipBlocker, listConversationOwnershipBlockers, OWNER_REMOTE_PROGRAM_STOP_UNPROVEN_ACTION,
+} from "../services/conversation-continuation.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
+import { observeAwaitedSshEngineStops, registerSshEngineStopWork, SSH_ENGINE_STOP_HOLD_MS,
+  SSH_ENGINE_STOP_OBSERVE_INTERVAL_MS } from "../services/ssh-engine-stop.js";
+
+// What the ssh machines of these tests answer when they are asked for the programs of cancelled runs.
+const machines = vi.hoisted(() => ({ silent: new Set<string>(), alive: new Set<string>(), unrecorded: new Set<string>(), hung: new Map<string, Promise<void>>(),
+  asked: [] as { host: string; runIds: string[] }[] }));
+vi.mock("@paperclipai/adapter-utils/ssh", async importOriginal => ({
+  ...await importOriginal<typeof import("@paperclipai/adapter-utils/ssh")>(),
+  readSshEngines: async ({ host }: { host: string }, runIds: readonly string[]) => {
+    machines.asked.push({ host, runIds: [...runIds] });
+    await machines.hung.get(host);
+    return machines.silent.has(host) ? null : {
+      gone: new Set(runIds.filter(id => !machines.alive.has(id) && !machines.unrecorded.has(id))),
+      unrecorded: new Set(runIds.filter(id => machines.unrecorded.has(id))),
+    };
+  },
+}));
 
 // The first run of an agent listed here is the handing-over run: it starts a real child process, reports it as the
 // run's process, and returns when the run is stopped. The child itself is left alive, as a provider process that is
@@ -50,6 +71,7 @@ const support = await getEmbeddedPostgresTestSupport();
   afterEach(async () => {
     for (const child of children) child.kill("SIGKILL");
     children.clear();
+    machines.silent.clear(); machines.alive.clear(); machines.unrecorded.clear(); machines.hung.clear(); machines.asked.length = 0;
     handingOver.agents.clear(); handingOver.children.clear(); handingOver.stopped.clear();
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     mockAdapterExecute.mockReset();
@@ -448,6 +470,264 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await assignmentRuns(f, f.cto)).toHaveLength(0);
     expect(mockAdapterExecute.mock.calls.filter(([context]) => context?.agent.id === f.cto)).toHaveLength(0);
     expect(await assignmentRuns(f, f.other)).toHaveLength(1);
+  });
+
+  // The previous run worked over ssh. Its local ssh client is gone (the cancel ends it at once) and its lease is
+  // released; whether its program ended on the machine is what only the machine can say.
+  describe("behind the program of a cancelled ssh run", () => {
+    async function seedSshOwner(options: { on?: Ids & { environmentId: string; host: string }; run?: Partial<typeof heartbeatRuns.$inferInsert>;
+      assignee?: "cto" | "dev" } = {}) {
+      const ids = options.on ? { ...options.on, issueId: randomUUID() } : await company();
+      const devRunId = randomUUID();
+      const host = options.on?.host ?? `machine-${randomUUID().slice(0, 8)}.test`;
+      const environmentId = options.on?.environmentId ?? randomUUID();
+      if (!options.on) await db.insert(environments).values({ id: environmentId, name: `Worker ${host}`, driver: "ssh", status: "active",
+        config: { host, port: 22, username: "worker", remoteWorkspacePath: "/work", privateKey: null, privateKeySecretRef: null,
+          knownHosts: null, strictHostKeyChecking: false } });
+      await db.insert(issues).values({ id: ids.issueId, companyId: ids.companyId, title: "Handed over", status: "in_review",
+        priority: "medium", assigneeAgentId: options.assignee === "dev" ? ids.dev : ids.cto });
+      const client = await liveChild();
+      await stopChild(client);
+      await db.insert(heartbeatRuns).values({ id: devRunId, companyId: ids.companyId, agentId: ids.dev, runtimeMode: "legacy",
+        invocationSource: "assignment", status: "cancelled", errorCode: "issue_reassigned", startedAt: new Date(Date.now() - 6 * 60_000),
+        finishedAt: new Date(Date.now() - 3_000), processPid: client.pid!, contextSnapshot: { issueId: ids.issueId, taskId: ids.issueId },
+        runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } }, error: "Cancelled before issue reassignment",
+        resultJson: { reassignmentStopConfirmed: true }, ...options.run });
+      const [lease] = await db.insert(environmentLeases).values({ companyId: ids.companyId, issueId: ids.issueId, environmentId,
+        heartbeatRunId: devRunId, status: "active", provider: "ssh", leasePolicy: "ephemeral", providerLeaseId: `ssh://worker@${host}:22/work`,
+        metadata: { driver: "ssh", host, port: 22, username: "worker" } }).returning();
+      const read = async () => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id)))[0]!;
+      const release = async () => { await environmentRuntimeService(db).releaseRunLeases(devRunId, "expired"); };
+      return { ...ids, devRunId, environmentId, host, read, release };
+    }
+    type SshFixture = Awaited<ReturnType<typeof seedSshOwner>>;
+    const stopOf = async (f: SshFixture) => (await f.read()).metadata?.sshEngineStop as Record<string, unknown> | undefined;
+    /** The single read and the list read say the same. */
+    async function hold(f: SshFixture) {
+      const single = await getConversationOwnershipBlocker(db, f.companyId, f.issueId);
+      expect((await listConversationOwnershipBlockers(db, f.companyId, [f.issueId])).get(f.issueId) ?? null).toEqual(single);
+      return single?.nextAction ?? null;
+    }
+    const asked = (f: SshFixture) => machines.asked.filter(({ host }) => host === f.host);
+
+    it("waits while the machine is silent, says so once after ten minutes, and starts once when it answers", async () => {
+      const f = await seedSshOwner();
+      machines.silent.add(f.host); machines.alive.add(f.devRunId);
+      await f.release();
+      // The lease is released exactly as before; the task passes to the hold of the remote program.
+      expect(await f.read()).toMatchObject({ status: "expired", cleanupStatus: null, releasedAt: expect.any(Date) });
+      expect(await stopOf(f)).toMatchObject({ state: "awaited" });
+      expect(await hold(f)).toBe(OWNER_REMOTE_PROGRAM_STOP_UNPROVEN_ACTION);
+      // A silent machine is asked once by the release, not in a loop.
+      await vi.waitFor(() => expect(asked(f)).toHaveLength(1), { timeout: 5_000, interval: 20 });
+      const kept = await keptWake(f);
+      await heartbeat.resumeQueuedRuns();
+      expect(await notes(f)).toHaveLength(0);
+      await db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - 11 * 60_000) }).where(eq(agentWakeupRequests.id, kept.id));
+      for (let look = 0; look < 3; look++) { await observeAwaitedSshEngineStops(db); await heartbeat.resumeQueuedRuns(); }
+      const [note, ...others] = await notes(f);
+      expect(others).toHaveLength(0);
+      expect(note.body).toContain("CTO has not started on this task: its wake has waited 11 minutes behind the previous run of Dev Unity");
+      expect(note.body).toContain(OWNER_REMOTE_PROGRAM_STOP_UNPROVEN_ACTION);
+      expect(asked(f)).toHaveLength(4);
+      // The machine is back; the program is still there, so the new assignee still waits.
+      machines.silent.clear();
+      await observeAwaitedSshEngineStops(db);
+      await heartbeat.resumeQueuedRuns();
+      expect(await assignmentRuns(f, f.cto)).toHaveLength(0);
+      // The program ended.
+      machines.alive.clear();
+      await observeAwaitedSshEngineStops(db);
+      expect(await stopOf(f)).toMatchObject({ state: "settled", outcome: "gone" });
+      expect(await hold(f)).toBeNull();
+      await heartbeat.resumeQueuedRuns();
+      await startsOnce(f, f.cto);
+      const looks = asked(f).length;
+      await observeAwaitedSshEngineStops(db);
+      await heartbeat.resumeQueuedRuns();
+      expect(await assignmentRuns(f, f.cto)).toHaveLength(1);
+      expect(asked(f)).toHaveLength(looks);
+      expect(await notes(f)).toHaveLength(1);
+    }, 60_000);
+
+    it("is not delayed by a machine that answers at once", async () => {
+      const f = await seedSshOwner();
+      await f.release();
+      await vi.waitFor(async () => expect(await stopOf(f)).toMatchObject({ state: "settled", outcome: "gone" }), { timeout: 5_000, interval: 20 });
+      expect(await hold(f)).toBeNull();
+      expect(await assignmentWake(f)).not.toBeNull();
+      await startsOnce(f, f.cto);
+    });
+
+    it("waits for the answer of the machine for a run without a record there, then goes on without calling it a stop", async () => {
+      const f = await seedSshOwner();
+      machines.silent.add(f.host); machines.unrecorded.add(f.devRunId);
+      await f.release();
+      await vi.waitFor(() => expect(asked(f)).toHaveLength(1), { timeout: 5_000, interval: 20 });
+      expect(await hold(f)).toBe(OWNER_REMOTE_PROGRAM_STOP_UNPROVEN_ACTION);
+      await keptWake(f);
+      await heartbeat.resumeQueuedRuns();
+      expect(await assignmentRuns(f, f.cto)).toHaveLength(0);
+      machines.silent.clear();
+      await observeAwaitedSshEngineStops(db);
+      expect(await stopOf(f)).toMatchObject({ state: "settled", outcome: "no_record" });
+      expect(await hold(f)).toBeNull();
+      await heartbeat.resumeQueuedRuns();
+      await startsOnce(f, f.cto);
+    });
+
+    it("asks a machine that answers again until the program has left", async () => {
+      const f = await seedSshOwner();
+      machines.alive.add(f.devRunId);
+      await f.release();
+      await vi.waitFor(() => expect(asked(f)).toHaveLength(2), { timeout: 5_000, interval: 20 });
+      expect(await hold(f)).toBe(OWNER_REMOTE_PROGRAM_STOP_UNPROVEN_ACTION);
+      machines.alive.clear();
+      await vi.waitFor(async () => expect(await stopOf(f)).toMatchObject({ outcome: "gone" }), { timeout: 5_000, interval: 50 });
+    }, 15_000);
+
+    it("does not hold the agent the run belonged to", async () => {
+      const f = await seedSshOwner({ assignee: "dev" });
+      machines.silent.add(f.host);
+      await f.release();
+      expect(await stopOf(f)).toMatchObject({ state: "awaited" });
+      expect(await hold(f)).toBeNull();
+      await db.update(issues).set({ assigneeAgentId: f.cto }).where(eq(issues.id, f.issueId));
+      expect(await hold(f)).toBe(OWNER_REMOTE_PROGRAM_STOP_UNPROVEN_ACTION);
+    });
+
+    it.each([
+      ["failed by itself", { status: "failed", errorCode: "adapter_failed" }],
+      ["succeeded", { status: "succeeded", errorCode: null }],
+      ["was cancelled before its program was launched", { processPid: null }],
+    ] as const)("does not ask for a run that %s", async (_name, run) => {
+      const f = await seedSshOwner({ run });
+      machines.silent.add(f.host);
+      await f.release();
+      expect(await stopOf(f)).toBeUndefined();
+      expect(await f.read()).toMatchObject({ status: "expired", releasedAt: expect.any(Date) });
+      await observeAwaitedSshEngineStops(db);
+      expect(asked(f)).toHaveLength(0);
+    });
+
+    it("stops waiting two hours after the end of the run", async () => {
+      expect(SSH_ENGINE_STOP_HOLD_MS).toBe(2 * 60 * 60_000);
+      const late = await seedSshOwner({ run: { finishedAt: new Date(Date.now() - SSH_ENGINE_STOP_HOLD_MS - 1_000) } });
+      machines.silent.add(late.host);
+      await late.release();
+      expect(await stopOf(late)).toBeUndefined();
+
+      const f = await seedSshOwner();
+      machines.silent.add(f.host);
+      await f.release();
+      const kept = await keptWake(f);
+      const stop = await stopOf(f);
+      await db.update(environmentLeases).set({ metadata: { ...(await f.read()).metadata,
+        sshEngineStop: { ...stop, holdUntilMs: Date.now() - 1 } } }).where(eq(environmentLeases.environmentId, f.environmentId));
+      expect(await hold(f)).toBeNull();
+      await observeAwaitedSshEngineStops(db);
+      expect(await stopOf(f)).toMatchObject({ state: "settled", outcome: "bound_reached" });
+      await heartbeat.resumeQueuedRuns();
+      await startsOnce(f, f.cto);
+      expect(await wakeRow(kept.id)).toMatchObject({ status: "skipped" });
+    });
+
+    it.each(["another machine", "no machine"] as const)("does not wait for a machine its environment no longer names: %s", async now => {
+      const f = await seedSshOwner();
+      machines.silent.add(f.host);
+      await f.release();
+      await vi.waitFor(() => expect(asked(f)).toHaveLength(1), { timeout: 5_000, interval: 20 });
+      if (now === "no machine") await db.delete(environments).where(eq(environments.id, f.environmentId));
+      else {
+        const [{ config }] = await db.select().from(environments).where(eq(environments.id, f.environmentId));
+        await db.update(environments).set({ config: { ...config, host: "replacement.test" } }).where(eq(environments.id, f.environmentId));
+      }
+      await observeAwaitedSshEngineStops(db);
+      expect(await stopOf(f)).toMatchObject({ state: "settled", outcome: "cannot_ask" });
+      expect(await hold(f)).toBeNull();
+      expect(machines.asked.some(({ host }) => host === "replacement.test")).toBe(false);
+    });
+
+    it("looks once per interval while a stop is awaited, at once after a restart, and never otherwise", async () => {
+      type Task = { run: (signal: AbortSignal) => Promise<unknown>; nextRunAt?: () => number | null };
+      const start = () => {
+        let task: Task | undefined;
+        registerSshEngineStopWork(db, { register: (_queue: string, registered: Task) => {
+          task = registered;
+          return { ready: Promise.resolve(), wake() {}, async stop() {} };
+        } } as never, () => true);
+        return async () => { await task!.run(new AbortController().signal); return task!.nextRunAt?.() ?? null; };
+      };
+      const look = start();
+      expect(await look()).toBeNull();
+      const f = await seedSshOwner();
+      machines.silent.add(f.host); machines.alive.add(f.devRunId);
+      const woken = vi.fn();
+      const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.sshEngineStops, woken);
+      try { await f.release(); } finally { unsubscribe(); }
+      expect(woken).toHaveBeenCalled();
+      await vi.waitFor(() => expect(asked(f)).toHaveLength(1), { timeout: 5_000, interval: 20 });
+      // The release has just asked: the first look comes one interval later.
+      const first = await look();
+      expect(first! - Date.now()).toBeGreaterThan(SSH_ENGINE_STOP_OBSERVE_INTERVAL_MS - 10_000);
+      expect(first! - Date.now()).toBeLessThanOrEqual(SSH_ENGINE_STOP_OBSERVE_INTERVAL_MS + 1_000);
+      expect(asked(f)).toHaveLength(1);
+      await db.update(environmentLeases).set({ releasedAt: new Date(Date.now() - SSH_ENGINE_STOP_OBSERVE_INTERVAL_MS - 1_000) })
+        .where(eq(environmentLeases.heartbeatRunId, f.devRunId));
+      expect((await look())! - Date.now()).toBeGreaterThan(SSH_ENGINE_STOP_OBSERVE_INTERVAL_MS - 10_000);
+      expect(asked(f)).toHaveLength(2);
+      await look();
+      expect(asked(f)).toHaveLength(2);
+      machines.silent.clear(); machines.alive.clear();
+      expect(await start()()).toBeNull();
+      expect(await stopOf(f)).toMatchObject({ state: "settled", outcome: "gone" });
+      expect(await look()).toBeNull();
+      expect(asked(f)).toHaveLength(3);
+    }, 60_000);
+
+    it("opens one connection at a time to a machine, whatever the number of runs released on it", async () => {
+      const first = await seedSshOwner();
+      const others = [await seedSshOwner({ on: first }), await seedSshOwner({ on: first })];
+      let answer!: () => void;
+      machines.hung.set(first.host, new Promise(resolve => { answer = resolve; }));
+      await first.release();
+      await vi.waitFor(() => expect(asked(first)).toHaveLength(1), { timeout: 5_000, interval: 20 });
+      for (const f of others) await f.release();
+      const look = observeAwaitedSshEngineStops(db);
+      // The two later releases and the observation wait for the connection that is open.
+      await new Promise(resolve => setTimeout(resolve, 500));
+      expect(asked(first).map(({ runIds }) => runIds)).toEqual([[first.devRunId]]);
+      machines.hung.clear();
+      answer();
+      await look;
+      for (const f of [first, ...others]) expect(await stopOf(f)).toMatchObject({ state: "settled", outcome: "gone" });
+      expect(asked(first).map(({ runIds }) => [...runIds].sort())).toEqual([[first.devRunId], others.map(f => f.devRunId).sort()]);
+    }, 15_000);
+
+    it("asks once per machine for all its runs, and no machine waits for another", async () => {
+      const first = await seedSshOwner();
+      const second = await seedSshOwner({ on: first });
+      const elsewhere = await seedSshOwner();
+      for (const f of [first, second, elsewhere]) machines.alive.add(f.devRunId);
+      machines.silent.add(first.host); machines.silent.add(elsewhere.host);
+      for (const f of [first, second, elsewhere]) await f.release();
+      // Two runs of a machine may share a question.
+      await vi.waitFor(() => expect(new Set(machines.asked.flatMap(({ runIds }) => runIds)).size).toBe(3), { timeout: 5_000, interval: 20 });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      machines.asked.length = 0; machines.alive.clear(); machines.silent.delete(elsewhere.host);
+      let answer!: () => void;
+      machines.hung.set(first.host, new Promise(resolve => { answer = resolve; }));
+      const look = observeAwaitedSshEngineStops(db);
+      await vi.waitFor(async () => expect(await stopOf(elsewhere)).toMatchObject({ outcome: "gone" }), { timeout: 5_000, interval: 20 });
+      // A second look while one is waiting for the silent machine opens nothing more.
+      const joined = observeAwaitedSshEngineStops(db);
+      expect(await stopOf(first)).toMatchObject({ state: "awaited" });
+      answer();
+      await Promise.all([look, joined]);
+      expect(asked(first)).toHaveLength(1);
+      expect(asked(first)[0]!.runIds.sort()).toEqual([first.devRunId, second.devRunId].sort());
+      expect(asked(elsewhere)).toHaveLength(1);
+    });
   });
 
   it("leaves a wake of an agent that is not the assignee as a skipped receipt", async () => {

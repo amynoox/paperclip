@@ -84,6 +84,7 @@ import {
   type RunProcessResult,
   type TerminalResultCleanupOptions,
 } from "./server-utils.js";
+import { isSshEngineRunId, sshEngineRecordStep } from "./ssh-engine-record.js";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import {
@@ -2261,6 +2262,13 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
   // as one foreground session command further down instead, so skip this.
   if (!streamOutput) {
     await onLog("stdout", `[paperclip] Starting ACP process session bridge in ${describeAdapterExecutionTarget(target)}.\n`);
+    // Over ssh the wrapper leaves the record of its run on the machine, as every program started there does. The
+    // wrapper ends when its child has closed, so its end is the end of the run's program. The record is only read
+    // back to observe that end, never to signal or stop anything, so I3 holds. `$$` names the wrapper only in a shell
+    // of its own that becomes it.
+    const wrapperCommand = target.transport === "ssh" && isSshEngineRunId(input.runId)
+      ? `sh -c ${shellQuote(`${sshEngineRecordStep(input.runId)}; exec node ${shellQuote(remoteScriptPath)}`)}`
+      : `node ${shellQuote(remoteScriptPath)}`;
     const startResult = await runSandboxBridgeControlCommand(runner, {
       command: shellCommand,
       args: shellCommandArgs(
@@ -2270,7 +2278,7 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
           // wrapper and let it go; do not capture `$!`.
           `PAPERCLIP_PROCESS_SESSION_DIR=${shellQuote(sessionDir)} ` +
             Object.entries(commandEnv).map(([key, value]) => `${key}=${shellQuote(value)} `).join("") +
-            `nohup node ${shellQuote(remoteScriptPath)} >/dev/null 2>&1 < /dev/null &`,
+            `nohup ${wrapperCommand} >/dev/null 2>&1 < /dev/null &`,
         ].join("\n"),
       ),
       cwd: target.remoteCwd,

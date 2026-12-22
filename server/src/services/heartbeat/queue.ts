@@ -12,7 +12,7 @@ import { agentCommentHeldByDependencies, allUnresolvedBlockersCancelled, HELD_DE
   wakeContextCommentIds } from "./held-dependency-comments.js";
 import { noteHeldAgentComment } from "./held-dependency-notice.js";
 import { EXECUTION_OWNER_STALL_NOTICE_MS, noteStalledExecutionOwner } from "./execution-owner-stall-notice.js";
-import { OWNER_LEASE_NOT_RELEASED_ACTION, OWNER_PROCESS_STILL_RUNNING_ACTION } from "../conversation-continuation.js";
+import { OWNER_LEASE_NOT_RELEASED_ACTION, OWNER_PROCESS_STILL_RUNNING_ACTION, OWNER_REMOTE_PROGRAM_STOP_UNPROVEN_ACTION } from "../conversation-continuation.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattachPhaseActive } from "./run-admission.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, pendingTaskDecision,
@@ -306,14 +306,15 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
 
 
 export { DEFERRED_WAKE_CONTEXT_KEY } from "../../lib/queued-comment-context.js";
-// STUDIO-0066: marks a wake kept only because the previous run's process or environment lease still held the task.
+// STUDIO-0066: marks a wake kept only because the previous run's process, lease or remote program still held the task.
 export const OWNERSHIP_HANDOVER_WAKE_KEY = "ownershipHandoverWake";
 // Keys the sweep of STUDIO-0041 leaves to their own path: a wake under one of them is not kept here.
 const OWNERSHIP_HOLD_UNSWEPT_KEY_RE = /^(?:chat-inbound|stale-addressee-requeue|task-retry|chat-completion):/;
-/** The previous run's own process or lease holds the task, and no recovery action does. */
+/** The previous run's own process, lease or remote program holds the task, and no recovery action does. */
 function isPreviousOwnerHold(blocker: { cause: string; recoveryActionId: string | null; nextAction: string }) {
   return blocker.cause === "execution_owner_active" && blocker.recoveryActionId === null
-    && (blocker.nextAction === OWNER_PROCESS_STILL_RUNNING_ACTION || blocker.nextAction === OWNER_LEASE_NOT_RELEASED_ACTION);
+    && [OWNER_PROCESS_STILL_RUNNING_ACTION, OWNER_LEASE_NOT_RELEASED_ACTION, OWNER_REMOTE_PROGRAM_STOP_UNPROVEN_ACTION]
+      .includes(blocker.nextAction);
 }
 
 export const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = [

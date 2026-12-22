@@ -47,6 +47,7 @@ import { registerSecretProposalExpiryWork } from "./services/secret-proposal-exp
 import { registerCustomImageCleanupWork } from "./services/custom-image-cleanup-work.js";
 import { registerWorkspaceRecoveryWork } from "./services/workspace-recovery-work.js";
 import { registerEnvironmentCleanupWork } from "./services/environment-cleanup-work.js";
+import { registerSshEngineStopWork } from "./services/ssh-engine-stop.js";
 import { loginCleanupSchedule } from "./services/login-cleanup-state.js";
 import { registerLoginCleanupWork } from "./services/login-cleanup-work.js";
 import { timeStartupRecovery } from "./startup-recovery-timing.js";
@@ -1624,6 +1625,9 @@ async function startServerWithDatabaseTeardown(
       minimumSpacingMs: config.heartbeatSchedulerIntervalMs,
     });
     server.on("close", worker.stop);
+    // The machines of cancelled ssh runs are asked apart from that sweep: a silent one must not delay it, and
+    // another agent waits for the answer.
+    registerSshEngineStopWork(db, deliveryWork, () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
     await worker.ready;
   };
   const githubConnectionEvents = githubConnectionEventService(db as any, {

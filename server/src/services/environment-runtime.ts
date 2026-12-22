@@ -83,6 +83,7 @@ import {
   type StartupSpanContext,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { environmentService, KEPT_SANDBOX_LEASE_POLICIES } from "./environments.js";
+import { awaitSshEngineStop, settleSshEngineStopSoon } from "./ssh-engine-stop.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { hasSandboxSnapshotQualification, qualifiedSandboxSnapshotId, usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
@@ -1295,17 +1296,23 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
     },
 
     async releaseRunLease(input) {
-      return await environmentsSvc.releaseLease(input.lease.id, input.status);
+      // The program of a cancelled run can outlive its local ssh client. Written before the release, so the task
+      // passes from the lease's hold to this one without a gap.
+      const stopAwaited = await awaitSshEngineStop(db, input.lease);
+      const released = await environmentsSvc.releaseLease(input.lease.id, input.status);
+      if (stopAwaited) void settleSshEngineStopSoon(db, input.environment, input.lease);
+      return released;
     },
 
     // STUDIO-0116: orphan run-lease settlement moves an active ssh lease whose
     // run ended to pending_cleanup, and the sweep releases an ephemeral lease
-    // through this method. An ssh lease holds nothing remote to tear down: the
-    // remote command lives only as long as the run's local ssh client. So the
+    // through this method. An ssh lease holds nothing remote to tear down. So the
     // release waits for the run to be terminal and, when the run recorded its
     // ssh client, for that client to be gone; otherwise it throws and the sweep
     // retries later. It returns no receipt: no remote termination is proven,
-    // so termination and the pause keep their own stop proof (STUDIO-0043).
+    // so termination and the pause keep their own stop proof (STUDIO-0043). The
+    // program of a cancelled run is awaited apart from this sweep, which never
+    // waits for the machine.
     async retryPendingSandboxTeardown({ lease }) {
       if (lease.provider !== "ssh" || hasStopOnlyCleanup(lease)) {
         throw new Error("SSH lease cleanup cannot release a provider resource.");
@@ -1324,6 +1331,7 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
       if (!(await sshClientGone(run))) {
         throw new Error("The SSH client of this lease's run is still alive.");
       }
+      await awaitSshEngineStop(db, lease);
       return undefined;
     },
 
