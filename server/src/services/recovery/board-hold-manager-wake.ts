@@ -11,8 +11,10 @@
 //   (wakeManagerAfterFailedContinuation, asked by the assigned-work sweep);
 // - the server no longer continues the hold: its run is too old, the ticket changed assignee, or the assignee or the
 //   company's budget no longer lets the sweep take it
-//   (wakeManagersOfHoldsNoLongerContinued, in the pass over the active holds).
-import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
+//   (wakeManagersOfHoldsNoLongerContinued, in the pass over the active holds). A relaunch that must wait puts the block
+//   back after its hold was settled: that hold is followed there too, for as long as the ticket stays under that block.
+import { and, desc, eq, gt, inArray, isNull, lte, ne, notExists, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { agents, companies, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { evaluateAgentAddressabilityFromDb } from "../agent-invokability.js";
@@ -135,24 +137,41 @@ export async function wakeManagerAfterFailedContinuation(db: Db, deps: { enqueue
   return true;
 }
 
-/** Active holds the server was to continue and no longer does. `retryAt`: when the next one grows too old. */
+/**
+ * Holds the server was to continue and no longer does. `retryAt`: when the next one grows too old. Besides the active
+ * holds, it reads the ticket's latest hold when the sweep settled it to continue the ticket and then put the block back
+ * to wait (assigned-work-sweep.ts, revertRestoredBlock): the block kept its own time, which is before that settlement.
+ */
 export async function wakeManagersOfHoldsNoLongerContinued(db: Db, deps: { enqueueWakeup: ManagerHandoverWakeup },
   scope: { companyId?: string } = {}, now = new Date()): Promise<{ woken: number; retryAt: number | null }> {
+  const newer = alias(issueRecoveryActions, "newer_hold");
   const rows = await db.select({
     companyId: issueRecoveryActions.companyId, issueId: issues.id, assigneeAgentId: issues.assigneeAgentId,
-    kind: issueRecoveryActions.kind, ownerType: issueRecoveryActions.ownerType, evidence: issueRecoveryActions.evidence,
+    kind: issueRecoveryActions.kind, evidence: issueRecoveryActions.evidence,
   }).from(issueRecoveryActions)
     .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
     .where(and(
       scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
-      eq(issueRecoveryActions.kind, STRANDED_KIND), eq(issueRecoveryActions.ownerType, "board"),
-      inArray(issueRecoveryActions.status, ACTIVE_HOLD_STATUSES), eq(issues.status, "blocked"), sql`${managerWakeState} = 'owed'`,
+      eq(issueRecoveryActions.kind, STRANDED_KIND), eq(issues.status, "blocked"), sql`${managerWakeState} = 'owed'`,
+      or(
+        and(eq(issueRecoveryActions.ownerType, "board"), inArray(issueRecoveryActions.status, ACTIVE_HOLD_STATUSES)),
+        and(
+          eq(issueRecoveryActions.ownerType, "system"), eq(issueRecoveryActions.status, "resolved"),
+          or(isNull(issues.blockedTransitionAt), lte(issues.blockedTransitionAt, issueRecoveryActions.resolvedAt)),
+          notExists(db.select({ id: newer.id }).from(newer).where(and(
+            eq(newer.companyId, issueRecoveryActions.companyId), eq(newer.sourceIssueId, issueRecoveryActions.sourceIssueId),
+            eq(newer.kind, STRANDED_KIND), or(gt(newer.createdAt, issueRecoveryActions.createdAt),
+              and(eq(newer.createdAt, issueRecoveryActions.createdAt), gt(newer.id, issueRecoveryActions.id))),
+          ))),
+        ),
+      ),
     ));
   let woken = 0;
   let retryAt: number | null = null;
   for (const row of rows) {
     const run = await readHoldRun(db, row.companyId, row.evidence);
-    if (run && await serverContinuesHold(db, row, run, row.assigneeAgentId, now)) {
+    // A settled hold is judged as the Board hold it was.
+    if (run && await serverContinuesHold(db, { ...row, ownerType: "board" }, run, row.assigneeAgentId, now)) {
       const agesOutAt = strandedHoldAgesOutAt(run)!.getTime() + 1_000;
       retryAt = retryAt === null ? agesOutAt : Math.min(retryAt, agesOutAt);
     } else if (await wakeManagerAfterFailedContinuation(db, deps, { companyId: row.companyId, issueId: row.issueId })) {
