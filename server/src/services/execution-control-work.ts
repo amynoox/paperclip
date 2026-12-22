@@ -12,6 +12,7 @@ import { hasPendingPauseResume } from "./issue-tree-resume.js";
 import { hasPendingBudgetResume } from "./budget-resume-continuation.js";
 import { continuationDeliveryDue } from "./recovery/continuation-delivery-attempt.js";
 import { nextNativeInterruptionCheckAt } from "./native-interruption-continuation.js";
+import { nextAwaitingReconciliationCheckAt } from "./execution-recovery-resolution.js";
 
 export function registerExecutionControlWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -105,7 +106,9 @@ export function executionControlSchedule(db: Db) {
       if (rows.length || await hasPendingPauseResume(db) || await hasPendingBudgetResume(db)) return retry();
       const [waiting] = await db.select({ at: sql<string | null>`min((${issueRecoveryActions.evidence}->>'continuationDeliveryRetryAt')::timestamptz)` })
         .from(issueRecoveryActions).where(pending);
-      return deadline([waiting?.at ? new Date(waiting.at) : null]);
+      // STUDIO-0051: a reconciled task still waiting on a person is looked at again later.
+      const awaitingCheckAt = await nextAwaitingReconciliationCheckAt(db);
+      return deadline([waiting?.at ? new Date(waiting.at) : null, awaitingCheckAt === null ? null : new Date(awaitingCheckAt)]);
     },
     async status() {
       const rows = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)

@@ -329,6 +329,67 @@ export function restoreHoldReleasedForCurrentOwnerPredicate() {
 }
 
 /**
+ * STUDIO-0100: the hold a FORMER assignee's cut legacy run left on a task does not hold the task's new assignee.
+ *
+ * Production, 23 Nov 2026, TR-165: the task was reassigned on 22 Nov; the former assignee's legacy run was cancelled
+ * ("Cancelled before issue reassignment") and its reconciliation action was settled as no longer current, with
+ * `automaticRecovery.replay = "blocked"`. Such an action still holds every execution of the task (the predicate
+ * above). For the new assignee nothing could lift it: a person's message was refused because the stopped run is not
+ * the assignee's (explicit-native-continuation.ts, `source_unavailable`), and the Board's reconciliation was refused
+ * for the same reason (execution-recovery-resolution.ts). Every wake of the new assignee waited for ever.
+ *
+ * The rule, its name and the three places it is read at are those of the open upstream pull request
+ * paperclipai/paperclip#21818 ("release a finished run's legacy hold for a new task owner", head 84c1b7c7), adapted:
+ * the same rule as the one above for restore holds, for a plain legacy hold. Released, for the task's CURRENT owner
+ * only, when all of this holds:
+ * - the hold is a legacy reconciliation hold with no folder to repair (no workspace restore failure or recovery);
+ * - its run ended (cancelled, failed, timed out, interrupted);
+ * - the task has an owner, and the run's agent is neither the task's assignee nor the participant a pending review
+ *   waits on.
+ * Stricter than upstream, decided for the studio on 23 Nov 2026 ("passage terminé et relâché, sans dossier à
+ * réparer"): the run is a legacy run, it released every lease it took, and neither the action nor the run's result
+ * carries a system recovery or a restore to finish. And the action must be SETTLED: an action still open (active or
+ * escalated) holds the task as before. That keeps the wait of a hand-over wake behind the open reconciliation action
+ * of a run that was stopping when the task was handed over (STUDIO-0066), and the note the thread gets for it.
+ * A run whose process is still alive holds the task through the ownership blocker, which this does not change. What
+ * the former assignee's run did before it was cut stays unverified: the run is still there to inspect.
+ *
+ * The same condition serves a recovery action read under another name (the deferred-wake sweep, the studio's own).
+ */
+export function formerOwnerLegacyHoldReleasedCondition(action: { companyId: SQL; sourceIssueId: SQL; cause: SQL; status: SQL; evidence: SQL }) {
+  // JSON reads are NULL for other holds. Callers negate this, so it must be strictly true or false.
+  // The stopped run is read by its key (canonicalExecutionUuid gives NULL, never an error, for a malformed id).
+  return sql`coalesce((
+    ${action.cause} = 'legacy_execution_requires_reconciliation'
+    and ${action.status} not in ('active', 'escalated')
+    and not (${action.evidence} ?| array['workspaceRestoreFailure', 'workspaceRestoreRecovery', 'systemRecovery'])
+    and exists (select 1 from ${heartbeatRuns} stopped
+      join ${issues} task on task.company_id = stopped.company_id and task.id = ${action.sourceIssueId}
+      where stopped.company_id = ${action.companyId}
+        and stopped.id = ${canonicalExecutionUuid(sql`coalesce(${action.evidence}->>'runId', ${action.evidence}->>'sourceRunId')`)}
+        and stopped.runtime_mode = 'legacy'
+        and stopped.status in ('failed', 'timed_out', 'interrupted', 'cancelled')
+        and stopped.finished_at is not null
+        and not (coalesce(stopped.result_json, '{}'::jsonb) ?| array['workspaceRestoreFailure', 'workspaceRestoreRecovery'])
+        and (task.assignee_agent_id is not null or task.assignee_user_id is not null)
+        and task.assignee_agent_id is distinct from stopped.agent_id
+        and not coalesce(task.status = 'in_review'
+          and task.execution_state->>'status' = 'pending'
+          and task.execution_state->'currentParticipant'->>'type' = 'agent'
+          and task.execution_state->'currentParticipant'->>'agentId' = stopped.agent_id::text, false)
+        and not exists (select 1 from ${environmentLeases} held
+          where held.company_id = stopped.company_id and held.heartbeat_run_id = stopped.id
+            and (held.released_at is null or held.status in ('active', 'pending_cleanup') or held.cleanup_status = 'failed')))
+  ), false)`;
+}
+
+export function legacyHoldReleasedForNewOwnerPredicate() {
+  return formerOwnerLegacyHoldReleasedCondition({ companyId: sql`${issueRecoveryActions.companyId}`,
+    sourceIssueId: sql`${issueRecoveryActions.sourceIssueId}`, cause: sql`${issueRecoveryActions.cause}`,
+    status: sql`${issueRecoveryActions.status}`, evidence: sql`${issueRecoveryActions.evidence}` });
+}
+
+/**
  * The coordinator's own scheduled resume of one native run: the active action
  * that its failure wrote for that run and whose wake policy resumes that same
  * run. It is the authority for that resume, not a hold against it. A saved
@@ -538,13 +599,15 @@ export async function listExecutionBlockersForIssues(
   if (!uniqueIds.length) return result;
 
   const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
+  // STUDIO-0100 (paperclipai/paperclip#21818): a former owner's legacy hold does not hold the task's new owner.
+  // It is read beside each not(restoreHoldReleasedForCurrentOwnerPredicate()) below, so list and admission agree.
   const loadRestoreHolds = () => {
     const where = and(
       eq(issueRecoveryActions.companyId, companyId),
       uniqueIds.length === 1
         ? eq(issueRecoveryActions.sourceIssueId, uniqueIds[0]!)
         : inArray(issueRecoveryActions.sourceIssueId, uniqueIds),
-      restoreHoldCandidateSql(), executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), restoreHoldPredicate(),
+      restoreHoldCandidateSql(), executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), not(legacyHoldReleasedForNewOwnerPredicate()), restoreHoldPredicate(),
     );
     return uniqueIds.length === 1
       ? db.select().from(issueRecoveryActions).where(where)
@@ -558,7 +621,7 @@ export async function listExecutionBlockersForIssues(
   };
   const loadWakeups = (ids: readonly string[]) => ids.length ? db.select({
     id: agentWakeupRequests.id, issueId: wakeIssue, reason: agentWakeupRequests.reason, runId: agentWakeupRequests.runId, requestedAt: agentWakeupRequests.requestedAt,
-    payload: agentWakeupRequests.payload,
+    agentId: agentWakeupRequests.agentId, payload: agentWakeupRequests.payload,
     taskRetrySourceRunId: sql<string | null>`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`,
     executionWaitReason: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
   }).from(agentWakeupRequests).where(and(
@@ -651,18 +714,18 @@ export async function listExecutionBlockersForIssues(
       unboundedFallbackIds.length === 1
         ? db.select().from(issueRecoveryActions).where(and(
           eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, unboundedFallbackIds[0]!),
-          executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), ownResumeGuard,
+          executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), not(legacyHoldReleasedForNewOwnerPredicate()), ownResumeGuard,
         )).orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1)
         : unboundedFallbackIds.length > 1
           ? db.selectDistinctOn([issueRecoveryActions.sourceIssueId]).from(issueRecoveryActions).where(and(
             eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, unboundedFallbackIds),
-            executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), ownResumeGuard,
+            executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), not(legacyHoldReleasedForNewOwnerPredicate()), ownResumeGuard,
           )).orderBy(issueRecoveryActions.sourceIssueId, desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id))
           : [],
       boundedFallbackEntries.length === 1
         ? db.select().from(issueRecoveryActions).where(and(
           eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, boundedFallbackEntries[0]!.issueId),
-          executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()),
+          executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), not(legacyHoldReleasedForNewOwnerPredicate()),
           or(gt(issueRecoveryActions.createdAt, boundedFallbackEntries[0]!.boundaryCreatedAt), nativeExecutionRecoveryActionPredicate()), ownResumeGuard,
         )).orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1).then((rows) => rows.map((action) => ({ action })))
         : boundedFallbackEntries.length > 1 ? (() => {
@@ -670,7 +733,7 @@ export async function listExecutionBlockersForIssues(
           return db.selectDistinctOn([issueRecoveryActions.sourceIssueId], { action: issueRecoveryActions })
             .from(issueRecoveryActions).innerJoin(boundaryTable, eq(issueRecoveryActions.sourceIssueId, sql`"boundary_issues"."issue_id"`))
             .where(and(
-              eq(issueRecoveryActions.companyId, companyId), executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()),
+              eq(issueRecoveryActions.companyId, companyId), executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), not(legacyHoldReleasedForNewOwnerPredicate()),
               or(gt(issueRecoveryActions.createdAt, sql`"boundary_issues"."boundary_at"::timestamptz`), nativeExecutionRecoveryActionPredicate()), ownResumeGuard,
             )).orderBy(issueRecoveryActions.sourceIssueId, desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id));
         })() : [],
@@ -773,7 +836,7 @@ export async function listExecutionBlockersForIssues(
     [...new Map(evaluated.flatMap((c) => (c.canRetryCandidate && c.run ? [[c.run.id, c.run] as const] : []))).values()]);
 
   const chatBindingIssueIds: string[] = [];
-  const heldRefusalCandidates = new Map<string, { sourceRunId: string; reason: string }>();
+  const heldRefusalCandidates = new Map<string, { sourceRunId: string; reason: string; agentId: string }>();
   for (const ctx of evaluated) {
     const canRetry = ctx.canRetryCandidate && Boolean(ctx.run && retryableRunIds.has(ctx.run.id));
     if (ctx.eligibleContinuation || canRetry) chatBindingIssueIds.push(ctx.issueId);
@@ -784,7 +847,7 @@ export async function listExecutionBlockersForIssues(
       if (!latest || wake.requestedAt > latest.requestedAt || (wake.requestedAt.getTime() === latest.requestedAt.getTime() && wake.id > latest.id)) latest = wake;
     }
     if (latest?.executionWaitReason && latest.taskRetrySourceRunId) {
-      heldRefusalCandidates.set(ctx.issueId, { sourceRunId: latest.taskRetrySourceRunId, reason: latest.executionWaitReason });
+      heldRefusalCandidates.set(ctx.issueId, { sourceRunId: latest.taskRetrySourceRunId, reason: latest.executionWaitReason, agentId: latest.agentId });
     }
   }
 

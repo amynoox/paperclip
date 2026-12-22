@@ -1,7 +1,11 @@
 import { useLayoutEffect, useRef } from "react";
 
 /** Size the mobile conversation shell, never translate it with Safari's pan.
- * CSS owns the fixed shell and its flex layout; messages own their scrolling. */
+ * CSS owns the fixed shell and its flex layout; messages own their scrolling.
+ * The field being typed in (the comment box, or the free answer of a question
+ * card) is brought into view when the keyboard opens or when another field takes
+ * the focus with the keyboard up, in the phone layout and in the wide layout of
+ * a tablet or a foldable alike. */
 export function useMobileVisualViewport(enabled: boolean) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -14,14 +18,13 @@ export function useMobileVisualViewport(enabled: boolean) {
       if (page.scrollTop !== 0) page.scrollTop = 0;
     };
     const revealQuestionField = () => {
-      if (shell.dataset.mobile !== "true" || shell.dataset.keyboardOpen !== "true") return;
+      if (shell.dataset.keyboardOpen !== "true") return;
       const field = document.activeElement;
-      if (field instanceof HTMLElement && shell.contains(field) && field.closest(".tc-question-page")
+      if (field instanceof HTMLElement && shell.contains(field)
         && field.matches("input, textarea, [contenteditable='true']")) {
         field.scrollIntoView({ block: "nearest", inline: "nearest" });
       }
     };
-    let previousHeight: number | undefined;
     const update = () => {
       if (viewport.scale !== 1) {
         delete shell.dataset.keyboardOpen;
@@ -31,6 +34,7 @@ export function useMobileVisualViewport(enabled: boolean) {
       // Read geometry before writing styles, avoiding a forced layout after our
       // own height update. Nothing here subscribes to input or thread updates.
       const keyboardOpen = document.documentElement.clientHeight - viewport.height > 120;
+      const wasOpen = shell.dataset.keyboardOpen === "true";
       shell.style.setProperty("--mobile-chat-viewport-height", `${viewport.height}px`);
       // innerHeight can shrink with visualViewport on iOS, so it is not the
       // keyboard-closed baseline. The layout viewport remains stable.
@@ -39,8 +43,9 @@ export function useMobileVisualViewport(enabled: boolean) {
       } else {
         delete shell.dataset.keyboardOpen;
       }
-      if (viewport.height !== previousHeight) revealQuestionField();
-      previousHeight = viewport.height;
+      // Only when the keyboard opens: later resizes while it stays up (accessory
+      // bar, predictions) do not scroll again.
+      if (keyboardOpen && !wasOpen) revealQuestionField();
       restoreDocumentPosition();
     };
     update();

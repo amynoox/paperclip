@@ -236,8 +236,8 @@ function compactDecisionNote(interaction: IssueThreadInteraction, prompts: Reado
   return prompts.some(text => text?.trim() === note) ? null : note;
 }
 
-function CompactDecisionNote({ note }: { note: string | null }) {
-  return note ? <div data-decision-note className="text-sm text-muted-foreground"><PromptText>{note}</PromptText></div> : null;
+function CompactDecisionNote({ note, externalReferences }: { note: string | null; externalReferences?: MarkdownExternalReferenceMap }) {
+  return note ? <div data-decision-note className="text-sm text-muted-foreground"><PromptText externalReferences={externalReferences}>{note}</PromptText></div> : null;
 }
 
 /** The ask on a compact decision: the largest text on the card (UI1). */
@@ -1178,6 +1178,8 @@ function QuestionOptionButton({
       {description ? (
         <div
           className={cn(
+            // STUDIO-0134: the line breaks written in a choice's description are kept.
+            "whitespace-pre-line",
             compact ? "text-xs leading-4.5" : "mt-1 text-sm leading-6",
             selected && !compact
               ? "text-sky-900/80 dark:text-sky-100/80"
@@ -1371,7 +1373,8 @@ function AskUserQuestionsCard({
             : `${questions.length} questions`}
         </span>
       </div> : interaction.status === "pending" ? <div className="space-y-3">
-        <CompactDecisionAsk><PromptText>{compactAsk}</PromptText></CompactDecisionAsk>
+        {/* STUDIO-0054: a pending question keeps the size, line height and colour of its place, and its links their status. */}
+        <CompactDecisionAsk><PromptText className="paperclip-markdown-inherit" externalReferences={externalReferences}>{compactAsk}</PromptText></CompactDecisionAsk>
         <CompactDecisionNote note={compactDecisionNote(interaction, [compactAsk, questionSet?.description, ...questions.flatMap(entry => [entry.prompt, entry.helpText])])} />
       </div> : null}
 
@@ -1424,11 +1427,14 @@ function AskUserQuestionsCard({
             <div key={question.id} className="flex flex-col gap-1.5">
               <div className={cn("text-(length:--text-compact) leading-5", promptStated && "sr-only")}>
                 <div id={`${interaction.id}-${question.id}-prompt`} className="font-medium text-foreground">
-                  {questions.length > 1 ? `${index + 1}. ` : ""}<PromptText>{question.prompt}</PromptText>
+                  {questions.length > 1 ? `${index + 1}. ` : ""}<PromptText className="paperclip-markdown-inherit" externalReferences={externalReferences}>{question.prompt}</PromptText>
                 </div>
                 <span aria-hidden className="text-muted-foreground"> · {question.required ? "Required" : "Optional"}</span>
               </div>
-              {question.helpText ? <span className="text-xs leading-4.5 text-muted-foreground">{question.helpText}</span> : null}
+              {/* STUDIO-0054: the role's line breaks, lists, emphasis and links stay readable in the help text too. */}
+              {question.helpText ? <div className="text-xs leading-4.5 text-muted-foreground">
+                <MarkdownBody className="paperclip-markdown-inherit" externalReferences={externalReferences} mediaMode="reference">{question.helpText}</MarkdownBody>
+              </div> : null}
               <span className="sr-only" id={`${interaction.id}-${question.id}-requirements`}>
                 {question.selectionMode === "single" ? "Choose one answer." : "Choose one or more answers."} {question.required ? "Required." : "Optional."}
               </span>
@@ -1497,12 +1503,12 @@ function AskUserQuestionsCard({
                     id={`${interaction.id}-${question.id}-prompt`}
                     className="mt-1 text-sm font-semibold text-foreground"
                   >
-                    <PromptText>{question.prompt}</PromptText>
+                    <PromptText className="paperclip-markdown-inherit" externalReferences={externalReferences}>{question.prompt}</PromptText>
                   </div>
                   {question.helpText ? (
-                    <p className="mt-1 text-sm leading-6 text-muted-foreground">
-                      {question.helpText}
-                    </p>
+                    <div className="mt-1 text-sm leading-6 text-muted-foreground">
+                      <MarkdownBody className="paperclip-markdown-inherit" externalReferences={externalReferences} mediaMode="reference">{question.helpText}</MarkdownBody>
+                    </div>
                   ) : null}
                 </div>
                 <TaskField
@@ -1687,7 +1693,7 @@ function AskUserQuestionsCard({
                 className="rounded-2xl border border-border/70 bg-background/82 p-4"
               >
                 <div className="text-sm font-semibold text-foreground">
-                  {question.prompt}
+                  <MarkdownBody className="paperclip-markdown-inherit" externalReferences={externalReferences} mediaMode="reference">{question.prompt}</MarkdownBody>
                 </div>
                 <div className="mt-2 flex flex-wrap gap-2">
                   {labels.length > 0 ? (
@@ -3205,8 +3211,9 @@ function RequestConfirmationCard({
         <div className="space-y-3">
           {/* The card header no longer names the request, so its title is the
               ask and the prompt the one line under it. */}
-          <CompactDecisionAsk><PromptText>{compactAsk}</PromptText></CompactDecisionAsk>
-          <CompactDecisionNote note={compactAsk !== interaction.payload.prompt
+          {/* STUDIO-0054: the prompt keeps the status of its links, as the ask or as the line under it. */}
+          <CompactDecisionAsk><PromptText externalReferences={externalReferences}>{compactAsk}</PromptText></CompactDecisionAsk>
+          <CompactDecisionNote externalReferences={externalReferences} note={compactAsk !== interaction.payload.prompt
             ? interaction.payload.prompt
             : compactDecisionNote(interaction, [interaction.payload.prompt, interaction.payload.detailsMarkdown])} />
           <DecisionPanel>
@@ -3221,7 +3228,7 @@ function RequestConfirmationCard({
       ) : interaction.status === "pending" ? (
         <div className="space-y-3 rounded-sm border border-border/70 bg-background/75 p-4">
           <div className="text-sm leading-6 text-foreground">
-            <PromptText>{interaction.payload.prompt}</PromptText>
+            <PromptText externalReferences={externalReferences}>{interaction.payload.prompt}</PromptText>
           </div>
           {interaction.payload.detailsMarkdown ? (
             <div className="border-t border-border/60 pt-3 text-sm">
@@ -3443,8 +3450,9 @@ function CheckboxOptionRow({
       />
       <div className="min-w-0 flex-1">
         <div className="text-sm font-medium leading-5 text-foreground">{label}</div>
+        {/* STUDIO-0134: the line breaks written in a choice's description are kept. */}
         {description ? (
-          <p className="mt-0.5 text-sm leading-5 text-muted-foreground">{description}</p>
+          <p className="mt-0.5 whitespace-pre-line text-sm leading-5 text-muted-foreground">{description}</p>
         ) : null}
       </div>
     </label>
@@ -3599,7 +3607,7 @@ function RequestCheckboxConfirmationCard({
         <DecisionPanel>
           {/* Without a title the prompt is the card's ask. */}
           {interaction.payload.prompt === (interaction.title ?? interaction.payload.prompt) ? null : (
-            <div className="text-(length:--text-compact) leading-5 text-foreground"><PromptText>{interaction.payload.prompt}</PromptText></div>
+            <div className="text-(length:--text-compact) leading-5 text-foreground"><PromptText externalReferences={externalReferences}>{interaction.payload.prompt}</PromptText></div>
           )}
           {interaction.payload.detailsMarkdown ? (
             <DecisionPanelMarkdown markdown={interaction.payload.detailsMarkdown} lead={false} externalReferences={externalReferences} />
@@ -3620,7 +3628,8 @@ function RequestCheckboxConfirmationCard({
                   />
                   <span className="flex min-w-0 flex-col gap-0.5">
                     <span className="text-(length:--text-compact) font-medium leading-5 text-foreground">{option.label}</span>
-                    {option.description ? <span className="text-xs leading-4.5 text-muted-foreground">{option.description}</span> : null}
+                    {/* STUDIO-0134: the line breaks written in a choice's description are kept. */}
+                    {option.description ? <span className="whitespace-pre-line text-xs leading-4.5 text-muted-foreground">{option.description}</span> : null}
                   </span>
                 </label>
               );

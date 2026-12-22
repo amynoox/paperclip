@@ -34,6 +34,7 @@ import { Router } from "express";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
 import { getHiddenSettings } from "../services/settings-visibility.js";
+import { requestCoordinationRunSchema } from "../services/coordination-run.js";
 import {
   gitHubRepositoryPageQuerySchema,
   toggleAllGitHubRepositoriesSchema,
@@ -197,6 +198,7 @@ import {
   upsertSidebarOrderPreferenceSchema,
   recordRecentTaskSchema,
   importRecentTasksSchema,
+  upsertUserSidebarPreferenceSchema,
   // Announcements
   announcementIdSchema,
   announcementSchema,
@@ -1537,6 +1539,10 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/transfer",
   "POST /api/approvals/{id}/cancel",
+  // STUDIO-0140: Web Push of the installed app is board-only (assertBoard in routes/push.ts).
+  "GET /api/push/public-key",
+  "POST /api/push/subscriptions",
+  "DELETE /api/push/subscriptions",
   "POST /api/issues/{id}/interactions/{interactionId}/dismiss",
   // Cancelling a question is board-only (routes/issues.ts rejects agent actors). Withdraw is not listed here: its
   // route admits the card's creator agent and the task's assignee, so agents withdraw their own pending card there.
@@ -4279,6 +4285,15 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/agents/{id}/ai-fallback/usage",
+  tags: ["agents"],
+  summary: "Get the last usage read of each Claude step of the agent's AI fallback chain (cache only)",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/agents/{id}/config-revisions",
   tags: ["agents"],
   summary: "List agent config revisions",
@@ -5125,6 +5140,16 @@ registry.registerPath({
   description: "Lists discussion comments, not complete status or assignment history. For progress walkthroughs and handoff attribution, use GET /api/companies/{companyId}/timeline for the requested interval and GET /api/issues/{id}/activity for saved transitions and their recorded actors. Do not infer prior ownership from the current assignee or from successful runs.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/comments/by-client-request/{clientRequestId}",
+  tags: ["issues"],
+  summary: "Check whether the caller's own comment was recorded",
+  description: "Read-back for a comment write whose response was lost. Finds only a comment the caller authored under this clientRequestId; 404 with outcome not_recorded otherwise.",
+  request: { params: z.object({ id: z.string(), clientRequestId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
 
 registry.registerPath({
@@ -6831,6 +6856,7 @@ const attentionSummaryResponseSchema = z.object({
   generatedAt: z.string().datetime(),
   totalCount: z.number().int().nonnegative(),
   deskBadgeCount: z.number().int().nonnegative(),
+  decisionCount: z.number().int().nonnegative(),
   viewCounts: z.object({
     mine: z.number().int().nonnegative(),
     unassigned: z.number().int().nonnegative(),
@@ -6916,6 +6942,40 @@ registry.registerPath({
     409: r.conflict,
     422: r.unprocessable,
   },
+});
+
+// STUDIO-0140: Web Push for the installed app. Without the server's VAPID file
+// every operation answers 503 push_not_configured.
+registry.registerPath({
+  method: "get",
+  path: "/api/push/public-key",
+  tags: ["inbox"],
+  summary: "Get the Web Push public key",
+  description: "Requires a board user. Returns the VAPID application server key for pushManager.subscribe. 503 when push is not configured.",
+  responses: { 200: r.ok(z.object({ publicKey: z.string() })), 401: r.unauthorized, 403: r.forbidden, 503: { description: "Push not configured" } },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/push/subscriptions",
+  tags: ["inbox"],
+  summary: "Save this device's push subscription",
+  description: "Requires a board user with access to the company. Saves or replaces the subscription of this endpoint for the caller and company; a notification titled BlackBird is then sent for each new decision waiting for the caller, with the Inbox decision count as badge.",
+  request: { body: { content: { "application/json": { schema: z.object({
+    companyId: z.string(),
+    subscription: z.object({ endpoint: z.string().url(), keys: z.object({ p256dh: z.string(), auth: z.string() }) }),
+  }) } } } },
+  responses: { 201: r.ok(z.object({ subscribed: z.literal(true) })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 503: { description: "Push not configured" } },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/push/subscriptions",
+  tags: ["inbox"],
+  summary: "Remove this device's push subscription",
+  description: "Requires a board user. Removes the caller's own subscription for this endpoint; another person's entry is left unchanged.",
+  request: { body: { content: { "application/json": { schema: z.object({ endpoint: z.string().url() }) } } } },
+  responses: { 200: r.ok(z.object({ removed: z.boolean() })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
 // ─── Decisions ──────────────────────────────────────────────────────────────
@@ -7537,8 +7597,8 @@ registry.registerPath({
   method: "put",
   path: "/api/sidebar-preferences/me",
   tags: ["sidebar"],
-  summary: "Update current user sidebar preferences",
-  request: { body: jsonBody(upsertSidebarOrderPreferenceSchema) },
+  summary: "Update current user sidebar preferences (company order, pinned pages, section rail order)",
+  request: { body: jsonBody(upsertUserSidebarPreferenceSchema) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
 });
 
@@ -8376,6 +8436,7 @@ registry.registerPath({
       limit: z.coerce.number().int().min(1).max(1000).default(200),
       offset: z.coerce.number().int().min(0).optional(),
       summary: z.enum(["true", "false", "1", "0"]).optional(),
+      fullUsage: z.enum(["true", "false", "1", "0"]).optional().describe("Return the whole usageJson record. By default list rows keep only token counts, cost, cost status, ledger scope, provider, model and billing fields; GET /api/heartbeat-runs/{runId} always returns the whole record. Ignored with summary."),
       latestFailuresOnly: z.enum(["true", "false"]).optional().describe("Return failures only when the agent's latest run within the bounded result failed or timed out. Applied before read redaction."),
     }),
   },
@@ -12058,6 +12119,15 @@ registerCurrentRoute({
   path: "/api/issues/{id}/recovery-actions",
   tags: ["issues"],
   summary: "List issue recovery actions",
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/issues/{id}/coordination-run",
+  tags: ["issues"],
+  summary: "Start one bounded run of the assignee on an issue whose blocker is still open, to coordinate or ask a decision",
+  body: requestCoordinationRunSchema,
+  responses: { 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registerCurrentRoute({

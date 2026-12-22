@@ -1,7 +1,7 @@
 import { InboxLimitCards, InboxProviderLimit } from "./InboxProviderLimit";
 import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
@@ -18,7 +18,7 @@ import { useAttentionCloseActions, useAttentionEveryoneAccess, useAttentionViewF
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
-import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
+import { attentionDetailLine, isAnswerableApproval, isInlineResolvable } from "@/lib/attention";
 import { ATTENTION_VIEW_PARAM, EMPTY_ATTENTION_VIEW_COUNTS, attentionAudienceLineNamesResponders, parseAttentionView } from "@/lib/attention-views";
 import { splitArchivedAttentionItems, splitStaleAttentionItems } from "@/lib/attention-close";
 import { attentionObligationEvidence, foldAttentionObligations, inboxCardMatchesFilters, inboxProjectOptions } from "@/lib/attention-obligations";
@@ -41,6 +41,8 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
 import { timeAgo } from "@/lib/timeAgo";
 import { CoordinatorDecisionReceipt as Receipt } from "./CoordinatorDecisionReceipt";
+import { DecisionNotificationsControl } from "@/components/DecisionNotificationsControl";
+import { coordinatorDecisionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
 import { CoordinatorReviewPanel, needsYouArtifact, needsYouArtifactLabel, needsYouMentionedArtifact, type NeedsYouArtifact } from "./CoordinatorReviewPanel";
 import { BlockedTaskCardBody, RecoveryCardBody, ReviewTaskCardBody } from "./NeedsYouCardBodies";
@@ -49,6 +51,8 @@ import { NeedsYouAudience, NeedsYouReceiptCard, NeedsYouRequester, NeedsYouTaskL
 import { CoordinatorNeedsYouSidePanel, needsYouReviewTab, needsYouReviewTabId, needsYouTabArtifact, type NeedsYouReviewPayload } from "./CoordinatorNeedsYouSidePanel";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { useCollapsedDecisionCard } from "@/hooks/useCollapsedDecisionCard";
+import { CollapseDecisionButton, CollapsedDecisionBar } from "@/components/DecisionCollapseControls";
 
 const inboxFolders: ReadonlyArray<{ value: "needs" | "waiting" | "history"; label: string; description?: string }> = [
   { value: "needs", label: "Needs you" },
@@ -82,6 +86,29 @@ const EMPTY_VIEW_TEXT: Record<AttentionPersonalView, string> = {
   archived: "Nothing archived. Cards you archive or snooze for yourself show here.",
   all: "No open cards for anyone.",
 };
+
+/**
+ * STUDIO-0133: an open Inbox card folds to one bar and reopens as it was. The
+ * card's content stays mounted while folded, so an answer in progress is kept;
+ * the fold is remembered on this device per card. Observed on 3 Dec 2026: a big
+ * decision card filled the page and could not be put aside. `header` receives
+ * the fold control to place in the card's own header row.
+ */
+function CollapsibleInboxCard({ cardId, title, header, children, className, ...article }: Omit<ComponentPropsWithoutRef<"article">, "children" | "title"> & {
+  cardId: string;
+  title: string;
+  header: (collapseControl: ReactNode) => ReactNode;
+  children: ReactNode;
+}) {
+  const [collapsed, setCollapsed] = useCollapsedDecisionCard(cardId);
+  return <article {...article} className={cn(className, !collapsed && "space-y-3")}
+    data-collapsed={collapsed ? "true" : "false"} data-testid="inbox-decision-card">
+    {collapsed
+      ? <CollapsedDecisionBar title={title} onExpand={() => setCollapsed(false)} />
+      : header(<CollapseDecisionButton title={title} onCollapse={() => setCollapsed(true)} />)}
+    <div className="space-y-3" hidden={collapsed} data-decision-card-body="">{children}</div>
+  </article>;
+}
 
 export function CoordinatorNeedsYou() {
   const { selectedCompanyId } = useCompany();
@@ -143,7 +170,9 @@ export function CoordinatorNeedsYou() {
   const [reviewPanelOpen, setReviewPanelOpen] = useState(false);
   const [now, setNow] = useState(Date.now);
   const [settling, setSettling] = useState<AttentionItem[]>([]);
-  const [savedIds, setSavedIds] = useState<Map<string, { version: number; fingerprint: string; closed: boolean }>>(() => new Map());
+  // STUDIO-0192: how far the history read was when each settling card was answered.
+  const answeredAt = useRef(new Map<string, { read: number; failed: number }>());
+  const [savedIds, setSavedIds] = useState<Map<string, { version: number; fingerprint: string; updatedAt: string; closed: boolean }>>(() => new Map());
   // The Stale (N) group starts collapsed in each view; the Archived view's
   // Snoozed group starts open (PAP-749 plan §3).
   const [staleOpen, setStaleOpen] = useState(false);
@@ -172,7 +201,7 @@ export function CoordinatorNeedsYou() {
   // view a new snooze time keeps the card (it only changes group), and a
   // restored card leaves it; elsewhere an Undo brings the card straight back.
   const hideCard = useCallback((item: AttentionItem, closed = false) => {
-    setSavedIds(current => new Map(current).set(`${item.sourceKind}:${item.subject.id}`, { version: feed.dataUpdatedAt, fingerprint: item.changeFingerprint, closed }));
+    setSavedIds(current => new Map(current).set(`${item.sourceKind}:${item.subject.id}`, { version: feed.dataUpdatedAt, fingerprint: item.changeFingerprint, updatedAt: item.updatedAt, closed }));
   }, [feed.dataUpdatedAt]);
   const showCard = useCallback((item: AttentionItem) => {
     setSavedIds(current => { const next = new Map(current); next.delete(`${item.sourceKind}:${item.subject.id}`); return next; });
@@ -197,6 +226,22 @@ export function CoordinatorNeedsYou() {
   const groupBy = toolbar.groupBy;
   const recentItems = useMemo(() => recentDecisionReceipts(recent.data?.items ?? [], now), [recent.data, now]);
   const settlingIds = useMemo(() => new Set(settling.map(item => `${item.sourceKind}:${item.subject.id}`)), [settling]);
+  // STUDIO-0192: a settling card waits for a history read that ended after its answer. One cancelled on the way
+  // (a live event for the same answer) proves nothing: its data is still the old one. Without a receipt in a read
+  // that did end, the answer has nothing to turn into and its card leaves; a failed read lets it leave too.
+  useEffect(() => {
+    const receipts = new Set(recent.data?.items.map(entry => entry.id));
+    setSettling(current => {
+      const waiting = current.filter(item => {
+        const id = `${item.sourceKind}:${item.subject.id}`;
+        const answered = answeredAt.current.get(id);
+        if (!answered) return true;
+        if (recent.errorUpdatedAt !== answered.failed) return false;
+        return receipts.has(id) || recent.dataUpdatedAt === answered.read;
+      });
+      return waiting.length === current.length ? current : waiting;
+    });
+  }, [settling, recent.data, recent.dataUpdatedAt, recent.errorUpdatedAt]);
   // One card for each obligation (PAP-749 Rule 11): evidence folds into its
   // lead before the page hides, splits or groups anything.
   const obligations = useMemo(() => foldAttentionObligations(feed.data?.items ?? []), [feed.data]);
@@ -206,7 +251,10 @@ export function CoordinatorNeedsYou() {
     for (const item of settling) if (!items.has(`${item.sourceKind}:${item.subject.id}`)) items.set(`${item.sourceKind}:${item.subject.id}`, item);
     return [...items].filter(([key, item]) => {
       const hidden = savedIds.get(key);
-      const locallyHidden = hidden && (hidden.closed ? hidden.fingerprint === item.changeFingerprint : hidden.version === feed.dataUpdatedAt);
+      // STUDIO-0192: an approval sent back for revision can return with the same content, so the same fingerprint;
+      // its `updatedAt` moves only when it (re)enters pending, and then the answered card is asked again.
+      const askedAgain = hidden && item.sourceKind === "approval" && hidden.updatedAt !== item.updatedAt;
+      const locallyHidden = hidden && !askedAgain && (hidden.closed ? hidden.fingerprint === item.changeFingerprint : hidden.version === feed.dataUpdatedAt);
       return settlingIds.has(key) || (!receipts.has(key) && !locallyHidden);
     }).map(([, item]) => item);
   }, [obligations, settling, settlingIds, recentItems, savedIds, feed.dataUpdatedAt]);
@@ -323,10 +371,9 @@ export function CoordinatorNeedsYou() {
   const onResolved = (item: AttentionItem) => {
     const id = `${item.sourceKind}:${item.subject.id}`;
     hideCard(item, true);
+    answeredAt.current.set(id, { read: recent.dataUpdatedAt, failed: recent.errorUpdatedAt });
     setSettling(current => current.some(entry => entry.id === item.id) ? current : [...current, item]);
-    void recent.refetch().then(result => {
-      if (result.isError) setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id));
-    });
+    void recent.refetch();
     void feed.refetch();
   };
   const duration = typeof document === "undefined" ? 0 : parseCssTimeMs(getComputedStyle(document.documentElement).getPropertyValue("--motion-duration-base")) / 1_000;
@@ -338,7 +385,8 @@ export function CoordinatorNeedsYou() {
     const failedRun = item.sourceKind === "failed_run" && isInlineResolvable(item);
     const budget = item.sourceKind === "budget_alert" && isInlineResolvable(item);
     // PAP-775 (UX1): approvals and join requests are answered on the card.
-    const approval = item.sourceKind === "approval" && isInlineResolvable(item);
+    // STUDIO-0192: a budget stop is settled from the budget controls, as on its approval page: link only.
+    const approval = isAnswerableApproval(item);
     const joinRequest = item.sourceKind === "join_request" && isInlineResolvable(item);
     const taskRef = needsYouTaskRef(item);
     // null when there is no task, so the footer keeps its actions on the right (UI4).
@@ -381,9 +429,10 @@ export function CoordinatorNeedsYou() {
     return <motion.div id={item.sourceKind === "decision" ? `coordinator-decision-${item.subject.id}` : undefined} tabIndex={item.sourceKind === "decision" ? -1 : undefined} layout={reducedMotion ? false : "position"} layoutId={reducedMotion ? undefined : id} transition={{ duration }} key={id}>
     <CoordinatorTaskMotion eventId={`decision:${selectedCompanyId}:${userId}:${id}`} phase={phase} createdAt={item.activityAt} className="coordinator-decision-motion"
       onSettled={() => setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id))}>
-    {receipt ? <Receipt item={receipt} onOpen={navigate} userLabelMap={userLabelMap} /> : <article onClickCapture={openMentionedDocument}
-      className="coordinator-decision-card space-y-3"
-      data-attention-card={item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}>
+    {receipt ? <Receipt item={receipt} onOpen={navigate} userLabelMap={userLabelMap} /> : <CollapsibleInboxCard cardId={`inbox:${id}`} title={title} onClickCapture={openMentionedDocument}
+      className="coordinator-decision-card"
+      data-attention-card={item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}
+      header={collapseControl => <>
       {/* What to do (with whose card it is) on the left; who asked, when, and ⋯ on the right (Paper "A · Compact cards"). */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
@@ -402,8 +451,10 @@ export function CoordinatorNeedsYou() {
           onSnooze={(entry, until) => closeActions.close({ item: entry, mode: "snooze", until })}
           onTransfer={(entry, target) => closeActions.transfer({ item: entry, userId: target })}
           onRestore={archivedView || item.dismissal?.isActive ? entry => void closeActions.restore(entry) : undefined} />
+          {collapseControl}
         </div>
       </div>
+      </>}>
       <AttentionForOtherGate item={item} currentUserId={userId} userLabelMap={userLabelMap}>
       {item.providerLimit ? <InboxProviderLimit item={item} evidence={attentionObligationEvidence(obligations, item)} />
         : interaction ? <AttentionInteractionResolver footerSlot={taskLink} artifactRow={artifactRow} presentation="coordinator-decision" audienceStated={attentionAudienceLineNamesResponders(item, userId)} companyId={selectedCompanyId!} issueId={issueId} interactionId={item.subject.id} shareReviseDraft agentMap={agentMap} currentUserId={userId} onResolved={resolved => {
@@ -414,14 +465,15 @@ export function CoordinatorNeedsYou() {
         : stalledReview ? <><div className="space-y-1.5"><h2>Choose how this task continues</h2><p className="text-sm text-muted-foreground">This task is still in review with no active reviewer or continuation. Return it to work, request changes, or mark the task done.</p></div><BlockedTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onOpen={navigate} onResolved={refetchAll} /></>
         : failedRun ? <>{heading}<FailedRunActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolved={refetchAll} /></>
         : budget ? <>{heading}<BudgetAlertActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolved={refetchAll} /></>
-        : approval ? <>{heading}<ApprovalResolver item={item} companyId={selectedCompanyId!} toggle={taskLink} footerContext={footerContext} presentation="card" onViewDetails={() => showReview(item)} shareDraft onResolved={() => onResolved(item)} /></>
+        : approval ? <>{heading}<ApprovalResolver item={item} companyId={selectedCompanyId!} toggle={<div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">{taskLink}{item.subject.href
+          ? <Button variant="ghost" size="sm" onClick={() => navigate(item.subject.href!)}>Open approval<ArrowUpRight className="size-4" /></Button> : null}</div>} footerContext={footerContext} presentation="card" onViewDetails={() => showReview(item)} shareDraft onResolved={() => onResolved(item)} /></>
         : joinRequest ? <>{heading}<JoinRequestResolver item={item} companyId={selectedCompanyId!} toggle={taskLink} presentation="card" onResolved={() => onResolved(item)} /></>
         : type === "review_task" ? <>{heading}<ReviewTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onOpen={navigate} onResolved={refetchAll} /></>
         : type === "blocked_task" ? <>{heading}<BlockedTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onOpen={navigate} onResolved={refetchAll} /></>
         : type === "recovery" ? <>{heading}<RecoveryCardBody item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} onOpen={navigate} onResolved={refetchAll} /></>
         : <>{heading}{footerContext}<DecisionCardFooter leading={taskLink}><Button disabled={!item.subject.href} onClick={() => { if (item.subject.href) navigate(item.subject.href); }}>{openLabel(item)}<ArrowUpRight className="size-4" /></Button></DecisionCardFooter></>}
       </AttentionForOtherGate>
-    </article>}
+    </CollapsibleInboxCard>}
     </CoordinatorTaskMotion>
     </motion.div>;
   };
@@ -484,9 +536,11 @@ export function CoordinatorNeedsYou() {
         <InboxFilter<NeedsYouGroup> label="Group decisions" heading="Group by" value={groupBy} onChange={next => keepToolbar({ groupBy: next })}
           options={[{ value: "type", label: "By type" }, { value: "task", label: "By task" }, { value: "agent", label: "By agent" },
             { value: "project", label: "By project" }, { value: "none", label: "No grouping" }]} />
+        {/* STUDIO-0140: "Enable notifications" of the installed app (renders nothing elsewhere). */}
+        <DecisionNotificationsControl companyId={selectedCompanyId} badgeCount={feed.data ? coordinatorDecisionCount(feed.data) : undefined} />
         <DropdownMenu>
           <DropdownMenuTrigger asChild><Button variant="ghost" size="sm" data-attention-view-menu>View<ChevronDown className="size-4" /></Button></DropdownMenuTrigger>
-          <DropdownMenuContent align="end" collisionPadding={8} className="w-(--sz-260px)">
+          <DropdownMenuContent align="end" collisionPadding={8} stayBelow className="w-(--sz-260px)">
             <DropdownMenuLabel>View</DropdownMenuLabel>
             <DropdownMenuItem onSelect={() => setView("archived")}>Archived{viewCounts.archived ? ` · ${viewCounts.archived}` : ""}</DropdownMenuItem>
             <DropdownMenuItem onSelect={showHistory}>Decision history</DropdownMenuItem>

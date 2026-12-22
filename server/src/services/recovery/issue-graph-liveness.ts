@@ -75,7 +75,8 @@ export type IssueReviewPathFactKind =
   | "human_reviewer"
   | "active_run"
   | "queued_wake"
-  | "recovery";
+  | "recovery"
+  | "blocker";
 
 export interface IssueReviewPathFact {
   kind: IssueReviewPathFactKind;
@@ -131,6 +132,8 @@ export interface IssueGraphLivenessInput {
   pendingApprovals?: IssueLivenessWaitingPathInput[];
   externalResponseWaits?: IssueLivenessWaitingPathInput[];
   openRecoveryIssues?: IssueLivenessWaitingPathInput[];
+  /** Open blockers of a review (not done, not cancelled): resolving one wakes the assignee. */
+  openBlockers?: IssueLivenessWaitingPathInput[];
   now?: Date | string;
 }
 
@@ -166,6 +169,7 @@ interface IssueGraphLivenessIndex {
   pendingApprovals(issue: IssueLivenessIssueInput): readonly IssueLivenessWaitingPathInput[];
   externalResponseWaits(issue: IssueLivenessIssueInput): readonly IssueLivenessWaitingPathInput[];
   openRecoveryIssues(issue: IssueLivenessIssueInput): readonly IssueLivenessWaitingPathInput[];
+  openBlockers(issue: IssueLivenessIssueInput): readonly IssueLivenessWaitingPathInput[];
 }
 
 const NO_PATHS: readonly never[] = Object.freeze([]);
@@ -236,6 +240,7 @@ function createIssueGraphLivenessIndex(input: IssueGraphLivenessInput): IssueGra
     pendingApprovals: pathsByIssue(input.pendingApprovals),
     externalResponseWaits: pathsByIssue(input.externalResponseWaits),
     openRecoveryIssues: pathsByIssue(input.openRecoveryIssues),
+    openBlockers: pathsByIssue(input.openBlockers),
   };
 }
 
@@ -376,7 +381,7 @@ function reviewPaths(
 
   const appendWaitingPaths = (
     entries: readonly IssueLivenessWaitingPathInput[],
-    kind: "interaction" | "approval" | "recovery" | "external_response",
+    kind: "interaction" | "approval" | "recovery" | "external_response" | "blocker",
   ) => {
     for (const entry of entries) {
       paths.push({
@@ -392,6 +397,7 @@ function reviewPaths(
   appendWaitingPaths(index.pendingApprovals(issue), "approval");
   appendWaitingPaths(index.externalResponseWaits(issue), "external_response");
   appendWaitingPaths(index.openRecoveryIssues(issue), "recovery");
+  appendWaitingPaths(index.openBlockers(issue), "blocker");
 
   return paths;
 }

@@ -121,9 +121,24 @@ export interface Agent {
   lastHeartbeatAt: Date | null;
   metadata: Record<string, unknown> | null;
   orgChainHealth?: AgentOrgChainHealth;
+  /** STUDIO-0145: what a Claude or Codex role runs on now, for the agents list. Absent when not shown. */
+  aiChainNow?: AgentAiChainNow | null;
   createdByUserId?: string | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+/** STUDIO-0145: "engine · account · model · effort" of a role, and whether it now consumes paid credits. */
+export interface AgentAiChainNow {
+  engine: "claude" | "codex";
+  /** The account's name, "Own sign-in" for the responsible user's, or null when it has none. */
+  accountName: string | null;
+  model: string | null;
+  effort: string | null;
+  /** True only when the last cached usage read of the account says it is past its included usage on paid credits. */
+  paidCredits: boolean;
+  /** The step of the role's AI chain it is on (1-based), or null without a chain or outside it. */
+  step: number | null;
 }
 
 export interface AgentDetail extends Agent {

@@ -18,6 +18,8 @@ export type IssueListRoutePhase =
   | "recovery"
   | "revalidate_recovery"
   | "channels"
+  // STUDIO-0173: the read of the execution holds of the listed tasks.
+  | "execution_holds"
   | IssueListPhase;
 
 export type IssueListInterruptionSubphase =

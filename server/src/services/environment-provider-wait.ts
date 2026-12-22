@@ -1,4 +1,7 @@
-export const ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON = "environment_provider_wait";
+// Studio (STUDIO-0079): shared with the other preparation waits, which carry an answered question and a person's Retry.
+import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "../lib/environment-provider-wait-reason.js";
+
+export { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON };
 
 export const ENVIRONMENT_PROVIDER_WAIT = {
   delaysMs: [60_000, 2 * 60_000, 5 * 60_000],
@@ -10,9 +13,21 @@ export const ENVIRONMENT_PROVIDER_WAIT = {
   wakeReason: "transient_failure_retry",
 } as const;
 
+// Studio (STUDIO-0079): the machines of an `ssh` environment are reached over the office link, whose cuts last
+// hours (TR-2093, 20 Nov 2026: from 03:26 to 07:04). Their wait lasts 12 h, the bound of a machine wait
+// (recovery/adapter-declared-wait.ts), and has no fixed number of attempts: a person's "Retry now" spends an attempt
+// without its delay, so the ceiling ends the wait and not the count (environmentProviderWaitRetry). The wait starts at
+// the first failed lease (heartbeat/retries.ts), so its delays start as short as the fast retries it stands in for.
+// Every other provider keeps the wait above.
+export const SSH_ENVIRONMENT_PROVIDER_WAIT = {
+  delaysMs: [30_000, 60_000, 2 * 60_000, 4 * 60_000, 5 * 60_000],
+  ceilingMs: 12 * 60 * 60_000,
+} as const;
+
 export const ENVIRONMENT_PROVIDER_WAIT_KEY = "environmentProviderWait";
 
-export type EnvironmentProviderWait = { environmentId: string; environmentName: string | null; waitingSince: string };
+/** `ceilingMs` is saved only when it differs from the official ceiling (an `ssh` environment), so parked waiters read it too. */
+export type EnvironmentProviderWait = { environmentId: string; environmentName: string | null; waitingSince: string; ceilingMs?: number };
 
 type WaitRun = {
   errorCode?: string | null;
@@ -29,11 +44,27 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function readEnvironmentProviderWait(contextSnapshot: unknown): EnvironmentProviderWait | null {
   const wait = record(record(contextSnapshot)[ENVIRONMENT_PROVIDER_WAIT_KEY]);
-  const { environmentId, environmentName, waitingSince } = wait;
+  const { environmentId, environmentName, waitingSince, ceilingMs } = wait;
   if (typeof environmentId !== "string" || !UUID.test(environmentId)) return null;
   if (typeof waitingSince !== "string" || !Number.isFinite(Date.parse(waitingSince))) return null;
   return { environmentId, environmentName: typeof environmentName === "string" && environmentName.trim() ? environmentName : null,
-    waitingSince };
+    waitingSince,
+    ...(ceilingMs === SSH_ENVIRONMENT_PROVIDER_WAIT.ceilingMs ? { ceilingMs } : {}) };
+}
+
+/** How long this wait lasts: 12 h for an `ssh` environment (Studio, STUDIO-0079), the official ceiling otherwise. */
+export function environmentProviderWaitCeilingMs(wait: Pick<EnvironmentProviderWait, "ceilingMs">): number {
+  return wait.ceilingMs ?? ENVIRONMENT_PROVIDER_WAIT.ceilingMs;
+}
+
+/** Studio (STUDIO-0079): the lease that failed was that of an `ssh` environment (the provider is the environment's driver). */
+export function isSshEnvironmentProviderFailure(run: Pick<WaitRun, "resultJson">): boolean {
+  return record(record(run.resultJson).providerFailure).provider === "ssh";
+}
+
+/** The ceiling of the wait, as the texts that announce it say it. */
+export function environmentProviderWaitCeilingText(provider: string | null | undefined): string {
+  return provider === "ssh" ? "12 hours" : "30 minutes";
 }
 
 function failedEnvironment(run: WaitRun): { environmentId: string; environmentName: string | null } | null {
@@ -43,26 +74,31 @@ function failedEnvironment(run: WaitRun): { environmentId: string; environmentNa
     environmentName: typeof provider.environmentName === "string" && provider.environmentName.trim() ? provider.environmentName : null };
 }
 
-export function environmentProviderWaitFor(run: WaitRun, now: Date): EnvironmentProviderWait | null {
+/** `outageStartedAt`: when the outage of a run without a saved wait began, for an `ssh` one (heartbeat/ssh-lease-outage-start.ts). */
+export function environmentProviderWaitFor(run: WaitRun, now: Date, outageStartedAt: Date = now): EnvironmentProviderWait | null {
   const environment = failedEnvironment(run);
   if (!environment) return null;
   const saved = run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
     ? readEnvironmentProviderWait(run.contextSnapshot) : null;
-  const waitingSince = saved && saved.environmentId === environment.environmentId ? saved.waitingSince : now.toISOString();
-  return { ...environment, waitingSince };
+  const waitingSince = saved && saved.environmentId === environment.environmentId ? saved.waitingSince : outageStartedAt.toISOString();
+  return { ...environment, waitingSince,
+    ...(isSshEnvironmentProviderFailure(run) ? { ceilingMs: SSH_ENVIRONMENT_PROVIDER_WAIT.ceilingMs } : {}) };
 }
 
-export function environmentProviderWaitRetry(run: WaitRun, now: Date) {
-  const wait = environmentProviderWaitFor(run, now);
+export function environmentProviderWaitRetry(run: WaitRun, now: Date, outageStartedAt?: Date) {
+  const wait = environmentProviderWaitFor(run, now, outageStartedAt);
   if (!wait) return null;
   const consumed = run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON ? run.scheduledRetryAttempt ?? 0 : 0;
-  const remainingMs = Date.parse(wait.waitingSince) + ENVIRONMENT_PROVIDER_WAIT.ceilingMs - now.getTime();
-  const delays = ENVIRONMENT_PROVIDER_WAIT.delaysMs;
+  const remainingMs = Date.parse(wait.waitingSince) + environmentProviderWaitCeilingMs(wait) - now.getTime();
+  const ssh = wait.ceilingMs !== undefined;
+  const delays = ssh ? SSH_ENVIRONMENT_PROVIDER_WAIT.delaysMs : ENVIRONMENT_PROVIDER_WAIT.delaysMs;
+  // Studio (STUDIO-0079): the budget of an `ssh` wait is the next attempt plus what the time left allows at the longest delay.
+  const maxAttempts = ssh ? consumed + 1 + Math.ceil(remainingMs / delays[delays.length - 1]!) : ENVIRONMENT_PROVIDER_WAIT.maxAttempts;
   const delayMs = Math.min(delays[Math.min(consumed, delays.length - 1)]!, Math.max(0, remainingMs));
   return {
     retryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
     wakeReason: ENVIRONMENT_PROVIDER_WAIT.wakeReason,
-    maxAttempts: remainingMs > 0 ? ENVIRONMENT_PROVIDER_WAIT.maxAttempts : consumed,
+    maxAttempts: remainingMs > 0 ? maxAttempts : consumed,
     delayMs,
   };
 }

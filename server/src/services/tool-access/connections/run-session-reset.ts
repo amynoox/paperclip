@@ -1,5 +1,6 @@
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { agentRuntimeState, agentTaskSessions, heartbeatRuns, type Db } from "@paperclipai/db";
+import { recordTaskSessionRemoved } from "../../task-session-removal.js";
 
 function readSessionId(resultJson: unknown): string[] {
   const record = resultJson && typeof resultJson === "object" && !Array.isArray(resultJson) ? resultJson as Record<string, unknown> : {};
@@ -26,7 +27,13 @@ export async function forgetRunSessions(
       eq(agentTaskSessions.agentId, run.agentId),
       sameSession ? or(eq(agentTaskSessions.lastRunId, runId), sameSession) : eq(agentTaskSessions.lastRunId, runId),
     ))
-    .returning({ id: agentTaskSessions.id });
+    .returning({ id: agentTaskSessions.id, taskKey: agentTaskSessions.taskKey });
+  // STUDIO-0075: a deliberate removal leaves its mark, so that the late result of a run created before it (one that
+  // resumed the deleted content) does not put the session back.
+  if (removed.length > 0) {
+    await recordTaskSessionRemoved(tx, { companyId, agentId: run.agentId,
+      taskKeys: [...new Set(removed.map((row) => row.taskKey))], reason: "run_content_deleted" });
+  }
   const reset = await tx
     .update(agentRuntimeState)
     .set({ sessionId: null, updatedAt: new Date() })

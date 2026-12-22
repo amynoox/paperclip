@@ -106,6 +106,33 @@ function withCompanyScope(path: string, companyId?: string) {
   return `${path}${separator}companyId=${encodeURIComponent(companyId)}`;
 }
 
+/**
+ * STUDIO-0142: the last usage read of each step of an agent's AI chain.
+ * STUDIO-0145: Codex steps too; a Codex step on the role's own sign-in is not
+ * readable. `current` is the step the role runs on now (-1: none) and `pending`
+ * says a saved chain still waits to apply (a run was live when it was saved).
+ */
+export interface AiFallbackUsageView {
+  steps: Array<{
+    index: number;
+    engine?: "claude" | "codex";
+    connectionId: string | null;
+    grantId: string | null;
+    last: boolean;
+    readable?: boolean;
+    read: null | {
+      status: "ok" | "unsupported" | "unavailable" | "error";
+      errorCode: string | null;
+      checkedAt: string;
+      state: "full" | "free" | null;
+      usageState?: "included" | "paid_credits" | "no_credits" | "unknown";
+      windows: Array<{ id: string; label: string; usedPercent: number | null; resetsAt: string | null }>;
+    };
+  }>;
+  current?: number;
+  pending?: boolean;
+}
+
 function agentPath(id: string, companyId?: string, suffix = "") {
   return withCompanyScope(`/agents/${encodeURIComponent(id)}${suffix}`, companyId);
 }
@@ -211,6 +238,8 @@ export const agentsApi = {
     api.delete<{ ok: true }>(agentPath(agentId, companyId, `/keys/${encodeURIComponent(keyId)}`)),
   runtimeState: (id: string, companyId?: string) =>
     api.get<AgentRuntimeState>(agentPath(id, companyId, "/runtime-state")),
+  aiFallbackUsage: (id: string, companyId?: string) =>
+    api.get<AiFallbackUsageView>(agentPath(id, companyId, "/ai-fallback/usage")),
   taskSessions: (id: string, companyId?: string) =>
     api.get<AgentTaskSession[]>(agentPath(id, companyId, "/task-sessions")),
   resetSession: (id: string, taskKey?: string | null, companyId?: string) =>

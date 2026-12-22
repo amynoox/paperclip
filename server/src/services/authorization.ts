@@ -1462,7 +1462,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         return null;
       }
       return lowTrustDeny(
-        "This low-trust run cannot change persistent agent instructions, including AGENTS.md. Self-edits require a direct message in the authorized user's chat with this agent. Outside-triggered work and subtasks do not inherit that authority; ask the authorized user to request the edit in their chat or apply it directly.",
+        "This low-trust run cannot change persistent agent files. Writing the files of your own agent folder requires a direct message in the authorized user's chat with this agent; your AGENTS.md is published by the Board and never changed by you. Outside-triggered work and subtasks do not inherit that authority; ask the authorized user to request the change in their chat or apply it directly.",
       );
     }
 
@@ -1483,7 +1483,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "inbox:manage" ||
       input.action === "runtime:manage" ||
       input.action === "secrets:read" ||
-      input.action === "secrets:propose"
+      input.action === "secrets:propose" ||
+      // STUDIO-0114: lifting another agent's holds is never inside a low-trust boundary.
+      input.action === "tasks:unblock"
     ) {
       return lowTrustDeny(
         `${LOW_TRUST_REVIEW_PRESET} agents cannot use company-wide or privileged ${input.action} APIs by default.`,
@@ -2283,6 +2285,25 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           });
         }
       }
+      // STUDIO-0114: these gestures were Board-only, and any non-viewer member of the company could make them.
+      // A user keeps exactly that; this decision is what an agent's run checks against its responsible user.
+      if (input.action === "tasks:unblock") {
+        const membership = await getActiveMembership(companyId, "user", input.actor.userId);
+        if (membership && membership.membershipRole !== "viewer") {
+          return allow({
+            action: input.action,
+            reason: "allow_company_member",
+            explanation: "Allowed by active non-viewer company membership, as for the Board gestures it covers.",
+          });
+        }
+        return deny({
+          action: input.action,
+          reason: membership ? "deny_missing_grant" : "deny_missing_membership",
+          explanation: membership
+            ? `Viewer membership does not grant ${input.action}.`
+            : `user principal ${input.actor.userId} is not an active member of company ${companyId}.`,
+        });
+      }
       if (input.action === "agent_config:read") {
         return decideWithAgentConfigReadGrant("user", input.actor.userId);
       }
@@ -2425,7 +2446,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }
 
     if (isConnectionManagementAction(input.action) &&
-        (input.actor.keyScope?.kind === "skill_test" || input.actor.keyScope?.kind === "task_bridge")) {
+        (input.actor.keyScope?.kind === "skill_test" || input.actor.keyScope?.kind === "task_bridge"
+          || input.actor.keyScope?.kind === "project_commenter")) {
       return deny({ action: input.action, reason: "deny_scope", explanation: "Scoped test and task bridge credentials cannot administer connections." });
     }
 
@@ -2455,6 +2477,24 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         keyId,
       });
       if (taskBridgeDecision) return taskBridgeDecision;
+    }
+
+    // STUDIO-0102: a `project_commenter` key reads and comments on the tickets of its projects, and does nothing
+    // else. Any other action is refused here, whatever route asks (the route guard refuses the other routes first).
+    // Within its projects, the agent's own rules then apply as for any agent.
+    if (input.actor.keyScope?.kind === "project_commenter") {
+      const scope = input.actor.keyScope;
+      const denyCommenter = (explanation: string) => deny({ action: input.action, reason: "deny_scope", explanation });
+      if (input.action !== "issue:read" && input.action !== "issue:comment") {
+        return denyCommenter("A project commenter key may only read and comment on the tickets of its projects.");
+      }
+      if (input.resource.type !== "issue" || !input.resource.issueId) {
+        return denyCommenter("A project commenter key acts on one ticket at a time.");
+      }
+      const issue = await loadIssue(input.resource.issueId);
+      if (!issue || issue.companyId !== companyId || !issue.projectId || !scope.projectIds.includes(issue.projectId)) {
+        return denyCommenter("This ticket is not in a project of this key.");
+      }
     }
 
     const trustResolution = await resolveActorTrust({
@@ -2811,6 +2851,42 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         direct: "skills:create",
         suggest: "skills:suggest-changes",
       });
+    }
+
+    // STUDIO-0114: the named right to unblock the tasks of the actor's reporting line. Only an explicit grant
+    // opens it (no role exception, no ride on canCreateAgents), and only over a task whose assignee agent reports
+    // to the actor, directly or through the chain. The actor's own tasks are not its line: they stay with the
+    // Board, so a holder never lifts its own hold.
+    if (input.action === "tasks:unblock") {
+      if (!isSimpleAssignableAgentStatus(actorAgent.status)) {
+        return deny({
+          action: input.action,
+          reason: "deny_missing_membership",
+          explanation: "Actor agent is not active in the target company.",
+        });
+      }
+      const grantDecision = await decidePrincipalGrant({
+        companyId,
+        principalType: "agent",
+        principalId: actorAgentId,
+        action: input.action,
+        permissionKey: "tasks:unblock",
+        scope: input.scope,
+      });
+      if (!grantDecision.allowed) return grantDecision;
+      const assigneeAgentId = input.resource.type === "issue" ? input.resource.assigneeAgentId ?? null : null;
+      if (
+        !assigneeAgentId ||
+        assigneeAgentId === actorAgentId ||
+        !(await isManagerOf(companyId, actorAgentId, assigneeAgentId))
+      ) {
+        return deny({
+          action: input.action,
+          reason: "deny_scope",
+          explanation: "Permission tasks:unblock covers only the tasks of agents in the actor's reporting line.",
+        });
+      }
+      return grantDecision;
     }
 
     if (permissionKey) {

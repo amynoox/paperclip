@@ -44,9 +44,10 @@ const skillFailures = vi.hoisted(() => new Map<string, string>());
 const skillWaits = vi.hoisted(() => new Map<string, () => Promise<void>>());
 
 describe("SSH authentication before account routing", () => {
+  // STUDIO-0178: an SSH environment saved without useHostAuth (config {}) keeps the agent's account.
   it.each([
-    { agentDefaultEnvironmentId: "agent", lowTrustIssueEnvironmentId: null, executionMode: "any", expectedId: "agent", expected: "host" },
-    { agentDefaultEnvironmentId: null, lowTrustIssueEnvironmentId: null, executionMode: "any", expectedId: "instance", expected: "host" },
+    { agentDefaultEnvironmentId: "agent", lowTrustIssueEnvironmentId: null, executionMode: "any", expectedId: "agent", expected: "managed" },
+    { agentDefaultEnvironmentId: null, lowTrustIssueEnvironmentId: null, executionMode: "any", expectedId: "instance", expected: "managed" },
     { agentDefaultEnvironmentId: "agent", lowTrustIssueEnvironmentId: "sandbox", executionMode: "any", expectedId: "sandbox", expected: null },
     { agentDefaultEnvironmentId: "agent", lowTrustIssueEnvironmentId: null, executionMode: "kubernetes", expectedId: null, expected: null },
   ] as const)("honors environment precedence and forced execution policy: %j", async value => {
@@ -55,6 +56,16 @@ describe("SSH authentication before account routing", () => {
     expect(await resolveSshAuthenticationBeforeRouting({ ...value, instanceSettings: { get }, environmentsSvc: { getById } })).toBe(value.expected);
     if (value.expectedId) expect(getById).toHaveBeenCalledExactlyOnceWith(value.expectedId);
     else expect(getById).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { useHostAuth: true, expected: "host" },
+    { useHostAuth: false, expected: "managed" },
+  ] as const)("keeps an explicit SSH authentication choice: %j", async ({ useHostAuth, expected }) => {
+    const get = vi.fn(async () => ({ defaultEnvironmentId: null, general: { executionMode: "any" as const } }));
+    const getById = vi.fn(async (id: string) => ({ id, driver: "ssh", config: { useHostAuth } } as unknown as Environment));
+    expect(await resolveSshAuthenticationBeforeRouting({ agentDefaultEnvironmentId: "agent", lowTrustIssueEnvironmentId: null,
+      instanceSettings: { get }, environmentsSvc: { getById } })).toBe(expected);
   });
 });
 
@@ -374,7 +385,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     }
   });
 
-  async function configuration(f: Awaited<ReturnType<typeof seed>>, config: Record<string, unknown>, snapshot: Record<string, unknown> = {}, type = "paperclip_runner", explicitTaskDirectory = false, requestedExecutionWorkspaceMode: HeartbeatExecutionConfigurationInput["policy"]["requestedExecutionWorkspaceMode"] = "shared_workspace", selectedEnvironmentForConfig: HeartbeatExecutionConfigurationInput["environment"]["selectedEnvironmentForConfig"] = null, pinnedSkillTest?: HeartbeatExecutionConfigurationInput["task"]["pinnedSkillTest"], adoptingLiveRunner = false, aiBinding?: HeartbeatExecutionConfigurationInput["config"]["aiBinding"]) {
+  async function configuration(f: Awaited<ReturnType<typeof seed>>, config: Record<string, unknown>, snapshot: Record<string, unknown> = {}, type = "paperclip_runner", explicitTaskDirectory = false, requestedExecutionWorkspaceMode: HeartbeatExecutionConfigurationInput["policy"]["requestedExecutionWorkspaceMode"] = "shared_workspace", selectedEnvironmentForConfig: HeartbeatExecutionConfigurationInput["environment"]["selectedEnvironmentForConfig"] = null, pinnedSkillTest?: HeartbeatExecutionConfigurationInput["task"]["pinnedSkillTest"], adoptingLiveRunner = false, aiBinding?: HeartbeatExecutionConfigurationInput["config"]["aiBinding"], responsibleUserId: string | null = null) {
     const [agent] = await db.update(agents).set({ adapterType: type, adapterConfig: config }).where(eq(agents.id, f.agentId)).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, scopeKind: "issue", status: "running", contextSnapshot: snapshot }).returning();
     const resolvedInstanceSettings = await instanceSettingsService(db).get();
@@ -382,7 +393,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const environment = selectedEnvironmentForConfig ?? await environmentService(db).ensureLocalEnvironment();
     return { run, appendRunEvent, prepare: () => prepareHeartbeatExecutionConfiguration(db, {
       run, agent,
-      task: { issueId: f.issueId, context: { ...snapshot, issueId: f.issueId }, responsibleUserId: null, pinnedSkillTest, adoptingLiveRunner,
+      task: { issueId: f.issueId, context: { ...snapshot, issueId: f.issueId }, responsibleUserId, pinnedSkillTest, adoptingLiveRunner,
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null,
         taskProjectContext: null, routineEnvContext: { routineId: null, env: null, responsibleUserId: null } },
       config: { sourceWorkspaceConfig: config, aiBinding },
@@ -397,13 +408,16 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     }) };
   }
 
-  it.each([undefined, true, false])("defaults existing SSH environments to remote authentication and honors the saved choice (saved=%s)", async useHostAuth => {
+  // STUDIO-0178: an SSH environment saved before useHostAuth existed (undefined)
+  // keeps the agent's AI account, as an explicit false does; only true uses the
+  // remote user's own login.
+  it.each([undefined, true, false])("keeps the agent's AI account unless the SSH environment explicitly uses remote authentication (saved=%s)", async useHostAuth => {
     const f = await seed(true);
     const environment = { ...await environmentService(db).ensureLocalEnvironment(), driver: "ssh", config: { ...(useHostAuth !== undefined ? { useHostAuth } : {}), host: "fixture.invalid", username: "fixture", remoteWorkspacePath: "/workspace" } } as Environment;
     const binding = aiConnectionBindingSchema.parse((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.runtimeConfig!.aiConnection);
     const prepare = vi.spyOn(aiRuntime, "prepareManagedAiRuntime").mockRejectedValue(new Error("fixture managed account reached"));
     const opening = await configuration(f, { provider: "codex" }, {}, "paperclip_runner", false, "shared_workspace", environment, undefined, false, binding);
-    if (useHostAuth !== false) {
+    if (useHostAuth === true) {
       const result = await opening.prepare();
       expect(result.prepared).toBe(true);
       if (!result.prepared) throw new Error("SSH configuration failed");
@@ -413,6 +427,58 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       await expect(opening.prepare()).rejects.toThrow("fixture managed account reached");
       expect(prepare).toHaveBeenCalledOnce();
     }
+  });
+
+  async function sharedAccountBinding(f: Awaited<ReturnType<typeof seed>>, provider: "openai" | "anthropic") {
+    const account = await aiConnectionService(db).save(f.companyId, f.userId, { provider, method: "api_key", ownership: "shared",
+      name: `Shared ${provider} fixture`, apiKey: f.credential, agentIds: [f.agentId], allAgents: false }, f.credential);
+    return aiConnectionBindingSchema.parse({ provider, method: "api_key", mode: "shared", ...account });
+  }
+
+  function legacySshEnvironment(local: Environment) {
+    return { ...local, driver: "ssh", config: { host: "fixture.invalid", username: "fixture", remoteWorkspacePath: "/workspace" } } as Environment;
+  }
+
+  async function withTrackedManagedRuntime<T>(use: () => Promise<T>) {
+    const original = aiRuntime.prepareManagedAiRuntime;
+    const acquired: Array<Awaited<ReturnType<typeof original>>> = [];
+    const prepare = vi.spyOn(aiRuntime, "prepareManagedAiRuntime").mockImplementation(async (...args) => {
+      const runtime = await original(...args);
+      acquired.push(runtime);
+      return runtime;
+    });
+    try { return { result: await use(), prepare }; } finally { for (const runtime of acquired) await runtime.cleanup(); }
+  }
+
+  it.each(["shared account", "no account"] as const)("prepares an isolated Runner home on an SSH environment saved without remote authentication: %s", async account => {
+    const f = await seed();
+    const binding = account === "shared account" ? await sharedAccountBinding(f, "openai") : undefined;
+    const environment = legacySshEnvironment(await environmentService(db).ensureLocalEnvironment());
+    const opening = await configuration(f, { provider: "codex" }, {}, "paperclip_runner", false, "shared_workspace", environment, undefined, false, binding, f.userId);
+    // A role without an account is not refused there: it keeps the sign-in it has today.
+    const { result, prepare } = await withTrackedManagedRuntime(() => opening.prepare());
+    expect(result.prepared).toBe(true);
+    if (!result.prepared) throw new Error("SSH configuration failed");
+    expect(result.runtimeConfig.homeMode).toBe("isolated");
+    expect(prepare).toHaveBeenCalledTimes(binding ? 1 : 0);
+  });
+
+  it.each([
+    { adapterType: "codex_local", provider: "openai" },
+    { adapterType: "claude_local", provider: "anthropic" },
+  ] as const)("runs $adapterType on its shared account on an SSH environment saved without remote authentication", async ({ adapterType, provider }) => {
+    const f = await seed();
+    const binding = await sharedAccountBinding(f, provider);
+    if (binding.mode !== "shared") throw new Error("fixture binding is not shared");
+    const environment = legacySshEnvironment(await environmentService(db).ensureLocalEnvironment());
+    const opening = await configuration(f, {}, {}, adapterType, false, "shared_workspace", environment, undefined, false, binding, f.userId);
+    const { result, prepare } = await withTrackedManagedRuntime(() => opening.prepare());
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(result.prepared).toBe(true);
+    if (!result.prepared) throw new Error("SSH configuration failed");
+    expect(result.resolvedConfig.managedAiConnection).toMatchObject({ provider, mode: "shared", connectionId: binding.connectionId, grantId: binding.grantId });
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, opening.run.id));
+    expect(saved!.contextSnapshot?.aiConnection).toMatchObject({ provider, connectionId: binding.connectionId, grantId: binding.grantId });
   });
 
   it.each([

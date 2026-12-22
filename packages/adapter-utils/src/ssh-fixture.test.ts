@@ -1,4 +1,5 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -9,6 +10,7 @@ import {
   buildSshEnvLabFixtureConfig,
   getSshEnvLabSupport,
   prepareWorkspaceForSshExecution,
+  readSshEngines,
   readSshEnvLabFixtureStatus,
   restoreWorkspaceFromSshExecution,
   runSshCommand,
@@ -20,6 +22,7 @@ import {
   type SshEnvLabFixtureState,
 } from "./ssh.js";
 import { runChildProcess } from "./server-utils.js";
+import { SSH_ENGINE_RECORD_DIR, sshEngineRecordStep } from "./ssh-engine-record.js";
 import { startAdapterExecutionTargetProcessSessionBridge } from "./execution-target.js";
 import { prepareRemoteManagedRuntime } from "./remote-managed-runtime.js";
 import { managedRemoteHomeEnvironment } from "./remote-execution-env.js";
@@ -270,6 +273,43 @@ describe("ssh env-lab fixture", () => {
     } finally {
       try { await bridge!?.stop(); }
       finally { await runtime.restoreWorkspace(); await stopSshEnvLabFixture(started); }
+    }
+  }, SSH_FIXTURE_TEST_TIMEOUT_MS);
+
+  it("leaves the record of an ACP run on its machine, and its wrapper ends with the program of the run", async context => {
+    const root = await createFixtureRootDir();
+    const started = await startSshEnvLabFixtureOrSkip(path.join(root, "state.json"), "SSH ACP bridge record test");
+    if (!started) { context.skip(); return; }
+    const spec = { ...await buildSshEnvLabFixtureConfig(started), remoteCwd: started.workspaceDir };
+    const runtime = await prepareRemoteManagedRuntime({ spec, runId: "acp", adapterKey: "custom", workspaceLocalDir: started.workspaceDir, syncWorkspace: false, privateRuntime: true });
+    const runId = randomUUID();
+    // Under the home of the account, not under the private one the program of the run is given.
+    const record = path.join(os.homedir(), SSH_ENGINE_RECORD_DIR, runId);
+    const childPid = path.join(root, "child.pid");
+    let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetProcessSessionBridge>> = null;
+    let program = 0;
+    try {
+      bridge = await startAdapterExecutionTargetProcessSessionBridge({
+        runId, target: { kind: "remote", transport: "ssh", spec, remoteCwd: spec.remoteCwd },
+        runtimeRootDir: runtime.runtimeRootDir, adapterKey: "custom", cwd: spec.remoteCwd, command: "node",
+        args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(childPid)}, process.pid + "\\n"); setTimeout(() => {}, 120_000);`],
+        env: managedRemoteHomeEnvironment(runtime.runtimeRootDir), timeoutSec: 15, onLog: async () => {},
+      });
+      await expect.poll(() => readFile(childPid, "utf8").catch(() => ""), { timeout: 15_000 }).toContain("\n");
+      program = Number(await readFile(childPid, "utf8"));
+      const lines = (await readFile(record, "utf8")).trim().split("\n");
+      expect(lines).toHaveLength(1);
+      // The recorded pid is the one of the wrapper, whose only child is the program.
+      const wrapper = Number(lines[0]!.split("|")[0]);
+      expect(Number(execFileSync("ps", ["-o", "ppid=", "-p", String(program)], { encoding: "utf8" }))).toBe(wrapper);
+      expect(await readSshEngines(spec, [runId])).toEqual({ gone: new Set(), unrecorded: new Set() });
+      process.kill(program, "SIGKILL");
+      program = 0;
+      await expect.poll(() => readSshEngines(spec, [runId]), { timeout: 10_000 }).toEqual({ gone: new Set([runId]), unrecorded: new Set() });
+    } finally {
+      if (program) { try { process.kill(program, "SIGKILL"); } catch { /* already gone */ } }
+      try { await bridge?.stop(); }
+      finally { await runtime.restoreWorkspace(); await rm(record, { force: true }); await stopSshEnvLabFixture(started); }
     }
   }, SSH_FIXTURE_TEST_TIMEOUT_MS);
 
@@ -635,6 +675,69 @@ describe("ssh env-lab fixture", () => {
       }
     },
   );
+
+  const RECORDED = "0b6f3c4e-1111-4222-8333-444455556666";
+  it.each([
+    ["a run id", RECORDED, "bar", RECORDED],
+    ["no run id", undefined, "bar", null],
+    ["a name that is not a run id", "probe-1", "bar", null],
+    // An adapter that starts the client itself names the run only in the environment of its program.
+    ["the run id of its environment", undefined, RECORDED, RECORDED],
+    ["the run id of its environment behind a name that is not one", "probe-1", RECORDED, RECORDED],
+    ["the run it is started for before the one of its environment", RECORDED, "0b6f3c4e-1111-4222-8333-444455557777", RECORDED],
+  ])("records the program right before the exec, and changes nothing else, for %s", async (_name, runId, envRunId, recorded) => {
+    const scriptFor = async (id?: string, key = "PAPERCLIP_RUN_ID") => {
+      const target = await buildSshSpawnTarget({
+        spec: { ...UNREACHABLE_SSH_SPEC, remoteCwd: "/srv/paperclip/workspace" },
+        command: "node", args: ["--version"], env: { [key]: envRunId }, runId: id,
+      });
+      await target.cleanup();
+      return Buffer.from(target.stdinPrefix.trim(), "base64").toString("utf8");
+    };
+    const script = await scriptFor(runId);
+    const plain = (await scriptFor(undefined, "OTHER_NAME")).replace("OTHER_NAME=", "PAPERCLIP_RUN_ID=");
+    if (!recorded) return expect(script).toBe(plain);
+    const step = sshEngineRecordStep(recorded);
+    expect(script).toContain(`${step} && exec env `);
+    expect(script.replace(`${step} && `, "")).toBe(plain);
+  });
+
+  it("knows whether the program of a run still lives on its machine after the local client is gone", async () => {
+    const rootDir = await createFixtureRootDir();
+    const started = await startSshEnvLabFixtureOrSkip(path.join(rootDir, "state.json"), "SSH engine record test");
+    if (!started) return;
+    const config = await buildSshEnvLabFixtureConfig(started);
+    const runId = randomUUID();
+    const neverStarted = randomUUID();
+    const record = path.join(os.homedir(), SSH_ENGINE_RECORD_DIR, runId);
+    let remotePid = 0;
+    try {
+      // The program ignores the loss of its connection, as a provider process on a machine that went silent does.
+      // It ends by itself after two minutes, whatever happens to this test.
+      let localPid = 0;
+      const local = runChildProcess(runId, "sh", ["-c", "trap '' HUP PIPE; n=0; while [ $n -lt 600 ]; do sleep 0.2; n=$((n+1)); done"], {
+        cwd: rootDir, env: {}, timeoutSec: 0, graceSec: 1, onLog: async () => {},
+        onSpawn: async ({ pid }) => { localPid = pid; },
+        remoteExecution: { ...config, remoteCwd: started.workspaceDir },
+      });
+      await expect.poll(() => readFile(record, "utf8").catch(() => ""), { timeout: 15_000 }).toContain("\n");
+      remotePid = Number((await readFile(record, "utf8")).split("|")[0]);
+      process.kill(localPid, "SIGKILL");
+      await local;
+      expect(remotePid).not.toBe(localPid);
+      expect(() => process.kill(remotePid, 0)).not.toThrow();
+      expect(await readSshEngines(config, [runId, neverStarted])).toEqual({ gone: new Set(), unrecorded: new Set([neverStarted]) });
+      // Asking does not touch it.
+      expect(() => process.kill(remotePid, 0)).not.toThrow();
+      // A machine that does not answer proves nothing.
+      expect(await readSshEngines(UNREACHABLE_SSH_SPEC, [runId], { timeoutMs: 5_000 })).toBeNull();
+      process.kill(remotePid, "SIGKILL");
+      await expect.poll(() => readSshEngines(config, [runId]), { timeout: 10_000 }).toEqual({ gone: new Set([runId]), unrecorded: new Set() });
+    } finally {
+      if (remotePid) { try { process.kill(remotePid, "SIGKILL"); } catch { /* already gone */ } }
+      await rm(record, { force: true });
+    }
+  }, SSH_FIXTURE_TEST_TIMEOUT_MS);
 
   it("rejects invalid environment variable keys when constructing SSH spawn targets", async () => {
     await expect(

@@ -1,3 +1,4 @@
+import { withLiveSteeringCarriedOver } from "../lib/agent-live-steering.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
@@ -50,6 +51,10 @@ import {
 } from "@paperclipai/shared";
 import { toolConnections } from "@paperclipai/db";
 import { aiConnectionService } from "../services/ai-connections.js";
+import {
+  aiFallbackChainSchema, aiFallbackCurrentStep, applyAiFallbackOnSave, describeAiChainNow, describeAiFallbackUsage, settleAiChainOnSave,
+  type AiChainNow,
+} from "../services/ai-fallback-chain.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
 import { antigravityConnectionModels } from "../services/antigravity-connection-models.js";
 import { antigravityConnectionRefusal } from "../services/native-runtime/antigravity-connection-policy.js";
@@ -304,6 +309,7 @@ import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
 import { readObject } from "../lib/objects.js";
 import { listInvalidOrgChainDescendantIds } from "../services/agent-invokability.js";
 import { logger } from "../middleware/logger.js";
+import { awaitPauseStopWithin, pauseRouteStopWaitMs } from "../services/pause-route-stop-wait.js";
 import {
   AGENT_PROFILE_CHANGE_CONSENT_FIELDS,
   agentInstructionsChangeTargetKey,
@@ -3385,7 +3391,8 @@ export function agentRoutes(
         return { connectionId: selection.connection.id };
       }
       const testEnvironment = testEnvironmentId ? await environmentsSvc.getById(testEnvironmentId) : null;
-      if (testEnvironment?.driver === "ssh" && testEnvironment.config.useHostAuth !== false) return { connectionId: selection.connection.id };
+      // STUDIO-0178: an SSH environment without the setting runs on the agent's account, so it is probed.
+      if (testEnvironment?.driver === "ssh" && testEnvironment.config.useHostAuth === true) return { connectionId: selection.connection.id };
       if (adapterType === "paperclip_runner" && config.homeMode === "preconfigured" && testEnvironment
         && await pluginEnvironmentRunnerTaskDriver(db, testEnvironment)) {
         throw unprocessable(pluginRunnerAiConnectionRequiredMessage(true), { code: PLUGIN_RUNNER_AI_CONNECTION_REQUIRED });
@@ -3471,13 +3478,15 @@ export function agentRoutes(
       const requestedEnvironment = requestedEnvironmentId
         ? await assertAdapterTestEnvironmentBinding(companyId, requestedEnvironmentId)
         : null;
-      if (requestedEnvironment?.driver === "ssh" && requestedEnvironment.config.useHostAuth !== false) {
+      if (requestedEnvironment?.driver === "ssh" && requestedEnvironment.config.useHostAuth === true) {
         aiBinding = undefined;
         poolBinding = undefined;
       }
-      if (requestedEnvironment?.driver === "ssh" && requestedEnvironment.config.useHostAuth === false) {
+      // STUDIO-0178: an SSH environment without the setting tests the agent's saved
+      // account, as its runs use it; only an explicit false refuses an agent without one.
+      if (requestedEnvironment?.driver === "ssh" && requestedEnvironment.config.useHostAuth !== true) {
         if (!aiBinding && poolBinding?.mode !== "router") aiBinding = poolBinding;
-        if (!aiBinding && !poolBinding) throw unprocessable("Select an AI account for this agent or enable authentication configured on the remote machine in the SSH environment's advanced settings.", { code: "ssh_ai_connection_required" });
+        if (requestedEnvironment.config.useHostAuth === false && !aiBinding && !poolBinding) throw unprocessable("Select an AI account for this agent or enable authentication configured on the remote machine in the SSH environment's advanced settings.", { code: "ssh_ai_connection_required" });
       }
       // Agent reads redact every plain environment value. When this is a saved
       // agent test, restore those display-only placeholders from the
@@ -3515,7 +3524,7 @@ export function agentRoutes(
         });
       type = selection.adapterType;
       adapterConfigForTest = { ...selection.adapterConfig,
-        ...(type === "paperclip_runner" && requestedEnvironment?.driver === "ssh" ? { homeMode: requestedEnvironment.config.useHostAuth === false ? "isolated" : "preconfigured" } : {}) };
+        ...(type === "paperclip_runner" && requestedEnvironment?.driver === "ssh" ? { homeMode: requestedEnvironment.config.useHostAuth === true ? "preconfigured" : "isolated" } : {}) };
       if (requestedEnvironment) await assertAdapterTestEnvironmentForCompany(companyId, requestedEnvironment.id, type);
       const adapter = requireServerAdapter(type);
       if (!retainsSavedExecution) await assertSelectableAdapterType(type, adapterConfigForTest, companyId);
@@ -4178,7 +4187,12 @@ export function agentRoutes(
     const result = await filterAgentsForActor(req, await svc.list(companyId));
     const canReadConfigs = await actorCanReadConfigurationsForCompany(req, companyId);
     if (canReadConfigs) {
-      res.json(result.map((agent) => redactAgentRowForResponse(agent)));
+      // STUDIO-0145: what each role runs on now, from the usage cache only; a failure never hides the list.
+      const now = await describeAiChainNow(db, companyId, result, new Date()).catch((err: unknown) => {
+        logger.warn({ err, companyId }, "AI chain line unavailable for the agents list");
+        return new Map<string, AiChainNow>();
+      });
+      res.json(result.map((agent) => ({ ...redactAgentRowForResponse(agent), ...(now.has(agent.id) ? { aiChainNow: now.get(agent.id) } : {}) })));
       return;
     }
     res.json(result.map((agent) => redactForRestrictedAgentView(agent)));
@@ -4445,6 +4459,20 @@ export function agentRoutes(
     }
     await assertCanReadAgent(req, agent);
     res.json(redactAgentConfiguration(agent));
+  });
+
+  // STUDIO-0142: the last usage read of each Claude step of the agent's chain. Cache only: nothing is read here.
+  router.get("/agents/:id/ai-fallback/usage", async (req, res) => {
+    const id = req.params.id as string;
+    const agent = await svc.getById(id);
+    if (!agent) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    await assertCanReadAgent(req, agent);
+    // STUDIO-0145: the step the role runs on now (-1: none), and whether a saved chain still waits to apply.
+    const pendingApply = asRecord(asRecord(agent.runtimeConfig)?.aiFallback)?.pendingApply;
+    res.json({ steps: describeAiFallbackUsage(agent, new Date()), current: aiFallbackCurrentStep(agent), pending: Boolean(pendingApply) });
   });
 
   router.get("/agents/:id/config-revisions", async (req, res) => {
@@ -5512,7 +5540,11 @@ export function agentRoutes(
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
     if (req.body.renameTo !== undefined) {
-      await assertCanManageInstructionsPath(req, existing);
+      // STUDIO-0055: as for the write and the delete below, an agent renames the files of its own managed folder
+      // without any right over other agents; the file store's own check governs, and it refuses its entry file.
+      const ownManagedRename = req.actor.type === "agent" && req.actor.agentId === existing.id
+        && agentInstructionsBundleMode(existing) === "managed" && req.body.path !== "promptTemplate.legacy.md";
+      if (!ownManagedRename) await assertCanManageInstructionsPath(req, existing);
       assertExternalInstructionsAdmin(req, existing);
       if (req.body.baseHash === undefined) throw unprocessable("Read the file and supply baseHash before renaming it");
       await agentFiles.rename({ companyId: existing.companyId, agentId: existing.id,
@@ -5549,7 +5581,11 @@ export function agentRoutes(
       res.json(await instructionFileDetail(existing, receipt, receipt));
       return;
     }
-    await assertCanManageInstructionsPath(req, existing);
+    // STUDIO-0055: an agent writes the other files of its own managed folder (notes, evidence) without any right
+    // over other agents; the file store's own check (authorizeInstructionCommit, owner and low-trust rules) governs.
+    const ownManagedFile = req.actor.type === "agent" && req.actor.agentId === existing.id
+      && agentInstructionsBundleMode(existing) === "managed" && req.body.path !== "promptTemplate.legacy.md";
+    if (!ownManagedFile) await assertCanManageInstructionsPath(req, existing);
     assertExternalInstructionsAdmin(req, existing);
 
     if (agentInstructionsBundleMode(existing) === "managed" && req.body.path !== "promptTemplate.legacy.md") {
@@ -5665,7 +5701,10 @@ export function agentRoutes(
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
-    await assertCanManageInstructionsPath(req, existing);
+    // STUDIO-0055: same rule as the write: the agent's own managed folder is governed by the file store's check.
+    const ownManagedDelete = req.actor.type === "agent" && req.actor.agentId === existing.id
+      && agentInstructionsBundleMode(existing) === "managed";
+    if (!ownManagedDelete) await assertCanManageInstructionsPath(req, existing);
     assertExternalInstructionsAdmin(req, existing);
 
     const relativePath = typeof req.query.path === "string" ? req.query.path : "";
@@ -5794,6 +5833,17 @@ export function agentRoutes(
     // from the patch so it never reaches the update values.
     const applyStoredClaudeLogin = patchData.applyStoredClaudeLogin === true;
     delete patchData.applyStoredClaudeLogin;
+    // STUDIO-0143: removing the AI connection is explicit. It needs a runtimeConfig
+    // without aiConnection, so the save below does not put the saved one back.
+    const clearAiConnection = patchData.clearAiConnection === true;
+    delete patchData.clearAiConnection;
+    if (clearAiConnection) {
+      const runtimeConfig = asRecord(patchData.runtimeConfig);
+      if (!runtimeConfig || hasOwn(runtimeConfig, "aiConnection")) {
+        throw unprocessable("Send runtimeConfig without aiConnection to remove the agent's AI connection");
+      }
+      if (req.actor.source === "mcp_oauth") throw unprocessable("Remove the agent's AI connection from the board");
+    }
     if (hasOwn(patchData, "adapterConfig")) {
       const adapterConfig = asRecord(patchData.adapterConfig);
       if (!adapterConfig) {
@@ -5853,6 +5903,40 @@ export function agentRoutes(
       if (requestedRuntimeConfig.cloudTrialInference === true && !wasCloudTrial) {
         await assertCloudTrialInferenceEligible(db, existing.companyId);
       }
+      // STUDIO-0138: the AI chain is checked here. STUDIO-0145: every account of a step must be one this
+      // actor may use in the company and one permitted for this agent (installed for the company or the agent).
+      if (requestedRuntimeConfig.aiFallback !== undefined && requestedRuntimeConfig.aiFallback !== null) {
+        const chain = aiFallbackChainSchema.safeParse(requestedRuntimeConfig.aiFallback);
+        if (!chain.success) {
+          const first = chain.error.issues[0]?.message;
+          throw unprocessable(first && first !== "Required" ? `Invalid AI chain: ${first}` : "Invalid AI chain", { issues: chain.error.issues });
+        }
+        const accountSteps = chain.data.steps.some(step => step.engine === "claude" || step.connectionId);
+        const visible = accountSteps
+          ? await aiConnectionService(db).list(existing.companyId, responsibleUserForAiRequest(req) ?? "", existing.id) : [];
+        chain.data.steps.forEach((step, index) => {
+          if (step.engine === "codex" && !step.connectionId) return;
+          const provider = step.engine === "claude" ? "anthropic" : "openai";
+          const account = visible.find(entry => entry.id === step.connectionId && entry.grantId === step.grantId && entry.provider === provider);
+          const kind = step.engine === "claude" ? "Claude account" : "OpenAI subscription";
+          const aKind = step.engine === "claude" ? "a Claude account" : "an OpenAI subscription";
+          // A step binds the account as a company-shared one, so a personal account would fail at the run.
+          if (!account || account.ownership !== "shared" || (step.engine === "codex" && account.method !== "subscription")) {
+            throw unprocessable(`Step ${index + 1}: choose ${aKind} shared in this company that you may use`);
+          }
+          if (account.agentPermitted === false) {
+            throw unprocessable(`Step ${index + 1}: the ${kind} "${account.name}" is not permitted for this agent`);
+          }
+        });
+        // The copies the server keeps to return to an engine, and the mark of a chain still to apply, are the
+        // server's own: what a client sends for them is ignored. The mark is settled below, before the update.
+        const stored = asRecord(existing.runtimeConfig.aiFallback);
+        const { saved: _clientSaved, pendingApply: _clientPending, ...sent } = chain.data;
+        const keptSaved = asRecord(stored?.saved);
+        const keptPending = stored?.pendingApply;
+        requestedRuntimeConfig = { ...requestedRuntimeConfig,
+          aiFallback: { ...sent, ...(keptSaved ? { saved: keptSaved } : {}), ...(keptPending ? { pendingApply: keptPending } : {}) } };
+      }
     }
     const touchesAdapterConfiguration =
       hasOwn(patchData, "adapterType") ||
@@ -5894,6 +5978,8 @@ export function agentRoutes(
             rawEffectiveAdapterConfig = { ...rawEffectiveAdapterConfig, [key]: existingAdapterConfig[key] };
           }
         }
+        // STUDIO-0096: nor does a change of engine drop live steering (lib/agent-live-steering.ts).
+        rawEffectiveAdapterConfig = withLiveSteeringCarriedOver(requestedAdapterType, existingAdapterConfig, rawEffectiveAdapterConfig);
         rawEffectiveAdapterConfig = preserveInstructionsBundleConfig(
           existingAdapterConfig,
           rawEffectiveAdapterConfig,
@@ -5974,7 +6060,7 @@ export function agentRoutes(
         hasOwn(patchData, "defaultEnvironmentId") ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId);
     }
     if (existing.runtimeConfig.aiConnection && requestedRuntimeConfig && !requestedRuntimeConfig.aiConnection
-      && !isAgentSetupDraft(existing)) {
+      && !clearAiConnection && !isAgentSetupDraft(existing)) {
       const existingBinding = aiRuntimeConnectionBindingSchema.safeParse(existing.runtimeConfig.aiConnection).data;
       if (existingBinding && agentHarnessType(existing.adapterType, existing.adapterConfig) === agentHarnessType(requestedAdapterType, nextAiConfig)
         && (existingBinding.mode === "router" || isAiConnectionCompatible(existingBinding,
@@ -6019,6 +6105,8 @@ export function agentRoutes(
           !configuringSetup && (!runtimeSettings || changed) ? "legacy" : "none", configuringSetup, Boolean(runtimeSettings));
       }
     }
+    requestedRuntimeConfig = settleAiChainOnSave(existing, requestedAdapterType,
+      (patchData.adapterConfig ?? existing.adapterConfig) as Record<string, unknown>, requestedRuntimeConfig);
     if (requestedRuntimeConfig) patchData.runtimeConfig = requestedRuntimeConfig;
     if (touchesAdapterConfiguration || Object.prototype.hasOwnProperty.call(patchData, "defaultEnvironmentId")) {
       const nextDefaultEnvironmentId = Object.prototype.hasOwnProperty.call(patchData, "defaultEnvironmentId")
@@ -6073,13 +6161,19 @@ export function agentRoutes(
       },
     };
     const command = requestedStatus === "paused" ? "pause" : requestedStatus === "idle" ? "resume" : requestedStatus === "terminated" ? "terminate" : null;
-    const agent = command
+    let agent = command
       ? await svcLifecycle.updateAndTransition(id, command, patchData, updateOptions)
       : await svc.update(id, patchData, updateOptions);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
     }
+    // STUDIO-0145: a chain just saved puts the role on its step 1 (or its highest usable step) at once when
+    // no run is live; with a live run it stays marked and applies before the next run starts.
+    if (await applyAiFallbackOnSave(db, agent.id, new Date()).catch((err: unknown) => {
+      logger.warn({ err, agentId: agent!.id }, "AI chain could not be applied on save; it applies before the next run");
+      return false;
+    })) agent = (await svc.getById(agent.id)) ?? agent;
 
     await logActivity(db, {
       companyId: agent.companyId,
@@ -6124,7 +6218,9 @@ export function agentRoutes(
       return;
     }
 
-    await heartbeat.cancelActiveForAgent(id);
+    // STUDIO-0159: answer within a bound; a stop still settling goes on in the background.
+    const { stopPending } = await awaitPauseStopWithin(
+      Promise.resolve().then(() => heartbeat.cancelActiveForAgent(id)), pauseRouteStopWaitMs(), { agentId: id });
 
     await logActivity(db, {
       companyId: agent.companyId,
@@ -6135,7 +6231,7 @@ export function agentRoutes(
       entityId: agent.id,
     });
 
-    res.json(redactAgentRowForResponse(agent));
+    res.json({ ...redactAgentRowForResponse(agent), ...(stopPending ? { pauseStopPending: true } : {}) });
   });
 
   router.post("/agents/:id/resume", async (req, res) => {
@@ -6151,13 +6247,16 @@ export function agentRoutes(
       });
       return;
     }
-    const agent = await svcLifecycle.resumeAgent(id);
+    const actor = getActorInfo(req);
+    // STUDIO-0074: a person's resume says who asks, in the resume command itself. The runs this pause cut continue
+    // in that person's name once the agent is ready (pause-resume-continuation.ts). An agent's resume names nobody.
+    const agent = await svcLifecycle.resumeAgent(id, "user",
+      actor.actorType === "user" ? { userId: actor.actorId, source: actor.actorSource } : undefined);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
     }
 
-    const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: agent.companyId,
       actorType: actor.actorType,
@@ -6168,8 +6267,26 @@ export function agentRoutes(
       action: "agent.resumed",
       entityType: "agent",
       entityId: agent.id,
+      ...(agent.lifecycleState === "pausing" ? { details: { deferredUntilPauseCompletes: true, remainingHolds: agent.lifecycleHolds } } : {}),
     });
 
+    // STUDIO-0061: a resume while the pause is still stopping the agent's runs lifts the holds it may lift, and the
+    // agent resumes by itself once the pause completes if no hold remains (agent-lifecycle postgres.ts, `complete`).
+    // Say so instead of answering as if the agent were running again (production, 15 Nov 2026: two roles stayed
+    // `pausing` after a 200).
+    if (agent.lifecycleState === "pausing") {
+      res.status(202).json({
+        ...redactAgentRowForResponse(agent),
+        resumeDeferred: {
+          reason: "pause_in_progress",
+          remainingHolds: agent.lifecycleHolds,
+          message: agent.lifecycleHolds.length
+            ? "The pause is still stopping this agent's runs, and holds remain: the agent stays paused after the pause completes."
+            : "The pause is still stopping this agent's runs: the agent resumes by itself when the pause completes.",
+        },
+      });
+      return;
+    }
     res.json(redactAgentRowForResponse(agent));
   });
 
@@ -7365,7 +7482,10 @@ export function agentRoutes(
     const offsetParam = req.query.offset as string | undefined;
     const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : undefined;
     const summary = req.query.summary === "true" || req.query.summary === "1";
-    const recentRuns = await heartbeat.list(companyId, agentId, limit, { summary, offset });
+    // List rows carry the usage fields the run lists read; `fullUsage` keeps the
+    // whole usage record for consumers that need it.
+    const fullUsage = req.query.fullUsage === "true" || req.query.fullUsage === "1";
+    const recentRuns = await heartbeat.list(companyId, agentId, limit, { summary, offset, fullUsage });
     const runs = req.query.latestFailuresOnly === "true" ? latestFailedRunsByAgent(recentRuns) : recentRuns;
     const readDecisions = await getHeartbeatRunReadDecisions(db, access, req.actor, runs);
     res.json(await runRedactions.redactForRuns(companyId, runs.map((run, index) =>

@@ -179,6 +179,7 @@ For an open answer, use a text field. Use a confirmation for a concrete yes/no d
 
 Omit `addresseeUserId` for ordinary questions.
 In Agent Chat, Paperclip addresses the question to the conversation owner automatically. On a task, leave the recipient open unless a particular person must answer. For that case, explicitly address their exact Paperclip user ID, including any prefix. The server rejects unknown or unauthorized recipients. Do not guess IDs or infer authority from a title. Agent-directed questions use `addresseeAgentId` and omit `resolverPolicy`.
+A question or confirmation for a person states what it asks in `payload.nature`: `"decision"` when only that person can decide, `"technical_gesture"` when it asks for an action a role could do (a deployment, a command, a pull request to open). The server sends a `technical_gesture` card to the company's technical-gesture role instead of the person; a card without `nature` stays with the person, is marked on the task, and is reviewed by the CEO. To ask a person for a decision or a gesture, use a card, not a task assigned to that person.
 
 ```json
 {
@@ -801,9 +802,14 @@ If `plan` already exists, first `GET /api/issues/{issueId}/documents/plan` and r
 | List / get / delete attachment        | `GET /api/issues/:issueId/attachments` • `GET\|DELETE /api/attachments/:attachmentId[/content]`                                 |
 | Execution workspace + runtime         | `GET /api/execution-workspaces/:id` • `POST …/runtime-services/:action`                                                         |
 | Set agent instructions path           | `PATCH /api/agents/:agentId/instructions-path`                                                                                  |
+| Agent instructions bundle             | `GET /api/agents/:agentId/instructions-bundle` • `GET\|PUT /api/agents/:agentId/instructions-bundle/file`                       |
 | List agents                           | `GET /api/companies/:companyId/agents`                                                                                          |
+| List labels                           | `GET /api/companies/:companyId/labels`                                                                                          |
+| Settle a recovery action              | `POST /api/issues/:issueId/recovery-actions/resolve`                                                                            |
 | Secret proposals                      | `POST\|GET /api/agents/me/secret-proposals` • `DELETE /api/agents/me/secret-proposals/:id`                                  |
 | Dashboard                             | `GET /api/companies/:companyId/dashboard`                                                                                       |
+
+Write retries: send a `clientRequestId` (uuid) on comment writes (`commentClientRequestId` on `PATCH`); after a 504 `indeterminate`, re-send with the same id (a replay returns the stored comment with `x-paperclip-idempotent-replay: true`) or read it back with `GET /api/issues/:issueId/comments/by-client-request/:clientRequestId`.
 
 Full endpoint table (company imports/exports, OpenClaw invites, company skills, routines, etc.) lives in `references/api-reference.md`.
 

@@ -36,6 +36,9 @@ const mockInteractionService = vi.hoisted(() => ({
   listForIssue: vi.fn(),
   getForIssue: vi.fn(),
   create: vi.fn(),
+  // STUDIO-0128: the route creates a card through createFromRole, which routes a role's technical-gesture card and
+  // otherwise creates it as asked; here it is the creation the cases below observe.
+  createFromRole(...args: unknown[]) { return (this.create as (...a: unknown[]) => unknown)(...args); },
   acceptInteraction: vi.fn(),
   acceptSuggestedTasks: vi.fn(),
   rejectInteraction: vi.fn(),
@@ -931,6 +934,165 @@ describe("issue thread interaction routes", () => {
         contextSnapshot: expect.objectContaining({ wakeReason: "interaction_pending" }),
       }),
     );
+    // STUDIO-0087: without the creation field, the wake stays on the card's task and names no other task.
+    const [, wake] = mockHeartbeatService.wakeup.mock.calls.at(-1)!;
+    expect(wake.contextSnapshot).toMatchObject({ issueId: ISSUE_ID, taskId: ISSUE_ID });
+    expect(wake.contextSnapshot).not.toHaveProperty("interactionIssueId");
+  });
+
+  it("STUDIO-0087: wakes the addressed agent on the task named by addresseeWakeIssueId, and keeps the card's task in the context", async () => {
+    mockInteractionService.create.mockResolvedValueOnce({
+      id: "interaction-own-task",
+      companyId: "company-1",
+      issueId: ISSUE_ID,
+      kind: "ask_user_questions",
+      status: "pending",
+      continuationPolicy: "wake_assignee",
+      addresseeAgentId: ASSIGNEE_AGENT_ID,
+      requestedResolverPolicy: "anyone",
+      effectiveResolverPolicy: "anyone",
+      idempotencyKey: null,
+      sourceCommentId: null,
+      sourceRunId: null,
+      payload: { version: 1, questions: [] },
+      result: null,
+      createdAt: "2026-07-25T12:00:00.000Z",
+      updatedAt: "2026-07-25T12:00:00.000Z",
+    });
+    const app = await createApp();
+
+    const res = await request(app)
+      .post(`/api/issues/${ISSUE_ID}/interactions`)
+      .send({
+        kind: "ask_user_questions",
+        addresseeAgentId: ASSIGNEE_AGENT_ID,
+        addresseeWakeIssueId: OTHER_ISSUE_ID,
+        payload: {
+          version: 1,
+          questions: [{
+            id: "scope",
+            prompt: "Which scope?",
+            selectionMode: "single",
+            options: [{ id: "phase-1", label: "Phase 1" }],
+          }],
+        },
+      });
+
+    expect(res.status).toBe(201);
+    // The service receives the field: its three checks are there (services/issue-thread-interactions.ts).
+    expect(mockInteractionService.create).toHaveBeenCalledWith(expect.anything(),
+      expect.objectContaining({ addresseeWakeIssueId: OTHER_ISSUE_ID }), expect.anything());
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+      ASSIGNEE_AGENT_ID,
+      expect.objectContaining({
+        reason: "interaction_pending",
+        idempotencyKey: "interaction-pending:interaction-own-task",
+        payload: expect.objectContaining({ issueId: OTHER_ISSUE_ID, interactionId: "interaction-own-task" }),
+        contextSnapshot: expect.objectContaining({ issueId: OTHER_ISSUE_ID, taskId: OTHER_ISSUE_ID,
+          interactionId: "interaction-own-task", interactionIssueId: ISSUE_ID, wakeReason: "interaction_pending" }),
+      }),
+    );
+  });
+
+  // STUDIO-0087: the request of each of the four MCP tools that create a card (packages/mcp-server/src/tools.ts), as
+  // the tool sends it: the addressee is woken on the task the tool named.
+  it.each([
+    ["suggest_tasks", "wake_assignee", { version: 1, tasks: [{ clientKey: "task-1", title: "One" }] }],
+    ["ask_user_questions", "wake_assignee", { version: 1, questions: [{ id: "scope", prompt: "Which scope?", selectionMode: "single",
+      options: [{ id: "phase-1", label: "Phase 1" }] }] }],
+    ["request_confirmation", "none", { version: 1, prompt: "Is the build you tested the one of this morning?" }],
+    ["request_checkbox_confirmation", "wake_assignee", { version: 1, prompt: "Which files?",
+      options: [{ id: "file-a", label: "File A" }, { id: "file-b", label: "File B" }] }],
+  ])("STUDIO-0087: a %s card created as its MCP tool creates it wakes the addressee on the named task", async (kind, continuationPolicy, payload) => {
+    mockInteractionService.create.mockResolvedValueOnce({
+      id: `interaction-tool-${kind}`,
+      companyId: "company-1",
+      issueId: ISSUE_ID,
+      kind,
+      status: "pending",
+      continuationPolicy,
+      addresseeAgentId: ASSIGNEE_AGENT_ID,
+      requestedResolverPolicy: "anyone",
+      effectiveResolverPolicy: "anyone",
+      idempotencyKey: null,
+      sourceCommentId: null,
+      sourceRunId: null,
+      payload,
+      result: null,
+      createdAt: "2026-07-25T12:00:00.000Z",
+      updatedAt: "2026-07-25T12:00:00.000Z",
+    });
+    const app = await createApp();
+
+    const res = await request(app)
+      .post(`/api/issues/${ISSUE_ID}/interactions`)
+      .send({ kind, continuationPolicy, addresseeAgentId: ASSIGNEE_AGENT_ID, addresseeWakeIssueId: OTHER_ISSUE_ID, payload });
+
+    expect(res.status).toBe(201);
+    expect(mockInteractionService.create).toHaveBeenCalledWith(expect.anything(),
+      expect.objectContaining({ kind, addresseeAgentId: ASSIGNEE_AGENT_ID, addresseeWakeIssueId: OTHER_ISSUE_ID }), expect.anything());
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+      ASSIGNEE_AGENT_ID,
+      expect.objectContaining({
+        reason: "interaction_pending",
+        idempotencyKey: `interaction-pending:interaction-tool-${kind}`,
+        payload: expect.objectContaining({ issueId: OTHER_ISSUE_ID }),
+        contextSnapshot: expect.objectContaining({ issueId: OTHER_ISSUE_ID, taskId: OTHER_ISSUE_ID, interactionIssueId: ISSUE_ID,
+          wakeReason: "interaction_pending" }),
+      }),
+    );
+  });
+
+  // STUDIO-0092: the creator of the card must be allowed to comment the task it names; otherwise ONE refusal, the card
+  // is not created and nobody is woken.
+  it.each([
+    ["the creator may not comment the named task", "denied"],
+    ["the named task does not exist", "missing"],
+    ["the named task is another company's", "other_company"],
+  ])("STUDIO-0092: %s: refused with the one message, no card, no wake", async (_label, how) => {
+    mockIssueService.getById.mockImplementation(async (id: string) => {
+      if (id !== OTHER_ISSUE_ID) return createIssue();
+      if (how === "missing") return null;
+      return { ...createIssue(), id: OTHER_ISSUE_ID, companyId: how === "other_company" ? "company-2" : "company-1" };
+    });
+    mockAccessDecide.mockImplementation(async (input: { action?: string; resource?: { issueId?: string } }) => ({
+      allowed: !(how === "denied" && input.action === "issue:comment" && input.resource?.issueId === OTHER_ISSUE_ID),
+      action: input.action, reason: "test", explanation: "test",
+    }));
+    const app = await createApp();
+
+    const res = await request(app)
+      .post(`/api/issues/${ISSUE_ID}/interactions`)
+      .send({ kind: "request_confirmation", addresseeAgentId: ASSIGNEE_AGENT_ID, addresseeWakeIssueId: OTHER_ISSUE_ID,
+        payload: { version: 1, prompt: "Is the build you tested the one of this morning?" } });
+
+    expect(res.status).toBe(422);
+    expect(res.body.error).toBe("addresseeWakeIssueId cannot be used for this card: name a task in progress or in review that is assigned to the addressee agent and that you can comment");
+    expect(mockInteractionService.create).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    if (how === "denied") {
+      expect(mockAccessDecide).toHaveBeenCalledWith(expect.objectContaining({ action: "issue:comment",
+        resource: expect.objectContaining({ issueId: OTHER_ISSUE_ID }) }));
+    }
+  });
+
+  it("STUDIO-0092: the creator's right to comment is asked for the NAMED task, and a card that names its own task asks nothing more", async () => {
+    mockIssueService.getById.mockImplementation(async (id: string) => ({ ...createIssue(), id: id === OTHER_ISSUE_ID ? OTHER_ISSUE_ID : ISSUE_ID }));
+    mockInteractionService.create.mockResolvedValue({ id: "interaction-access", companyId: "company-1", issueId: ISSUE_ID, kind: "request_confirmation",
+      status: "pending", continuationPolicy: "none", addresseeAgentId: ASSIGNEE_AGENT_ID, requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone",
+      idempotencyKey: null, sourceCommentId: null, sourceRunId: null, payload: { version: 1, prompt: "Confirm." }, result: null,
+      createdAt: "2026-07-25T12:00:00.000Z", updatedAt: "2026-07-25T12:00:00.000Z" });
+    const app = await createApp();
+    const post = (addresseeWakeIssueId: string) => request(app).post(`/api/issues/${ISSUE_ID}/interactions`)
+      .send({ kind: "request_confirmation", addresseeAgentId: ASSIGNEE_AGENT_ID, addresseeWakeIssueId, payload: { version: 1, prompt: "Confirm." } });
+    const commentAsked = (issueId: string) => mockAccessDecide.mock.calls.filter(([input]) =>
+      (input as { action?: string }).action === "issue:comment" && (input as { resource?: { issueId?: string } }).resource?.issueId === issueId).length;
+
+    expect((await post(OTHER_ISSUE_ID)).status).toBe(201);
+    expect(commentAsked(OTHER_ISSUE_ID)).toBe(1);
+    const before = commentAsked(ISSUE_ID);
+    expect((await post(ISSUE_ID)).status).toBe(201);
+    expect(commentAsked(ISSUE_ID)).toBe(before);
   });
 
   it("does not route agent attention for a human-only interaction", async () => {
@@ -1092,7 +1254,7 @@ describe("issue thread interaction routes", () => {
       .send({ answers: [{ questionId: "scope", optionIds: ["phase-1"] }] });
     if (userId === "paperclip-id:chat-owner") {
       expect(response.status).toBe(200);
-      expect(mockInteractionService.answerQuestions).toHaveBeenCalledWith(expect.anything(), "interaction-2", expect.anything(), expect.objectContaining({ userId }));
+      expect(mockInteractionService.answerQuestions).toHaveBeenCalledWith(expect.anything(), "interaction-2", expect.anything(), expect.objectContaining({ userId }), { idempotentReplay: true });
       expect(mockQuestionResponseDeliveries.deliver).toHaveBeenCalledWith("interaction-2");
     } else {
       expect(response.status).toBe(403);
@@ -1334,12 +1496,32 @@ describe("issue thread interaction routes", () => {
   });
 
   it("rejects withdrawal by an unrelated agent", async () => {
+    // STUDIO-0114: an unrelated agent holds no tasks:unblock over the task's assignee.
+    mockAccessDecide.mockImplementation(async (input: { action?: string }) => ({
+      allowed: input.action !== "tasks:unblock",
+      action: input.action,
+      reason: input.action === "tasks:unblock" ? "deny_missing_grant" : "allow_explicit_grant",
+      explanation: input.action === "tasks:unblock" ? "Missing permission: tasks:unblock." : "Allowed by test grant.",
+    }));
     const app = await createApp({ type: "agent", agentId: "33333333-3333-4333-8333-333333333333", companyId: "company-1", runId: RUN_3 });
     const res = await request(app)
       .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions/interaction-withdraw/withdraw")
       .send({});
     expect(res.status).toBe(403);
     expect(mockInteractionService.withdrawInteraction).not.toHaveBeenCalled();
+  });
+
+  it("lets an agent holding tasks:unblock over the assignee withdraw a card it did not create (STUDIO-0114)", async () => {
+    const agentId = "33333333-3333-4333-8333-333333333333";
+    const app = await createApp({ type: "agent", agentId, companyId: "company-1", runId: RUN_3 });
+    const res = await request(app)
+      .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions/interaction-withdraw/withdraw")
+      .send({});
+    expect(mockAccessDecide).toHaveBeenCalledWith(expect.objectContaining({ action: "tasks:unblock",
+      resource: expect.objectContaining({ type: "issue", issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }) }));
+    expect(mockInteractionService.withdrawInteraction).toHaveBeenCalledWith(
+      expect.anything(), "interaction-withdraw", {}, expect.objectContaining({ agentId, runId: RUN_3 }), expect.anything());
+    expect(res.status).toBe(200);
   });
 
   it("lets a watchdog-scoped assignee withdraw through ordinary containment", async () => {
@@ -2670,6 +2852,7 @@ describe("issue thread interaction routes", () => {
       "interaction-2",
       expect.anything(),
       expect.objectContaining({ agentId: ASSIGNEE_AGENT_ID, runId: RUN_2, userId: null }),
+      { idempotentReplay: true },
     );
     expect(mockQuestionResponseDeliveries.deliver).toHaveBeenCalledWith("interaction-2");
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
@@ -2791,6 +2974,7 @@ describe("issue thread interaction routes", () => {
         agentId: ASSIGNEE_AGENT_ID,
         resolverPolicyRestriction: "anyone",
       }),
+      { idempotentReplay: true },
     );
   });
 
@@ -3287,6 +3471,8 @@ describe("issue thread interaction routes", () => {
       `interaction-${kind}`,
       body,
       expect.objectContaining({ agentId: CREATED_AGENT_ID, runId: RUN_9 }),
+      // Question answers and rejections opt in to idempotent replay.
+      ...(service === "answerQuestions" ? [{ idempotentReplay: true }] : []),
     );
   });
 

@@ -90,7 +90,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
 });
 
 import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
-import { execute } from "./execute.js";
+import { execute, resolveClaudeRunScopedRuntimeRoot } from "./execute.js";
 import { sessionCodec } from "./index.js";
 import { resetClaudeCliCapabilitiesCacheForTests } from "./cli-capabilities.js";
 
@@ -308,6 +308,35 @@ describe("claude remote execution", () => {
     }
   });
 
+  // STUDIO-0179: the runtime files stay beside the work, in the run's own folder, as before the private home existed.
+  it("keeps the runtime files beside the work when the SSH environment says nothing of useHostAuth", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-ssh-beside-"));
+    cleanupDirs.push(root);
+    const home = path.join(root, "selected-account");
+    const workspaceDir = path.join(root, "workspace");
+    await mkdir(home);
+    await mkdir(workspaceDir);
+    await execute({
+      runId: "beside-the-work", agent: { id: "agent-1", companyId: "company-1", name: "Configured agent", adapterType: "claude_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", command: "claude", managedAiConnection: { provider: "anthropic", method: "subscription", identity: "selected-account" },
+        env: { HOME: root, CLAUDE_CONFIG_DIR: home, CLAUDE_CODE_OAUTH_TOKEN: "selected-agent-token", ANTHROPIC_API_KEY: "" } },
+      context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
+      executionTarget: { kind: "remote", transport: "ssh", remoteCwd: "/remote/workspace",
+        spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/remote/workspace", remoteCwd: "/remote/workspace", privateKey: null, knownHosts: null, strictHostKeyChecking: false },
+        workspaceRealization: { mode: "copy", authoritativeRoot: "/remote/workspace", pathAliases: [], outboundRestorePaths: [] } },
+      onLog: async () => {},
+    });
+    const beside = "/remote/workspace/.paperclip-runtime/runs/beside-the-work/workspace/.paperclip-runtime/claude";
+    const synced = syncDirectoryToSsh.mock.calls.map(call => (call as unknown as [{ remoteDir: string }])[0].remoteDir);
+    expect(synced.length).toBeGreaterThan(0);
+    for (const remoteDir of synced) expect(remoteDir.startsWith(`${beside}/`)).toBe(true);
+    const commands = runSshCommand.mock.calls.map(call => String(call[1])).join("\n");
+    expect(commands).not.toContain("paperclip-ssh-runtime");
+    const providerCall = runChildProcess.mock.calls.find(call => call[2].includes("--print")) as unknown as [string, string, string[], { env: Record<string, string> }];
+    expect(providerCall[3].env.CLAUDE_CODE_OAUTH_TOKEN).toBe("selected-agent-token");
+  });
+
   it("removes the selected account's SSH home when Claude setup fails before launch", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-ssh-failure-"));
     cleanupDirs.push(root);
@@ -458,6 +487,144 @@ describe("claude remote execution", () => {
     expect(restoreWorkspaceFromSshExecution).toHaveBeenCalledWith(expect.objectContaining({
       localDir: workspaceDir,
       remoteDir: managedRemoteWorkspace,
+    }));
+    // The copy-mode run directory is removed after the workspace copy-back.
+    const sshCommands = runSshCommand.mock.calls.map((entry) => String((entry as unknown[])[1]));
+    const removal =
+      "test ! -L '/remote/workspace/.paperclip-runtime/runs/run-1' && rm -rf -- '/remote/workspace/.paperclip-runtime/runs/run-1'";
+    expect(sshCommands.filter((command) => command.includes("rm -rf"))).toEqual([removal]);
+    expect(restoreWorkspaceFromSshExecution.mock.invocationCallOrder[0]!).toBeLessThan(
+      runSshCommand.mock.invocationCallOrder[sshCommands.indexOf(removal)]!,
+    );
+  });
+
+  it("runs in place at the authoritative root without archive prepare or restore", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-in-place-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+
+    await execute({
+      runId: "run-in-place",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "Claude Coder",
+        adapterType: "claude_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", command: "claude" },
+      context: {
+        paperclipWorkspace: {
+          cwd: workspaceDir,
+          source: "task_session",
+        },
+      },
+      executionTarget: {
+        kind: "remote",
+        transport: "ssh",
+        remoteCwd: "/copied/workspace",
+        workspaceRealization: {
+          mode: "in_place",
+          authoritativeRoot: "/app",
+          pathAliases: [],
+          outboundRestorePaths: [],
+        },
+        spec: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: "/app",
+          remoteCwd: "/app",
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(prepareWorkspaceForSshExecution).not.toHaveBeenCalled();
+    expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
+    expect(syncDirectoryToSsh).toHaveBeenCalledTimes(2);
+    expect(syncDirectoryToSsh).toHaveBeenCalledWith(expect.objectContaining({
+      remoteDir: "/app/.paperclip-runtime/runs/run-in-place/claude/skills",
+    }));
+    expect(syncDirectoryToSsh).toHaveBeenCalledWith(expect.objectContaining({
+      remoteDir: "/app/.paperclip-runtime/runs/run-in-place/claude/mcp-config",
+    }));
+    expect(runSshCommand).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringContaining("rm -rf -- '/app/.paperclip-runtime/runs/run-in-place/claude'"),
+    );
+    // In place, only the run-scoped runtime root goes; no run directory removal.
+    expect(runSshCommand).not.toHaveBeenCalledWith(expect.anything(), expect.stringContaining("test ! -L"));
+    const call = runChildProcess.mock.calls.find((c) => !(c[2] as string[]).includes("--version")) as unknown as
+      | [string, string, string[], { env: Record<string, string>; remoteExecution?: { remoteCwd: string } | null }]
+      | undefined;
+    expect(call?.[3].env.PAPERCLIP_WORKSPACE_CWD).toBe("/app");
+    expect(call?.[3].env.PAPERCLIP_WORKSPACE_REALIZATION_MODE).toBe("in_place");
+    expect(call?.[3].env.PAPERCLIP_WORKSPACE_AUTHORITATIVE_ROOT).toBe("/app");
+    expect(call?.[3].remoteExecution?.remoteCwd).toBe("/app");
+  });
+
+  it("scopes the runtime root per run only for in-place SSH targets", () => {
+    const realization = {
+      mode: "in_place" as const,
+      authoritativeRoot: "/app",
+      pathAliases: [],
+      outboundRestorePaths: [],
+    };
+    type Target = Parameters<typeof resolveClaudeRunScopedRuntimeRoot>[0];
+    const sshInPlace = { kind: "remote", transport: "ssh", remoteCwd: "/app", workspaceRealization: realization } as unknown as Target;
+    const sshCopy = { kind: "remote", transport: "ssh", remoteCwd: "/app" } as unknown as Target;
+    const sandboxInPlace = { kind: "remote", transport: "sandbox", remoteCwd: "/app", workspaceRealization: realization } as unknown as Target;
+
+    expect(resolveClaudeRunScopedRuntimeRoot(sshInPlace, "run-a")).toEqual({
+      runtimeRootDir: "/app/.paperclip-runtime/runs/run-a/claude",
+      removeRuntimeRootOnRestore: true,
+    });
+    expect(resolveClaudeRunScopedRuntimeRoot(sshCopy, "run-a")).toEqual({});
+    expect(resolveClaudeRunScopedRuntimeRoot(sandboxInPlace, "run-a")).toEqual({});
+    expect(resolveClaudeRunScopedRuntimeRoot(null, "run-a")).toEqual({});
+  });
+
+  it("creates a missing local workspace before it copies the workspace to the SSH host", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-remote-new-cwd-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "new-workspace");
+
+    await execute({
+      runId: "run-new-cwd",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "Claude Coder",
+        adapterType: "claude_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", command: "claude", cwd: workspaceDir },
+      context: {},
+      executionTransport: {
+        remoteExecution: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: "/remote/workspace",
+          remoteCwd: "/remote/workspace",
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect((await stat(workspaceDir)).isDirectory()).toBe(true);
+    expect(prepareWorkspaceForSshExecution).toHaveBeenCalledWith(expect.objectContaining({
+      localDir: workspaceDir,
     }));
   });
 
@@ -875,4 +1042,66 @@ describe("claude remote execution", () => {
     expect(retry.split("Append the same ledger entry.")).toHaveLength(3);
   });
 
+  // STUDIO-0075: the session the worker router returns for a cut run carries the folder of the task on the machine and
+  // the machine's ssh identity. The existing rule decides whether the next run resumes it; these cases pin that rule on
+  // that shape, and that the run's log says why a saved session is not resumed.
+  describe("a session saved for a cut run, in the worker router's shape", () => {
+    const KEPT = "12345678-1234-4abc-9def-123456789012";
+    const FOLDER = "/remote/workspace/.paperclip-runtime/runs/run-ssh-kept/workspace";
+    const SAVED = { transport: "ssh", host: "127.0.0.1", port: 2222, username: "fixture", remoteCwd: FOLDER };
+    async function nextRun(saved: { cwd?: string; remoteExecution?: Record<string, unknown> }) {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-remote-kept-"));
+      cleanupDirs.push(rootDir);
+      const workspaceDir = path.join(rootDir, "workspace");
+      await mkdir(workspaceDir, { recursive: true });
+      const logs: string[] = [];
+      await execute({
+        runId: "run-ssh-kept",
+        agent: { id: "agent-1", companyId: "company-1", name: "Claude Coder", adapterType: "claude_local", adapterConfig: {} },
+        runtime: { sessionId: KEPT, sessionParams: { sessionId: KEPT, ...saved }, sessionDisplayId: KEPT, taskKey: null },
+        config: { model: "claude-opus-5", engine: "cli", command: "claude" },
+        context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
+        executionTransport: { remoteExecution: { host: "127.0.0.1", port: 2222, username: "fixture",
+          remoteWorkspacePath: "/remote/workspace", remoteCwd: "/remote/workspace", privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA", strictHostKeyChecking: true } },
+        onLog: async (_stream: string, chunk: string) => { logs.push(chunk); },
+      } as never);
+      const call = runChildProcess.mock.calls.filter(call => !call[2].includes("--version")).at(-1) as unknown as [string, string, string[]];
+      return { args: call[2], logs: logs.join("") };
+    }
+    const NOT_RESUMED = new RegExp(`Claude session "${KEPT}" .* will not be resumed`);
+
+    it("is resumed on the same machine and folder", async () => {
+      const next = await nextRun({ cwd: FOLDER, remoteExecution: SAVED });
+      expect(next.args).toEqual(expect.arrayContaining(["--resume", KEPT]));
+      expect(next.logs).not.toMatch(NOT_RESUMED);
+    });
+
+    it("is not resumed on another machine, and the run's log says so", async () => {
+      const next = await nextRun({ cwd: FOLDER, remoteExecution: { ...SAVED, host: "10.0.0.9" } });
+      expect(next.args).not.toContain("--resume");
+      expect(next.logs).toMatch(NOT_RESUMED);
+    });
+
+    it("is not resumed in another folder, and the run's log says so", async () => {
+      const elsewhere = "/remote/elsewhere";
+      const next = await nextRun({ cwd: elsewhere, remoteExecution: { ...SAVED, remoteCwd: elsewhere } });
+      expect(next.args).not.toContain("--resume");
+      expect(next.logs).toMatch(NOT_RESUMED);
+    });
+
+    // A session saved with neither its folder nor its machine names no place: on a remote machine it is not resumed.
+    it("is not resumed when it was saved without its folder and its machine", async () => {
+      const next = await nextRun({});
+      expect(next.args).not.toContain("--resume");
+    });
+
+    it("a port saved as a string of digits is the same port; any other string is not", async () => {
+      const digits = await nextRun({ cwd: FOLDER, remoteExecution: { ...SAVED, port: "2222" } });
+      expect(digits.args).toEqual(expect.arrayContaining(["--resume", KEPT]));
+      const other = await nextRun({ cwd: FOLDER, remoteExecution: { ...SAVED, port: "ssh" } });
+      expect(other.args).not.toContain("--resume");
+      expect(other.logs).toMatch(NOT_RESUMED);
+    });
+  });
 });

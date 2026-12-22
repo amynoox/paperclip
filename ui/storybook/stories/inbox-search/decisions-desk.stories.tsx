@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useQueryClient } from "@tanstack/react-query";
 import type {
@@ -8,6 +8,7 @@ import type {
   AttentionSeverity,
   AttentionSourceKind,
 } from "@paperclipai/shared";
+import { attentionCardKind } from "@paperclipai/shared";
 import { Routes, Route } from "@/lib/router";
 import { Layout } from "@/components/Layout";
 import { CoordinatorNeedsYou } from "@/components/coordinator/CoordinatorNeedsYou";
@@ -15,6 +16,7 @@ import { WhatNeedsMe } from "@/pages/WhatNeedsMe";
 import { DecisionQueuePage } from "@/pages/DecisionQueuePage";
 import { AttentionQueueRow } from "@/components/AttentionQueueRow";
 import { PluginLauncherProvider } from "@/plugins/launchers";
+import { MobileBottomNav } from "@/components/MobileBottomNav";
 import type { DecisionQueueDto } from "@/api/decisionQueues";
 import { queryKeys } from "@/lib/queryKeys";
 import { coordinatorAttentionQueryKey } from "@/lib/coordinator-attention";
@@ -157,6 +159,8 @@ function feed(items: AttentionItem[]): AttentionFeed {
     generatedAt: iso(NOW),
     totalCount: items.length,
     deskBadgeCount,
+    // The Inbox badge (STUDIO-0136): the For you cards that are decisions.
+    decisionCount: items.filter((it) => !it.dismissal?.isActive && attentionCardKind(it) === "decision").length,
     viewCounts: { mine: deskBadgeCount, unassigned: 3, company: 2, archived: items.length - deskBadgeCount, all: deskBadgeCount + 5 },
     nextCursor: null,
     countsBySourceKind: {} as AttentionFeed["countsBySourceKind"],
@@ -660,5 +664,44 @@ export const CoordinatorInboxMobile: Story = {
         </Routes>
       </PluginLauncherProvider>
     </PrimeDeskFixtures>
+  ),
+};
+
+/**
+ * STUDIO-0115 phone check: the desk inside the phone app shell with the section
+ * navigation. At a phone width wider than an ordinary phone (466×678, a folding
+ * screen) the sections are a rail on the right and the page keeps clear of it; on
+ * an ordinary phone (390×844) the bar stays at the bottom.
+ */
+function PhoneDeskFeed({ children }: { children: ReactNode }) {
+  // The desk asks for its feed with today's date range, so the request is answered here rather than
+  // seeded under a fixed cache key.
+  const [ready, setReady] = useState(false);
+  useLayoutEffect(() => {
+    const original = window.fetch;
+    window.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes(`/companies/${companyId}/attention`)) return Response.json(feed(DESK_ITEMS));
+      if (url.includes(`/companies/${companyId}/decisions`)) return Response.json([]);
+      return original(input, init);
+    };
+    setReady(true);
+    return () => { window.fetch = original; };
+  }, []);
+  return ready ? <>{children}</> : null;
+}
+
+export const PhoneDeskWithSectionNavigation: Story = {
+  render: () => (
+    <PhoneDeskFeed>
+      <PrimeDeskFixtures items={DESK_ITEMS}>
+        <div className="paperclip-app-shell min-h-dvh overflow-x-clip bg-background text-foreground" data-mobile="true">
+          <main id="main-content" className="p-4 pb-(--sz-calc-14)">
+            <WhatNeedsMe />
+          </main>
+          <MobileBottomNav visible />
+        </div>
+      </PrimeDeskFixtures>
+    </PhoneDeskFeed>
   ),
 };

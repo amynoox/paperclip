@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   claudeModelUsageTotals,
+  claudeSessionTotals,
+  readClaudeSessionTotals,
   parseClaudeStreamJson,
   detectClaudeLoginRequired,
   extractClaudeRetryNotBefore,
@@ -132,6 +134,208 @@ describe("detectClaudeLoginRequired", () => {
     };
     expect(detectClaudeLoginRequired(input).requiresLogin).toBe(false);
     expect(isClaudeTransientUpstreamError(input)).toBe(true);
+  });
+
+  // STUDIO-0064 (adapted from paperclipai/paperclip#13647, commit 306451274e, and extended): the login markers read
+  // the run's own error surface, never text a tool or the model produced.
+  describe("login markers and the transcript (STUDIO-0064)", () => {
+    const event = (value: Record<string, unknown>) => JSON.stringify(value);
+    const toolResult = (content: string) => event({
+      type: "user",
+      message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content }] },
+    });
+    const assistantText = (text: string, extra: Record<string, unknown> = {}) => event({
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text }] },
+      ...extra,
+    });
+
+    it("classifies the weekly-limit run 21529e7e as a limit, not a login request", () => {
+      // Production, 17 Nov 2026: the run ended on the weekly limit; a Unity test log in a tool result quoted
+      // "System.UnauthorizedAccessException", and the run was sealed as claude_auth_required.
+      const parsed = {
+        type: "result",
+        subtype: "success",
+        is_error: true,
+        api_error_status: 429,
+        api_error: "usage_limit_reached",
+        terminal_reason: "api_error",
+        result: "You've hit your weekly limit · resets 6am",
+      };
+      const stdout = [
+        event({ type: "system", subtype: "init", session_id: "s" }),
+        toolResult("SaveIndexGuardTests\n  Expected: no exception\n  But was: <System.UnauthorizedAccessException>\n"),
+        assistantText("The save index test fails with an unauthorized access error; login required to the vault?"),
+        event(parsed),
+      ].join("\n");
+      const input = { parsed, stdout, stderr: "" };
+      expect(detectClaudeLoginRequired(input).requiresLogin).toBe(false);
+      expect(isClaudeProviderQuotaError(input)).toBe(true);
+    });
+
+    it("does not classify 'Unauthorized' quoted in a tool result as login required", () => {
+      const parsed = {
+        is_error: true,
+        subtype: "success",
+        api_error_status: 429,
+        result: "You've hit your session limit · resets 4:20am (Europe/Zurich)",
+      };
+      const stdout = [toolResult("=== TCP-Router ===\n401 Unauthorized\n"), event({ type: "result", ...parsed })].join("\n");
+      const input = { parsed, stdout, stderr: "" };
+      expect(detectClaudeLoginRequired(input).requiresLogin).toBe(false);
+      expect(isClaudeProviderQuotaError(input)).toBe(true);
+    });
+
+    it("lets a usage limit outrank a login word on stderr or in a plain stdout line", () => {
+      for (const parsed of [
+        { is_error: true, subtype: "success", api_error_status: 429, result: "API Error: 429" },
+        { is_error: true, subtype: "success", api_error: "usage_limit_reached", result: "Limit reached" },
+        { is_error: true, subtype: "success", api_error: { type: "rate_limit_error" }, result: "Limit reached" },
+        { is_error: true, subtype: "success", result: "You've hit your weekly limit · resets 6am" },
+      ]) {
+        expect(detectClaudeLoginRequired({
+          parsed,
+          stdout: ["warning: unauthorized plugin skipped", event({ type: "result", ...parsed })].join("\n"),
+          stderr: "hook failed: 401 Unauthorized",
+        }).requiresLogin).toBe(false);
+      }
+    });
+
+    it("does not read the text of an assistant or user message, with or without a result event", () => {
+      const transcript = [
+        assistantText("Not logged in · Please run /login"),
+        toolResult("Invalid API key · Please run /login"),
+        event({ type: "user", message: { role: "user", content: "please log in, authentication required" } }),
+      ].join("\n");
+      const failed = { is_error: true, subtype: "error_during_execution", result: "API Error: 500 internal error" };
+      expect(detectClaudeLoginRequired({ parsed: failed, stdout: transcript, stderr: "" }).requiresLogin).toBe(false);
+      expect(detectClaudeLoginRequired({ parsed: null, stdout: transcript, stderr: "" }).requiresLogin).toBe(false);
+    });
+
+    it("does not read the answer of a successful run or of a turn-budget stop", () => {
+      expect(detectClaudeLoginRequired({
+        parsed: { is_error: false, subtype: "success", result: "The API answered 401 Unauthorized: please log in." },
+        stdout: "",
+        stderr: "",
+      }).requiresLogin).toBe(false);
+      expect(detectClaudeLoginRequired({
+        parsed: { is_error: true, subtype: "error_max_turns", result: "Next step: the user is not logged in, login required." },
+        stdout: "",
+        stderr: "",
+      }).requiresLogin).toBe(false);
+    });
+
+    it("does not read the cut head of a capped capture as plain text", () => {
+      // The capture keeps the last 4 MiB of stdout: its first line can be the tail of a tool result.
+      const fragment = `But was: <System.UnauthorizedAccessException>"}]}}`;
+      const parsed = { is_error: true, subtype: "error_during_execution", result: "API Error: 500 internal error" };
+      const filler = `${event({ type: "assistant", message: { content: [{ type: "text", text: "x".repeat(1024) }] } })}\n`;
+      const body = filler.repeat(Math.ceil((4 * 1024 * 1024) / filler.length));
+      const stdout = `${fragment}\n${body}${event({ type: "result", ...parsed })}`;
+      expect(stdout.length).toBeGreaterThanOrEqual(4 * 1024 * 1024);
+      expect(detectClaudeLoginRequired({ parsed, stdout, stderr: "" }).requiresLogin).toBe(false);
+      // The same words on a real first line of a short capture are the CLI's own plain text.
+      expect(detectClaudeLoginRequired({ parsed: null, stdout: "401 Unauthorized\n", stderr: "" }).requiresLogin).toBe(true);
+    });
+
+    // The real forms of a login request. Each one must still be seen.
+    it.each([
+      ["a plain stdout line before the stream", { parsed: null, stdout: "Not logged in · Please run /login\n", stderr: "" }],
+      ["a plain stdout line with `claude login`", { parsed: null, stdout: "Please log in with `claude login` to continue.", stderr: "" }],
+      ["stderr", { parsed: null, stdout: "", stderr: "Invalid API key · Please run /login" }],
+      ["a plain line among stream events", {
+        parsed: null,
+        stdout: [event({ type: "system", subtype: "init" }), "Not logged in · Please run /login"].join("\n"),
+        stderr: "",
+      }],
+      ["the result field of a failed result", {
+        parsed: { is_error: true, subtype: "success", result: "Not logged in · Please run /login" },
+        stdout: "",
+        stderr: "",
+      }],
+      ["an invalid API key in the result field", {
+        parsed: { is_error: true, subtype: "success", result: "Invalid API key · Please run /login" },
+        stdout: "",
+        stderr: "",
+      }],
+      ["the errors list of a failed result", {
+        parsed: { is_error: true, subtype: "error_during_execution", errors: [{ message: "Not logged in · Please run /login" }] },
+        stdout: "",
+        stderr: "",
+      }],
+      ["a 401 status with a refused bearer token", {
+        parsed: {
+          is_error: true,
+          subtype: "success",
+          api_error_status: 401,
+          error: "authentication_failed",
+          result: "Failed to authenticate. API Error: 401 Invalid bearer token",
+        },
+        stdout: "",
+        stderr: "",
+      }],
+      ["a 401 status alone", {
+        parsed: { is_error: true, subtype: "success", api_error_status: 401, result: "API Error: 401" },
+        stdout: "",
+        stderr: "",
+      }],
+      ["an expired OAuth token in the terminal fields", {
+        parsed: {
+          is_error: true,
+          subtype: "success",
+          result: "OAuth token has expired. Please obtain a new token or refresh your existing token.",
+        },
+        stdout: "",
+        stderr: "",
+      }],
+      ["a cut stream whose assistant event carries the CLI's error field", {
+        parsed: null,
+        stdout: [
+          event({ type: "system", subtype: "init" }),
+          assistantText("Failed to authenticate. API Error: 401 Invalid bearer token", { error: "authentication_failed" }),
+        ].join("\n"),
+        stderr: "",
+      }],
+      ["a cut stream whose retry event carries the CLI's error field", {
+        parsed: null,
+        stdout: event({ type: "system", subtype: "api_retry", attempt: 1, error_status: 401, error: "authentication_failed: bearer is invalid" }),
+        stderr: "",
+      }],
+    ])("still sees a login request in %s", (_form, input) => {
+      expect(detectClaudeLoginRequired(input).requiresLogin).toBe(true);
+      expect(isClaudeProviderQuotaError(input)).toBe(false);
+    });
+
+    it("sees a login prompt outside a result event that carries no login word, when the run failed", () => {
+      const init = event({ type: "system", subtype: "init" });
+      const prompt = "Not logged in · Please run /login";
+      // The CLI process failed; its result event has no error mark and the prompt is on stderr or on a plain stdout line.
+      const unmarked = { is_error: false, subtype: "success", result: "Done." };
+      const beside = (parsed: Record<string, unknown>) => [init, prompt, event({ type: "result", ...parsed })].join("\n");
+      expect(detectClaudeLoginRequired({ parsed: unmarked, stdout: "", stderr: prompt, processFailed: true }).requiresLogin).toBe(true);
+      expect(detectClaudeLoginRequired({ parsed: unmarked, stdout: beside(unmarked), stderr: "", processFailed: true }).requiresLogin).toBe(true);
+      // The result event reports another error; the prompt is only on a plain stdout line.
+      const failed = { is_error: true, subtype: "error_during_execution", result: "Claude exited unexpectedly" };
+      expect(detectClaudeLoginRequired({ parsed: failed, stdout: beside(failed), stderr: "" }).requiresLogin).toBe(true);
+      // A run that succeeded, and a usage limit, are never a login request.
+      expect(detectClaudeLoginRequired({ parsed: unmarked, stdout: beside(unmarked), stderr: prompt }).requiresLogin).toBe(false);
+      const limited = { is_error: true, subtype: "success", api_error_status: 429, result: "You've hit your weekly limit · resets 6am" };
+      expect(detectClaudeLoginRequired({ parsed: limited, stdout: beside(limited), stderr: prompt, processFailed: true }).requiresLogin).toBe(false);
+      // With a result event, that event is the authority on the CLI's own events: an earlier retry's error is not read.
+      const retried = [event({ type: "system", subtype: "api_retry", error: "authentication required" }), event({ type: "result", ...failed })].join("\n");
+      expect(detectClaudeLoginRequired({ parsed: failed, stdout: retried, stderr: "" }).requiresLogin).toBe(false);
+    });
+
+    it("still finds a login URL quoted in the transcript although requiresLogin ignores it", () => {
+      const parsed = { is_error: false, subtype: "success", result: "done" };
+      const result = detectClaudeLoginRequired({
+        parsed,
+        stdout: assistantText("Visit https://claude.ai/login to re-authenticate."),
+        stderr: "",
+      });
+      expect(result.requiresLogin).toBe(false);
+      expect(result.loginUrl).toBe("https://claude.ai/login");
+    });
   });
 
   it("does not treat a bare token phrase in raw stdout with no parsed result as login required", () => {
@@ -590,5 +794,79 @@ describe("interrupted Claude accounting", () => {
     expect(parsed.usage).toEqual({ inputTokens: 35, cachedInputTokens: 40, outputTokens: 9 });
     expect(parsed.usageBasis).toBe("per_run");
     expect(parsed.costUsd).toBeNull();
+  });
+});
+
+// The CLI's result ledger (`modelUsage`, `total_cost_usd`) is cumulative over the
+// launch and, with --resume, over the whole resumed session; `usage` covers one
+// message. Measured on Claude Code 2.1.322 (0.0844 then 0.0942 USD, inputTokens
+// 20 then 30 across two launches of one session).
+describe("Claude per-invocation accounting (STUDIO-0013)", () => {
+  const SESSION = "11111111-2222-4333-8444-555555555555";
+  const result = (cost: number, input: number, output: number, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      type: "result",
+      subtype: "success",
+      session_id: SESSION,
+      result: `reply ${cost}`,
+      total_cost_usd: cost,
+      usage: { input_tokens: 1, output_tokens: 2 },
+      modelUsage: { "claude-sonnet": { inputTokens: input, outputTokens: output, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: cost } },
+      ...extra,
+    });
+
+  it("keeps a fresh launch's figures and persists its cumulative ledger", () => {
+    const parsed = parseClaudeStreamJson(`${result(0.0844, 20, 5)}\n`);
+    expect(parsed.costUsd).toBeCloseTo(0.0844);
+    expect(parsed.usage).toEqual({ inputTokens: 20, outputTokens: 5, cachedInputTokens: 0 });
+    expect(parsed.sessionTotals).toEqual({
+      sessionId: SESSION,
+      modelUsage: { "claude-sonnet": { inputTokens: 20, outputTokens: 5, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.0844 } },
+      totalCostUsd: 0.0844,
+    });
+  });
+
+  it("reports only a resumed launch's share of the session ledger", () => {
+    const baseline = claudeSessionTotals(SESSION, JSON.parse(result(0.0844, 20, 5)));
+    const parsed = parseClaudeStreamJson(`${result(0.0942, 30, 8)}\n`, { sessionBaseline: baseline });
+    expect(parsed.usageBasis).toBe("per_run");
+    expect(parsed.costUsd).toBeCloseTo(0.0098);
+    expect(parsed.usage).toEqual({ inputTokens: 10, outputTokens: 3, cachedInputTokens: 0 });
+    expect(parsed.invocationModelUsage).toMatchObject({ "claude-sonnet": { inputTokens: 10, outputTokens: 3 } });
+    expect((parsed.invocationModelUsage["claude-sonnet"] as { costUSD: number }).costUSD).toBeCloseTo(0.0098);
+    expect(parsed.sessionTotals?.totalCostUsd).toBeCloseTo(0.0942);
+    expect(parsed.summary).toBe("reply 0.0942");
+  });
+
+  it("takes the last of several results in one launch as final, never adding the cumulative ledgers", () => {
+    const parsed = parseClaudeStreamJson([result(0.01, 4, 1), result(0.03, 9, 4)].join("\n"));
+    expect(parsed.costUsd).toBeCloseTo(0.03);
+    expect(parsed.usage).toEqual({ inputTokens: 9, outputTokens: 4, cachedInputTokens: 0 });
+    expect(parsed.summary).toBe("reply 0.03");
+  });
+
+  it("sums the per-message usage of every result when no ledger is reported", () => {
+    const bare = (input: number, output: number) =>
+      JSON.stringify({ type: "result", session_id: SESSION, result: "ok", usage: { input_tokens: input, output_tokens: output, cache_read_input_tokens: 1 } });
+    const parsed = parseClaudeStreamJson([bare(3, 2), bare(4, 5)].join("\n"));
+    expect(parsed.usage).toEqual({ inputTokens: 7, outputTokens: 7, cachedInputTokens: 2 });
+    expect(parsed.costUsd).toBeNull();
+  });
+
+  it("ignores a baseline from another session or one above the ledger", () => {
+    const other = claudeSessionTotals("99999999-2222-4333-8444-555555555555", JSON.parse(result(0.05, 15, 3)));
+    expect(parseClaudeStreamJson(`${result(0.0942, 30, 8)}\n`, { sessionBaseline: other }).costUsd).toBeCloseTo(0.0942);
+    const reset = claudeSessionTotals(SESSION, JSON.parse(result(0.5, 50, 9)));
+    const parsed = parseClaudeStreamJson(`${result(0.0942, 30, 8)}\n`, { sessionBaseline: reset });
+    expect(parsed.costUsd).toBeCloseTo(0.0942);
+    expect(parsed.usage).toEqual({ inputTokens: 30, outputTokens: 8, cachedInputTokens: 0 });
+  });
+
+  it("reads persisted totals only for the session being resumed", () => {
+    const stored = claudeSessionTotals(SESSION, JSON.parse(result(0.0844, 20, 5)));
+    expect(readClaudeSessionTotals(stored, SESSION)).toEqual(stored);
+    expect(readClaudeSessionTotals(stored, null)).toBeNull();
+    expect(readClaudeSessionTotals(stored, "99999999-2222-4333-8444-555555555555")).toBeNull();
+    expect(readClaudeSessionTotals("garbage", SESSION)).toBeNull();
   });
 });

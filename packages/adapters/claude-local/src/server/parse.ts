@@ -5,8 +5,13 @@ import {
   asBoolean,
   parseObject,
   parseJson,
+  MAX_CAPTURE_BYTES,
 } from "@paperclipai/adapter-utils/server-utils";
 
+// The login-prompt markers. The Claude CLI prints these words when it asks the
+// user to log in. The detector matches them only against the run's own error
+// surface (STUDIO-0064, see detectClaudeLoginRequired): never against text a
+// tool or the model produced.
 const CLAUDE_LOGIN_PROMPT_RE =
   /(?:not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+login`?|\/login)|login\s+required|requires\s+login|unauthorized|authentication\s+required|invalid\s+api\s+key[\s\S]{0,120}(?:\/login|claude\s+login|log\s+in))/i;
 
@@ -63,12 +68,158 @@ export function claudeModelReceipts(modelUsage: unknown) {
   return receipts.every((part) => part !== null) ? receipts : undefined;
 }
 
-export function parseClaudeStreamJson(stdout: string) {
-  return createClaudeStreamParser()(stdout);
+/**
+ * Cumulative totals a Claude CLI session had reported when a run ended.
+ * `modelUsage` and `total_cost_usd` on a `result` event are cumulative for the
+ * whole process and, with `--resume`, for the whole resumed session; `usage`
+ * covers that one message. Persisted in the session params so the next run of
+ * the same session can report only its own share.
+ */
+export type ClaudeSessionTotals = {
+  sessionId: string;
+  modelUsage: Record<string, Record<string, number>>;
+  totalCostUsd: number | null;
+};
+
+const CUMULATIVE_MODEL_USAGE_FIELDS = [
+  "inputTokens",
+  "outputTokens",
+  "cacheReadInputTokens",
+  "cacheCreationInputTokens",
+  "webSearchRequests",
+  "costUSD",
+] as const;
+
+function finiteNonNegative(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-/** Consume complete JSONL records once, retaining protocol accounting state. */
-export function createClaudeStreamParser() {
+/** Totals to persist after a run, from its last `result` event. */
+export function claudeSessionTotals(sessionId: string | null, resultJson: Record<string, unknown> | null): ClaudeSessionTotals | null {
+  if (!sessionId || !resultJson) return null;
+  const modelUsage: Record<string, Record<string, number>> = {};
+  for (const [model, raw] of Object.entries(parseObject(resultJson.modelUsage))) {
+    const entry = parseObject(raw);
+    const counters: Record<string, number> = {};
+    for (const field of CUMULATIVE_MODEL_USAGE_FIELDS) {
+      const value = finiteNonNegative(entry[field]);
+      if (value !== null) counters[field] = value;
+    }
+    if (Object.keys(counters).length > 0) modelUsage[model] = counters;
+  }
+  const totalCostUsd = finiteNonNegative(resultJson.total_cost_usd);
+  if (Object.keys(modelUsage).length === 0 && totalCostUsd === null) return null;
+  return { sessionId, modelUsage, totalCostUsd };
+}
+
+/** Read persisted totals; only totals of the session being resumed apply. */
+export function readClaudeSessionTotals(value: unknown, resumedSessionId: string | null): ClaudeSessionTotals | null {
+  if (!resumedSessionId) return null;
+  const raw = parseObject(value);
+  if (asString(raw.sessionId, "") !== resumedSessionId) return null;
+  const totals = claudeSessionTotals(resumedSessionId, {
+    modelUsage: raw.modelUsage,
+    total_cost_usd: raw.totalCostUsd,
+  });
+  return totals;
+}
+
+/**
+ * This invocation's share of a cumulative `modelUsage`. Any counter below the
+ * baseline means the baseline does not describe this session (for example a
+ * reset); the cumulative ledger is then reported unchanged rather than guessed.
+ */
+export function claudeInvocationModelUsage(modelUsage: unknown, baseline: ClaudeSessionTotals | null): Record<string, unknown> {
+  const current = parseObject(modelUsage);
+  if (!baseline) return current;
+  const result: Record<string, unknown> = {};
+  for (const [model, raw] of Object.entries(current)) {
+    const entry = { ...parseObject(raw) };
+    const previous = baseline.modelUsage[model] ?? {};
+    for (const field of CUMULATIVE_MODEL_USAGE_FIELDS) {
+      const now = finiteNonNegative(entry[field]);
+      const before = previous[field] ?? 0;
+      if (now === null) continue;
+      if (now < before) return current;
+      entry[field] = now - before;
+    }
+    result[model] = entry;
+  }
+  for (const [model, previous] of Object.entries(baseline.modelUsage)) {
+    if (!(model in current) && Object.values(previous).some((value) => value > 0)) return current;
+  }
+  return result;
+}
+
+/** This invocation's share of a cumulative `total_cost_usd`. */
+export function claudeInvocationCostUsd(totalCostUsd: unknown, baseline: ClaudeSessionTotals | null): number | null {
+  const total = finiteNonNegative(totalCostUsd);
+  if (total === null) return null;
+  const before = baseline?.totalCostUsd ?? null;
+  if (before === null || total < before) return total;
+  return total - before;
+}
+
+/**
+ * STUDIO-0144: what the Claude CLI's `rate_limit_event` said about the account
+ * during one run. `isUsingOverage` tells included subscription usage (false)
+ * from usage that consumes paid credits (true). The event is not documented,
+ * so an event whose shape is not recognised is ignored and the run says
+ * nothing (state unknown).
+ */
+export type ClaudeRateLimitSnapshot = {
+  status: "allowed" | "allowed_warning" | "rejected";
+  isUsingOverage: boolean | null;
+  /** True when any recognised event of the run reported paid credits in use. */
+  overageSeen: boolean;
+  overageStatus: string | null;
+  rateLimitType: string | null;
+  resetsAt: string | null;
+  overageResetsAt: string | null;
+  utilization: number | null;
+};
+
+const CLAUDE_RATE_LIMIT_STATUSES = new Set(["allowed", "allowed_warning", "rejected"]);
+
+function epochSecondsToIso(value: unknown): string | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  const date = new Date(value * 1000);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/** One `rate_limit_event`, normalised; null when its shape is not the known one. */
+export function readClaudeRateLimitEvent(event: Record<string, unknown>): Omit<ClaudeRateLimitSnapshot, "overageSeen"> | null {
+  const info = event.rate_limit_info;
+  if (typeof info !== "object" || info === null || Array.isArray(info)) return null;
+  const raw = info as Record<string, unknown>;
+  const status = typeof raw.status === "string" && CLAUDE_RATE_LIMIT_STATUSES.has(raw.status) ? raw.status : null;
+  if (!status) return null;
+  if (raw.isUsingOverage !== undefined && typeof raw.isUsingOverage !== "boolean") return null;
+  const utilization = typeof raw.utilization === "number" && Number.isFinite(raw.utilization) ? raw.utilization : null;
+  return {
+    status: status as ClaudeRateLimitSnapshot["status"],
+    isUsingOverage: typeof raw.isUsingOverage === "boolean" ? raw.isUsingOverage : null,
+    overageStatus: typeof raw.overageStatus === "string" ? raw.overageStatus : null,
+    rateLimitType: typeof raw.rateLimitType === "string" ? raw.rateLimitType : null,
+    resetsAt: epochSecondsToIso(raw.resetsAt),
+    overageResetsAt: epochSecondsToIso(raw.overageResetsAt),
+    utilization,
+  };
+}
+
+export function parseClaudeStreamJson(stdout: string, options: { sessionBaseline?: ClaudeSessionTotals | null } = {}) {
+  return createClaudeStreamParser(options)(stdout);
+}
+
+/**
+ * Consume complete JSONL records once, retaining protocol accounting state.
+ * Usage and cost describe this invocation only: a `sessionBaseline` (the
+ * totals persisted when the resumed session's previous run ended) is
+ * subtracted from the cumulative ledger of the last `result` event. Several
+ * `result` events are normal with live steering; the last one is final.
+ */
+export function createClaudeStreamParser(options: { sessionBaseline?: ClaudeSessionTotals | null } = {}) {
+  const sessionBaseline = options.sessionBaseline ?? null;
   let sessionId: string | null = null;
   let model = "";
   let finalResult: Record<string, unknown> | null = null;
@@ -77,6 +228,9 @@ export function createClaudeStreamParser() {
   const messageUsage = new Map<string, UsageSummary>();
   let anonymousMessage = 0;
   const observedTotals = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
+  // `result.usage` covers one message; summed, it is this invocation's main loop.
+  const resultUsageTotals = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
+  let rateLimit: ClaudeRateLimitSnapshot | null = null;
 
   return (stdout: string) => {
     for (const rawLine of stdout.split(/\r?\n/)) {
@@ -97,6 +251,12 @@ export function createClaudeStreamParser() {
         if (asString(outcome.kind, "") === "blocked_by_hook") {
           promptBlockedReason = asString(outcome.reason, "").trim() || "blocked by hook";
         }
+        continue;
+      }
+
+      if (type === "rate_limit_event") {
+        const read = readClaudeRateLimitEvent(event);
+        if (read) rateLimit = { ...read, overageSeen: (rateLimit?.overageSeen ?? false) || read.isUsingOverage === true };
         continue;
       }
 
@@ -132,6 +292,10 @@ export function createClaudeStreamParser() {
       if (type === "result") {
         finalResult = event;
         sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
+        const resultUsage = parseObject(event.usage);
+        resultUsageTotals.inputTokens += asNumber(resultUsage.input_tokens, 0) + asNumber(resultUsage.cache_creation_input_tokens, 0);
+        resultUsageTotals.cachedInputTokens += asNumber(resultUsage.cache_read_input_tokens, 0);
+        resultUsageTotals.outputTokens += asNumber(resultUsage.output_tokens, 0);
       }
     }
 
@@ -145,18 +309,18 @@ export function createClaudeStreamParser() {
         summary: assistantTexts.join("\n\n").trim(),
         resultJson: null as Record<string, unknown> | null,
         promptBlockedReason,
+        invocationModelUsage: {} as Record<string, unknown>,
+        sessionTotals: null as ClaudeSessionTotals | null,
+        rateLimit,
       };
     }
 
-    const modelUsageTotals = claudeModelUsageTotals(finalResult.modelUsage);
-    const usageObj = parseObject(finalResult.usage);
-    const usage: UsageSummary = modelUsageTotals ?? {
-      inputTokens: asNumber(usageObj.input_tokens, 0) + asNumber(usageObj.cache_creation_input_tokens, 0),
-      cachedInputTokens: asNumber(usageObj.cache_read_input_tokens, 0),
-      outputTokens: asNumber(usageObj.output_tokens, 0),
-    };
-    const costRaw = finalResult.total_cost_usd;
-    const costUsd = typeof costRaw === "number" && Number.isFinite(costRaw) ? costRaw : null;
+    // A baseline only describes the session it was persisted for.
+    const baseline = sessionBaseline && (!sessionId || sessionId === sessionBaseline.sessionId) ? sessionBaseline : null;
+    const invocationModelUsage = claudeInvocationModelUsage(finalResult.modelUsage, baseline);
+    const modelUsageTotals = claudeModelUsageTotals(invocationModelUsage);
+    const usage: UsageSummary = modelUsageTotals ?? { ...resultUsageTotals };
+    const costUsd = claudeInvocationCostUsd(finalResult.total_cost_usd, baseline);
     const summary = asString(finalResult.result, assistantTexts.join("\n\n")).trim();
 
     return {
@@ -164,12 +328,15 @@ export function createClaudeStreamParser() {
       model,
       costUsd,
       usage,
-      // modelUsage covers exactly this CLI invocation, so mark it per-run to
-      // keep the server from applying its session-cumulative delta heuristic.
+      // Usage and cost are this invocation's share (cumulative ledger minus
+      // the resumed session's persisted baseline), so they are per-run.
       usageBasis: "per_run" as const,
       summary,
       resultJson: finalResult,
       promptBlockedReason,
+      invocationModelUsage,
+      sessionTotals: claudeSessionTotals(sessionId, finalResult),
+      rateLimit,
     };
   };
 }
@@ -218,19 +385,128 @@ export function extractClaudeLoginUrl(text: string): string | null {
   return match[0]?.replace(/[\])}.!,?;:'\"]+$/g, "") ?? null;
 }
 
+// Read a structured field the CLI wrote as a string, or as a small object.
+function claudeFieldText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return "";
+  if (typeof value === "object") {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return "";
+    }
+  }
+  return String(value);
+}
+
 // Collect the parsed terminal result fields that carry an auth failure. The
 // CLI writes the token-failure text to the result event, so the detector reads
-// the result string, the top-level error field, and the errors array. It never
+// the result string, the top-level error fields, and the errors array. It never
 // reads the raw stdout, so an assistant event cannot inject a token marker.
+// The result of a turn-budget stop is the model's last answer, not a CLI error.
 function collectClaudeTerminalText(parsed: Record<string, unknown>): string {
   return [
-    asString(parsed.result, ""),
+    isClaudeMaxTurnsResult(parsed) ? "" : asString(parsed.result, ""),
     asString(parsed.error, ""),
+    claudeFieldText(parsed.api_error),
     ...extractClaudeErrorMessages(parsed),
   ]
     .map((field) => field.trim())
     .filter(Boolean)
     .join("\n");
+}
+
+// STUDIO-0064 (production, 17 Nov 2026, run 21529e7e): a terminal result that
+// reports a usage limit is a limit, never a login request. That run ended on
+// the weekly limit (api_error_status 429) while a tool result in its transcript
+// quoted "System.UnauthorizedAccessException"; it was sealed as
+// claude_auth_required and the account was marked as needing a new sign-in.
+function claudeResultReportsUsageLimit(parsed: Record<string, unknown>): boolean {
+  const status =
+    asNumber(parsed.api_error_status, 0) || asNumber(parsed.error_status, 0);
+  if (status === 429) return true;
+  if (/(?:usage|rate)[_\s-]?limit/i.test(claudeFieldText(parsed.api_error))) return true;
+  return (
+    claudeResultIndicatesAuthFailure(parsed) &&
+    CLAUDE_PROVIDER_QUOTA_RE.test(collectClaudeTerminalText(parsed))
+  );
+}
+
+// Reduce a Claude CLI stdout stream to what the CLI itself wrote about a login
+// (STUDIO-0064; adapted from paperclipai/paperclip#13647, commit 306451274e).
+// Read when the stream has no result event (it was cut, or the CLI refused to
+// start) and when the run failed.
+//
+// `--output-format stream-json` puts the agent's whole transcript on stdout:
+// tool results, the model's text, and the CLI's own events. A transcript line
+// that merely quotes "Unauthorized" (a test log, an HTTP status the agent read)
+// must not decide that the account is logged out. Kept are:
+// - every plain-text line: a CLI that refuses to start writes its login prompt
+//   as plain text, before or outside the stream;
+// - when the stream has NO result event: the `error` field the CLI sets on its
+//   own events (`authentication_failed` on an assistant or system event). With a
+//   result event, that event's fields are the authority.
+// Never kept: the content of a message, whatever its role.
+//
+// The capture keeps the last MAX_CAPTURE_BYTES of stdout, so its first line can
+// be the cut tail of an event: that fragment is not plain text. A first line
+// that closes more braces than it opens is such a tail too, whatever its size.
+// A stdout line that is a JSON object is a stream event.
+function parseClaudeStreamEvent(line: string): Record<string, unknown> | null {
+  const event = parseJson(line) as unknown;
+  return event !== null && typeof event === "object" && !Array.isArray(event)
+    ? (event as Record<string, unknown>)
+    : null;
+}
+
+function claudeStdoutEventErrors(stdout: string): string {
+  const errors: string[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const event = parseClaudeStreamEvent(rawLine.trim());
+    if (!event) continue;
+    const eventError = asString(event.error, "").trim();
+    if (eventError) errors.push(eventError);
+  }
+  return errors.join("\n");
+}
+
+// A line that does not parse as JSON is plain text. On stdout, a line that
+// starts a JSON object (an event the capture cut at its end) is not plain text
+// either.
+function isPlainClaudeLine(line: string): boolean {
+  try {
+    JSON.parse(line);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function closesMoreBracesThanItOpens(line: string): boolean {
+  return line.split("}").length > line.split("{").length;
+}
+
+function claudeStdoutLoginSurface(stdout: string, hasResult: boolean): string {
+  const surface: string[] = [];
+  const lines = stdout.split(/\r?\n/);
+  const firstLineMayBeCut = stdout.length >= MAX_CAPTURE_BYTES;
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!.trim();
+    if (!line) continue;
+
+    const event = parseClaudeStreamEvent(line);
+    if (!event) {
+      if (index === 0 && (firstLineMayBeCut || closesMoreBracesThanItOpens(line))) continue;
+      if (!line.startsWith("{") && isPlainClaudeLine(line)) surface.push(line);
+      continue;
+    }
+    if (hasResult) continue;
+    const eventError = asString(event.error, "").trim();
+    if (eventError) surface.push(eventError);
+  }
+
+  return surface.join("\n");
 }
 
 // Report whether the parsed terminal result marks the run as an auth failure.
@@ -251,39 +527,53 @@ export function detectClaudeLoginRequired(input: {
   parsed: Record<string, unknown> | null;
   stdout: string;
   stderr: string;
+  /**
+   * The CLI process itself failed (a non-zero exit or a signal, other than the
+   * stop of a background task Claude left behind its result). Its result event
+   * can carry no error mark while the login prompt is on stderr or on a plain
+   * stdout line (STUDIO-0064).
+   */
+  processFailed?: boolean;
 }): { requiresLogin: boolean; loginUrl: string | null } {
   const parsed = input.parsed ?? null;
+  // The login URL keeps its broad scope: it can sit in the model's own turn.
+  const loginUrl = extractClaudeLoginUrl([input.stdout, input.stderr].join("\n"));
+
+  // A usage limit outranks every login marker (STUDIO-0064): a limit run whose
+  // stderr or transcript carries a login word is a limit, not a lost login.
+  if (parsed !== null && claudeResultReportsUsageLimit(parsed)) {
+    return { requiresLogin: false, loginUrl };
+  }
+
   const terminalFailed = parsed !== null && claudeResultIndicatesAuthFailure(parsed);
   // A turn-budget stop can carry the model's last answer in result. Keep that
-  // prose out of both auth scans, while retaining explicit provider errors.
-  const terminalText = terminalFailed
-    ? collectClaudeTerminalText(isClaudeMaxTurnsResult(parsed) ? { ...parsed, result: "" } : parsed)
-    : "";
-  // Plain startup output and failed-run stderr can carry a CLI login prompt.
-  // JSON transcript records and diagnostics after success are not auth evidence.
-  const isPlainLine = (line: string) => {
-    try {
-      JSON.parse(line);
-      return false;
-    } catch {
-      return true;
-    }
-  };
-  const stdoutLines = parsed === null
-    ? input.stdout.split(/\r?\n/).filter((line) => !line.trim().startsWith("{") && isPlainLine(line))
+  // prose out of both auth scans, while retaining explicit provider errors
+  // (collectClaudeTerminalText leaves the result of such a stop out).
+  const terminalText = terminalFailed ? collectClaudeTerminalText(parsed) : "";
+  // Plain startup output, and the plain stdout lines and stderr of a failed run,
+  // can carry a CLI login prompt. JSON transcript records and diagnostics after
+  // success are not auth evidence. Without a result event, the stdout surface
+  // also keeps the `error` field the CLI sets on its own events; it always leaves
+  // out the cut head of a capture (STUDIO-0064, see claudeStdoutLoginSurface).
+  const readDiagnostics = parsed === null || terminalFailed || input.processFailed === true;
+  const stdoutSurface = readDiagnostics ? claudeStdoutLoginSurface(input.stdout, parsed !== null) : "";
+  const stderrLines = readDiagnostics
+    ? input.stderr.split(/\r?\n/).filter(isPlainClaudeLine)
     : [];
-  const stderrLines = parsed === null || terminalFailed
-    ? input.stderr.split(/\r?\n/).filter(isPlainLine)
-    : [];
-  const diagnosticText = [...stdoutLines, ...stderrLines].join("\n");
+  const diagnosticText = [stdoutSurface, ...stderrLines].join("\n");
   const loginPrompt = CLAUDE_LOGIN_PROMPT_RE.test([terminalText, diagnosticText].join("\n"));
-  const tokenFailure = terminalFailed && CLAUDE_AUTH_TOKEN_FAILURE_RE.test(terminalText);
+  // The token-failure markers match the parsed terminal fields of a failed run.
+  // A cut stream has no result event: the CLI's own event-level `error` field
+  // (never a message) is then the evidence (STUDIO-0064).
+  const tokenFailure = terminalFailed
+    ? CLAUDE_AUTH_TOKEN_FAILURE_RE.test(terminalText)
+    : parsed === null && CLAUDE_AUTH_TOKEN_FAILURE_RE.test(claudeStdoutEventErrors(input.stdout));
   const unauthorizedStatus = parsed !== null &&
     (asNumber(parsed.api_error_status, 0) === 401 || asNumber(parsed.error_status, 0) === 401);
 
   return {
     requiresLogin: loginPrompt || tokenFailure || unauthorizedStatus,
-    loginUrl: extractClaudeLoginUrl([input.stdout, input.stderr].join("\n")),
+    loginUrl,
   };
 }
 

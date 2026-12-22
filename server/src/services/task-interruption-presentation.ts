@@ -1,4 +1,4 @@
-import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
+import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage, isSshEnvironmentProviderFailure } from "./environment-provider-wait.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
 import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
@@ -387,7 +387,12 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       return { ...base, state: "retry_scheduled", nextRetryAt: new Date(deadline).toISOString() };
     if (!pending) return { ...base, state: "failed", canRetry: retryWait.preparationStatus !== "cancelled" };
   }
-  if (run.status === "scheduled_retry" && run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && !system)
+  // Studio (STUDIO-0079): the wait of an ssh environment lasts for hours and its machine is ours to bring back, so the
+  // task shows it as a scheduled retry: when the next try is due, and a Retry that brings it forward. A scheduled
+  // retry carries the failure of the run it replaces, and that failure names the environment.
+  const sshProviderWait = run.status === "scheduled_retry" && run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
+    && isSshEnvironmentProviderFailure(run);
+  if (run.status === "scheduled_retry" && run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && !sshProviderWait && !system)
     return { ...base, state: "working", canRetry: false, retryWait: { reason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
       message: environmentProviderWaitMessage(run.environmentProviderWaitName ?? null) } };
   if (run.status === "scheduled_retry" && resourceWaitRetryReasons.has(run.scheduledRetryReason ?? "") && !system)
@@ -408,7 +413,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
         : "Paperclip couldn’t confirm shutdown. Your work is saved; continuation is paused." } };
   }
   if (retryAt && retryAt > now) return { ...base, state: "retry_scheduled",
-    nextRetryAt: new Date(retryAt).toISOString(), canRetry: !preparationPending && !nativeResumeAt && run.status !== "scheduled_retry",
+    nextRetryAt: new Date(retryAt).toISOString(), canRetry: !preparationPending && !nativeResumeAt && (run.status !== "scheduled_retry" || sshProviderWait),
     ...(system?.nextAttemptAt && recoveryStep ? { recoveryStep } : {}) };
   const dispatchDueAt = nativeResumeAt ?? (run.status === "scheduled_retry" ? run.scheduledRetryAt?.getTime() : undefined);
   if (dispatchDueAt && !system && now - dispatchDueAt < NATIVE_RESUME_DISPATCH_GRACE_MS)
@@ -499,6 +504,7 @@ async function loadInterruptionWave2(params: {
     issueId: string;
     requestedByActorId: string | null;
     sourceRunId: string | null;
+    idempotencyKey: string | null;
     executionWaitReason: string | null;
   }>;
   retryIssueIds: readonly string[];
@@ -625,7 +631,7 @@ export async function taskInterruptionPresentations(
     // A new message must not hide an existing Retry's admission explanation.
     // Literal status/kind predicates keep partial indexes eligible under generic plans.
     observe("wave1_waits", () => db.selectDistinctOn([wakeIssue, isRetryWait], { issueId: wakeIssue, id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
-      requestedByActorId: agentWakeupRequests.requestedByActorId,
+      requestedByActorId: agentWakeupRequests.requestedByActorId, idempotencyKey: agentWakeupRequests.idempotencyKey,
       sourceRunId: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}'`, 160),
       executionWaitReason: boundedJsonString(sql`to_jsonb(${unpricedUsageWait(sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
         sql`${agentWakeupRequests.payload}#>>'{executionWait,message}'`)})`, 80),

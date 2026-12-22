@@ -166,7 +166,7 @@ import {
   toolProfiles,
   toolStdioCommandTemplates,
 } from "@paperclipai/db";
-import type { ToolRunContext } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, type ToolRunContext } from "@paperclipai/plugin-sdk";
 import type {
   CreateToolMcpGateway,
   CreateToolMcpGatewayToken,
@@ -1463,6 +1463,24 @@ const VIRTUAL_RUN_TOOL: ToolGatewayDescriptor = {
 };
 
 const VIRTUAL_TOOLS = [VIRTUAL_SEARCH_TOOLS, VIRTUAL_RUN_TOOL];
+
+/**
+ * Studio (STUDIO-0033): a plugin worker that answers `executeTool` with an
+ * error ran the tool, and the tool failed. The SDK sends a throwing tool
+ * handler back as a JSON-RPC error (WORKER_ERROR, or the error's own numeric
+ * code). That is a tool result for the calling agent, like a connected MCP tool
+ * error, not a gateway failure: the MCP route returns it as `isError` with the
+ * plugin's message instead of an HTTP 500. The message is also the refusal
+ * detail, so a native run (toolReportedError) keeps it too. A worker that is
+ * not running or did not answer in time stays a gateway failure.
+ */
+function pluginToolFailureAsToolError(err: unknown): unknown {
+  if (!(err instanceof JsonRpcCallError)) return err;
+  if (err.code === PLUGIN_RPC_ERROR_CODES.WORKER_UNAVAILABLE || err.code === PLUGIN_RPC_ERROR_CODES.TIMEOUT) return err;
+  const failure = new ToolGatewayHttpError(502, err.message, "tool_error", { paperclipRefusal: err.message });
+  failure.stack = err.stack;
+  return failure;
+}
 
 export function createToolGatewayService(
   db: Db,
@@ -5641,10 +5659,18 @@ export function createToolGatewayService(
       connection.credentialPolicy === "shared"
         ? undefined
         : await findUserGrant();
+    // Studio (STUDIO-0015): a per_user run attributed to a member who has no
+    // personal grant of their own may use the personal grant its owner
+    // explicitly delegated to this agent (owner consent, owner still an
+    // active member), whatever woke the run: an external chat message wakes
+    // it as an assignment. Ownerless runs keep the native rule (unattended
+    // only). Fallback policies keep their organization grant. A session a
+    // person opened acts as that person only: no delegation.
     if (
       !userGrant &&
-      !actingUserId &&
-      autonomous &&
+      (actingUserId
+        ? connection.credentialPolicy === "per_user" && !session.createdByUserId
+        : autonomous) &&
       session.agentId &&
       connection.credentialPolicy !== "shared"
     ) {
@@ -14337,7 +14363,7 @@ export function createToolGatewayService(
           : tool.providerType === "paperclip_plugin_connection"
             ? await executePluginConnectionTool(session, tool, effectiveParameters, input.timeoutMs)
           : tool.providerType === "paperclip_plugin"
-            ? await runWithTimeout(
+            ? (await runWithTimeout(
                 pluginToolDispatcher!.executeTool(
                   tool.name,
                   effectiveParameters,
@@ -14347,9 +14373,11 @@ export function createToolGatewayService(
                     companyId: session.companyId,
                     projectId: session.projectId ?? "",
                   },
-                ),
+                ).catch((err: unknown) => {
+                  throw pluginToolFailureAsToolError(err);
+                }),
                 executionTimeoutMs,
-              )
+              )).result
             : await runWithTimeout(
                 executeBuiltinTool(session, tool, effectiveParameters, invocationId),
                 executionTimeoutMs,

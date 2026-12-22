@@ -24,6 +24,7 @@ import {
   rekeyCompanyIssueIdentifiers,
 } from "../services/issue-prefix.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
+import { PROJECT_COMMENTER_TOKEN_PREFIX, hashProjectCommenterToken } from "../lib/agent-records.js";
 import { agentRunSupersededByFreshContinuation, agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { loadAgentRunAuthentication } from "./agent-run-authentication.js";
 import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@paperclipai/shared";
@@ -416,15 +417,29 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       }
     }
 
-    const key = verifiedClaims ? null : await db
+    // STUDIO-0102: a project commenter token is looked up under its own hash, and only a key of that scope answers
+    // to it; a key of that scope never answers to the ordinary hash (a server without the scope would read it so).
+    const commenterToken = token.startsWith(PROJECT_COMMENTER_TOKEN_PREFIX);
+    const tokenHash = commenterToken ? hashProjectCommenterToken(token) : hashToken(token);
+    const found = verifiedClaims ? null : await db
       .select()
       .from(agentApiKeys)
-      .where(and(eq(agentApiKeys.keyHash, hashToken(token)), isNull(agentApiKeys.revokedAt)))
+      .where(and(eq(agentApiKeys.keyHash, tokenHash), isNull(agentApiKeys.revokedAt)))
       .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null);
+    const key = found && (normalizeAgentApiKeyScope(found.scopeConfig).kind === "project_commenter") === commenterToken
+      ? found : null;
 
     if (!key) {
       const claims = verifiedClaims;
       if (!claims) {
+        // STUDIO-0131: production, 2 Dec 2026 03:51: the server CLI profile's Board key had expired at 02:23, and the
+        // answer was the agent token's ("Agent token did not verify"). A token issued as a Board key that is revoked
+        // or past its expiry says so; an unknown token still gets the generic answer.
+        const inactiveBoardKey = commenterToken ? null : await boardAuth.findInactiveBoardApiKeyByToken(token);
+        if (inactiveBoardKey) {
+          next(unauthorized(`Board API key ${inactiveBoardKey.state} on ${inactiveBoardKey.at.toISOString()}; create a new key`));
+          return;
+        }
         next(unauthorized(invalidAgentTokenMessage(token)));
         return;
       }
@@ -580,18 +595,21 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
+    const keyScope = normalizeAgentApiKeyScope(key.scopeConfig);
     req.actor = {
       type: "agent",
       agentId: key.agentId,
       companyId: key.companyId,
       keyId: key.id,
-      keyScope: normalizeAgentApiKeyScope(key.scopeConfig),
+      keyScope,
       onBehalfOfUserId: responsibleUserId,
       onBehalfOfMemberships: await loadResponsibleUserMemberships(db, {
         companyId: key.companyId,
         userId: responsibleUserId,
       }),
-      runId: runIdHeader || undefined,
+      // STUDIO-0102: a project commenter key has no run: a run id it sends is never taken (the route guard refuses
+      // the header too), so that its comment is never tied to another agent's run.
+      runId: keyScope.kind === "project_commenter" ? undefined : runIdHeader || undefined,
       source: "agent_key",
     };
     if (isCloudManagedInstance() && req.actor.onBehalfOfMemberships?.length) {

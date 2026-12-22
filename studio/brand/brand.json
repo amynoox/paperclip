@@ -1,0 +1,23 @@
+{
+  "name": "BlackBird",
+  "replaces": "Paperclip",
+  "keepWhenStartingWith": [
+    "Paperclip Review",
+    "Paperclip%20Review",
+    "Paperclip/1.0",
+    "Paperclip/ChatAttachments"
+  ],
+  "keepWholeString": [
+    "Paperclip connections",
+    "Paperclip projects"
+  ],
+  "keepWhenPrecededBy": [
+    "user.name="
+  ],
+  "unlinkMarkdownTo": [
+    "https://paperclip.ing"
+  ],
+  "exactInTextFiles": {
+    ">paperclip</text>": ">blackbird</text>"
+  }
+}

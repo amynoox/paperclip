@@ -30,6 +30,7 @@ import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
+import { REMOTE_ENGINE_STOP_UNPROVEN, remoteEngineStopOf } from "./provider-stop-proof.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
@@ -144,19 +145,30 @@ function holdRunId(evidence: Record<string, unknown>): string | null {
   return typeof value === "string" ? value : null;
 }
 
+/**
+ * A pending approval or an active pending card on the task, whoever it is addressed to. STUDIO-0075 (F26): read again
+ * when a recorded continuation is delivered and admitted, not only when it is recorded: a held run with an open card
+ * waits for the card.
+ */
+export async function pendingTaskDecision(tx: Db, companyId: string, issueId: string): Promise<"approval_pending" | "question_pending" | null> {
+  const [approval] = await tx.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, and(
+    eq(approvals.id, issueApprovals.approvalId), eq(approvals.companyId, companyId),
+  )).where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issueId),
+    inArray(approvals.status, ["pending", "revision_requested"]))).limit(1);
+  if (approval) return "approval_pending";
+  const [question] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
+    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
+  if (question) return "question_pending";
+  return null;
+}
+
 /** Task-level waits that belong to a person. Read under the task lock. */
 async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect;
   run: typeof heartbeatRuns.$inferSelect }): Promise<string | null> {
   const { companyId, issue, run } = input;
-  const [approval] = await tx.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, and(
-    eq(approvals.id, issueApprovals.approvalId), eq(approvals.companyId, companyId),
-  )).where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issue.id),
-    inArray(approvals.status, ["pending", "revision_requested"]))).limit(1);
-  if (approval) return "approval_pending";
-  const [question] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
-    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issue.id),
-    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
-  if (question) return "question_pending";
+  const decision = await pendingTaskDecision(tx, companyId, issue.id);
+  if (decision) return decision;
   const [agent] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState }).from(agents)
     .where(and(eq(agents.companyId, companyId), eq(agents.id, run.agentId)));
   if (!agent || ["paused", "terminated", "pending_approval"].includes(agent.status) || agent.lifecycleState !== "ready")
@@ -382,6 +394,18 @@ export async function freshContinuationIsolatesRun(db: Db, input: { companyId: s
   return { continuationPending: record.isolation === "fresh_isolated_workspace" && record.delivery === "pending" };
 }
 
+/** STUDIO-0097 (K): on a continuation recorded after the proof of a remote engine's stop, which keeps the session. */
+export const ENGINE_STOP_PROVEN_SESSION_KEPT = "engineStopProvenSessionKept" as const;
+
+/**
+ * True for a recorded continuation of a run whose remote engine is proven stopped (OWNER DECISION K): its wake does
+ * not ask for a fresh session, and the run goes on in the session the task kept from the cut run (STUDIO-0075).
+ */
+export function freshContinuationKeepsSession(evidence: Record<string, unknown> | null | undefined) {
+  const fresh = object(evidence?.freshContinuation);
+  return fresh[ENGINE_STOP_PROVEN_SESSION_KEPT] === true && fresh.isolation === "writer_ended";
+}
+
 export async function ensureFreshContinuation(db: Db, input: Input): Promise<FreshContinuationResult> {
   return db.transaction(tx => continueFreshInTransaction(tx as unknown as Db, input));
 }
@@ -554,6 +578,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     const readiness = await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx);
     if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
   }
+  // STUDIO-0097, OWNER DECISION K: a legacy run whose engine ran on another machine (an ssh lease, a run the worker
+  // router dispatched) is continued only once that engine's stop is proven (provider-stop-proof.ts). Until then
+  // nothing starts, fresh, isolated or on a new epoch: the task waits, as it did before this fallback, for a person or
+  // for the proof. For a run the worker router dispatched, only a person ends that wait today: the server records no
+  // proof for it (remoteEngineStopOf). With the proof the continuation keeps the task's folder and the cut run's
+  // session (below).
+  const remoteEngine = await remoteEngineStopOf(tx, run);
+  if (remoteEngine && !remoteEngine.proven) return { kind: "person_owned", reason: REMOTE_ENGINE_STOP_UNPROVEN };
 
   // (c) Bounded per task: the restart lane's hourly cap, then back off.
   const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
@@ -598,8 +630,11 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Only a workspace binding mismatch forces a fresh isolated workspace; other
   // non-retryable operator/provider errors (e.g. credential_unavailable,
   // unsupported_operation) preserve the usable task workspace.
+  // STUDIO-0097 (K): the engine's stop is proven, so the task's folder is no longer written by it: the continuation
+  // keeps it, unless an allocation of the run is still being cleaned up.
+  const engineStopProven = Boolean(remoteEngine?.proven) && !await hasPendingRunCleanup(tx, run.companyId, run.id);
   const isolation: FreshContinuationIsolation = fenced || remoteSource ? "remote_epoch"
-    : writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated
+    : (engineStopProven || (writer === "ended" && !pastBound() && !refused)) && !workspaceBindingInvalidated
       ? "writer_ended"
       : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
@@ -626,7 +661,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     failureCode: run.errorCode ?? null, delivery, recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
-    unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };
+    unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}),
+    // STUDIO-0097 (K): it goes on in the session the cut run kept (freshContinuationKeepsSession).
+    ...(engineStopProven && isolation === "writer_ended" ? { [ENGINE_STOP_PROVEN_SESSION_KEPT]: true } : {}) };
   const reconciliation = { ...decision, actorId: FRESH_CONTINUATION_ACTOR, recordedAt: now.toISOString() };
   // Who, what, why and when. A fresh run is not a replay: the interrupted turn
   // is not re-sent, no tool call or write is re-executed, and any governed

@@ -110,7 +110,9 @@ export async function seedPaperclipSemanticConformance(
   ids: PaperclipSemanticConformanceIds,
 ): Promise<void> {
   await db.insert(companies).values([
-    { id: ids.companyId, name: "Semantic Conformance", issuePrefix: "SCF" },
+    // The notice of a card whose nature is not stated is a comment the mock does not know: owner attention is off here.
+    { id: ids.companyId, name: "Semantic Conformance", issuePrefix: "SCF",
+      interactionResolverGovernance: { ownerAttention: { enabled: false } } },
     { id: ids.foreignCompanyId, name: "Foreign Conformance", issuePrefix: "FRN" },
   ]);
   await db.insert(agents).values({

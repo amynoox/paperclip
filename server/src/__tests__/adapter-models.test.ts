@@ -1,12 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { models as claudeFallbackModels } from "@paperclipai/adapter-claude-local";
 import { resetClaudeModelsCacheForTests } from "@paperclipai/adapter-claude-local/server";
+import { minimumCodexCliVersionForModel } from "@paperclipai/adapter-codex-local";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { models as codexFallbackModels } from "@paperclipai/adapter-codex-local";
 import { models as cursorFallbackModels } from "@paperclipai/adapter-cursor-local";
 import { models as opencodeFallbackModels } from "@paperclipai/adapter-opencode-local";
 import { resetOpenCodeModelsCacheForTests } from "@paperclipai/adapter-opencode-local/server";
 import { listAdapterModels, listServerAdapters, refreshAdapterModels, registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { resetCodexModelsCacheForTests } from "../adapters/codex-models.js";
+import { resetClaudeModelsCacheForTests as resetClaudeCatalogForTests } from "../adapters/claude-models.js";
+import { setModelCatalogCacheDirForTests } from "../adapters/model-catalog-cache.js";
 import { resetCursorModelsCacheForTests, setCursorModelsRunnerForTests } from "../adapters/cursor-models.js";
 
 vi.mock("acpx/runtime", () => ({
@@ -25,7 +31,9 @@ describe("adapter model listing", () => {
     delete process.env.CLAUDE_CODE_USE_BEDROCK;
     delete process.env.PAPERCLIP_OPENCODE_COMMAND;
     resetClaudeModelsCacheForTests();
+    resetClaudeCatalogForTests();
     resetCodexModelsCacheForTests();
+    setModelCatalogCacheDirForTests(fs.mkdtempSync(path.join(os.tmpdir(), "adapter-models-")));
     resetCursorModelsCacheForTests();
     setCursorModelsRunnerForTests(null);
     resetOpenCodeModelsCacheForTests();
@@ -50,6 +58,7 @@ describe("adapter model listing", () => {
     expect(models).toEqual(codexFallbackModels);
     // The bare gpt-5.6 alias is intentionally not advertised (Codex has no metadata for it).
     expect(models.some((model) => model.id === "gpt-5.6")).toBe(false);
+    expect(models.some((model) => model.id === "gpt-6.3-astra")).toBe(true);
     expect(models.some((model) => model.id === "gpt-6.1-sol")).toBe(true);
     expect(models.some((model) => model.id === "gpt-5.6-sol")).toBe(true);
     expect(models.some((model) => model.id === "gpt-5.6-terra")).toBe(true);
@@ -84,91 +93,77 @@ describe("adapter model listing", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("loads claude models dynamically and merges fallback options", async () => {
-    process.env.ANTHROPIC_API_KEY = "sk-ant-test";
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        data: [
-          { id: "claude-sonnet-4-20250514", display_name: "Claude Sonnet 4" },
-          { id: "claude-opus-4-8-20260529", display_name: "Claude Opus 4.8" },
-        ],
-      }),
-    } as Response);
-
-    const first = await listAdapterModels("claude_local");
-    const second = await listAdapterModels("claude_local");
-
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-    expect(first).toEqual(second);
-    expect(first.some((model) => model.id === "claude-opus-4-8-20260529")).toBe(true);
-    expect(first.some((model) => model.id === "claude-opus-4-8")).toBe(true);
-    expect(first.some((model) => model.id === "claude-opus-5-5")).toBe(true);
-    expect(first.some((model) => model.id === "claude-sonnet-5-5")).toBe(true);
-    // Discovered models take the curated order too: the API's order is not shown as-is.
-    const firstIds = first.map((model) => model.id);
-    expect(firstIds[0]).toBe("claude-fable-5-2");
-    expect(firstIds.indexOf("claude-opus-5-5")).toBeLessThan(firstIds.indexOf("claude-opus-4-8"));
-    expect(firstIds.indexOf("claude-opus-4-8")).toBeLessThan(firstIds.indexOf("claude-opus-4-8-20260529"));
+  // STUDIO-0168: "Refresh models" for Claude reads Anthropic's public models overview. No key is
+  // read or sent; listing never calls the network.
+  const CLAUDE_OVERVIEW_URL = "https://platform.claude.com/docs/en/models/overview.md";
+  const page = (slug: string, name: string) => `[${name}](https://platform.claude.com/docs/en/models/${slug}/overview)`;
+  const claudeOverview = [
+    "# Models overview",
+    `Start with ${page("opus-5-5", "Claude Opus 5.5")} for most workloads.`,
+    "| Feature | Claude Fable 5.2 | Claude Opus 5.5 | Claude Haiku 5.5 |",
+    "| :---- | :---- | :---- | :---- |",
+    `| Model page | ${page("fable-5-2", "Claude Fable 5.2")} | ${page("opus-5-5", "Claude Opus 5.5")} | ${page("haiku-5-5", "Claude Haiku 5.5")} |`,
+    "| Claude API ID | `claude-fable-5-2` | `claude-opus-5-5` | `claude-haiku-5-5` |",
+    "",
+    "| Model | Context window |",
+    "| :---- | :---- |",
+    `| ${page("mythos-5-2", "Claude Mythos 5.2")} ([limited availability](https://support.claude.com/articles/1)) | 1M tokens |`,
+    `| ${page("opus-4-8", "Claude Opus 4.8")} | 1M tokens |`,
+    "| Claude Opus 4.1 ([retired](https://platform.claude.com/docs/en/about-claude/model-deprecations)) | 200K tokens |",
+    `| ${page("sonnet-4-6", "Claude Sonnet 4.6")} | 1M tokens |`,
+  ].join("\n");
+  const stubClaudeOverview = () => vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    if (String(input) === CLAUDE_OVERVIEW_URL) return { ok: true, text: async () => claudeOverview } as Response;
+    return { ok: false, status: 404, text: async () => "" } as Response;
   });
 
-  it("refreshes cached claude models on demand", async () => {
+  it("lists Claude models without calling the network, even with an Anthropic key", async () => {
     process.env.ANTHROPIC_API_KEY = "sk-ant-test";
-    const fetchSpy = vi.spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          data: [{ id: "claude-sonnet-4-20250514", display_name: "Claude Sonnet 4" }],
-        }),
-      } as Response)
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          data: [{ id: "claude-opus-4-8-20260529", display_name: "Claude Opus 4.8" }],
-        }),
-      } as Response);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
 
-    const initial = await listAdapterModels("claude_local");
+    await expect(listAdapterModels("claude_local")).resolves.toEqual(claudeFallbackModels);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("refreshes the Claude list from the public models overview and never sends a key", async () => {
+    process.env.ANTHROPIC_API_KEY = "sk-ant-must-not-leave";
+    process.env.OPENAI_API_KEY = "sk-openai-must-not-leave";
+    const fetchSpy = stubClaudeOverview();
+
     const refreshed = await refreshAdapterModels("claude_local");
+    const ids = refreshed.map((model) => model.id);
 
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
-    expect(initial.some((model) => model.id === "claude-sonnet-4-20250514")).toBe(true);
-    expect(refreshed.some((model) => model.id === "claude-opus-4-8-20260529")).toBe(true);
+    expect(ids[0]).toBe("claude-fable-5-2");
+    expect(ids).toEqual(expect.arrayContaining([
+      "claude-opus-5-5", "claude-haiku-5-5", "claude-mythos-5-2", "claude-opus-4-8", "claude-sonnet-4-6",
+    ]));
+    expect(ids).not.toContain("claude-opus-4-1");
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(refreshed).toContainEqual({ id: "claude-haiku-5-5", label: "Claude Haiku 5.5" });
+    expect(ids.indexOf("claude-opus-5-5")).toBeLessThan(ids.indexOf("claude-opus-4-8"));
+    expect(fetchSpy.mock.calls.map(([input]) => String(input))).toEqual([CLAUDE_OVERVIEW_URL]);
+    expect(JSON.stringify(fetchSpy.mock.calls)).not.toContain("must-not-leave");
+
+    await expect(listAdapterModels("claude_local")).resolves.toEqual(refreshed);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("falls back to static claude models when Anthropic model discovery fails", async () => {
-    process.env.ANTHROPIC_API_KEY = "sk-ant-test";
-    vi.spyOn(globalThis, "fetch").mockResolvedValue({
-      ok: false,
-      status: 401,
-      json: async () => ({}),
-    } as Response);
+  it("keeps the last Claude list when the overview fails later, across a restart", async () => {
+    stubClaudeOverview();
+    const refreshed = await refreshAdapterModels("claude_local");
+    expect(refreshed.map((model) => model.id)).toContain("claude-mythos-5-2");
 
-    const models = await listAdapterModels("claude_local");
-    expect(models).toEqual(claudeFallbackModels);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({ ok: true, text: async () => "# Page moved" } as Response);
+    await expect(refreshAdapterModels("claude_local")).resolves.toEqual(refreshed);
+
+    resetClaudeCatalogForTests();
+    await expect(listAdapterModels("claude_local")).resolves.toEqual(refreshed);
   });
 
-  it.each([
-    ["claude-fable-5-2", "Claude Fable 5.2"],
-    ["claude-fable-5-1", "Claude Fable 5.1"],
-    ["claude-opus-5-5", "Claude Opus 5.5"],
-    ["claude-sonnet-5-5", "Claude Sonnet 5.5"],
-    ["claude-haiku-5-5", "Claude Haiku 5.5"],
-  ])("does not duplicate %s when discovery returns the identical ID", async (id, displayName) => {
-    process.env.ANTHROPIC_API_KEY = "sk-ant-test";
-    vi.spyOn(globalThis, "fetch").mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        data: [{ id, display_name: displayName }],
-      }),
-    } as Response);
+  it("keeps the shipped Claude list when the overview never answered", async () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
 
-    const models = await listAdapterModels("claude_local");
-
-    expect(models.filter((model) => model.id === id)).toEqual([{ id, label: displayName }]);
-    // Curated fallbacks discovery did not return are still merged in.
-    expect(models.some((model) => model.id === "claude-fable-5")).toBe(true);
-    expect(models.some((model) => model.id === "claude-opus-4-8")).toBe(true);
+    await expect(refreshAdapterModels("claude_local")).resolves.toEqual(claudeFallbackModels);
   });
 
   it("exposes Bedrock-native Fable IDs (never the direct IDs) in Bedrock mode", async () => {
@@ -218,49 +213,141 @@ describe("adapter model listing", () => {
     ]));
   });
 
-  it("keeps general OpenAI API models out of the Codex catalog", async () => {
-    process.env.OPENAI_API_KEY = "sk-test";
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        data: [
-          { id: "gpt-image-1" },
-          { id: "text-embedding-3-large" },
-        ],
-      }),
-    } as Response);
-
-    const first = await listAdapterModels("codex_local");
-    const second = await listAdapterModels("codex_local");
-
-    expect(fetchSpy).not.toHaveBeenCalled();
-    expect(first).toEqual(codexFallbackModels);
-    expect(second).toEqual(codexFallbackModels);
+  // STUDIO-0168: "Refresh models" reads the public Codex catalogue of the latest openai/codex
+  // release. No key is read or sent; listing never calls the network.
+  const CODEX_RELEASE_URL = "https://api.github.com/repos/openai/codex/releases/latest";
+  const CODEX_CATALOG_URL = "https://raw.githubusercontent.com/openai/codex/rust-v0.179.0/codex-rs/models-manager/models.json";
+  const codexCatalog = {
+    models: [
+      { slug: "gpt-6.3-astra", visibility: "list", minimal_client_version: "0.177.0", priority: 2 },
+      { slug: "gpt-7-nova", visibility: "list", minimal_client_version: "0.190.0", priority: 1 },
+      { slug: "codex-auto-review", visibility: "hide", minimal_client_version: "0.100.0", priority: 0 },
+      { slug: "gpt-5.5", visibility: "list", minimal_client_version: "0.124.0", priority: 3 },
+    ],
+  };
+  const stubCodexCatalog = () => vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = String(input);
+    if (url === CODEX_RELEASE_URL) return { ok: true, json: async () => ({ tag_name: "rust-v0.179.0" }) } as Response;
+    if (url === CODEX_CATALOG_URL) return { ok: true, json: async () => codexCatalog } as Response;
+    return { ok: false, status: 404, json: async () => ({}) } as Response;
   });
 
-  it("keeps the curated Codex list when refreshing with an OpenAI key", async () => {
+  it("lists Codex models without calling the network, even with an OpenAI key", async () => {
     process.env.OPENAI_API_KEY = "sk-test";
     const fetchSpy = vi.spyOn(globalThis, "fetch");
 
-    const initial = await listAdapterModels("codex_local");
-    const refreshed = await refreshAdapterModels("codex_local");
-
-    expect(fetchSpy).not.toHaveBeenCalled();
-    expect(initial).toEqual(codexFallbackModels);
-    expect(refreshed).toEqual(codexFallbackModels);
-  });
-
-  it("uses static Codex models without calling OpenAI model discovery", async () => {
-    process.env.OPENAI_API_KEY = "sk-test";
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
-      ok: false,
-      status: 401,
-      json: async () => ({}),
-    } as Response);
-
     const models = await listAdapterModels("codex_local");
+
     expect(models).toEqual(codexFallbackModels);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("refreshes the Codex list from the public catalogue and never sends a key", async () => {
+    process.env.OPENAI_API_KEY = "sk-openai-must-not-leave";
+    process.env.ANTHROPIC_API_KEY = "sk-ant-must-not-leave";
+    const fetchSpy = stubCodexCatalog();
+
+    const refreshed = await refreshAdapterModels("codex_local");
+
+    expect(refreshed).toEqual([
+      { id: "gpt-7-nova", label: "gpt-7-nova (Codex CLI 0.190.0+)" },
+      { id: "gpt-6.3-astra", label: "gpt-6.3-astra" },
+      { id: "gpt-5.5", label: "gpt-5.5" },
+    ]);
+    expect(fetchSpy.mock.calls.map(([input]) => String(input))).toEqual([CODEX_RELEASE_URL, CODEX_CATALOG_URL]);
+    expect(JSON.stringify(fetchSpy.mock.calls)).not.toContain("must-not-leave");
+    // A model this build does not ship carries the catalogue's floor to the Test and the run check;
+    // a shipped model keeps its verified floor.
+    expect(minimumCodexCliVersionForModel("gpt-7-nova")).toBe("0.190.0");
+    expect(minimumCodexCliVersionForModel("gpt-6.3-astra")).toBe("0.177.3");
+
+    await expect(listAdapterModels("codex_local")).resolves.toEqual(refreshed);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the last Codex list when the catalogue fails later, across a restart", async () => {
+    stubCodexCatalog();
+    const refreshed = await refreshAdapterModels("codex_local");
+
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+    await expect(refreshAdapterModels("codex_local")).resolves.toEqual(refreshed);
+
+    resetCodexModelsCacheForTests();
+    await expect(listAdapterModels("codex_local")).resolves.toEqual(refreshed);
+    expect(minimumCodexCliVersionForModel("gpt-7-nova")).toBe("0.190.0");
+  });
+
+  it("keeps the shipped Codex list when the catalogue never answered", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({ ok: false, status: 503, json: async () => ({}) } as Response);
+
+    await expect(refreshAdapterModels("codex_local")).resolves.toEqual(codexFallbackModels);
+    expect(minimumCodexCliVersionForModel("gpt-7-nova")).toBeNull();
+  });
+
+  // STUDIO-0168: an external adapter that takes the place of a built-in engine cannot reach the
+  // public lists, which live in this server.
+  const externalAdapter = (type: "claude_local" | "codex_local") => ({
+    type,
+    execute: async () => ({ exitCode: 0, signal: null, timedOut: false }),
+    testEnvironment: async () => ({ adapterType: type, status: "pass" as const, checks: [], testedAt: new Date(0).toISOString() }),
+  });
+
+  it("serves the public Codex list behind an external adapter with a fixed list", async () => {
+    const fixed = [{ id: "gpt-5.5", label: "gpt-5.5" }];
+    registerServerAdapter({ ...externalAdapter("codex_local"), models: fixed });
+    try {
+      const fetchSpy = stubCodexCatalog();
+      await expect(listAdapterModels("codex_local")).resolves.toEqual(fixed);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const refreshed = await refreshAdapterModels("codex_local");
+      expect(refreshed.map((model) => model.id)).toEqual(["gpt-7-nova", "gpt-6.3-astra", "gpt-5.5"]);
+      expect(minimumCodexCliVersionForModel("gpt-7-nova")).toBe("0.190.0");
+
+      vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+      await expect(refreshAdapterModels("codex_local")).resolves.toEqual(refreshed);
+      resetCodexModelsCacheForTests();
+      await expect(listAdapterModels("codex_local")).resolves.toEqual(refreshed);
+    } finally {
+      unregisterServerAdapter("codex_local");
+    }
+  });
+
+  it("serves the public Claude list behind an external adapter whose own refresh finds nothing new", async () => {
+    const own = vi.fn(async () => [...claudeFallbackModels].reverse());
+    registerServerAdapter({ ...externalAdapter("claude_local"), models: claudeFallbackModels, listModels: own, refreshModels: own });
+    try {
+      stubClaudeOverview();
+      const refreshed = await refreshAdapterModels("claude_local");
+      expect(own).toHaveBeenCalled();
+      expect(refreshed).toContainEqual({ id: "claude-mythos-5-2", label: "Claude Mythos 5.2" });
+      await expect(listAdapterModels("claude_local")).resolves.toEqual(refreshed);
+    } finally {
+      unregisterServerAdapter("claude_local");
+    }
+  });
+
+  it("keeps the external adapter's own list when the public source never answered", async () => {
+    const fixed = [{ id: "plugin-model", label: "Plugin Model" }];
+    registerServerAdapter({ ...externalAdapter("claude_local"), models: fixed });
+    try {
+      vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+      await expect(refreshAdapterModels("claude_local")).resolves.toEqual(fixed);
+      await expect(listAdapterModels("claude_local")).resolves.toEqual(fixed);
+    } finally {
+      unregisterServerAdapter("claude_local");
+    }
+  });
+
+  it("never asks the public sources for a type this server has no list for", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    registerServerAdapter({ ...externalAdapter("codex_local"), type: "external_only", models: [{ id: "x", label: "X" }] });
+    try {
+      await expect(refreshAdapterModels("external_only")).resolves.toEqual([{ id: "x", label: "X" }]);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("external_only");
+    }
   });
 
   it("uses a custom Codex adapter's model and refresh hooks", async () => {

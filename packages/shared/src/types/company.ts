@@ -12,7 +12,17 @@ export interface InteractionResolverKindGovernance {
 
 export type InteractionResolverGovernance = Partial<
   Record<IssueThreadInteractionKind, InteractionResolverKindGovernance>
->;
+> & {
+  /** STUDIO-0089: a question between roles left without an answer. */
+  unansweredAgentQuestion?: { enabled?: boolean; relaunchAfterMinutes?: number; managerAfterMinutes?: number };
+  /** STUDIO-0128: the owner receives only decisions (technical-gesture routing, CEO reviews of what waits on a person). */
+  ownerAttention?: {
+    enabled?: boolean;
+    technicalGestureAgentId?: string | null;
+    unansweredCardAfterMinutes?: number;
+    personBlockerAfterMinutes?: number;
+  };
+};
 
 export interface Company {
   id: string;

@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, StrictMode, useState, type ComponentProps, type ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -13,6 +15,16 @@ import { parsePlanCommand, parseRunnerGoalCommand, TaskChatComposer } from "./Ta
 import { parseSwarmCommand, planSubmission, swarmRunSettingsRefusal } from "./composer-commands";
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
+import { BIG_DECISION_QUESTION_SET, BIG_DECISION_TITLE } from "./decision-card-fixture";
+import { MemoryRouter } from "@/lib/router";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import {
+  pendingAskUserQuestionsInteraction,
+  pendingRequestCheckboxConfirmationInteraction,
+} from "@/fixtures/issueThreadInteractionFixtures";
+import type { IssueThreadInteraction } from "@/lib/issue-thread-interactions";
+import { TaskChatInteractionCard } from "./TaskChatInteractionCard";
+import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueWorkMode } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
@@ -3257,6 +3269,232 @@ describe("TaskChatComposer", () => {
   });
 
   describe("composer takeovers", () => {
+    describe("folding a docked decision card (STUDIO-0133)", () => {
+      function bigTakeover(id = "interaction:big-decision") {
+        return {
+          id,
+          label: BIG_DECISION_TITLE,
+          pendingCount: 1,
+          inlineSkip: true,
+          content: (
+            <QuestionForm
+              id={id}
+              questionSet={BIG_DECISION_QUESTION_SET}
+              draftKey={`paperclip:task-input:test:${id}`}
+              onSubmit={vi.fn()}
+            />
+          ),
+          onDismiss: vi.fn(),
+          onSkip: vi.fn(),
+        };
+      }
+      // Links in the card context render inside the router and the query client.
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      function renderComposer(props: ComponentProps<typeof TaskChatComposer>) {
+        render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <TooltipProvider>
+                <TaskChatComposer {...props} />
+              </TooltipProvider>
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      }
+      const card = () => container.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover"]')!;
+      const collapseButton = () =>
+        container.querySelector<HTMLButtonElement>(`button[aria-label="Collapse ${BIG_DECISION_TITLE}"]`);
+      const reopenButton = () =>
+        container.querySelector<HTMLButtonElement>(`button[aria-label="Reopen ${BIG_DECISION_TITLE}"]`);
+      const choice = (label: string) =>
+        Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
+          .find((button) => button.textContent?.includes(label))!;
+      const otherEditor = () =>
+        container.querySelector<HTMLElement>('[data-testid="question-other-answer-composer"] [data-testid="mdx-editor"]');
+
+      it.each([false, true])("reads a big card in one scroll with its answer buttons kept in view (mobile=%s)", (mobile) => {
+        renderComposer({ onAdd: vi.fn(), workMode: "standard", mobile, takeover: bigTakeover() });
+        const section = card();
+        expect(section.dataset.collapsed).toBe("false");
+        expect(section.className).toContain("overflow-y-auto");
+        expect(section.className).toContain("overscroll-contain");
+        expect(section.className).toContain(mobile ? "tc-takeover-mobile-bounded" : "max-h-(--tc-interaction-card-max-h)");
+        expect(section.className).not.toContain("overflow-visible");
+        // The card is the only scroll: nothing inside it scrolls on its own.
+        expect(section.querySelectorAll('[class*="overflow-auto"], [class*="overflow-y-auto"], [class*="max-h-"]')).toHaveLength(0);
+        expect(section.textContent).toContain("My advice");
+        const actions = section.querySelector<HTMLElement>('[data-testid="question-form-actions"]')!;
+        expect(actions.className.split(" ")).toEqual(expect.arrayContaining(["sticky", "bottom-0", "bg-card"]));
+        expect(actions.textContent).toContain("Submit answers");
+        const header = section.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-header"]')!;
+        expect(header.className.split(" ")).toEqual(expect.arrayContaining(["sticky", "top-0"]));
+        expect(header.contains(collapseButton())).toBe(true);
+      });
+
+      it("gives the open card of a phone the visible chat height less the safe areas and the room of the input", () => {
+        const css = readFileSync(resolve(__dirname, "../../index.css"), "utf8");
+        const rule = css.match(/\.tc-takeover-mobile-bounded \{([^}]*)\}/)?.[1];
+        // The chat shell sets the viewport height, which shrinks with the keyboard; never below 12rem.
+        expect(rule).toContain("max-height: max(12rem, calc(var(--mobile-chat-viewport-height, 100dvh) - var(--sz-safe-top) - var(--sz-safe-bottom) - 15rem))");
+      });
+
+      it("folds to one bar that names the card, keeps the input usable, and reopens with the choice kept", async () => {
+        const takeover = bigTakeover();
+        renderComposer({ onAdd: vi.fn(), workMode: "standard", takeover });
+        flushSync(() => choice("I have a problem").click());
+        expect(choice("I have a problem").getAttribute("aria-checked")).toBe("true");
+        const collapse = collapseButton()!;
+        expect(collapse.getAttribute("aria-expanded")).toBe("true");
+        expect(collapse.textContent).toContain("Collapse");
+        flushSync(() => collapse.click());
+
+        expect(card().dataset.collapsed).toBe("true");
+        expect(card().className).not.toContain("overflow-y-auto");
+        expect(card().querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-body"]')!.classList.contains("hidden")).toBe(true);
+        expect(collapseButton()).toBeNull();
+        const reopen = reopenButton()!;
+        expect(reopen.getAttribute("aria-expanded")).toBe("false");
+        expect(reopen.className).toContain("min-h-11");
+        expect(reopen.textContent).toContain(BIG_DECISION_TITLE);
+        expect(reopen.querySelector('[data-testid="collapsed-decision-pending"]')?.textContent).toBe("Pending");
+        // The X keeps its place and its behaviour.
+        const dismiss = container.querySelector<HTMLButtonElement>(`button[aria-label="Dismiss ${BIG_DECISION_TITLE}"]`)!;
+        expect(dismiss).not.toBeNull();
+        // Folded, the thread input takes a normal comment.
+        typeText("A comment while the card is folded");
+        expect(editable().textContent).toBe("A comment while the card is folded");
+
+        flushSync(() => reopen.click());
+        expect(card().dataset.collapsed).toBe("false");
+        expect(card().querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-body"]')!.classList.contains("hidden")).toBe(false);
+        expect(choice("I have a problem").getAttribute("aria-checked")).toBe("true");
+        expect(collapseButton()!.getAttribute("aria-expanded")).toBe("true");
+        flushSync(() => dismiss.click());
+        expect(takeover.onDismiss).toHaveBeenCalledTimes(1);
+      });
+
+      it("keeps a free answer typed before folding, also after a reload", async () => {
+        renderComposer({ onAdd: vi.fn(), workMode: "standard", takeover: bigTakeover() });
+        flushSync(() =>
+          Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
+            .find((button) => button.textContent?.trim() === "Other")!.click(),
+        );
+        await flushAsync();
+        const editor = otherEditor()!;
+        flushSync(() => {
+          editor.textContent = "machine four does not answer";
+          editor.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        flushSync(() => collapseButton()!.click());
+        expect(otherEditor()).toBe(editor);
+        flushSync(() => reopenButton()!.click());
+        expect(otherEditor()).toBe(editor);
+        expect(editor.textContent).toBe("machine four does not answer");
+
+        // A reload brings the card back folded, and its draft back on reopening.
+        flushSync(() => collapseButton()!.click());
+        flushSync(() => root?.unmount());
+        root = createRoot(container);
+        renderComposer({ onAdd: vi.fn(), workMode: "standard", takeover: bigTakeover() });
+        expect(card().dataset.collapsed).toBe("true");
+        flushSync(() => reopenButton()!.click());
+        await flushAsync();
+        expect(otherEditor()?.textContent).toBe("machine four does not answer");
+      });
+
+      it("remembers the fold per card: a new card arrives open", () => {
+        renderComposer({ onAdd: vi.fn(), workMode: "standard", takeover: bigTakeover("interaction:first") });
+        flushSync(() => collapseButton()!.click());
+        expect(card().dataset.collapsed).toBe("true");
+        expect(JSON.parse(localStorage.getItem("paperclip:decision-card-collapsed:v1") ?? "{}"))
+          .toHaveProperty(["composer:interaction:first"]);
+
+        renderComposer({ onAdd: vi.fn(), workMode: "standard", takeover: bigTakeover("interaction:second") });
+        expect(card().dataset.collapsed).toBe("false");
+        expect(collapseButton()).not.toBeNull();
+
+        renderComposer({ onAdd: vi.fn(), workMode: "standard", takeover: bigTakeover("interaction:first") });
+        expect(card().dataset.collapsed).toBe("true");
+      });
+
+      /** Elements between a sticky row and the card's scroll that would become its scroll container. */
+      function scrollBoxesBetween(row: Element, scroller: Element): string[] {
+        expect(scroller.contains(row)).toBe(true);
+        const boxes: string[] = [];
+        for (let node = row.parentElement; node && node !== scroller; node = node.parentElement) {
+          const tokens = (node.getAttribute("class") ?? "").split(/\s+/);
+          if (tokens.some((token) => /^overflow(-[xy])?-(hidden|auto|scroll)$/.test(token))) {
+            boxes.push(`${node.tagName.toLowerCase()}.${tokens.join(".")}`);
+          }
+        }
+        return boxes;
+      }
+      function interactionTakeover(interaction: IssueThreadInteraction) {
+        return {
+          ...bigTakeover(`interaction:${interaction.id}`),
+          content: (
+            <TaskChatInteractionCard
+              item={{ id: `interaction:${interaction.id}`, kind: "interaction", interaction }}
+              presentation="takeover"
+              draftKey={`paperclip:task-input:test:${interaction.id}`}
+              onSubmitInteractionAnswers={vi.fn()}
+              onAcceptInteraction={vi.fn()}
+              onRejectInteraction={vi.fn()}
+            />
+          ),
+        };
+      }
+
+      it.each([
+        ["a question set", () => bigTakeover(), '[data-testid="question-form-actions"]'],
+        ["a durable question card", () => interactionTakeover(pendingAskUserQuestionsInteraction), '[data-testid="question-form-actions"]'],
+        ["a checkbox confirmation", () => interactionTakeover(pendingRequestCheckboxConfirmationInteraction), '[data-testid="interaction-action-row"]'],
+        ["a runtime question", () => ({
+          ...bigTakeover("runtime:run-1:question-1"),
+          content: (
+            <TaskChatProtocolCard
+              presentation="takeover"
+              onRuntimeRequestDecision={vi.fn()}
+              item={{
+                id: "runtime-question", kind: "protocol", surface: "runtime_request", runId: "run-1",
+                requestId: "question-1", requestKind: "runtime", turnId: "turn-1",
+                requestType: "input", status: "pending", prompt: "Pick one.", choices: [], fields: [],
+                questionSet: BIG_DECISION_QUESTION_SET,
+              }}
+            />
+          ),
+        }), '[data-testid="question-form-actions"]'],
+      ] as const)("keeps the answer row of %s stuck to the docked card's own scroll", (_name, takeover, rowSelector) => {
+        renderComposer({ onAdd: vi.fn(), workMode: "standard", takeover: takeover() });
+        const scroller = card();
+        expect(scroller.className.split(" ")).toContain("overflow-y-auto");
+        const row = scroller.querySelector(rowSelector)!;
+        expect(row).not.toBeNull();
+        expect(row.className.split(" ")).toEqual(expect.arrayContaining(["sticky", "bottom-0"]));
+        // Any clipping or scrolling box in between would hold the row at its own
+        // end instead of the visible bottom of the card (seen on the bench).
+        expect(scrollBoxesBetween(row, scroller)).toEqual([]);
+        const header = scroller.querySelector('[data-testid="task-chat-composer-takeover-header"]')!;
+        expect(scrollBoxesBetween(header, scroller)).toEqual([]);
+      });
+
+      it("stays usable when device storage is unavailable", () => {
+        const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("blocked"); });
+        const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
+        try {
+          renderComposer({ onAdd: vi.fn(), workMode: "standard", takeover: bigTakeover() });
+          expect(card().dataset.collapsed).toBe("false");
+          flushSync(() => collapseButton()!.click());
+          expect(card().dataset.collapsed).toBe("true");
+          flushSync(() => reopenButton()!.click());
+          expect(card().dataset.collapsed).toBe("false");
+        } finally {
+          getItem.mockRestore();
+          setItem.mockRestore();
+        }
+      });
+    });
+
     it.each([false, true])("keeps the interaction card visible while sending a normal message (mobile=%s)", async (mobile) => {
       const onAdd = vi.fn().mockResolvedValue(undefined);
       renderComposer({
@@ -3427,7 +3665,8 @@ describe("TaskChatComposer", () => {
       expect(body()?.classList.contains("hidden")).toBe(true);
       expect(body()?.textContent).toContain("Which approach?");
       expect(header()?.textContent).toContain("Questions");
-      const expand = header()?.querySelector<HTMLButtonElement>('button[aria-label="Expand Questions"]');
+      // STUDIO-0133: folded, the card is one bar that reopens it.
+      const expand = header()?.querySelector<HTMLButtonElement>('button[aria-label="Reopen Questions"]');
       expect(expand?.getAttribute("aria-expanded")).toBe("false");
       expect(header()?.querySelector('button[aria-label="Dismiss Questions"]')).not.toBeNull();
 

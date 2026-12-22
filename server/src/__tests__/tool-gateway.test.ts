@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { LiveEvent } from "@paperclipai/shared";
 import { requestConfirmationPayloadSchema } from "@paperclipai/shared";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
@@ -56,6 +56,8 @@ import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat.js";
 import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
 import type { ToolMcpGatewayTokenAction } from "@paperclipai/shared";
 import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { createAssignedMcpTools } from "../services/native-runtime/assigned-mcp-tools.js";
 import { mcpGatewayProtocolRoutes, toolGatewayRoutes } from "../routes/tool-gateway.js";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -465,6 +467,34 @@ function expectGatewayError(error: unknown, status: number, reasonCode: string) 
 function tamperToken(token: string) {
   const replacement = token.endsWith("A") ? "B" : "A";
   return `${token.slice(0, -1)}${replacement}`;
+}
+
+function createPluginToolDispatcher(
+  results: Record<string, { content?: string; data?: unknown; error?: string }>,
+): PluginToolDispatcher {
+  return {
+    initialize: async () => {},
+    teardown: () => {},
+    listToolsForAgent: () => Object.keys(results).map((name) => ({
+      name,
+      displayName: name,
+      description: "Plugin tool fixture.",
+      parametersSchema: { type: "object" },
+      pluginId: "demo-plugin",
+    })),
+    getTool: () => null,
+    executeTool: async (tool) => ({
+      pluginId: "demo-plugin",
+      toolName: tool.split(":")[1]!,
+      result: results[tool]!,
+    }),
+    registerPluginTools: () => {},
+    unregisterPluginTools: () => {},
+    toolCount: () => Object.keys(results).length,
+    getRegistry: () => {
+      throw new Error("not used");
+    },
+  };
 }
 
 function createTestToolGatewayService(db: Db, options: ToolGatewayServiceOptions = {}) {
@@ -3419,6 +3449,81 @@ rl.on("line", (line) => {
     }
   });
 
+  it("STUDIO-0015 end to end: a chat-woken run of a requester without a grant reads through the assigned gateway with the owner's delegation", async () => {
+    const originalApiUrl = process.env.PAPERCLIP_API_URL;
+    process.env.PAPERCLIP_API_URL = "http://paperclip.example.test";
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    await createActiveMember(db, company.id, "owner");
+    await createActiveMember(db, company.id, "requester");
+    // As in production: an external chat message wakes the agent as an assignment, its author is the responsible user.
+    await db.update(heartbeatRuns).set({ responsibleUserId: "requester", invocationSource: "assignment", triggerDetail: "system" })
+      .where(eq(heartbeatRuns.id, run.id));
+    const fake = await startFakeRemoteMcpServer((fakeRequest) => ({
+      body: { jsonrpc: "2.0", id: fakeRequest.body?.id, result: { content: [{ type: "text", text: "page found" }] } },
+    }));
+    try {
+      const { connection, application, catalogEntry } = await createRemoteMcpTool(db, company.id, {
+        url: fake.url, toolName: "notion-search", riskLevel: "read",
+      });
+      await db.insert(toolCatalogEntries).values({
+        ...catalogEntry, id: undefined, name: `notion-update-page-${randomUUID()}`, toolName: "notion-update-page",
+        riskLevel: "write", isReadOnly: false, isWrite: true, versionHash: randomUUID(), createdAt: undefined, updatedAt: undefined,
+      } as typeof toolCatalogEntries.$inferInsert);
+      await db.update(toolConnections).set({ credentialPolicy: "per_user" }).where(eq(toolConnections.id, connection.id));
+      await db.delete(connectionGrants).where(eq(connectionGrants.connectionId, connection.id));
+      const [grant] = await db.insert(connectionGrants).values({
+        companyId: company.id, connectionId: connection.id, kind: "user",
+        subjectUserId: "owner", credentialSecretRefs: [], status: "active", isDefault: false,
+      }).returning();
+      const qualified = (toolName: string) => expectedConnectedToolName({
+        applicationKey: application.applicationKey, connectionId: connection.id, toolName });
+      // As in production (profile app:<connection> "Notion Reader"): one catalog entry allowed, bound to the agent.
+      const [profile] = await db.insert(toolProfiles).values({
+        companyId: company.id, profileKey: `app:${connection.id}`, name: "Notion Reader", defaultAction: "deny",
+      }).returning();
+      await db.insert(toolProfileEntries).values({
+        companyId: company.id, profileId: profile!.id, selectorType: "catalog_entry", effect: "include",
+        catalogEntryId: catalogEntry.id, connectionId: connection.id, applicationId: application.id,
+      });
+      await db.insert(toolProfileBindings).values({ companyId: company.id, profileId: profile!.id, targetType: "agent", targetId: agent.id });
+      await db.insert(toolConnectionInstalls).values({
+        companyId: company.id, connectionId: connection.id, targetType: "agent", targetId: agent.id,
+      });
+      const snapshot = await resolveNativeRuntimeMcpSnapshot({ db, agent, runId: run.id });
+      const runtime = await buildPaperclipRuntimeMcpServers({ db, agent, runId: run.id, expectedAssignmentDigest: snapshot.digest });
+      expect(runtime).toHaveLength(1);
+      expect(runtime[0]!.name).toBe("paperclip-assigned");
+      const app = createGatewayRouteApp(db, createTestToolGatewayService(db));
+      const endpoint = new URL(runtime[0]!.url!).pathname;
+      const rpc = (body: Record<string, unknown>) => request(app).post(endpoint).set("authorization", `Bearer ${runtime[0]!.token}`).send(body);
+      const listed = await rpc({ jsonrpc: "2.0", id: "list", method: "tools/list" }).expect(200);
+      const names = listed.body.result.tools.map((entry: { name: string }) => entry.name);
+      expect(names).toContain(qualified("notion-search"));
+      expect(names).not.toContain(qualified("notion-update-page")); // outside the profile: not offered
+      const search = () => rpc({ jsonrpc: "2.0", id: "call", method: "tools/call", params: { name: qualified("notion-search"), arguments: {} } });
+
+      // Before the delegation: the production failure of run 1dd8fd50.
+      const refused = await search().expect(409);
+      expect(refused.body.error.data).toMatchObject({ reasonCode: "user_authorization_required", actingUserId: "requester" });
+      expect(fake.requests).toHaveLength(0);
+
+      await db.insert(connectionGrantDelegations).values({ companyId: company.id, grantId: grant!.id, agentId: agent.id, createdByUserId: "owner" });
+      const read = await search().expect(200);
+      expect(read.body.result.content).toEqual([{ type: "text", text: "page found" }]);
+      expect(read.body.result.isError).toBe(false);
+      expect(fake.requests).toHaveLength(1);
+      const write = await rpc({ jsonrpc: "2.0", id: "write", method: "tools/call", params: { name: qualified("notion-update-page"), arguments: {} } });
+      expect(write.status === 200 ? write.body.result?.isError ?? write.body.error : write.body.error).toBeTruthy();
+      expect(fake.requests).toHaveLength(1);
+    } finally {
+      if (originalApiUrl === undefined) delete process.env.PAPERCLIP_API_URL;
+      else process.env.PAPERCLIP_API_URL = originalApiUrl;
+      await fake.close();
+    }
+  });
+
   it.each([
     { longIdentity: false, existing: false },
     { longIdentity: true, existing: false },
@@ -3793,6 +3898,96 @@ rl.on("line", (line) => {
       }))
         .rejects.toMatchObject({ status: 403, reasonCode: "grant_owner_membership_inactive" });
       expect(fake.requests).toHaveLength(2);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("STUDIO-0015: a delegation serves only its agent, connection and grant, and only without the responsible user's own grant", async () => {
+    const company = await createCompany(db);
+    const secretary = await createAgent(db, company.id);
+    const other = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, secretary.id);
+    const { run: otherRun } = await createIssueAndRun(db, company.id, other.id);
+    await createActiveMember(db, company.id, "owner");
+    await createActiveMember(db, company.id, "requester");
+    await db.update(heartbeatRuns).set({ responsibleUserId: "requester", invocationSource: "automation" })
+      .where(inArray(heartbeatRuns.id, [run.id, otherRun.id]));
+    const fake = await startFakeRemoteMcpServer((fakeRequest) => ({
+      body: { jsonrpc: "2.0", id: fakeRequest.body?.id, result: { content: [{ type: "text", text: "read" }] } },
+    }));
+    try {
+      // Two per_user connections owned by the same person; only the first is delegated.
+      const delegatedConnection = await createRemoteMcpTool(db, company.id, { url: fake.url, toolName: "search", riskLevel: "read" });
+      const otherConnection = await createRemoteMcpTool(db, company.id, { url: fake.url, toolName: "fetch", riskLevel: "read" });
+      // A write tool on the delegated connection, outside the agent's profile.
+      await db.insert(toolCatalogEntries).values({
+        ...delegatedConnection.catalogEntry, id: undefined, name: `update_page-${randomUUID()}`, toolName: "update_page",
+        riskLevel: "write", isReadOnly: false, isWrite: true, versionHash: randomUUID(), createdAt: undefined, updatedAt: undefined,
+      } as typeof toolCatalogEntries.$inferInsert);
+      const grants: Record<string, typeof connectionGrants.$inferSelect> = {};
+      for (const { connection } of [delegatedConnection, otherConnection]) {
+        await db.update(toolConnections).set({ credentialPolicy: "per_user" }).where(eq(toolConnections.id, connection.id));
+        grants[connection.id] = await db.insert(connectionGrants).values({
+          companyId: company.id, connectionId: connection.id, kind: "user", subjectUserId: "owner",
+          credentialSecretRefs: [], status: "active", isDefault: false,
+        }).returning().then((rows) => rows[0]!);
+      }
+      const qualified = (created: typeof delegatedConnection, toolName: string) => expectedConnectedToolName({
+        applicationKey: created.application.applicationKey, connectionId: created.connection.id, toolName });
+      await allowToolsForAgent(db, company.id, secretary.id, [qualified(delegatedConnection, "search"), qualified(otherConnection, "fetch")]);
+      await allowAllToolsForAgent(db, company.id, other.id);
+      const gateway = createTestToolGatewayService(db);
+      const call = async (runId: string, agentId: string, toolName: string) => {
+        const session = await gateway.createSession({ companyId: company.id, agentId, runId });
+        const listed = await gateway.listToolsForSession(session.token);
+        const created = toolName === "fetch" ? otherConnection : delegatedConnection;
+        const tool = listed.find((item) => item.providerType === "mcp_remote_http" && item.name === qualified(created, toolName));
+        if (!tool) return { listed: false as const };
+        return gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: {} });
+      };
+      const authorizationRequired = { status: 409, reasonCode: "user_authorization_required" };
+
+      // Before any delegation: refused, nothing reaches the provider.
+      await expect(call(run.id, secretary.id, "search")).rejects.toMatchObject(authorizationRequired);
+      expect(fake.requests).toHaveLength(0);
+
+      // The owner delegates the first connection's grant to the secretary only.
+      await db.insert(connectionGrantDelegations).values({
+        companyId: company.id, grantId: grants[delegatedConnection.connection.id]!.id, agentId: secretary.id, createdByUserId: "owner",
+      });
+      await expect(call(run.id, secretary.id, "search")).resolves.toMatchObject({ status: "completed", result: { content: "read" } });
+      expect(fake.requests).toHaveLength(1);
+
+      // The profile still decides which tools exist: the write tool is not offered.
+      await expect(call(run.id, secretary.id, "update_page")).resolves.toEqual({ listed: false });
+      // Another per_user connection of the same owner, not delegated: unchanged.
+      await expect(call(run.id, secretary.id, "fetch")).rejects.toMatchObject(authorizationRequired);
+      // Another agent of the same responsible user: unchanged.
+      await expect(call(otherRun.id, other.id, "search")).rejects.toMatchObject(authorizationRequired);
+      expect(fake.requests).toHaveLength(1);
+
+      // A fallback policy keeps its own path: the delegation is not used for an attributed run.
+      await db.update(toolConnections).set({ credentialPolicy: "per_user_with_fallback" }).where(eq(toolConnections.id, delegatedConnection.connection.id));
+      await call(run.id, secretary.id, "search").catch(() => undefined);
+      await db.update(toolConnections).set({ credentialPolicy: "per_user" }).where(eq(toolConnections.id, delegatedConnection.connection.id));
+
+      // The owner leaves: the delegation stops serving.
+      await db.update(companyMemberships).set({ status: "suspended" }).where(and(
+        eq(companyMemberships.companyId, company.id), eq(companyMemberships.principalId, "owner"),
+      ));
+      const before = fake.requests.length;
+      await expect(call(run.id, secretary.id, "search")).rejects.toMatchObject({ status: 403, reasonCode: "grant_owner_membership_inactive" });
+      expect(fake.requests).toHaveLength(before);
+
+      // A responsible user with a grant of their own keeps using it, delegation or not:
+      // the suspended owner's delegation is never consulted.
+      await db.insert(connectionGrants).values({
+        companyId: company.id, connectionId: delegatedConnection.connection.id, kind: "user", subjectUserId: "requester",
+        credentialSecretRefs: [], status: "active", isDefault: false,
+      });
+      await expect(call(run.id, secretary.id, "search")).resolves.toMatchObject({ status: "completed" });
+      expect(fake.requests).toHaveLength(before + 1);
     } finally {
       await fake.close();
     }
@@ -7373,6 +7568,209 @@ rl.on("line", (line) => {
         parameters: { id: "1" },
       }),
     ]);
+  });
+
+  it("returns spec-valid MCP results for plugin tools over the gateway protocol", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const results: Record<string, { content?: string; data?: unknown; error?: string }> = {
+      "demo-plugin:structured": { content: "structured ok", data: { ok: true } },
+      "demo-plugin:text_only": { content: "text only" },
+      "demo-plugin:failing": { error: "plugin refused the call" },
+      "demo-plugin:empty_error": { error: "", content: "ignored on failure" },
+    };
+    const dispatcher = createPluginToolDispatcher(results);
+
+    const gateway = createTestToolGatewayService(db, { pluginToolDispatcher: dispatcher });
+    await grantLegacyPluginTools(db, company.id, "demo-plugin");
+    const profile = await allowToolsForAgent(db, company.id, agent.id, Object.keys(results));
+    const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+
+    await expect(gateway.executeTool({
+      sessionToken: session.token,
+      tool: "demo-plugin:structured",
+      parameters: {},
+    })).resolves.toMatchObject({
+      status: "completed",
+      result: { content: "structured ok", data: { ok: true } },
+    });
+
+    const created = await gateway.createNamedGateway({
+      companyId: company.id,
+      body: { name: "Plugin MCP surface", profileId: profile.id },
+    });
+    const app = createGatewayRouteApp(db, gateway);
+    const endpoint = `/mcp/gateways/${created.gatewayPublicId}`;
+
+    const rest = await request(app)
+      .post("/api/tool-gateway/tools/call")
+      .set("x-paperclip-tool-gateway-token", session.token)
+      .send({ tool: "demo-plugin:structured", parameters: {} })
+      .expect(200);
+    expect(rest.body).toMatchObject({ status: "completed" });
+    expect(rest.body.result).toEqual({ content: "structured ok", data: { ok: true } });
+
+    const structured = await request(app)
+      .post(endpoint)
+      .set("authorization", `Bearer ${session.token}`)
+      .send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "demo-plugin:structured", arguments: {} } })
+      .expect(200);
+    expect(structured.body.result).toEqual({
+      content: [{ type: "text", text: "structured ok" }],
+      structuredContent: { ok: true },
+      isError: false,
+    });
+
+    const textOnly = await request(app)
+      .post(endpoint)
+      .set("authorization", `Bearer ${session.token}`)
+      .send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "demo-plugin:text_only", arguments: {} } })
+      .expect(200);
+    expect(textOnly.body.result).toEqual({
+      content: [{ type: "text", text: "text only" }],
+      isError: false,
+    });
+    expect(textOnly.body.result).not.toHaveProperty("structuredContent");
+
+    const failing = await request(app)
+      .post(endpoint)
+      .set("authorization", `Bearer ${session.token}`)
+      .send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "demo-plugin:failing", arguments: {} } })
+      .expect(200);
+    expect(failing.body.result).toEqual({
+      content: [{ type: "text", text: "plugin refused the call" }],
+      isError: true,
+    });
+
+    const emptyError = await request(app)
+      .post(endpoint)
+      .set("authorization", `Bearer ${session.token}`)
+      .send({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "demo-plugin:empty_error", arguments: {} } })
+      .expect(200);
+    expect(emptyError.body.result).toEqual({
+      content: [{ type: "text", text: "ignored on failure" }],
+      isError: true,
+    });
+  });
+
+  it("STUDIO-0033: returns a plugin tool that throws as an MCP tool error, and keeps worker outages as failures", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const refusal = "ticket must be the Paperclip issue id (a UUID); received \"TR-702\".";
+    const failures: Record<string, JsonRpcCallError> = {
+      "demo-plugin:throwing": new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: refusal }),
+      "demo-plugin:scope_denied": new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED, message: "Missing or unknown invocation scope" }),
+      "demo-plugin:worker_down": new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_UNAVAILABLE, message: "Worker process exited" }),
+    };
+    const dispatcher = createPluginToolDispatcher(Object.fromEntries(Object.keys(failures).map(name => [name, {}])));
+    dispatcher.executeTool = async (tool) => { throw failures[tool]!; };
+    const gateway = createTestToolGatewayService(db, { pluginToolDispatcher: dispatcher });
+    await grantLegacyPluginTools(db, company.id, "demo-plugin");
+    const profile = await allowToolsForAgent(db, company.id, agent.id, Object.keys(failures));
+    const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+    const created = await gateway.createNamedGateway({
+      companyId: company.id,
+      body: { name: "Plugin failure surface", profileId: profile.id },
+    });
+    const app = createGatewayRouteApp(db, gateway);
+    const call = (id: number, name: string) => request(app)
+      .post(`/mcp/gateways/${created.gatewayPublicId}`)
+      .set("authorization", `Bearer ${session.token}`)
+      .send({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: {} } });
+
+    const throwing = await call(1, "demo-plugin:throwing").expect(200);
+    expect(throwing.body).toEqual({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: refusal }], isError: true } });
+    const scopeDenied = await call(2, "demo-plugin:scope_denied").expect(200);
+    expect(scopeDenied.body.result).toEqual({ content: [{ type: "text", text: "Missing or unknown invocation scope" }], isError: true });
+    const workerDown = await call(3, "demo-plugin:worker_down");
+    expect(workerDown.status).toBe(500);
+    expect(workerDown.body).not.toHaveProperty("result");
+
+    const invocations = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, company.id));
+    expect(invocations.map(row => [row.toolName, row.status, row.errorCode]).sort()).toEqual([
+      ["demo-plugin:scope_denied", "failed", "tool_error"],
+      ["demo-plugin:throwing", "failed", "tool_error"],
+      ["demo-plugin:worker_down", "failed", "tool_execution_failed"],
+    ]);
+
+    // A native run gets the plugin's message too: toolReportedError reads it
+    // from the refusal detail, not from the error message.
+    const named = await gateway.createNamedGateway({
+      companyId: company.id,
+      body: { name: "Plugin failure surface (native)", profileId: profile.id, agentId: agent.id },
+    });
+    const token = await gateway.createNamedGatewayToken({
+      companyId: company.id,
+      gatewayId: named.id,
+      body: { name: "Native Runner", subjectType: "heartbeat_run", subjectId: run.id, clientLabel: "Native Runner", ownerNote: "" },
+    });
+    const assigned = await createAssignedMcpTools({ gateway, gatewayPublicId: named.gatewayPublicId, bearerToken: token.token });
+    const page = await assigned.execute({ tool: "paperclip_search_assigned_tools", arguments: { query: "throwing" } }) as { tools: Array<{ name: string }> };
+    const nativeName = page.tools.find(tool => tool.name === nativeAssignedToolName("demo-plugin:throwing"))?.name;
+    expect(nativeName).toBeDefined();
+    await expect(assigned.execute({ tool: nativeName!, arguments: {} }))
+      .rejects.toMatchObject({ reasonCode: "tool_error", message: `assigned_tool_error: ${refusal}` });
+  });
+
+  describe.each([undefined, "on_demand"] as const)("assigned plugin tools for the native Runner (%s)", (delivery) => {
+    it.each([
+      { result: { data: { ok: true } }, errorMessage: undefined },
+      { result: { error: "plugin refused the call" }, errorMessage: "plugin refused the call" },
+      { result: { error: "", content: "ignored on failure" }, errorMessage: "The assigned tool returned an error." },
+    ])("delivers plugin results through the assigned gateway: $result", async ({ result, errorMessage }) => {
+      const company = await createCompany(db);
+      const agent = await createAgent(db, company.id);
+      const { run } = await createIssueAndRun(db, company.id, agent.id);
+      const toolName = "demo-plugin:assigned";
+      const dispatcher = createPluginToolDispatcher({ [toolName]: result });
+      const executeTool = vi.spyOn(dispatcher, "executeTool");
+      const gateway = createTestToolGatewayService(db, { pluginToolDispatcher: dispatcher });
+      await grantLegacyPluginTools(db, company.id, "demo-plugin");
+      const profile = await allowToolsForAgent(db, company.id, agent.id, [toolName]);
+      const named = await gateway.createNamedGateway({
+        companyId: company.id,
+        body: { name: "Assigned plugin surface", profileId: profile.id, agentId: agent.id },
+      });
+      const token = await gateway.createNamedGatewayToken({
+        companyId: company.id,
+        gatewayId: named.id,
+        body: {
+          name: "Native Runner",
+          subjectType: "heartbeat_run",
+          subjectId: run.id,
+          clientLabel: "Native Runner",
+          ownerNote: "",
+        },
+      });
+      const assigned = await createAssignedMcpTools({
+        gateway,
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: token.token,
+        delivery,
+      });
+      const page = await assigned.execute({
+        tool: "paperclip_search_assigned_tools",
+        arguments: { query: toolName },
+      }) as { tools: Array<{ name: string }> };
+      expect(page.tools).toHaveLength(1);
+      const name = page.tools[0]!.name;
+      const call = delivery === "on_demand"
+        ? { tool: "paperclip_call_assigned_tool", arguments: { name, arguments: {} } }
+        : { tool: name, arguments: {} };
+
+      if (typeof result.error === "string") {
+        await expect(assigned.execute(call)).rejects.toMatchObject({ reasonCode: "tool_error", status: 502, message: errorMessage });
+      } else {
+        await expect(assigned.execute(call)).resolves.toEqual({ data: { ok: true } });
+      }
+      expect(executeTool).toHaveBeenCalledExactlyOnceWith(toolName, {}, expect.objectContaining({
+        companyId: company.id,
+        agentId: agent.id,
+        runId: run.id,
+      }));
+    });
   });
 
   it("rejects caller-supplied issue context outside the run company", async () => {

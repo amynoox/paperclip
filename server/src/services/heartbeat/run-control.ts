@@ -11,6 +11,7 @@ import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseRele
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
 import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-retry.js";
+import { PAUSE_RESUME_RETRY_KEY_PREFIX, notePauseCutWorkStillWaiting, pauseCutWorkRequestMayStart, recordPauseCutWorkContinued } from "../pause-resume-continuation.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { pendingCaseHandoffForRun, cancelCaseHandoffsForIssue, isCaseHandoffSourceReleased } from "./case-handoff-lifecycle.js";
@@ -59,7 +60,7 @@ import {
   undeliveredLegacyUserCommentIds,
 } from "../explicit-native-continuation.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
-import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
+import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation, settlePreDispatchCancellationHolds } from "../legacy-execution-recovery.js";
 import {
   executionBlockerPredicate,
   getExecutionBlocker,
@@ -101,6 +102,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { markCancelledBeforeProcessLaunch, markStopsBeforeDispatchGate } from "../pre-dispatch-cancellation.js";
 import {
   type EnvironmentLeaseStatus,
 } from "@paperclipai/shared";
@@ -189,7 +191,9 @@ async function withBudgetStopDelivery<T>(db: Db, work: () => Promise<T>): Promis
 
 /** `preservePauseDeferred`: the stop comes from a pause, which keeps the
  * messages it deferred for delivery once the pause lifts. */
-export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?: string };
+export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?: string;
+  /** STUDIO-0043: the stop proof of a pause (agent-execution-stop.ts pauseStop). */
+  pauseStop?: boolean };
 
 /** Cancellation shares executor ownership and delegates lifecycle and admission effects. */
 
@@ -313,6 +317,10 @@ export type CancelRunOptions = {
     terminationGraceMs?: number;
     /** Caller is immediately scheduling an explicit successor path. */
     suppressImmediateRecovery?: boolean;
+    /** STUDIO-0066: the request that cancels this run comes from the run itself
+     * (an agent handing its task over, or cancelling it). Close the run at once, but
+     * let its provider receive the answer and end its turn: no signal, no abort. */
+    requestedByOwnTurn?: boolean;
     /** Settle a durable Stop. Only a fresh executor that exited before dispatch
      * can acknowledge it without waiting for another controller. */
     nativeStopRecovery?: { exitedBeforeDispatch: boolean };
@@ -383,6 +391,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     startNextQueuedRunForAgent,
     setRunStatus,
   } = dependencies;
+  // STUDIO-0158: once a run is marked as stopped before its process launch, the legacy hold made for it before the
+  // marker is settled at once. A failure is logged and never stops the stop path; the sweep at start settles it later.
+  const settleMarkedRunHolds = async (runId: string) => {
+    await settlePreDispatchCancellationHolds(db, { runIds: [runId] }).catch((error: unknown) => {
+      logger.warn({ err: error, runId }, "Could not settle the hold of a run stopped before process launch");
+    });
+  };
 
   async function releaseEnvironmentLeasesForRun(input: {
     runId: string;
@@ -714,6 +729,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const pending = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}->'adapterInteractionWait' is null`,
       inArray(agentWakeupRequests.requestedByActorType, ["user", "system"]),
       requestId ? eq(agentWakeupRequests.id, requestId) : undefined,
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
@@ -940,7 +956,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         intent.actorId !== wake.requestedByActorId) return;
     const issueId = readNonEmptyString(wake.payload?.issueId);
     if (!issueId) return;
-    await enqueueWakeup(wake.agentId, { source: "on_demand", triggerDetail: "manual", reason: "task_retry",
+    // STUDIO-0074: a request filed at an agent's resume does not start a task its owner has blocked since, or that
+    // waits for a blocker. It stays kept.
+    if (!await pauseCutWorkRequestMayStart(db, { companyId, agentId: wake.agentId, issueId, retryRequestId: wake.id,
+      idempotencyKey: wake.idempotencyKey, cutRunId: intent.sourceRunId, actorId: intent.actorId,
+      actorSource: intent.actorSource })) return;
+    const run = await enqueueWakeup(wake.agentId, { source: "on_demand", triggerDetail: "manual", reason: "task_retry",
       requestedByActorType: "user", requestedByActorId: intent.actorId, taskRetryRequestId: wake.id,
       payload: { issueId }, contextSnapshot: { issueId, triggeredBy: "board", actorId: intent.actorId,
         responsibleUserId: intent.actorId },
@@ -954,6 +975,24 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (held?.status === "deferred_issue_execution"
       && parseObject(held.payload?.executionWait).reason === "finalizing_saved_result")
       await resumePreservedResultFinalization(db, companyId, intent.sourceRunId);
+    // STUDIO-0074: the Retry filed at an agent's resume for a run its pause cut says on the task that its run
+    // started, here where the run is created: at once, or later for a request the gate kept.
+    const startedRunId = readNonEmptyString((run as { id?: unknown } | null | undefined)?.id);
+    if (startedRunId && wake.idempotencyKey?.startsWith(PAUSE_RESUME_RETRY_KEY_PREFIX)) {
+      await recordPauseCutWorkContinued(db, { companyId, agentId: wake.agentId, issueId, retryRequestId: wake.id,
+        idempotencyKey: wake.idempotencyKey, cutRunId: intent.sourceRunId, actorId: intent.actorId,
+        actorSource: intent.actorSource, continuationRunId: startedRunId }).catch(err =>
+        logger.error({ err, companyId, issueId, requestId: wake.id, runId: startedRunId },
+          "the run that continues work a pause cut started, but its record on the task could not be written"));
+    }
+    // STUDIO-0074: still kept after this look. Past thirty minutes of waiting for the stop proof, the task says so, once.
+    if (!startedRunId && wake.idempotencyKey?.startsWith(PAUSE_RESUME_RETRY_KEY_PREFIX)) {
+      await notePauseCutWorkStillWaiting(db, { companyId, agentId: wake.agentId, issueId, retryRequestId: wake.id,
+        idempotencyKey: wake.idempotencyKey, cutRunId: intent.sourceRunId, actorId: intent.actorId,
+        actorSource: intent.actorSource }).catch(err =>
+        logger.error({ err, companyId, issueId, requestId: wake.id },
+          "a request that continues work a pause cut still waits, but its note on the task could not be written"));
+    }
   }
 
   async function resumeExecutionWaitComments(scope: DeferredReceiptRecoveryOptions = {}) {
@@ -991,6 +1030,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       ))), eq(agentWakeupRequests.status, "deferred_issue_execution"),
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
+        sql`${agentWakeupRequests.payload}->'adapterInteractionWait' is null`,
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
         lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
         notInArray(issues.status, ["done", "cancelled"])))
@@ -1514,12 +1554,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         throw pendingProcessCancellation.error;
       return getRun(run.id);
     }
-    const running = runningProcesses.get(run.id);
     const stopOwnership =
       run.runtimeMode !== "native"
         ? captureAdapterStopOwnership(run.id)
         : undefined;
     const control = stopOwnership?.control;
+    // STUDIO-0066: a legacy run that gives its own task away is waiting for the
+    // answer of that very request. Its process is left alone: it stays
+    // registered, still holds the task (the new assignee's wake is kept until it
+    // is gone), and no stop receipt is written for it. An adapter that owns its
+    // cancellation keeps its own Stop.
+    const finishesOwnTurn = options.requestedByOwnTurn === true && run.runtimeMode === "legacy" && !control;
+    const running = finishesOwnTurn ? undefined : runningProcesses.get(run.id);
     // Capture the existing adapter owner before waiting on the run lock. Then
     // atomically fence preparation and refresh the selected runtime, so Stop
     // cannot miss a native handoff that won after its first read.
@@ -1695,6 +1741,17 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                 parseObject(stopped.resultJson?.executionCancellation).state !==
                 "acknowledged"
               ) {
+                // STUDIO-0053: stopped while still preparing, before any process was launched:
+                // the stop is proven without a process acknowledgement.
+                const markedBeforeProcess = !running && await markCancelledBeforeProcessLaunch(db, run.id).catch((error: unknown) => {
+                  logger.warn({ err: error, runId: run.id }, "Could not record a stop before process launch");
+                  return false;
+                });
+                if (markedBeforeProcess) {
+                  // STUDIO-0158: a hold made before the marker no longer outlives it.
+                  await settleMarkedRunHolds(run.id);
+                  return { run: (await getRun(run.id)) ?? stopped, updated: false };
+                }
                 throw conflict(
                   "Execution ended, but provider termination could not be verified. Inspect the stopped run before continuing.",
                 );
@@ -1809,9 +1866,37 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           }
         }
       })();
-      const cancelled = cancellation.run;
-      if (cancelled?.status === "cancelled") {
+      let cancelled = cancellation.run;
+      // The steered session of a run that ends its own turn is closed by the
+      // controller lease, whose next renewal is refused for a cancelled run.
+      if (cancelled?.status === "cancelled" && !finishesOwnTurn) {
         abortRunPreparation(run.id, reason);
+      }
+      // STUDIO-0053: the server ended a stopped legacy run that had launched no process. A failure here must
+      // never skip the end-of-run effects below (ticket release, agent status, next queued run).
+      if (cancelled && control && !running && cancelled.status === "cancelled" && cancelled.runtimeMode === "legacy") {
+        try {
+          if (await markCancelledBeforeProcessLaunch(db, run.id)) {
+            cancelled = (await getRun(run.id)) ?? cancelled;
+            // STUDIO-0158: a hold made before the marker no longer outlives it.
+            await settleMarkedRunHolds(run.id);
+          }
+        } catch (error) {
+          logger.warn({ err: error, runId: run.id }, "Could not record a stop before process launch");
+        }
+      }
+      // STUDIO-0159: the same record for a legacy run stopped before the dispatch gate without any adapter control yet.
+      // Never for a run that made the request itself: its process exists.
+      if (cancelled && !control && !running && !finishesOwnTurn && cancelled.status === "cancelled" && cancelled.runtimeMode === "legacy" &&
+          cancelled.executionStage === "preparing") {
+        try {
+          if (await markStopsBeforeDispatchGate(db, { runId: run.id })) {
+            cancelled = (await getRun(run.id)) ?? cancelled;
+            await settleMarkedRunHolds(run.id);
+          }
+        } catch (error) {
+          logger.warn({ err: error, runId: run.id }, "Could not record a stop before the dispatch gate");
+        }
       }
 
       if (cancellation.updated && cancelled) {

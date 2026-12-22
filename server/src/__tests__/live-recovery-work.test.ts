@@ -1,4 +1,5 @@
 import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { BLOCKER_ATTENTION_WAKE_GRACE_MS } from "../services/recovery/blocker-attention-wakes.js";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { spawn } from "node:child_process";
@@ -13,6 +14,7 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { runningProcesses } from "../adapters/index.js";
 import { notifyLiveRunRecovery, notifyLiveResourceRecovery, notifyStrandedAgentStatus } from "../services/live-run-recovery-notifications.js";
 import { notifyExecutionRunWork } from "../services/execution-control-notifications.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
@@ -130,6 +132,19 @@ describe("residual recovery production matrix", () => {
     try { if (!vi.isFakeTimers()) vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] }); await vi.advanceTimersByTimeAsync(20 * 60_000); await immediate(); expect(queries).toEqual([]); }
     finally { db.$client.options.debug = prior; }
   }
+  /** STUDIO-0121: a task just blocked is looked at once more, at the end of its grace period, for the role to wake.
+   * Nobody takes wakes here, so that look is the last one: `quiet` right after it proves that nothing polls the task. */
+  async function blockedTaskLookedAtOnce() {
+    const looks = () => timeline.filter(event => Array.isArray(event) && event[0] === "pass" && event[1] === "blocked-task-review").length;
+    // The notices still pending, whose looks are 30 s apart at most.
+    await advance(31_000);
+    const due = deadlines.get("blocked-task-review")!();
+    expect(due).toBeGreaterThan(Date.now());
+    expect(due).toBeLessThanOrEqual(Date.now() + BLOCKER_ATTENTION_WAKE_GRACE_MS);
+    const before = looks();
+    await advance(due! - Date.now() + 1_000);
+    expect(looks()).toBe(before + 1);
+  }
   async function getRun(id: string) { return (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]; }
   async function getLease(id: string) { return (await db.select().from(environmentLeases).where(eq(environmentLeases.id, id)))[0]; }
   it("leaves configured idle and completed native history without a timer or SQL", async () => {
@@ -155,7 +170,7 @@ describe("residual recovery production matrix", () => {
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issue.id)))
       .toEqual([expect.objectContaining({ ownerType: "board", status: "active" })]);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
-    await quiet();
+    await blockedTaskLookedAtOnce(); await quiet();
   });
   it.each(["scoped remote retry", "startup"] as const)("reconstructs only the retry deadlines owed by %s", async mode => {
     const selected = await fixture(), other = await fixture();
@@ -775,6 +790,36 @@ describe("residual recovery production matrix", () => {
     await start(); await vi.waitFor(async () => expect((await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0].status).toBe("idle"));
     await quiet();
   });
+  // STUDIO-0132: on 2 Dec 2026 a Codex observability version probe key (`<runId>-observability-version`) in the
+  // process registry reached the `::uuid` list of the reconciliation, and every pass failed with "invalid input
+  // syntax for type uuid": no stranded agent status was settled. Only run ids enter the live-run exclusion list; a
+  // run id still executing here keeps its agent out, as before.
+  it("settles stranded agent status while the process registry holds probe keys that are not run ids", async () => {
+    const f = await fixture(), old = new Date(Date.now() - 6 * 60_000);
+    const [busy] = await db.insert(agents).values({ companyId: f.companyId, name: "Busy process", status: "running",
+      adapterType: "process", adapterConfig: f.agent.adapterConfig, runtimeConfig: f.agent.runtimeConfig, updatedAt: old }).returning();
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id, status: "succeeded", finishedAt: old });
+    const [busyRun] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: busy.id, status: "succeeded",
+      finishedAt: old }).returning();
+    const keys = [`${randomUUID()}-observability-version`, `codex-envtest-${Date.now()}-1f2e`,
+      `${busyRun.id}-observability-version`, busyRun.id];
+    for (const key of keys) runningProcesses.set(key, { child: undefined as never, graceSec: 0, processGroupId: null });
+    const status = async (agentId: string) => (await db.select().from(agents).where(eq(agents.id, agentId)))[0].status;
+    try {
+      await db.transaction(async tx => {
+        for (const agentId of [f.agent.id, busy.id]) await notifyStrandedAgentStatus(tx, { companyId: f.companyId, agentId });
+        await tx.update(agents).set({ status: "running", updatedAt: old }).where(eq(agents.id, f.agent.id));
+      });
+      await start(); await vi.waitFor(async () => expect(await status(f.agent.id)).toBe("idle"));
+      expect(await status(busy.id)).toBe("running");
+      runningProcesses.delete(busyRun.id);
+      await db.transaction(tx => notifyStrandedAgentStatus(tx, { companyId: f.companyId, agentId: busy.id }));
+      await vi.waitFor(async () => expect(await status(busy.id)).toBe("idle"));
+    } finally {
+      for (const key of keys) runningProcesses.delete(key);
+    }
+    await quiet();
+  });
   it("retains only skipped agent lock work until a lock-only transaction releases it", async () => {
     const f = await fixture(), old = new Date(Date.now() - 6 * 60_000);
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id, status: "succeeded", finishedAt: old });
@@ -1052,6 +1097,8 @@ describe("residual recovery production matrix", () => {
       phase: "retryable_failure", nextAttemptAt: new Date(Date.now() - 1_000) });
     await start(); await quiet();
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0].phase).toBe("retryable_failure");
+    // STUDIO-0076: a pause blocks no task of the paused role (the product blocked it during the pause).
+    if (gate === "agent") expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0].status).toBe("in_progress");
     const before = timeline.filter(event => Array.isArray(event) && event[0] === "finished" && event[1] === "native-process-sessions").length;
     if (gate === "agent") { await createAgentLifecycle(db).resumeAgent(f.agent.id); await lifecycleWorker.process(f.agent.id); }
     else await tree.releaseHold(f.companyId, f.issue.id, hold!.hold.id, { actor, reason: "Resume native recovery" });
@@ -1060,12 +1107,14 @@ describe("residual recovery production matrix", () => {
     while (timeline.filter(event => Array.isArray(event) && event[0] === "finished" && event[1] === "native-process-sessions").length <= before && performance.now() < deadline)
       await realDelay(5);
     expect(timeline.filter(event => Array.isArray(event) && event[0] === "finished" && event[1] === "native-process-sessions").length).toBeGreaterThan(before);
-    const expectedPhase = gate === "agent" ? "retryable_failure" : "terminal_failure";
+    // STUDIO-0076: the task was not blocked during the pause of its role, so the parked work is settled after the
+    // resume as it is after a released hold; the product left it parked behind the block of the pause.
+    const expectedPhase = "terminal_failure";
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0].phase).toBe(expectedPhase);
     if (gate === "agent") expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0].status).toBe("blocked");
     expect((await getRun(run.id)).errorCode).toBe("saved_native_failure");
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
-    await quiet();
+    await blockedTaskLookedAtOnce(); await quiet();
   });
   it("discovers an active lease from the ordinary terminal run commit before any lease write", async () => {
     const f = await fixture(), old = new Date(Date.now() - 6 * 60_000);

@@ -84,6 +84,7 @@ import {
   type RunProcessResult,
   type TerminalResultCleanupOptions,
 } from "./server-utils.js";
+import { isSshEngineRunId, sshEngineRecordStep } from "./ssh-engine-record.js";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import {
@@ -302,8 +303,13 @@ export interface AdapterExecutionTargetProcessOptions {
   onRuntimeProgress?: RuntimeStatusSink;
   onSpawn?: (meta: { pid: number; processGroupId: number | null; startedAt: string }) => Promise<void>;
   /** Trusted invocation observation, not a turn completion callback. Called only
-   * after local child close or a remotely observed exit, including nonzero exits. */
-  onProcessStopped?: () => void;
+   * after local child close or a remotely observed exit, including nonzero exits.
+   * STUDIO-0097: a prepared interactive process may hand what it saw of the engine's stop as its one argument
+   * (`paperclip.provider-stop-proof.v1`); the adapter passes it on to the host (`onProviderStopProof`). */
+  onProcessStopped?: (proof?: unknown) => void | Promise<void>;
+  /** STUDIO-0097: a prepared interactive process announces its engine as soon as it saw it start
+   * (`paperclip.provider-identity.v1`); the adapter passes it on to the host (`onProviderIdentity`). */
+  onProviderStarted?: (identity: unknown) => void | Promise<void>;
   terminalResultCleanup?: TerminalResultCleanupOptions;
   /**
    * Sandbox-only: factory from the Paperclip bridge handle that streams the
@@ -1519,6 +1525,7 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
   workspaceRemoteDir?: string;
   /** Sandbox transfer scratch, confined to the lease's reserved runtime tree. */
   runtimeRootDir?: string;
+  removeRuntimeRootOnRestore?: boolean;
   syncWorkspace?: boolean;
   privateRuntime?: boolean;
   retainRuntime?: boolean;
@@ -1559,6 +1566,11 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
    * temp workspace and pass `[]` so a failed restore does not stall the Test.
    */
   workspaceRestoreRetryDelaysMs?: readonly number[];
+  /**
+   * STUDIO-0162: the run's host signal. The SSH lane checks it between its
+   * preparation steps, so a run stopped while it prepares never goes on.
+   */
+  signal?: AbortSignal;
 }): Promise<PreparedAdapterExecutionTargetRuntime> {
   const target = input.target ?? { kind: "local" as const };
   if (target.kind === "local") {
@@ -1579,9 +1591,12 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
     const prepared = await prepareRemoteManagedRuntime({
       spec: target.spec,
       runId: input.runId,
+      signal: input.signal,
       adapterKey: input.adapterKey,
       workspaceLocalDir: input.workspaceLocalDir,
       workspaceRemoteDir: input.workspaceRemoteDir,
+      runtimeRootDir: input.runtimeRootDir,
+      removeRuntimeRootOnRestore: input.removeRuntimeRootOnRestore,
       syncWorkspace,
       privateRuntime: input.privateRuntime,
       retainRuntime: input.retainRuntime,
@@ -1914,7 +1929,14 @@ function buildBridgeResponseHeaders(response: Response): Record<string, string> 
   // server reads that header to map the 504 to a terminal 409. If the forward
   // drops the header, the server keeps the retryable 504 and a caller that
   // retries 5xx can repeat a mutation that already committed.
-  for (const key of ["content-type", "etag", "last-modified", "x-paperclip-bridge-outcome"]) {
+  // `server-timing` carries only closed phase names and durations, so a caller in
+  // the sandbox can read where the host spent the time of a slow read.
+  // `x-paperclip-idempotent-replay` tells a caller that re-sent a write with the
+  // same clientRequestId that the server returned the stored result.
+  for (const key of [
+    "content-type", "etag", "last-modified", "server-timing", "x-paperclip-bridge-outcome",
+    "x-paperclip-idempotent-replay",
+  ]) {
     const value = response.headers.get(key);
     if (value && value.trim().length > 0) out[key] = value.trim();
   }
@@ -2240,6 +2262,13 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
   // as one foreground session command further down instead, so skip this.
   if (!streamOutput) {
     await onLog("stdout", `[paperclip] Starting ACP process session bridge in ${describeAdapterExecutionTarget(target)}.\n`);
+    // Over ssh the wrapper leaves the record of its run on the machine, as every program started there does. The
+    // wrapper ends when its child has closed, so its end is the end of the run's program. The record is only read
+    // back to observe that end, never to signal or stop anything, so I3 holds. `$$` names the wrapper only in a shell
+    // of its own that becomes it.
+    const wrapperCommand = target.transport === "ssh" && isSshEngineRunId(input.runId)
+      ? `sh -c ${shellQuote(`${sshEngineRecordStep(input.runId)}; exec node ${shellQuote(remoteScriptPath)}`)}`
+      : `node ${shellQuote(remoteScriptPath)}`;
     const startResult = await runSandboxBridgeControlCommand(runner, {
       command: shellCommand,
       args: shellCommandArgs(
@@ -2249,7 +2278,7 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
           // wrapper and let it go; do not capture `$!`.
           `PAPERCLIP_PROCESS_SESSION_DIR=${shellQuote(sessionDir)} ` +
             Object.entries(commandEnv).map(([key, value]) => `${key}=${shellQuote(value)} `).join("") +
-            `nohup node ${shellQuote(remoteScriptPath)} >/dev/null 2>&1 < /dev/null &`,
+            `nohup ${wrapperCommand} >/dev/null 2>&1 < /dev/null &`,
         ].join("\n"),
       ),
       cwd: target.remoteCwd,
@@ -4998,6 +5027,16 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
     }
   }
 
+  // STUDIO-0082: a bridge of an earlier run that is still up in this very folder (kept after an unproven provider
+  // stop) is stopped whole before this one starts: its server on the machine, and its worker in this process, which
+  // would otherwise poll the same `requests/` folder and handle this run's requests a second time.
+  const folderKey = paperclipBridgeFolderKey(target, queueDir);
+  const previousBridge = livePaperclipBridgesByFolder.get(folderKey);
+  if (previousBridge) {
+    await onLog("stdout", "[paperclip] Stopping the callback bridge an earlier run kept in this folder before starting a new one.\n");
+    await previousBridge.stop().catch(() => undefined);
+  }
+
   let server: Awaited<ReturnType<typeof startSandboxCallbackBridgeServer>> | null = null;
   let worker: Awaited<ReturnType<typeof startSandboxCallbackBridgeWorker>> | null = null;
   try {
@@ -5054,6 +5093,27 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
     await onLog("stdout", "[paperclip] Sandbox run log streaming enabled for this run.\n");
   }
 
+  if (server.stoppedStalePid > 0) {
+    await onLog("stdout", `[paperclip] Stopped the callback bridge an earlier run had left in this folder (process ${server.stoppedStalePid}).\n`);
+  }
+
+  // The stop runs once: the bridge of a later run in the same folder, the end of this run and a deferred stop may
+  // each ask for it.
+  let stopping: Promise<void> | null = null;
+  const liveBridge = {
+    stop: (): Promise<void> => (stopping ??= (async () => {
+      if (livePaperclipBridgesByFolder.get(folderKey) === liveBridge) livePaperclipBridgesByFolder.delete(folderKey);
+      await Promise.allSettled([
+        server?.stop(),
+      ]);
+      await Promise.allSettled([
+        worker?.stop(),
+        bridgeAsset.cleanup(),
+      ]);
+    })()),
+  };
+  livePaperclipBridgesByFolder.set(folderKey, liveBridge);
+
   return {
     env: {
       PAPERCLIP_API_URL: server.baseUrl,
@@ -5062,14 +5122,15 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
       PAPERCLIP_BRIDGE_QUEUE_DIR: queueDir,
     },
     runLogTail,
-    stop: async () => {
-      await Promise.allSettled([
-        server?.stop(),
-      ]);
-      await Promise.allSettled([
-        worker?.stop(),
-        bridgeAsset.cleanup(),
-      ]);
-    },
+    stop: liveBridge.stop,
   };
+}
+
+// STUDIO-0082. The bridges of this server process that are still up on the queue path, by remote machine and bridge
+// folder. The runs of one worker-router reservation share their task folder, so a bridge kept after an unproven
+// provider stop and the bridge of the next run would otherwise be up in the same folder at once.
+const livePaperclipBridgesByFolder = new Map<string, { stop(): Promise<void> }>();
+
+function paperclipBridgeFolderKey(target: AdapterExecutionTarget, queueDir: string): string {
+  return JSON.stringify([adapterExecutionTargetSessionIdentity(target), queueDir]);
 }

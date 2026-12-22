@@ -1,5 +1,6 @@
 import express from "express";
 import request from "supertest";
+import { getTableName, type Table } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildIssueBlockersResolvedWakeStateKey,
@@ -16,7 +17,8 @@ import {
 // yet still below the 30s hook timeout.
 vi.setConfig({ testTimeout: 30000 });
 
-const mockWakeup = vi.hoisted(() => vi.fn(async () => undefined));
+const mockWakeup = vi.hoisted(() => vi.fn(async (): Promise<{ id: string } | null | undefined> => undefined));
+const mockLogActivity = vi.hoisted(() => vi.fn(async (_db: unknown, _input: Record<string, unknown>) => undefined));
 const mockFindExistingIssueBlockersResolvedWakeForReadyState = vi.hoisted(() => vi.fn(async () => null));
 const mockIssueService = vi.hoisted(() => ({
   getAncestors: vi.fn(),
@@ -99,7 +101,7 @@ vi.mock("../services/index.js", () => ({
     expireStaleRequestConfirmationsForIssueDocument: vi.fn(async () => []),
   }),
   issueService: () => mockIssueService,
-  logActivity: vi.fn(async () => undefined),
+  logActivity: mockLogActivity,
   projectService: () => ({
     getById: vi.fn(),
     listByIds: vi.fn(async () => []),
@@ -123,18 +125,24 @@ vi.mock("../services/issue-dependency-wakeups.js", async () => {
   };
 });
 
-async function createApp() {
+async function createApp(options: { wakeRequestRows?: unknown[] } = {}) {
   const emptyRows: unknown[] = [];
-  const whereResult = {
-    limit: vi.fn(async () => emptyRows),
-    then: async (resolve: (rows: unknown[]) => unknown) => resolve(emptyRows),
+  const queryFor = (rows: unknown[]) => {
+    const whereResult = {
+      limit: vi.fn(async () => rows),
+      then: async (resolve: (rows: unknown[]) => unknown) => resolve(rows),
+    };
+    const query: Record<string, unknown> = {};
+    query.innerJoin = vi.fn(() => query);
+    query.where = vi.fn(() => whereResult);
+    return query;
   };
-  const query: Record<string, unknown> = {};
-  query.innerJoin = vi.fn(() => query);
-  query.where = vi.fn(() => whereResult);
+  const query = queryFor(emptyRows);
+  const wakeRequestQuery = queryFor(options.wakeRequestRows ?? emptyRows);
   const routeDb = {
     select: vi.fn(() => ({
-      from: vi.fn(() => query),
+      from: vi.fn((table: Table) =>
+        getTableName(table) === "agent_wakeup_requests" ? wakeRequestQuery : query),
     })),
     transaction: async (callback: (tx: Record<string, never>) => Promise<unknown>) => callback({}),
   };
@@ -166,6 +174,7 @@ describe("issue dependency wakeups in issue routes", () => {
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
     vi.clearAllMocks();
+    mockWakeup.mockResolvedValue(undefined);
     mockFindExistingIssueBlockersResolvedWakeForReadyState.mockResolvedValue(null);
     mockIssueService.getAncestors.mockResolvedValue([]);
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
@@ -245,6 +254,61 @@ describe("issue dependency wakeups in issue routes", () => {
           }),
         }),
       );
+    });
+  });
+
+  // STUDIO-0117: production, 29 Nov 2026 (TR-3243). The dependency wake was held behind a recovery action and
+  // started no run, yet `issue.blockers_resolved_wake_emitted` was logged with a null run.
+  describe("logs what a dependency wake became", () => {
+    const blockerDone = () => {
+      const blocker = {
+        id: "issue-1", companyId: "company-1", identifier: "PAP-100", title: "Finish blocker", description: null,
+        status: "blocked", priority: "medium", parentId: null, assigneeAgentId: "agent-1", assigneeUserId: null,
+        createdByAgentId: null, createdByUserId: null, executionWorkspaceId: null, labels: [], labelIds: [],
+      };
+      mockIssueService.getById.mockResolvedValue(blocker);
+      mockIssueService.update.mockResolvedValue({ ...blocker, status: "done" });
+      mockIssueService.listWakeableBlockedDependents.mockResolvedValue([
+        { id: "issue-2", assigneeAgentId: "agent-2", blockerIssueIds: ["issue-1"] },
+      ]);
+    };
+    const loggedActions = () => mockLogActivity.mock.calls.map(([, input]) => input)
+      .filter(input => String(input.action).startsWith("issue.blockers_resolved_wake"));
+
+    it("logs a held wake as deferred, with its status, reason and wait, never as emitted with a null run", async () => {
+      blockerDone();
+      mockWakeup.mockResolvedValue(null);
+      const res = await request(await createApp({ wakeRequestRows: [{
+        id: "wake-request-1", status: "deferred_issue_execution", reason: "issue_blockers_resolved",
+        payload: { issueId: "issue-2", executionWait: { reason: "execution_recovery",
+          cause: "legacy_execution_requires_reconciliation", recoveryActionId: "recovery-action-1",
+          message: "Waiting for execution recovery." } },
+        createdAt: new Date(),
+      }] })).patch("/api/issues/issue-1").send({ status: "done" });
+      expect(res.status).toBe(200);
+      await vi.waitFor(() => expect(loggedActions()).toHaveLength(1));
+      expect(loggedActions()[0]).toMatchObject({
+        action: "issue.blockers_resolved_wake_deferred", entityId: "issue-2", agentId: "agent-2",
+        details: {
+          idempotencyKey: expect.stringMatching(/^issue_blockers_resolved:state:issue-2:1:/),
+          wakeupRequestId: "wake-request-1", status: "deferred_issue_execution", reason: "issue_blockers_resolved",
+          executionWait: { reason: "execution_recovery", cause: "legacy_execution_requires_reconciliation",
+            recoveryActionId: "recovery-action-1" },
+        },
+      });
+      expect(loggedActions().some(input => input.action === "issue.blockers_resolved_wake_emitted")).toBe(false);
+    });
+
+    it("logs a wake that started a run as emitted, with its run", async () => {
+      blockerDone();
+      mockWakeup.mockResolvedValue({ id: "run-1" });
+      const res = await request(await createApp()).patch("/api/issues/issue-1").send({ status: "done" });
+      expect(res.status).toBe(200);
+      await vi.waitFor(() => expect(loggedActions()).toHaveLength(1));
+      expect(loggedActions()[0]).toMatchObject({
+        action: "issue.blockers_resolved_wake_emitted", entityId: "issue-2",
+        details: { wakeupRunId: "run-1", resolvedBlockerIssueId: "issue-1", blockerIssueIds: ["issue-1"] },
+      });
     });
   });
 

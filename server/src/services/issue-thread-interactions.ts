@@ -4,6 +4,7 @@ import { agentConfigurationChangeTargetId } from "./change-consent-gate.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { resolveNewTaskParent } from "./issue-hierarchy.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { notifyMergeConfirmationWork, type MergeConfirmationScope } from "./merged-pr-confirmation-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyIssueReviewState } from "./issue-review-state-notifications.js";
@@ -147,7 +148,10 @@ import {
 } from "@paperclipai/shared";
 import { z } from "zod";
 import { logger } from "../middleware/logger.js";
-import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
+import { assertAddresseeWakeIssue } from "./addressee-wake-issue.js";
+import { queueDecisionPush } from "./decision-push.js";
+import { planOwnerCardRoute, recordOwnerCardRoute } from "./recovery/owner-attention.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import {
@@ -165,7 +169,7 @@ import {
   publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
-import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
+import { evaluateAgentAddressabilityFromDb } from "./agent-invokability.js";
 import { getNativeReviewAssignment } from "./native-runtime/native-review-participant.js";
 import {
   assertIssueReviewVerdictActorAllowed,
@@ -277,6 +281,10 @@ export type InteractionResolutionMutationOptions = {
     tx: DbTransaction,
     interaction: IssueThreadInteraction,
   ) => Promise<void>;
+  /** A retry by the same actor with an equal answer or decision returns the
+   * stored interaction (see isIdempotentInteractionReplay) instead of a 409.
+   * Off by default so callers that treat the 409 as "already answered" keep it. */
+  idempotentReplay?: boolean;
 };
 
 const GITHUB_PULL_REQUEST_URL_PATTERN =
@@ -970,6 +978,9 @@ function interactionForCommentSupersession(row: IssueThreadInteractionRow) {
 async function touchIssue(db: IssueTouchDb, issueId: string, companyId: string) {
   await db.transaction(async tx => {
     await notifyStatusCardIssueChange(tx, companyId);
+    // Reconsider existing saved inputs (including a co-op sibling). This
+    // does not create a wake for a continuationPolicy=none interaction.
+    await notifyDeferredExecutionWork(tx, { companyId });
     await tx.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, issueId));
   });
 }
@@ -1077,6 +1088,24 @@ function isHeldRoutineSuggestion(row: Pick<IssueThreadInteractionRow, "kind" | "
     && issueStatus !== undefined && !isTerminalIssueStatus(issueStatus);
 }
 
+/**
+ * STUDIO-0136: whether `listForIssue` can serve this stored row of a task in
+ * `issueStatus`. A row whose payload no longer reads with the current schema
+ * (or whose kind is unknown) makes the hydration throw, and with it the whole
+ * card list of its task: every card of that task then reads "This decision is
+ * no longer available" in the Inbox. The attention feed uses this to keep such
+ * cards out of the reader's decisions.
+ */
+export function storedInteractionIsReadable(row: IssueThreadInteractionRow, issueStatus: string): boolean {
+  if (isHeldRoutineSuggestion(row, issueStatus)) return true;
+  try {
+    hydrateInteractionForIssue(row, { status: issueStatus });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function interactionNotFoundError() {
   return notFound("Interaction not found", { code: "interaction_not_found" });
 }
@@ -1149,6 +1178,21 @@ function shouldSupersedeInteractionOnUserComment(interaction: UserCommentSuperse
   if (interaction.kind === "connection_intent") return false;
   if (interaction.kind === "request_confirmation" && interaction.payload.toolAction) return false;
   return interaction.payload.supersedeOnUserComment === true;
+}
+
+// STUDIO-0112: a question card addressed to one human is answered when that
+// human replies with an ordinary comment on the task, even when the creator
+// left supersedeOnUserComment off. Native-runtime questions (runtimeRequestId)
+// still need their own answer: a plain comment cannot satisfy the provider.
+function isAddresseeCommentAnsweringQuestions(
+  interaction: UserCommentSupersedableInteraction,
+  commentAuthorUserId: string,
+) {
+  if (interaction.kind !== "ask_user_questions") return false;
+  if (interaction.addresseeAgentId) return false;
+  if (!interaction.addresseeUserId || interaction.addresseeUserId !== commentAuthorUserId) return false;
+  const runtimeRequestId = interaction.payload.runtimeRequestId;
+  return !(typeof runtimeRequestId === "string" && runtimeRequestId.length > 0);
 }
 
 function normalizeCreateInteractionInput(
@@ -2499,6 +2543,42 @@ function claimIdMatches(claimId: string) {
   return sql`${issueThreadInteractions.result} ->> 'claimId' = ${claimId}`;
 }
 
+const replayedInteractions = new WeakSet<object>();
+
+/**
+ * True when a resolution call answered a retry with the interaction its first
+ * call already resolved. The caller must then skip that call's side effects
+ * (activity, deliveries, wakeups) and flag the response as a replay.
+ */
+export function isIdempotentInteractionReplay(interaction: object) {
+  return replayedInteractions.has(interaction);
+}
+
+function markInteractionReplay<T extends object>(interaction: T): T {
+  replayedInteractions.add(interaction);
+  return interaction;
+}
+
+/** Same resolver: the same agent, or the same human acting without an agent. */
+function resolvedBySameActor(row: IssueThreadInteractionRow, actor: InteractionActor) {
+  if (actor.systemId) return false;
+  if (actor.agentId) return row.resolvedByAgentId === actor.agentId;
+  if (actor.userId) return !row.resolvedByAgentId && row.resolvedByUserId === actor.userId;
+  return false;
+}
+
+/** Order-insensitive form of question answers: per question, its option set and text. */
+function canonicalQuestionAnswers(answers: unknown) {
+  if (!Array.isArray(answers)) return null;
+  const entries = answers.map((answer) => {
+    const value = (answer ?? {}) as { questionId?: unknown; optionIds?: unknown; otherText?: unknown };
+    const optionIds = Array.isArray(value.optionIds) ? [...new Set(value.optionIds.map(String))].sort() : [];
+    return [String(value.questionId), optionIds, typeof value.otherText === "string" ? value.otherText : ""] as const;
+  });
+  entries.sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
+  return JSON.stringify(entries);
+}
+
 export function issueThreadInteractionService(
   db: Db,
   opts: IssueThreadInteractionServiceOptions = {},
@@ -2703,6 +2783,68 @@ export function issueThreadInteractionService(
         "Retry once the local worktree has finished syncing.",
       { executionWorkspaceId, sourceRunId: args.sourceRunId },
     );
+  }
+
+  /**
+   * Runs one resolution attempt. When it is refused with a 409 because the
+   * interaction is no longer pending, and the stored resolution was made by
+   * the same actor with an equal answer, return the stored interaction marked
+   * as a replay instead: the caller lost the first response and retried.
+   */
+  async function withResolutionReplay<T extends IssueThreadInteraction>(
+    issue: { id: string; companyId: string },
+    interactionId: string,
+    actor: InteractionActor,
+    mutationOptions: InteractionResolutionMutationOptions,
+    sameResolution: (row: IssueThreadInteractionRow) => boolean,
+    resolve: () => Promise<T>,
+  ): Promise<T | IssueThreadInteraction> {
+    if (!mutationOptions.idempotentReplay) return resolve();
+    try {
+      return await resolve();
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.status !== 409) throw error;
+      const row = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.id, interactionId))
+        .then((rows) => rows[0] ?? null);
+      if (
+        !row || row.companyId !== issue.companyId || row.issueId !== issue.id ||
+        row.status === "pending" || !resolvedBySameActor(row, actor) || !sameResolution(row)
+      ) {
+        throw error;
+      }
+      return markInteractionReplay(hydrateInteraction(row));
+    }
+  }
+
+  function sameQuestionResolution(row: IssueThreadInteractionRow, input: RespondIssueThreadInteraction) {
+    if (row.kind !== "ask_user_questions" || row.status !== "answered") return false;
+    const stored = (row.result ?? {}) as { answers?: unknown; summaryMarkdown?: unknown };
+    if ((stored.summaryMarkdown ?? null) !== (input.summaryMarkdown ?? null)) return false;
+    const interaction = hydrateInteraction(row) as AskUserQuestionsInteraction;
+    let normalized: ReturnType<typeof normalizeQuestionAnswers>;
+    try {
+      normalized = normalizeQuestionAnswers({
+        questions: interaction.payload.questions,
+        textQuestionIds: new Set((interaction.payload.questionSet?.questions ?? [])
+          .filter((question) => question.answerMode === "text")
+          .map((question) => question.id)),
+        answers: input.answers,
+      });
+    } catch {
+      return false;
+    }
+    const storedAnswers = canonicalQuestionAnswers(stored.answers);
+    return storedAnswers !== null && storedAnswers === canonicalQuestionAnswers(normalized);
+  }
+
+  function sameConfirmationRejection(row: IssueThreadInteractionRow, input: RejectIssueThreadInteraction) {
+    if (row.kind !== "request_confirmation" && row.kind !== "request_checkbox_confirmation") return false;
+    const stored = (row.result ?? {}) as { outcome?: unknown; reason?: unknown };
+    if (row.status !== "rejected" || stored.outcome !== "rejected") return false;
+    return (stored.reason ?? null) === ((input.reason?.trim() ?? "") || null);
   }
 
   async function getPendingInteractionForResolution(args: {
@@ -3685,6 +3827,8 @@ export function issueThreadInteractionService(
         interactionKind: "connection_intent",
         usedDeprecatedResolverPolicyAlias: false,
       });
+      // STUDIO-0140: a new connection card waits for its addressee.
+      if (inserted) queueDecisionPush(db, issue.companyId, { sourceKind: "issue_thread_interaction", subjectId: interaction.id });
       return interaction;
     },
     updateConnectionIntentPhase: async (
@@ -5244,6 +5388,35 @@ export function issueThreadInteractionService(
       return { expired: expired.length };
     },
 
+    // STUDIO-0128: a card a role writes (the issue route, a plugin acting for a role). A card a role addresses to a
+    // person as a technical gesture is addressed to the company's technical-gesture role before it is written, so the
+    // owner never has it (recovery/owner-attention.ts); every other card is created as asked. When the re-addressed
+    // card is refused (the asker may not address that role), the card is created as asked: nothing is lost, and the
+    // task says why.
+    createFromRole: async (
+      issue: { id: string; companyId: string },
+      input: CreateIssueThreadInteractionInput,
+      actor: InteractionActor,
+      options: CreateInteractionOptions = {},
+    ): Promise<IssueThreadInteraction> => {
+      const service = issueThreadInteractionService(db, opts);
+      let plan = await planOwnerCardRoute(db, { issue, input, actorAgentId: actor.agentId ?? null });
+      if (plan.applies && plan.route) {
+        const route = plan.route;
+        try {
+          const routed = await service.create(issue, route.input as CreateIssueThreadInteractionInput, actor, options);
+          await recordOwnerCardRoute(db, plan, routed);
+          return routed;
+        } catch (error) {
+          if (!(error instanceof HttpError) || error.status >= 500) throw error;
+          plan = { ...plan, route: null, notRouted: { reason: "refused", agentId: route.agentId, detail: error.message } };
+        }
+      }
+      const card = await service.create(issue, input, actor, options);
+      await recordOwnerCardRoute(db, plan, card);
+      return card;
+    },
+
     create: async (
       issue: { id: string; companyId: string },
       input: CreateIssueThreadInteractionInput,
@@ -5354,7 +5527,9 @@ export function issueThreadInteractionService(
             "addresseeAgentId must belong to the same company",
           );
         }
-        const invokability = await evaluateAgentInvokabilityFromDb(
+        // STUDIO-0038: a paused addressee is accepted; its wake is refused
+        // now and replayed when the pause lifts (pause-missed-wakes.ts).
+        const invokability = await evaluateAgentAddressabilityFromDb(
           db,
           addressee,
         );
@@ -5367,6 +5542,12 @@ export function issueThreadInteractionService(
             },
           );
         }
+      }
+
+      // STUDIO-0087: the wake of the card may be sent to a task of the addressee agent itself.
+      if (normalizedData.addresseeWakeIssueId) {
+        await assertAddresseeWakeIssue(db, { companyId: issue.companyId, addresseeAgentId: normalizedData.addresseeAgentId,
+          addresseeWakeIssueId: normalizedData.addresseeWakeIssueId });
       }
 
       if (normalizedData.idempotencyKey) {
@@ -5818,6 +5999,10 @@ export function issueThreadInteractionService(
         interactionKind: interaction.kind,
         usedDeprecatedResolverPolicyAlias,
       });
+      // STUDIO-0140: a new card notifies the devices of each person whose Inbox
+      // decision count counts it (decision-push.ts reads that rule; a card
+      // addressed to an agent is no person's decision, so it rings nobody).
+      queueDecisionPush(db, issue.companyId, { sourceKind: "issue_thread_interaction", subjectId: interaction.id });
       return interaction;
     },
 
@@ -6151,6 +6336,7 @@ export function issueThreadInteractionService(
       mutationOptions: InteractionResolutionMutationOptions = {},
     ) => {
       const data = rejectIssueThreadInteractionSchema.parse(input);
+      return withResolutionReplay(issue, interactionId, actor, mutationOptions, (row) => sameConfirmationRejection(row, data), async () => {
       const current = await getPendingInteractionForResolution({
         issue,
         interactionId,
@@ -6180,6 +6366,7 @@ export function issueThreadInteractionService(
             `Interactions of kind ${current.kind} cannot be rejected`,
           );
       }
+      });
     },
 
     submitItemVerdicts: async (
@@ -6408,6 +6595,7 @@ export function issueThreadInteractionService(
       // Local-CLI adapters post under user auth, so authorUserId can't tell a human from a
       // machine; createdByRunId can. Only genuine human comments (no run context) supersede.
       if (comment.createdByRunId) return [];
+      const commentAuthorUserId = comment.authorUserId;
 
       const [scope] = await db.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
         .from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
@@ -6432,7 +6620,8 @@ export function issueThreadInteractionService(
         const interaction = interactionForCommentSupersession(row);
         return (
           interaction !== null &&
-          shouldSupersedeInteractionOnUserComment(interaction) &&
+          (shouldSupersedeInteractionOnUserComment(interaction) ||
+            isAddresseeCommentAnsweringQuestions(interaction, commentAuthorUserId)) &&
           isCommentAtOrAfterInteraction({
             commentCreatedAt: comment.createdAt,
             interactionCreatedAt: row.createdAt,
@@ -6880,9 +7069,8 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.status, "pending"),
-            // Completed work retains ordinary historical questions for later
-            // human answers. Cancellation and governed requests still expire.
-            issue.status === "done" ? sql`not ${historicalQuestionCondition()}` : undefined,
+            // STUDIO-0167: ordinary historical questions expire when their task closes,
+            // done included: a closed task keeps no open question.
             // A routine offer is made after the task is done and stays open;
             // cancelling the task still withdraws it.
             issue.status === "done" ? ne(issueThreadInteractions.kind, "suggest_routine") : undefined,
@@ -7100,7 +7288,7 @@ export function issueThreadInteractionService(
       input: RespondIssueThreadInteraction,
       actor: InteractionActor,
       mutationOptions: InteractionResolutionMutationOptions = {},
-    ) => {
+    ) => withResolutionReplay(issue, interactionId, actor, mutationOptions, (row) => sameQuestionResolution(row, input), async () => {
       const current = await db
         .select()
         .from(issueThreadInteractions)
@@ -7273,7 +7461,7 @@ export function issueThreadInteractionService(
       const answered = hydrateInteraction(updated);
       await emitInteractionResolvedTelemetry(db, answered);
       return answered;
-    },
+    }),
 
     dismissInteraction: async (
       issue: { id: string; companyId: string },

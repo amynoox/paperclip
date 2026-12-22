@@ -1,5 +1,6 @@
 import type { heartbeatRuns } from "@paperclipai/db";
 import { sql, type SQLWrapper } from "drizzle-orm";
+import { SCHEDULED_RETRY_SUPPRESSION_KEY } from "./suppressed-scheduled-retry.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect, "status" | "startedAt" | "finishedAt" | "runtimeMode" | "errorCode" | "error" | "resultJson">;
 const SOURCES = ["operator", "queued_message", "shutdown", "provider", "transport", "control_plane", "controller_lease", "unknown"] as const;
@@ -87,8 +88,13 @@ export function readControllerLeaseLoss(value: unknown): LegacyControllerLeaseLo
 }
 
 /** A queue admission wait has no provider attempt to retry. Historical rows can
- * carry unknown cancellation provenance, so use the queue's original receipt. */
+ * carry unknown cancellation provenance, so use the queue's original receipt.
+ * STUDIO-0164: the retry gate refuses a scheduled retry for the same wait and
+ * leaves its own receipt instead of the queue's. */
 export function isQueuedDependencyWait(run: Pick<Run, "status" | "errorCode" | "resultJson"> & Partial<Pick<Run, "runtimeMode" | "startedAt">>): boolean {
+  const suppressed = run.resultJson?.[SCHEDULED_RETRY_SUPPRESSION_KEY] as { errorCode?: unknown } | null | undefined;
+  if (run.status === "cancelled" && run.startedAt === null && run.errorCode === "issue_dependencies_blocked" &&
+    suppressed?.errorCode === run.errorCode && run.resultJson?.timeoutFired !== true) return true;
   const source = run.resultJson?.timeoutSource;
   const queueReceipt = (source === "dependency_gate" && run.runtimeMode === "legacy") ||
     (source === "stale_queued_run_gate" && (run.runtimeMode === "legacy" || run.runtimeMode === "native"));

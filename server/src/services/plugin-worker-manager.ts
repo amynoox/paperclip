@@ -566,6 +566,7 @@ interface ActiveInvocation {
   startupContextId?: string;
   providerSpanBudget: {remaining:number};
   scope: PluginInvocationScope;
+  notificationDelivery: boolean;
   timer?: ReturnType<typeof setTimeout>;
   // The host-minted W3C `traceparent` for the active startup span, or undefined
   // when no startup span is active. The span host handler reads it to mint the
@@ -927,6 +928,13 @@ export interface PluginWorkerManager {
  *
  * @internal Exported for testing; consumers should use `createPluginWorkerManager`.
  */
+/** Why a worker→host call was refused for its invocation scope (log only). */
+type ScopeRefusal = {
+  reason: "unknown_invocation_id" | "company_outside_job_scope" | "no_invocation_id_during_agent_invocation" | "no_invocation_id_during_invocation";
+  activeInvocations: number;
+  agentInvocations: number;
+};
+
 export function createPluginWorkerHandle(
   pluginId: string,
   options: WorkerStartOptions,
@@ -1162,6 +1170,12 @@ export function createPluginWorkerHandle(
     childProcess.stdin.write(serialized);
   }
 
+  /** STUDIO-0058: structured data a host handler attached to its error (a stable code), passed to the worker. */
+  function errorDataForWorkerHostError(err: unknown): Record<string, unknown> | undefined {
+    const data = (err as { rpcErrorData?: unknown } | null)?.rpcErrorData;
+    return data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : undefined;
+  }
+
   function errorCodeForWorkerHostError(err: unknown): number {
     const code = (err as { code?: unknown } | null)?.code;
     const pluginErrorCodes: readonly number[] = Object.values(PLUGIN_RPC_ERROR_CODES);
@@ -1316,10 +1330,27 @@ export function createPluginWorkerHandle(
       return companyId ? { companyId } : null;
     }
 
+    // Jobs are instance-scoped: register a real invocation (empty companyId =
+    // "unrestricted sentinel") so nested worker→host calls echo a valid id
+    // instead of tripping contextForWorkerMessage's no-id fallback whenever a
+    // scoped invocation (onEvent/executeTool) happens to be active at the same
+    // moment. Without this, a job's own calls are indistinguishable from a call
+    // that lost track of a scope it should have had, and get denied
+    // intermittently under real event traffic.
+    //
+    // contextForWorkerMessage applies proactive company resolution for any
+    // company-referencing call from this sentinel scope: configured companies
+    // succeed, unconfigured companies are denied, kind-"none" calls (instance-
+    // scoped operations) always succeed. Company-scoped jobs (params.companyId
+    // present) still take their scope from the top-level check above.
+    if (method === "runJob") {
+      return { companyId: "" };
+    }
+
     return null;
   }
 
-  function registerInvocation(scope: PluginInvocationScope, ttlMs?: number): PluginInvocationContext {
+  function registerInvocation(scope: PluginInvocationScope, ttlMs?: number, notificationDelivery = false): PluginInvocationContext {
     // Keep the owning operation's parent host-side; workspace/runtime operations
     // use the same per-invocation contract as measured provider startup.
     const activeStep = getActiveStepContext();
@@ -1331,7 +1362,7 @@ export function createPluginWorkerHandle(
       scope,
       ...(traceparent ? { traceparent } : {}),
     };
-    const entry: ActiveInvocation = { scope, traceparent, providerSpanBudget:{remaining:256} };
+    const entry: ActiveInvocation = { scope, traceparent, providerSpanBudget:{remaining:256}, notificationDelivery };
     if (ttlMs !== undefined) {
       entry.timer = setTimeout(() => {
         activeInvocations.delete(invocation.id);
@@ -1344,9 +1375,13 @@ export function createPluginWorkerHandle(
 
   function clearInvocation(invocation: PluginInvocationContext | null): void {
     if (!invocation) return;
-    const entry = activeInvocations.get(invocation.id);
+    clearInvocationById(invocation.id);
+  }
+
+  function clearInvocationById(invocationId: string): void {
+    const entry = activeInvocations.get(invocationId);
     if (entry?.timer) clearTimeout(entry.timer);
-    activeInvocations.delete(invocation.id);
+    activeInvocations.delete(invocationId);
   }
 
   // Store the host-owned execute route for one active execute call. The host
@@ -2873,13 +2908,63 @@ export function createPluginWorkerHandle(
       if (proactiveCompanyId && proactiveCompanyScopes.has(proactiveCompanyId)) {
         return { invocationScope: { companyId: proactiveCompanyId } };
       }
+      // Studio (STUDIO-0017): the plugin's own database (db.query / db.execute)
+      // is confined to the plugin namespace (plugin-database.ts) and holds no
+      // other company's data. A proactive call to it that names no company is
+      // admitted unscoped even while a non-agent invocation (a job, an event, a
+      // getData) is active, exactly as when no invocation is active. An
+      // agent-origin invocation still refuses every id-less call (above), and a
+      // forged or unknown id is still refused (below).
+      if ((message.method === "db.query" || message.method === "db.execute") && proactiveCompanyId === null) {
+        return {};
+      }
       const hasActiveInvocation = activeInvocations.size > 0 ||
         Array.from(pendingRequests.values()).some((pending) => pending.invocationId);
       return hasActiveInvocation ? { invalidInvocationScope: true } : {};
     }
     const entry = activeInvocations.get(invocationId);
     if (!entry) return { invalidInvocationScope: true };
+
+    // For instance-scoped invocations (runJob registers companyId:"" to avoid the
+    // no-id fallback), apply the same proactive company resolution as the no-id
+    // path. This prevents the unrestricted sentinel from silently granting access
+    // to every company the worker happens to name:
+    //   • A company-referencing call to a configured company → succeed with that
+    //     company's explicit scope (same behaviour as a proactive call).
+    //   • A company-referencing call to an unconfigured company → deny.
+    //   • A kind-"none" call (referencedCompanyId returns null) → succeed with the
+    //     unrestricted scope so that instance-scoped operations (e.g. state.get
+    //     scopeKind:"instance") always work regardless of concurrent scoped
+    //     invocations.
+    if (!entry.scope.companyId) {
+      const proactiveCompanyId = referencedCompanyId(
+        message.method,
+        (message as { params?: unknown }).params,
+      );
+      if (proactiveCompanyId) {
+        if (proactiveCompanyScopes.has(proactiveCompanyId)) {
+          return { invocationScope: { companyId: proactiveCompanyId }, traceparent: entry.traceparent, providerSpanBudget: entry.providerSpanBudget };
+        }
+        return { invalidInvocationScope: true };
+      }
+    }
+
     return { invocationScope: entry.scope, traceparent: entry.traceparent, providerSpanBudget:entry.providerSpanBudget };
+  }
+
+  /**
+   * Studio (STUDIO-0034): which rule of contextForWorkerMessage refused a
+   * worker→host call, for the log only. The refusal itself is unchanged. Labels
+   * and counts only: no id, company or parameter value is copied.
+   */
+  function describeScopeRefusal(message: JsonRpcRequest | JsonRpcNotification): ScopeRefusal {
+    const entries = Array.from(activeInvocations.values());
+    const counts = { activeInvocations: entries.length, agentInvocations: entries.filter(entry => entry.scope.agentOrigin).length };
+    const invocationId = readNonEmptyString((message as { paperclipInvocationId?: unknown }).paperclipInvocationId);
+    if (invocationId) {
+      return { reason: activeInvocations.has(invocationId) ? "company_outside_job_scope" : "unknown_invocation_id", ...counts };
+    }
+    return { reason: counts.agentInvocations > 0 ? "no_invocation_id_during_agent_invocation" : "no_invocation_id_during_invocation", ...counts };
   }
 
   /**
@@ -2942,6 +3027,7 @@ export function createPluginWorkerHandle(
       const context = contextForWorkerMessage(request);
       if (context.invalidInvocationScope) throw Object.assign(new Error("Missing or unknown invocation scope"), {
         code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED,
+        scopeRefusal: describeScopeRefusal(request),
       });
       const source = context.invocationScope?.agentOrigin;
       const origin = source && context.invocationScope ? { ...source, companyId: context.invocationScope.companyId } : undefined;
@@ -2953,13 +3039,15 @@ export function createPluginWorkerHandle(
       });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
-      log.error({ method, err: errorMessage }, "host handler error");
+      const scopeRefusal = (err as { scopeRefusal?: ScopeRefusal } | null)?.scopeRefusal;
+      log.error({ method, err: errorMessage, ...(scopeRefusal ? { scopeRefusal } : {}) }, "host handler error");
       try {
         sendMessage(
           createErrorResponse(
             request.id,
             errorCodeForWorkerHostError(err),
             errorMessage,
+            errorDataForWorkerHostError(err),
           ),
         );
       } catch {
@@ -2976,6 +3064,20 @@ export function createPluginWorkerHandle(
    * level) so that every log entry is queryable per the spec (§26.1).
    */
   function handleWorkerNotification(notification: JsonRpcNotification): void {
+    // The worker reports that the handlers for a notification (an event
+    // delivery) have settled. Retire the invocation scope issued for that
+    // delivery immediately instead of leaving it to the TTL: while any scope
+    // lingers, unscoped worker-to-host calls are denied.
+    if (notification.method === "paperclip.invocationSettled") {
+      const invocationId = readNonEmptyString(
+        (notification.params as { invocationId?: unknown } | null)?.invocationId,
+      );
+      // Only notification deliveries can be retired by a worker notification.
+      // Request invocations remain owned by their native response lifecycle.
+      if (invocationId && activeInvocations.get(invocationId)?.notificationDelivery === true) clearInvocationById(invocationId);
+      return;
+    }
+
     if (notification.method === "log") {
       const params = notification.params as {
         level?: string;
@@ -3907,10 +4009,13 @@ export function createPluginWorkerHandle(
       if (status !== "running") return;
       if (idleSleepHeld()) throw new Error("Plugin is held for idle sleep");
       const invocationScope = deriveInvocationScope(method, params);
-      // Notifications have no response to settle on, so the invocation scope
-      // is GC'd by TTL. Call-path invocations are registered without a TTL and
-      // cleared on settlement, so they survive arbitrarily long call timeouts.
-      const invocation = invocationScope ? registerInvocation(invocationScope, MAX_RPC_TIMEOUT_MS) : null;
+      // Notifications have no response to settle on. The worker reports
+      // settlement with a paperclip.invocationSettled notification once its
+      // handlers finish, and the scope is cleared then; the TTL remains as a
+      // backstop for workers that never report. Call-path invocations are
+      // registered without a TTL and cleared on settlement, so they survive
+      // arbitrarily long call timeouts.
+      const invocation = invocationScope ? registerInvocation(invocationScope, MAX_RPC_TIMEOUT_MS, true) : null;
       try {
         sendMessage({
           jsonrpc: JSONRPC_VERSION,

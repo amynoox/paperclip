@@ -775,6 +775,9 @@ export const resolveIssueRecoveryActionSchema = z
       // without changing task state. The route checks the exact locked source,
       // unchanged status, board authority, lease expiry, and cleanup evidence.
       if (value.executionReconciliation?.workspaceRepairEvidence || controllerContainment) return;
+      // STUDIO-0048: reconciling the exact hold of a task that stays blocked by
+      // its dependencies. The route requires an unresolved first-class blocker.
+      if (value.executionReconciliation && value.actionId && value.sourceIssueStatus === "blocked") return;
       if (
         value.sourceIssueStatus !== "todo" &&
         value.sourceIssueStatus !== "done" &&
@@ -1669,6 +1672,12 @@ export const paperclipQuestionSetPayloadSchema = z
     }
   });
 
+// STUDIO-0128: what a card a role addresses to a person asks of that person: a decision only the person can take, or
+// a technical gesture (a pose, a command, a pull request to open) that a role can do. Production, 29 Nov-1 Dec 2026:
+// roles asked the owner for gestures and nothing re-addressed them. A value outside the two is refused, never dropped.
+export const ISSUE_THREAD_INTERACTION_NATURES = ["decision", "technical_gesture"] as const;
+export const issueThreadInteractionNatureSchema = z.enum(ISSUE_THREAD_INTERACTION_NATURES);
+
 const askUserQuestionsPayloadFields = {
   version: z.literal(1),
   title: z.string().trim().max(240).nullable().optional(),
@@ -1679,6 +1688,7 @@ const askUserQuestionsPayloadFields = {
   questionSet: paperclipQuestionSetPayloadSchema.optional(),
   /** Stable correlation for draft handoff from a live runtime request. */
   runtimeRequestId: z.string().trim().min(1).max(255).nullable().optional(),
+  nature: issueThreadInteractionNatureSchema.optional(),
 };
 
 export const askUserQuestionsPayloadSchema = z
@@ -1858,6 +1868,7 @@ export const requestConfirmationPayloadSchema = z.object({
   target: requestConfirmationTargetSchema.nullable().optional(),
   toolAction: requestConfirmationToolActionPayloadSchema.optional(),
   secretProposal: requestConfirmationSecretProposalPayloadSchema.optional(),
+  nature: issueThreadInteractionNatureSchema.optional(),
 });
 
 export const requestCheckboxConfirmationOptionSchema = z.object({
@@ -2215,6 +2226,9 @@ const createIssueThreadInteractionCommon = {
   resolverPolicy: issueThreadInteractionResolverPolicySchema.optional(),
   addresseeAgentId: z.string().guid().nullable().optional(),
   addresseeUserId: z.string().trim().min(1).nullable().optional(),
+  // STUDIO-0087: the task of the addressee agent on which the card's wake is sent, instead of the card's own task.
+  // Not stored on the card: it only chooses where that wake goes (server: services/addressee-wake-issue.ts).
+  addresseeWakeIssueId: z.string().guid().nullable().optional(),
 };
 
 // Validate dual representations on creation, not when reading historical rows.

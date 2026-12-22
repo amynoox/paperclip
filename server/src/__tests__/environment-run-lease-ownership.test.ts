@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
@@ -144,6 +144,58 @@ suite("environment_run_lease_active on the shared ownership path", () => {
     await heartbeat.sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
     expect(stop).toHaveBeenCalledOnce();
     expect((await row(leaseId)).status).toBe("pending_cleanup");
+  });
+
+  // STUDIO-0116: production, 29 Nov 2026. Lease f69dc179 (ssh, ephemeral) of a run a Board pause cut was moved
+  // to pending_cleanup here; the sweep sent it to the recorded teardown, which the ssh driver did not have, so it
+  // stayed pending_cleanup with a failed cleanup and the agent stayed `pausing`.
+  async function sshLease(runId: string, holder: Record<string, unknown>) {
+    const id = randomUUID();
+    await db.insert(environmentLeases).values({ id, companyId, heartbeatRunId: runId, status: "active",
+      leasePolicy: "ephemeral", provider: "ssh", providerLeaseId: `ssh://worker@mac-worker:22/w/${id}`,
+      metadata: { driver: "ssh", agentId, [ENVIRONMENT_LEASE_CONTROLLER_KEY]: holder } });
+    return id;
+  }
+
+  it("releases an orphaned ssh lease in one sweep once its run ended and its ssh client is gone", async () => {
+    const runId = await run("cancelled", { runtimeMode: "legacy", processPid: await exitedPid(), finishedAt: new Date() });
+    const leaseId = await sshLease(runId, await deadHolder());
+    await runOwnershipReconciliationPass(db, { state: createOwnershipReportState() });
+    expect(await row(leaseId)).toMatchObject({ status: "pending_cleanup", failureReason: "orphaned_active_lease_recovered" });
+    await heartbeatService(db).sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
+    const released = await row(leaseId);
+    expect(released).toMatchObject({ status: "expired", cleanupStatus: "success" });
+    expect(released.releasedAt).not.toBeNull();
+    // Nothing remote was observed: no remote termination receipt is granted.
+    expect(released.metadata?.remoteExecutionTermination).toBeUndefined();
+  });
+
+  it("releases an orphaned ssh lease of a cancelled run without waiting for its machine, and owes the task the proof of its stop", async () => {
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Orphaned over ssh" });
+    const finishedAt = new Date();
+    const cancelled = await run("cancelled", { runtimeMode: "legacy", processPid: await exitedPid(), finishedAt });
+    const failed = await run("failed", { runtimeMode: "legacy", processPid: await exitedPid(), finishedAt });
+    const leases = [await sshLease(cancelled, await deadHolder()), await sshLease(failed, await deadHolder())];
+    await db.update(environmentLeases).set({ issueId }).where(inArray(environmentLeases.id, leases));
+    await runOwnershipReconciliationPass(db, { state: createOwnershipReportState() });
+    await heartbeatService(db).sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
+    const [ofCancelled, ofFailed] = [await row(leases[0]!), await row(leases[1]!)];
+    expect(ofCancelled).toMatchObject({ status: "expired", cleanupStatus: "success", releasedAt: expect.any(Date) });
+    expect(ofCancelled.metadata?.sshEngineStop).toEqual({ state: "awaited", since: finishedAt.toISOString(),
+      holdUntilMs: finishedAt.getTime() + 2 * 60 * 60_000 });
+    expect(ofFailed).toMatchObject({ status: "expired", cleanupStatus: "success" });
+    expect(ofFailed.metadata?.sshEngineStop).toBeUndefined();
+    await db.update(environmentLeases).set({ issueId: null }).where(inArray(environmentLeases.id, leases));
+    await db.delete(issues).where(eq(issues.id, issueId));
+  });
+
+  it("keeps an orphaned ssh lease pending while its run's ssh client lives", async () => {
+    const runId = await run("cancelled", { runtimeMode: "legacy", processPid: process.pid, finishedAt: new Date() });
+    const leaseId = await sshLease(runId, await deadHolder());
+    await runOwnershipReconciliationPass(db, { state: createOwnershipReportState() });
+    await heartbeatService(db).sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
+    expect(await row(leaseId)).toMatchObject({ status: "pending_cleanup", cleanupStatus: "failed" });
   });
 
   it("reads one bounded page per recovery call, so kept leases never block the leases behind them", async () => {

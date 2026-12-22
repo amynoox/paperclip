@@ -1,16 +1,22 @@
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { nativeEffectiveRunTerminalStateSql, nativeEffectiveRunTerminalStateSqlText } from "./native-runtime/native-accepted-outcome.js";
-import { agentDirectoryPreparationWaitPredicate, isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-evidence.js";
+import { accountLimitWaitPredicate, agentDirectoryPreparationWaitPredicate, isAccountLimitWait, isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-evidence.js";
 import { assertDurableChatWakeupRequest, assertDurableChatWakeupReceipt, type DurableChatWakeupRequest } from "./durable-chat-wakeup.js";
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { canSelectFreshWorkspace, freshReadinessSchema, retainedIssueWorkspaceForRetry, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { readTaskRetryIntent, retireTaskRetriesContinuedBy } from "./task-retry.js";
+import { PAUSE_RESUME_RETRY_KEY_PREFIX } from "./pause-resume-continuation.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
+import { isSuppressedScheduledRetryVerified } from "./suppressed-scheduled-retry.js";
+import { isPauseCancelledBeforeLaunchVerified } from "./pause-cancelled-before-launch.js";
 import { readSystemRecovery, savedFilesUnrecoverable, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-migration.js";
+import { isGovernancePauseStop } from "./governance-pause-stop.js";
+import { pauseCutBeforeLaunchProvesStop, sshClientStopProvesPause, steeredPauseCutConcludesUnproven } from "./agent-execution-stop.js";
+import { ENGINE_STOP_UNPROVEN_KEY, hasEngineStopProof } from "./provider-stop-proof.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter } from "./native-runtime/native-failed-workspace-recovery.js";
 import { createHash } from "node:crypto";
@@ -28,7 +34,7 @@ import {
   environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions,
   issues, nativeRunFinalizations, nativeRunResults, type Db,
 } from "@paperclipai/db";
-import { executionBlockerPredicate, getExecutionBlocker, hasPendingRunCleanup, nativeExecutionRecoveryActionPredicate, restoreHoldPredicate, restoreHoldReleasedForCurrentOwnerPredicate } from "./execution-blocker.js";
+import { executionBlockerPredicate, getExecutionBlocker, hasPendingRunCleanup, legacyHoldReleasedForNewOwnerPredicate, nativeExecutionRecoveryActionPredicate, restoreHoldPredicate, restoreHoldReleasedForCurrentOwnerPredicate } from "./execution-blocker.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { persistActivity } from "./activity-log.js";
@@ -121,6 +127,7 @@ export async function undeliveredLegacyUserCommentIds(
       and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
       and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)`,
     sql`not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)`,
+    sql`not coalesce(${accountLimitWaitPredicate()}, false)`,
     or(...commentIds.map(id => or(
       sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${id}`,
       sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' @> ${JSON.stringify([id])}::jsonb`,
@@ -155,6 +162,11 @@ function continuationDecisionHolds(companyId: string, wait: { issueId: SQL; acto
       where ${issueApprovals.companyId} = ${companyId} and ${issueApprovals.issueId} = ${wait.issueId}
         and ${approvals.status} in ('pending', 'revision_requested')))`;
 }
+
+/** The run whose Retry a pending card may let through: a person who presses Retry chose to go on despite the question.
+ * STUDIO-0074: nobody pressed the Retry a role's resume files, so every pending card and approval holds that one. */
+export const retrySourceForDecision = (sourceRunId: string | null | undefined, idempotencyKey: string | null | undefined) =>
+  idempotencyKey?.startsWith(PAUSE_RESUME_RETRY_KEY_PREFIX) ? null : sourceRunId ?? null;
 
 export async function hasPendingContinuationDecision(db: Db, input: {
   companyId: string; issueId: string; actorId: string; taskRetrySourceRunId?: string | null;
@@ -298,6 +310,8 @@ export async function admitExplicitNativeContinuation(input: {
       restoreHoldPredicate(),
       blocker?.recoveryActionId ? eq(issueRecoveryActions.id, blocker.recoveryActionId) : undefined) : undefined,
     not(restoreHoldReleasedForCurrentOwnerPredicate()),
+    // STUDIO-0100 (paperclipai/paperclip#21818): a former owner's legacy hold does not hold the task's new owner.
+    not(legacyHoldReleasedForNewOwnerPredicate()),
     or(executionBlockerPredicate(), and(
       inArray(issueRecoveryActions.cause, ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"]),
       sql`${issueRecoveryActions.evidence}#>>'{workspaceRecovery,status}' = 'recovered'`,
@@ -363,7 +377,7 @@ export async function admitExplicitNativeContinuation(input: {
   if (!sourceChecks.length && !nativeQueuedSend) return null;
   if (blocker && blocker.recoveryActionId === null) return null;
   if (await hasPendingContinuationDecision(db, { companyId, issueId, actorId,
-    taskRetrySourceRunId: taskRetry?.sourceRunId ?? null }))
+    taskRetrySourceRunId: retrySourceForDecision(taskRetry?.sourceRunId, retryWake?.idempotencyKey) }))
     return blocked("decision_pending", "A pending approval or question must be resolved before this message can start.");
   if (!sourceChecks.length) return null;
 
@@ -400,10 +414,16 @@ export async function admitExplicitNativeContinuation(input: {
     const failedPreparation = await isFailedNativePreparation(db, run, coordinator)
       || taskRetry?.sourceRunId === run.id && run.errorCode === "adapter_failed"
         && await isFailedNativePreparationRetryAncestor(db, run, coordinator);
+    // STUDIO-0110: a scheduled retry its gate cancelled before any dispatch never had a process either. A hold
+    // written on such a run before the fix is released by the next request, without waiting for a stop proof.
+    // STUDIO-0130: and a queued run a pause cancelled before any launch (production, 2 Dec 2026: five tasks of a role
+    // kept their resume's Retry for ever on `process_identity_missing`). A request kept that way before the fix is
+    // released at its next look, without any gesture.
     const unusedAdmission = run.status === "cancelled" && !run.startedAt &&
-      run.errorCode === "execution_reconciliation_required" &&
       !run.processPid && !run.processGroupId && !run.nativeSessionId &&
-      (!taskRetry || await isPreDispatchExecutionWaitVerified(db, run));
+      ((run.errorCode === "execution_reconciliation_required" &&
+        (!taskRetry || await isPreDispatchExecutionWaitVerified(db, run))) ||
+        await isSuppressedScheduledRetryVerified(db, run) || await isPauseCancelledBeforeLaunchVerified(db, run));
     const sourceRunId = run.id;
     const strategyRequestId = input.taskRetryRequestId ?? input.queuedCommentRequestId ?? savedChatRequestId;
     const strategyEvidence = strategyRequestId && !Object.hasOwn(action.evidence, "systemRecovery")
@@ -572,7 +592,22 @@ export async function admitExplicitNativeContinuation(input: {
     const remote = leases.some(lease => lease.provider !== "local");
     if (remote) {
       // Never interpret remote PIDs using the control-plane host's process table.
-      if (!leases.every(lease => hasRemoteTerminationReceipt(lease) || hasRecoveredCleanupStopReceipt(lease))) return blocked("remote_cleanup", "Waiting for the previous environment to stop. Your message will start automatically.");
+      // STUDIO-0073: the built-in ssh driver gives no termination receipt, so a run that a pause cut over an ssh
+      // lease kept every later request of a person waiting here for ever. Such a run, and only such a run, is
+      // accepted on the proof the pause itself accepts to complete (sshClientStopProvesPause), once the agent has
+      // left `pausing`: its pause concluded that all its executions stopped. Any other stop keeps the receipt.
+      if (!leases.every(lease => hasRemoteTerminationReceipt(lease) || hasRecoveredCleanupStopReceipt(lease))
+          // STUDIO-0097: or on the proof of the engine's verified stop, as the pause itself does.
+          && !(isGovernancePauseStop(run) && agent.lifecycleState !== "pausing"
+            && (await sshClientStopProvesPause(run, leases, new Date())
+              // STUDIO-0156: or, for a run the pause cut before any process was launched, on the absence of any launch:
+              // no ssh client was ever started, so the rule above can never conclude.
+              || pauseCutBeforeLaunchProvesStop(run, leases)
+              || await hasEngineStopProof(db, companyId, run.id)
+              // STUDIO-0130: or, for a steered run the pause marked without that proof, on what concluded the pause:
+              // nothing of it still live. The run that starts opens a new conversation in a new folder.
+              || (Boolean(run.resultJson?.[ENGINE_STOP_UNPROVEN_KEY])
+                && await steeredPauseCutConcludesUnproven(db, run, leases))))) return blocked("remote_cleanup", "Waiting for the previous environment to stop. Your message will start automatically.");
       if (run.runtimeMode === "native" && !input.dryRun && !leases.every(lease => completeTerminatedRemoteNativeSessionCleanup({
         companyId, runId: run.id, remoteCleanupScope: remoteLeaseCleanupScope(lease)!,
       }))) return refused("remote_cleanup", "Waiting for the previous environment to stop. Your message will start automatically.");
@@ -595,8 +630,13 @@ export async function admitExplicitNativeContinuation(input: {
             !await nativeRunNeverLaunched(db, run) &&
             !(run.runtimeMode === "native" &&
               await recordUnidentifiedLocalRunnerStop(db, run, { record: !input.dryRun }))) return blocked("process_identity_missing", "The previous run has no verified stop record. Paperclip cannot start this message yet.");
-        if (run.processPid && !processStopped(run.processPid)) return blocked("process_running", "Waiting for the previous process to stop. Your message will start automatically.");
-        if (run.processGroupId && !processStopped(-run.processGroupId)) return blocked("process_running", "Waiting for the previous process to stop. Your message will start automatically.");
+        // STUDIO-0074: a number still in use is not always the cut run's engine: it can have been given to another
+        // program since. The product's own proof decides (recordedLocalExecutionStopped: the identity the spawn
+        // recorded, and a live process or group leader born later than the recorded one). Nothing recorded, or a
+        // birth time that cannot be read, proves nothing: the request waits, as before.
+        const numberInUse = Boolean((run.processPid && !processStopped(run.processPid)) ||
+          (run.processGroupId && !processStopped(-run.processGroupId)));
+        if (numberInUse && !await recordedLocalExecutionStopped(db, run)) return blocked("process_running", "Waiting for the previous process to stop. Your message will start automatically.");
       }
     }
     // The runner keeps a closing or quarantined provider session in process
@@ -929,7 +969,8 @@ export async function admitExplicitContinuationRetry(input: {
   const releasedClaim = Boolean(task && task.executionRunId === null && shutdownInterrupted);
   if (!task || task.assigneeAgentId !== agentId || (task.executionRunId !== input.parentRunId && !releasedClaim) ||
       ["done", "cancelled"].includes(task.status) || !parent ||
-      (!["failed", "timed_out"].includes(parent.status) && !isAgentDirectoryPreparationWait(parent) && !shutdownInterrupted) ||
+      (!["failed", "timed_out"].includes(parent.status) && !isAgentDirectoryPreparationWait(parent)
+        && !isAccountLimitWait(parent) && !shutdownInterrupted) ||
       !parent.finishedAt ||
       parent.runtimeMode !== "legacy" || parent.contextSnapshot?.issueId !== issueId ||
       (parent.nativeIssueId !== null && parent.nativeIssueId !== issueId) ||

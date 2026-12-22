@@ -146,6 +146,20 @@ async function loadApprovalLane(
   );
 }
 
+/**
+ * STUDIO-0136 (owner rule): a pending question on an open task stays in the
+ * Inbox after a person's comment on the task or a deferral of the question, as
+ * before the upgrade, and counts as it did. The official read hides those
+ * "historical" and deferred questions on every task; on a done or cancelled
+ * task that official rule stays.
+ */
+function listedInteractionCondition() {
+  return or(
+    activeIssueInteractionCondition(),
+    sql`exists (select 1 from ${issues} listed_issue where listed_issue.id = ${issueThreadInteractions.issueId} and listed_issue.status not in ('done', 'cancelled'))`,
+  )!;
+}
+
 function loadInteractionLane(options: AttentionSourceLaneOptions) {
   const { readDb, companyId, summaryOnly, includeQueues, dismissals, questionIssueIds, timing } = options;
   const interactionPayloadSelect = !summaryOnly
@@ -191,7 +205,7 @@ function loadInteractionLane(options: AttentionSourceLaneOptions) {
         effectiveResolverPolicySource: issueThreadInteractions.effectiveResolverPolicySource,
         createdAt: issueThreadInteractions.createdAt,
         updatedAt: issueThreadInteractions.updatedAt,
-        active: sql<boolean>`${activeIssueInteractionCondition()}`,
+        active: sql<boolean>`${listedInteractionCondition()}`,
         required: sql<boolean>`not ${deferrableInteractionCondition()}`,
       })
       .from(issueThreadInteractions)
@@ -203,10 +217,11 @@ function loadInteractionLane(options: AttentionSourceLaneOptions) {
         ne(issueThreadInteractions.kind, "propose_automation"),
         ne(issueThreadInteractions.kind, "propose_dashboard_changes"),
         // Non-confirmation kinds never supersede older pending rows, so drop
-        // inactive historical questions in SQL instead of shipping them.
+        // inactive historical questions in SQL instead of shipping them
+        // (STUDIO-0136: only on a closed task, see listedInteractionCondition).
         or(
           eq(issueThreadInteractions.kind, "request_confirmation"),
-          activeIssueInteractionCondition(),
+          listedInteractionCondition(),
         ),
         sql`not exists (select 1 from ${issues} dashboard_issue where dashboard_issue.id = ${issueThreadInteractions.issueId} and dashboard_issue.origin_kind = ${RESPONSIBILITY_DASHBOARD_ORIGIN_KIND})`,
         questionIssueIds ? inArray(issueThreadInteractions.issueId, [...questionIssueIds]) : undefined,

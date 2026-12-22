@@ -144,6 +144,7 @@
   },
   "successfulRunHandoff": null,
   "executionBlocker": null,
+  "executionHold": null,
   "interruption": null,
   "scheduledRetry": null,
   "activeRecoveryAction": null,

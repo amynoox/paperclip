@@ -125,7 +125,9 @@ export async function loadLatestInterruptionRuns(
   const selectedRunId = sql<string>`coalesce(${ownerRun.id}, ${legacyCandidate.id}, ${firstClassCandidate.id}, ${nativeCandidate.id})`;
 
   const needsResultJson = sql`(${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} = 'blocked')`;
-  const rjTable = sql`jsonb_to_record(case when ${needsResultJson} and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else null end) as rj(
+  // STUDIO-0109: a result can hold megabytes of output, so it is read only for a run that shows something of it. The two
+  // conditions are nested, not joined by "and": liveness_state can be null, and "null and x" still evaluates x.
+  const rjTable = sql`jsonb_to_record(case when ${needsResultJson} then case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} end end) as rj(
     "cancellation" jsonb,
     "executionCancellation" jsonb,
     "configurationIncomplete" jsonb,
@@ -135,6 +137,7 @@ export async function loadLatestInterruptionRuns(
     "stopReason" jsonb,
     "timeoutSource" jsonb,
     "timeoutFired" jsonb,
+    "scheduledRetrySuppression" jsonb,
     "projectAccessDenied" jsonb,
     "cancelledByActorType" jsonb,
     "cancelledByUserId" jsonb,
@@ -147,7 +150,7 @@ export async function loadLatestInterruptionRuns(
 
   const predNeedsProvider = sql`${heartbeatRuns.status} = 'scheduled_retry' and ${rjCol("providerFailure")} is null and ${predecessorRun.id} is not null`;
   const predNeedsSetup = sql`${heartbeatRuns.status} = 'scheduled_retry' and ${rjCol("setupCommandFailure")} is null and ${predecessorRun.id} is not null and ${predecessorRun.errorCode} = 'setup_failed'`;
-  const predRjTable = sql`jsonb_to_record(case when (${predNeedsProvider} or ${predNeedsSetup}) and jsonb_typeof(${predecessorRun.resultJson}) = 'object' then ${predecessorRun.resultJson} else null end) as pred_rj(
+  const predRjTable = sql`jsonb_to_record(case when ${predNeedsProvider} or ${predNeedsSetup} then case when jsonb_typeof(${predecessorRun.resultJson}) = 'object' then ${predecessorRun.resultJson} end end) as pred_rj(
     "providerFailure" jsonb,
     "setupCommandFailure" jsonb
   )`;
@@ -230,6 +233,8 @@ export async function loadLatestInterruptionRuns(
         'stopReason', ${boundedJsonString(rjCol("stopReason"), 80)},
         'timeoutSource', ${boundedJsonString(rjCol("timeoutSource"), 80)},
         'timeoutFired', coalesce(${rjCol("timeoutFired")} = 'true'::jsonb, false),
+        -- STUDIO-0164: the receipt of the retry gate, so a retry it refused for open blockers reads as the same wait.
+        'scheduledRetrySuppression', jsonb_build_object('errorCode', ${boundedJsonString(sql`${rjCol("scheduledRetrySuppression")}->'errorCode'`, 80)}),
         'projectAccessDenied', ${rjCol("projectAccessDenied")},
         'cancelledByActorType', ${boundedJsonString(rjCol("cancelledByActorType"), 32)},
         'cancelledByUserId', ${boundedJsonString(rjCol("cancelledByUserId"), 160)},
@@ -634,16 +639,18 @@ export async function clearUnheldDecisionWaits(
     issueId: string;
     requestedByActorId: string | null;
     sourceRunId: string | null;
+    idempotencyKey: string | null;
     executionWaitReason: string | null;
   }>,
 ): Promise<void> {
   if (!decisionWaits.length) return;
-  const { pendingContinuationDecisionWaits } = await import("./explicit-native-continuation.js");
+  const { pendingContinuationDecisionWaits, retrySourceForDecision } = await import("./explicit-native-continuation.js");
   const held = await pendingContinuationDecisionWaits(
     db,
     companyId,
     decisionWaits.flatMap((wait) => (wait.requestedByActorId
-      ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId, taskRetrySourceRunId: wait.sourceRunId }]
+      ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId,
+        taskRetrySourceRunId: retrySourceForDecision(wait.sourceRunId, wait.idempotencyKey) }]
       : [])),
   );
   for (const wait of decisionWaits) {

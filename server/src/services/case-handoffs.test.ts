@@ -27,6 +27,12 @@ import { recoveryService } from "./recovery/service.js";
 import { enrichCaseWork } from "./case-work-summary.js";
 import { workflowService } from "./workflows.js";
 
+// STUDIO-0083: a block with a Board action now wakes the direct manager of the role, on a notice written for it. The
+// cases below state what else such a block does not wake and does not write; that wake and that notice are set aside.
+const wakesOtherThanTheManagerNotice = (wake: { mock: { calls: unknown[][] } }) =>
+  wake.mock.calls.filter((call) =>
+    (call[1] as { contextSnapshot?: Record<string, unknown> } | undefined)?.contextSnapshot?.boardRecoveryManagerWake !== true);
+
 describe("durable same-task case handoffs", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
@@ -1038,8 +1044,10 @@ describe("durable same-task case handoffs", () => {
       const enqueueWakeup = vi.fn(async () => null);
       const recovery = recoveryService(db, { enqueueWakeup });
       if (mode === "sweep") {
+        // STUDIO-0076: a pause blocks no task of the paused role. The sweep leaves the task as it is (the product
+        // blocked it here); blocking it by the locked escalation, below, is unchanged.
         expect(await recovery.reconcileStrandedAssignedIssues())
-          .toMatchObject({ escalated: 1, issueIds: [f.first.taskId] });
+          .toMatchObject({ escalated: 0, skipped: 1, issueIds: [] });
       } else {
         expect(await recovery.escalateStrandedAssignedIssue({
           issue: observed!, previousStatus: "in_progress", latestRun: failedRun!,
@@ -1047,13 +1055,13 @@ describe("durable same-task case handoffs", () => {
         })).toMatchObject({ id: f.first.taskId, status: "blocked" });
       }
       expect((await db.select().from(issues).where(eq(issues.id, f.first.taskId)))[0])
-        .toMatchObject({ status: "blocked", assigneeAgentId: f.engineer, completedAt: null });
+        .toMatchObject({ status: mode === "sweep" ? "in_progress" : "blocked", assigneeAgentId: f.engineer, completedAt: null });
       expect((await db.select().from(cases).where(eq(cases.id, f.first.caseId)))[0])
         .toMatchObject({ status: "draft", completedAt: null });
       expect((await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, receipt.handoffId)))[0])
         .toMatchObject({ state: "awaiting_completion", destinationKind: "done", completedAt: null });
       expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toHaveLength(1);
-      expect(enqueueWakeup).not.toHaveBeenCalled();
+      expect(wakesOtherThanTheManagerNotice(enqueueWakeup)).toEqual([]);
       expect(f.q.wakeup).toHaveBeenCalledTimes(1);
 
       // Existing task controls resolve the visible hold. The original intent

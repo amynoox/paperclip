@@ -8,6 +8,12 @@ type WakeRecoveryReadInput = {
   commentId: string | null;
   requestedByActorType?: string | null;
   requestedByActorId?: string | null;
+  /**
+   * STUDIO-0040: the waking agent and run context. A recovery hold does not
+   * hold back the verified answer of a non-assignee responder (see
+   * `addresseeWakePassesRecoveryHold`); the store reads no blocker for it.
+   */
+  addresseeWake?: { agentId: string; contextSnapshot: Record<string, unknown> };
 };
 type ExplicitContinuationIntent = { commentId: string | null; queuedCommentInterruptId?: string };
 

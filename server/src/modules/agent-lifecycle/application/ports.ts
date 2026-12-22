@@ -10,11 +10,15 @@ export interface LifecycleAgent {
   lifecycleRequiredPluginIds: string[] | null;
   lifecycleError: string | null;
   lifecycleOperation: AgentLifecycleOperation | null;
+  /** STUDIO-0097: when the current pause began (`paused_at`); it bounds the runs that pause cut. */
+  pausedAt: Date | null;
 }
 
 export interface LifecycleStore {
   get(id: string): Promise<LifecycleAgent | null>;
-  change(id: string, command: LifecycleCommand, options?: { version?: number; owner?: string; reason?: string; responsibleUserId?: string | null }): Promise<LifecycleAgent | null>;
+  change(id: string, command: LifecycleCommand, options?: { version?: number; owner?: string; reason?: string; responsibleUserId?: string | null;
+    /** STUDIO-0074: the person who asks to resume (see adapters/postgres.ts). */
+    requestedBy?: { userId: string; source: string } }): Promise<LifecycleAgent | null>;
   claim(id: string, owner: string, now: Date): Promise<LifecycleAgent | null>;
   renew(agent: LifecycleAgent, owner: string, now: Date): Promise<boolean>;
   setRequiredPlugins(agent: LifecycleAgent, owner: string, pluginIds: string[]): Promise<boolean>;

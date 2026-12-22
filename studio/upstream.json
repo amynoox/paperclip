@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "repository": "https://github.com/paperclipai/paperclip",
+  "channel": "stable",
+  "version": "2026.1214.0",
+  "tag": "v2026.1214.0",
+  "commit": "39ab339c76103f7731d7c6a9e81910985f3516a5",
+  "npmPackage": "paperclipai",
+  "npmIntegrity": "sha512-Qjw7I1AXTLVcyBv2vKufmj2eHOFCCixXTnYOd/Al9EoXWQTFlehe9TBjXxWzERDonBf8urlW0okochqrjCGUbw==",
+  "resolvedAt": "2026-12-14T21:17:55Z",
+  "downstreamBranch": "studio/2026.1214.0",
+  "note": "Source baseline only. Deployment and real application qualification are recorded separately."
+}

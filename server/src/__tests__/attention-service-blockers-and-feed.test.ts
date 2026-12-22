@@ -324,6 +324,36 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
     expect(approvalItems[0]?.inlineResolvable).toBe(true);
   });
 
+  it("names a pending hire and cites the task it was asked on (STUDIO-0192)", async () => {
+    const { companyId } = await seedCompany("ATH");
+    const projectId = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId, name: "Studio", status: "in_progress" });
+    const issueId = await insertIssue({ companyId, identifier: "ATH-1", title: "Create the 3D Artist role", status: "in_progress" });
+    await db.update(issues).set({ projectId }).where(eq(issues.id, issueId));
+    const [named, titled, bare, board] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await db.insert(approvals).values([
+      { id: named, companyId, type: "hire_agent", status: "pending", payload: { name: "* 3D Artist", title: "3D Artist" } },
+      { id: titled, companyId, type: "hire_agent", status: "pending", payload: { title: "Sound Designer" } },
+      { id: bare, companyId, type: "hire_agent", status: "pending", payload: {} },
+      { id: board, companyId, type: "request_board_approval", status: "pending", payload: { title: "Approve rollout" } },
+    ]);
+    await db.insert(issueApprovals).values({ companyId, issueId, approvalId: named });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const row = (id: string) => feed.items.find((item) => item.dedupKey === `approval:${id}`);
+    expect([named, titled, bare, board].map((id) => row(id)?.subject.title))
+      .toEqual(["Hire agent · * 3D Artist", "Hire agent · Sound Designer", "Hire agent", "Approve rollout"]);
+    expect(row(named)).toMatchObject({
+      subject: { href: `/ATH/approvals/${named}` },
+      relatedIssue: { kind: "issue", id: issueId, identifier: "ATH-1", title: "Create the 3D Artist role", href: "/ATH/issues/ATH-1" },
+      project: { id: projectId, name: "Studio" },
+    });
+    // An approval with no task cites none rather than a borrowed one.
+    expect(row(board)?.relatedIssue).toBeNull();
+    // Citing the task must not add or drop a row.
+    expect(feed.countsBySourceKind.approval).toBe(4);
+  });
+
   it("hides snoozed attention rows until snoozedUntil passes, then returns them unconditionally", async () => {
     const { companyId } = await seedCompany("ATS");
     const approvalId = randomUUID();
@@ -606,7 +636,8 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
     const summary = await attentionService(db).summary(companyId, { userId: "board-user" });
     expect(summary).toEqual({
       companyId, generatedAt: expect.any(String), totalCount: internalSnapshot.totalCount,
-      deskBadgeCount: internalSnapshot.deskBadgeCount, countsBySourceKind: internalSnapshot.countsBySourceKind,
+      deskBadgeCount: internalSnapshot.deskBadgeCount, decisionCount: internalSnapshot.decisionCount,
+      countsBySourceKind: internalSnapshot.countsBySourceKind,
       viewCounts: internalSnapshot.viewCounts,
     });
     expect(JSON.stringify(summary).length).toBeLessThan(JSON.stringify(internalSnapshot).length / 10);

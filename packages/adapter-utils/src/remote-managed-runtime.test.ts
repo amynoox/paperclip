@@ -30,6 +30,7 @@ vi.mock("./ssh.js", () => ({
 import { prepareRemoteManagedRuntime } from "./remote-managed-runtime.js";
 import { resolveReferencedSourceIgnore } from "./sandbox-managed-runtime.js";
 import { setExpensiveWorkspaceGitExecutor } from "./git-workspace-sync.js";
+import { END_OF_RUN_MERGE_LOCK_WAIT_MS } from "./workspace-restore-merge.js";
 
 describe("remote managed runtime", () => {
   const cleanupDirs: string[] = [];
@@ -58,6 +59,25 @@ describe("remote managed runtime", () => {
     }));
     const args = vi.mocked(restoreWorkspaceFromSshExecution).mock.calls[0] as unknown as [{ baselineSnapshot: { entries: Map<string, unknown> } }];
     expect(args[0].baselineSnapshot.entries.has("node_modules/personal.bin")).toBe(true);
+  });
+
+  // STUDIO-0190: only the end-of-run copy-back takes the long merge-lock wait.
+  it("waits longer for the merge lock at the end of a run, and keeps the default wait when a preparation unwinds", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-lock-wait-"));
+    cleanupDirs.push(root);
+    const input = {
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app",
+        privateKey: "PRIVATE KEY", knownHosts: "KNOWN HOSTS", strictHostKeyChecking: true as const },
+      adapterKey: "test", workspaceLocalDir: root, assets: [{ key: "home", localDir: root }],
+    };
+    const prepared = await prepareRemoteManagedRuntime({ ...input, runId: "finished" });
+    await prepared.restoreWorkspace();
+    expect(restoreWorkspaceFromSshExecution).toHaveBeenLastCalledWith(expect.objectContaining({ lockWaitMs: END_OF_RUN_MERGE_LOCK_WAIT_MS }));
+
+    syncDirectoryToSsh.mockRejectedValueOnce(new Error("asset sync failed"));
+    await expect(prepareRemoteManagedRuntime({ ...input, runId: "unwound" })).rejects.toThrow("asset sync failed");
+    expect(restoreWorkspaceFromSshExecution).toHaveBeenCalledTimes(2);
+    expect(restoreWorkspaceFromSshExecution).toHaveBeenLastCalledWith(expect.not.objectContaining({ lockWaitMs: expect.anything() }));
   });
 
 
@@ -172,6 +192,9 @@ describe("remote managed runtime", () => {
       localDir: homeDir,
       remoteDir: "/app/.paperclip-runtime/codex/home",
     }));
+    expect(syncDirectoryToSsh).not.toHaveBeenCalledWith(expect.objectContaining({
+      replaceRemoteDir: expect.anything(),
+    }));
 
     await prepared.restoreWorkspace();
 
@@ -182,6 +205,53 @@ describe("remote managed runtime", () => {
       { maxBuffer: 1024 * 1024 },
     );
     expect(restoredAuth).toBe('{"token":"remote"}\n');
+    expect(runSshCommand).not.toHaveBeenCalledWith(expect.anything(), expect.stringContaining("rm -rf"));
+  });
+
+  it("stages assets under a run-scoped runtime root and removes it after restore", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-remote-runtime-run-scoped-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    const skillsDir = path.join(rootDir, "skills");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(skillsDir, { recursive: true });
+
+    const prepared = await prepareRemoteManagedRuntime({
+      spec: {
+        host: "127.0.0.1",
+        port: 2222,
+        username: "fixture",
+        remoteWorkspacePath: "/app",
+        remoteCwd: "/app",
+        privateKey: "PRIVATE KEY",
+        knownHosts: "KNOWN HOSTS",
+        strictHostKeyChecking: true,
+      },
+      runId: "run-a",
+      adapterKey: "claude",
+      workspaceLocalDir: workspaceDir,
+      workspaceRemoteDir: "/app",
+      runtimeRootDir: "/app/.paperclip-runtime/runs/run-a/claude",
+      removeRuntimeRootOnRestore: true,
+      syncWorkspace: false,
+      assets: [{ key: "skills", localDir: skillsDir }],
+    });
+
+    expect(prepared.runtimeRootDir).toBe("/app/.paperclip-runtime/runs/run-a/claude");
+    expect(prepared.assetDirs.skills).toBe("/app/.paperclip-runtime/runs/run-a/claude/skills");
+    expect(syncDirectoryToSsh).toHaveBeenCalledWith(expect.objectContaining({
+      localDir: skillsDir,
+      remoteDir: "/app/.paperclip-runtime/runs/run-a/claude/skills",
+    }));
+    expect(runSshCommand).not.toHaveBeenCalled();
+
+    await prepared.restoreWorkspace();
+
+    expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
+    expect(runSshCommand).toHaveBeenCalledWith(
+      expect.anything(),
+      "rm -rf -- '/app/.paperclip-runtime/runs/run-a/claude' && rmdir -- '/app/.paperclip-runtime/runs/run-a' 2>/dev/null || true",
+    );
   });
 
   it.each(["missing", "missing with SSH warning", "present", "read failure", "connection failure"])(
@@ -226,6 +296,160 @@ describe("remote managed runtime", () => {
       }
     },
   );
+
+  describe("copy-mode run directory removal", () => {
+    const spec = {
+      host: "127.0.0.1",
+      port: 2222,
+      username: "fixture",
+      remoteWorkspacePath: "/app",
+      remoteCwd: "/app",
+      privateKey: "PRIVATE KEY",
+      knownHosts: "KNOWN HOSTS",
+      strictHostKeyChecking: true,
+    };
+    const removalOf = (runDir: string) => `test ! -L '${runDir}' && rm -rf -- '${runDir}'`;
+    const sshCommands = () => vi.mocked(runSshCommand).mock.calls.map((call) => String((call as unknown[])[1]));
+    const removalCommands = () => sshCommands().filter((command) => command.includes("rm -rf"));
+
+    async function prepareCopyRun(runId: string, assetRestore?: (ctx: {
+      assetDir: string;
+      readFile: (remotePath: string) => Promise<Buffer>;
+    }) => Promise<void>) {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-remote-runtime-run-dir-"));
+      cleanupDirs.push(rootDir);
+      const workspaceDir = path.join(rootDir, "workspace");
+      const homeDir = path.join(rootDir, "home");
+      await mkdir(workspaceDir, { recursive: true });
+      await mkdir(homeDir, { recursive: true });
+      await writeFile(path.join(homeDir, "auth.json"), '{"token":"host"}\n', "utf8");
+      return prepareRemoteManagedRuntime({
+        spec,
+        runId,
+        adapterKey: "codex",
+        workspaceLocalDir: workspaceDir,
+        assets: [{ key: "home", localDir: homeDir, ...(assetRestore ? { restore: assetRestore } : {}) }],
+      });
+    }
+
+    it("removes exactly this run's directory, guarded, after the workspace and asset restores", async () => {
+      let restoredAuth = "";
+      const prepared = await prepareCopyRun("run-copy", async ({ assetDir, readFile }) => {
+        restoredAuth = (await readFile(path.posix.join(assetDir, "auth.json"))).toString("utf8");
+      });
+      expect(prepared.workspaceRemoteDir).toBe("/app/.paperclip-runtime/runs/run-copy/workspace");
+      expect(runSshCommand).not.toHaveBeenCalled();
+
+      await prepared.restoreWorkspace();
+
+      expect(restoredAuth).toBe('{"token":"remote"}\n');
+      const commands = sshCommands();
+      // The official remote file read now first checks the file exists; the read itself still ends in base64 < <file>.
+      expect(commands).toHaveLength(2);
+      expect(commands[0]).toContain("base64 < '/app/.paperclip-runtime/runs/run-copy/workspace/.paperclip-runtime/codex/home/auth.json'");
+      expect(commands[1]).toBe(removalOf("/app/.paperclip-runtime/runs/run-copy"));
+      const removalOrder = vi.mocked(runSshCommand).mock.invocationCallOrder[1]!;
+      expect(vi.mocked(restoreWorkspaceFromSshExecution).mock.invocationCallOrder[0]!).toBeLessThan(removalOrder);
+      expect(vi.mocked(runSshCommand).mock.invocationCallOrder[0]!).toBeLessThan(removalOrder);
+    });
+
+    it("keeps the run directory when the workspace copy-back is rejected", async () => {
+      const prepared = await prepareCopyRun("run-restore-fails", async ({ assetDir, readFile }) => {
+        await readFile(path.posix.join(assetDir, "auth.json"));
+      });
+      vi.mocked(restoreWorkspaceFromSshExecution).mockRejectedValueOnce(new Error("copy-back failed"));
+
+      await expect(prepared.restoreWorkspace()).rejects.toThrow("copy-back failed");
+
+      expect(removalCommands()).toEqual([]);
+    });
+
+    it("keeps the run directory when an asset restore is rejected", async () => {
+      const prepared = await prepareCopyRun("run-asset-fails", async () => {
+        throw new Error("auth copy-back failed");
+      });
+
+      await expect(prepared.restoreWorkspace()).rejects.toThrow("auth copy-back failed");
+
+      expect(restoreWorkspaceFromSshExecution).toHaveBeenCalledTimes(1);
+      expect(removalCommands()).toEqual([]);
+    });
+
+    it("keeps the run directory when reading the remote auth file is rejected", async () => {
+      const prepared = await prepareCopyRun("run-auth-read-fails", async ({ assetDir, readFile }) => {
+        await readFile(path.posix.join(assetDir, "auth.json"));
+      });
+      vi.mocked(runSshCommand).mockRejectedValueOnce(new Error("ssh read failed"));
+
+      await expect(prepared.restoreWorkspace()).rejects.toThrow("ssh read failed");
+
+      expect(removalCommands()).toEqual([]);
+    });
+
+    it("never removes another run's directory", async () => {
+      const first = await prepareCopyRun("run-one");
+      await prepareCopyRun("run-two");
+
+      await first.restoreWorkspace();
+
+      expect(removalCommands()).toEqual([removalOf("/app/.paperclip-runtime/runs/run-one")]);
+      expect(sshCommands().some((command) => command.includes("run-two"))).toBe(false);
+    });
+
+    it("refuses a run id that is not one plain path segment, without throwing", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        for (const runId of ["../run-other", "nested/run", ".."]) {
+          const prepared = await prepareCopyRun(runId);
+          await expect(prepared.restoreWorkspace()).resolves.toBeUndefined();
+        }
+        expect(removalCommands()).toEqual([]);
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Refused to remove the remote run directory"));
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it("only warns when the removal fails", async () => {
+      const prepared = await prepareCopyRun("run-removal-fails");
+      vi.mocked(runSshCommand).mockRejectedValueOnce(new Error("permission denied"));
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        await expect(prepared.restoreWorkspace()).resolves.toBeUndefined();
+        expect(removalCommands()).toEqual([removalOf("/app/.paperclip-runtime/runs/run-removal-fails")]);
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Failed to remove remote run directory"));
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it("never removes the workspace or a run directory in place", async () => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-remote-runtime-in-place-run-dir-"));
+      cleanupDirs.push(rootDir);
+      const workspaceDir = path.join(rootDir, "workspace");
+      const skillsDir = path.join(rootDir, "skills");
+      await mkdir(workspaceDir, { recursive: true });
+      await mkdir(skillsDir, { recursive: true });
+      const prepared = await prepareRemoteManagedRuntime({
+        spec,
+        runId: "run-ip",
+        adapterKey: "claude",
+        workspaceLocalDir: workspaceDir,
+        workspaceRemoteDir: "/app",
+        runtimeRootDir: "/app/.paperclip-runtime/runs/run-ip/claude",
+        removeRuntimeRootOnRestore: true,
+        syncWorkspace: false,
+        assets: [{ key: "skills", localDir: skillsDir }],
+      });
+
+      await prepared.restoreWorkspace();
+
+      expect(sshCommands()).toEqual([
+        "rm -rf -- '/app/.paperclip-runtime/runs/run-ip/claude' && rmdir -- '/app/.paperclip-runtime/runs/run-ip' 2>/dev/null || true",
+      ]);
+      expect(sshCommands().some((command) => command.includes("test ! -L"))).toBe(false);
+    });
+  });
 
   it("stages each additional project into its own isolated SSH dir, isolating one failure", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-remote-runtime-additional-"));

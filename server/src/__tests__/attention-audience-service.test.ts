@@ -12,7 +12,10 @@ import {
   companies,
   companyMemberships,
   createDb,
+  heartbeatRunEvents,
+  heartbeatRuns,
   inboxDismissals,
+  issueApprovals,
   issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
@@ -305,6 +308,86 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
 
     const dottaMineCleared = await list(companyId, DOTTA, "mine");
     expect(dottaMineCleared.items.some((item) => item.subject.id === ownerlessCard)).toBe(false);
+  });
+
+  it("lists and counts an ownerless approval for every person who can answer it, until it has an owner (STUDIO-0192)", async () => {
+    const { companyId, workerId } = await seedCompany("OWN", true);
+    // The seeded agent in error is a company alert (next case); this one is about approvals.
+    await db.update(agents).set({ status: "idle", errorReason: null }).where(eq(agents.companyId, companyId));
+    // A hire a role asked for on a task a role created: no human signal, so no owner.
+    const task = await insertIssue({ companyId, createdByAgentId: workerId, originKind: "manual" });
+    const hire = randomUUID();
+    await db.insert(approvals).values({ id: hire, companyId, type: "hire_agent", status: "pending", requestedByAgentId: workerId, payload: { name: "Designer" } });
+    await db.insert(issueApprovals).values({ companyId, issueId: task, approvalId: hire });
+    const question = await insertConfirmation({ companyId, issueId: task, workerId });
+    const read = (userId: string, view: AttentionFeedView, membershipRole = "operator", now?: Date) => attentionService(db, now ? { now: () => now.getTime() } : {}).list(companyId, {
+      userId, view,
+      actor: { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
+        memberships: [{ companyId, membershipRole, status: "active" }] },
+    });
+    const ids = (feed: { items: Array<{ subject: { id: string } }> }) => feed.items.map((item) => item.subject.id);
+
+    for (const userId of [SCOTT, DOTTA]) {
+      const mine = await read(userId, "mine");
+      expect(ids(mine)).toEqual([hire]);
+      // The list, its tab, the badge and the push count say the same number.
+      expect(mine).toMatchObject({ totalCount: 1, deskBadgeCount: 1, decisionCount: 1, viewCounts: { mine: 1, unassigned: 2 } });
+    }
+    // The official pool keeps it too; an ownerless question stays only there.
+    expect(new Set(ids(await read(SCOTT, "unassigned")))).toEqual(new Set([hire, question]));
+
+    // A viewer cannot answer it, so it is not on the viewer's list or badge.
+    const viewer = await read(SCOTT, "mine", "viewer");
+    expect(ids(viewer)).toEqual([]);
+    expect(viewer).toMatchObject({ deskBadgeCount: 0, decisionCount: 0 });
+
+    // Left alone it moves to Company after a week and still waits in the person's own list.
+    const later = new Date(Date.now() + 9 * 86_400_000);
+    expect(audienceOf((await read(SCOTT, "company", "operator", later)).items, hire)).toMatchObject({ kind: "company", userId: null });
+    const laterMine = await read(SCOTT, "mine", "operator", later);
+    expect(ids(laterMine)).toEqual([hire]);
+    expect(laterMine.decisionCount).toBe(1);
+
+    // Once the company names a default decision owner, it is that person's only.
+    await db.update(companies).set({ defaultDecisionOwnerUserId: DOTTA }).where(eq(companies.id, companyId));
+    expect(ids(await read(DOTTA, "mine"))).toContain(hire);
+    const scott = await read(SCOTT, "mine");
+    expect(ids(scott)).toEqual([]);
+    expect(scott).toMatchObject({ deskBadgeCount: 0, decisionCount: 0 });
+  });
+
+  it("lists a failed run nobody owns for every person who can act, without counting it as a decision (STUDIO-0136)", async () => {
+    const { companyId, workerId } = await seedCompany("FRN", true);
+    await db.update(agents).set({ status: "idle", errorReason: null }).where(eq(agents.companyId, companyId));
+    const task = await insertIssue({ companyId, createdByAgentId: workerId, originKind: "manual" });
+    const question = await insertConfirmation({ companyId, issueId: task, workerId });
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId: workerId, invocationSource: "automation", status: "failed",
+      error: "engine stopped", errorCode: "adapter_failed", contextSnapshot: { issueId: task }, finishedAt: new Date(),
+    });
+    await db.insert(heartbeatRunEvents).values({
+      companyId, runId, agentId: workerId, seq: 1, eventType: "lifecycle",
+      message: "Bounded retry exhausted after 4 scheduled attempts; no further automatic retry will be queued",
+    });
+    const read = (userId: string, membershipRole = "operator", now?: Date) => attentionService(db, now ? { now: () => now.getTime() } : {}).list(companyId, {
+      userId, view: "mine",
+      actor: { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
+        memberships: [{ companyId, membershipRole, status: "active" }] },
+    });
+
+    for (const userId of [SCOTT, DOTTA]) {
+      const mine = await read(userId);
+      expect(mine.items.map((item) => item.sourceKind)).toEqual(["failed_run"]);
+      expect(mine.items[0]!.audience).toMatchObject({ kind: "company", userId: null });
+      expect(mine).toMatchObject({ viewCounts: { mine: 1 }, decisionCount: 0 });
+    }
+    expect((await read(SCOTT, "viewer")).items).toEqual([]);
+
+    // A question left alone long enough moves to Company but does not come along.
+    const later = await read(SCOTT, "operator", new Date(Date.now() + 9 * 86_400_000));
+    expect(later.items.some((item) => item.subject.id === question)).toBe(false);
+    expect(later.items.some((item) => item.sourceKind === "failed_run")).toBe(true);
   });
 
   it("sends ownerless cards to Unassigned when the default decision owner is no longer an active member", async () => {

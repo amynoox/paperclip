@@ -14,6 +14,7 @@ import { canQualifyRunnerEnvironment, qualifyRunnerEnvironment } from "../lib/qu
 import { aiRoutingHarness } from "@paperclipai/shared";
 import { AiConnectionField } from "./ai-connections/AiConnectionField";
 import { isAiConnectionCompatibleForSelection, personalAiDefault } from "./ai-connections/model";
+import { AiFallbackChainField } from "./ai-connections/AiFallbackChainField";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnectionCompatible } from "@paperclipai/shared";
 import { testAgentSetup } from "@/lib/test-agent-setup";
@@ -2220,6 +2221,10 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               mark("runtime", "runtimeConfig", { ...(runtimeOverlay ?? runtimeConfig), aiConnection: binding });
               if (accountBoundCatalog && hashKey([modelAiBinding ?? null]) === hashKey([binding ?? null])) void refreshConnectionModels();
             }} />}
+          {/* STUDIO-0138/0145: the role's AI chain; the block saves it on its own, between two runs on the server side. */}
+          {!isCreate && selectedCompanyId && (adapterType === "claude_local" || adapterType === "codex_local") && (
+            <AiFallbackChainField companyId={selectedCompanyId} agentId={props.agent.id} runtimeConfig={runtimeConfig} />
+          )}
 
           {showInlineAdapterTestEnvironmentFeedback && !props.compactTestFeedback && (testActionError || testEnvironment.error) && (
             <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">

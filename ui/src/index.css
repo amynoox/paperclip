@@ -978,6 +978,240 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   transition: bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
 
+/* STUDIO-0115: the section rail on the right edge, from the top of the screen
+   to its bottom (never a bottom bar, never a box measured from the viewport).
+   On a screen with a status column on the right (a folding phone, closed and
+   open), the rail covers that column and iOS draws the clock over it; it is
+   never narrower than --section-rail-width. The page reserves its width on the
+   right. The safe areas go through --section-rail-safe-*, which a test value
+   can replace (paperclip.sectionRail.testInsets). On a screen that reports a
+   fold, the component keeps the rail inside one segment. */
+:root {
+  --section-rail-safe-top: env(safe-area-inset-top, 0px);
+  --section-rail-safe-right: env(safe-area-inset-right, 0px);
+  --section-rail-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --section-rail-safe-left: env(safe-area-inset-left, 0px);
+  --section-rail-width: 68px;
+  --section-rail-inset: max(var(--section-rail-width), var(--section-rail-safe-right));
+}
+
+.section-rail {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  width: var(--section-rail-inset);
+  display: flex;
+  flex-direction: column;
+}
+
+.section-rail::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--muted);
+  border-left: 1px solid var(--border);
+  margin-left: -1px;
+  z-index: -1;
+  pointer-events: none;
+}
+
+.section-rail-list {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  gap: calc(var(--spacing) * 0.5);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: calc(var(--section-rail-safe-top) + var(--spacing) * 2) calc(var(--spacing) * 0.5) calc(var(--spacing) * 2);
+  scrollbar-width: none;
+}
+
+/* The first section starts below the clock and the status icons of a status column on the right. */
+html[data-section-rail-status-column="right"] .section-rail-list {
+  padding-top: calc(var(--section-rail-safe-top) + 160px);
+}
+
+/* More stays reachable below the scrolling sections. */
+.section-rail-footer {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
+  padding: calc(var(--spacing) * 1) calc(var(--spacing) * 0.5) calc(var(--section-rail-safe-bottom) + 12px);
+}
+
+.section-rail-divider {
+  flex-shrink: 0;
+  height: 1px;
+  margin: calc(var(--spacing) * 1) calc(var(--spacing) * 2);
+  background: var(--border);
+}
+
+.section-rail-pin-icon {
+  display: flex;
+  height: var(--sz-18px);
+  width: var(--sz-18px);
+  align-items: center;
+  justify-content: center;
+}
+
+.section-rail-pin-icon > * {
+  max-height: 100%;
+  max-width: 100%;
+}
+
+.section-rail-more-menu {
+  max-height: min(70dvh, 32rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.section-rail-list::-webkit-scrollbar {
+  display: none;
+}
+
+/* Studio.37: a section is held to be dragged; iOS must not open its link menu or select its text meanwhile. */
+.section-rail-entry {
+  position: relative;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.section-rail-entry[data-dragging="true"] {
+  z-index: 1;
+  border-radius: var(--radius-md);
+  background: var(--background);
+  box-shadow: 0 0 0 2px var(--ring), 0 6px 16px color-mix(in oklab, var(--foreground) 18%, transparent);
+}
+
+.section-rail-list[data-dragging="true"] {
+  cursor: grabbing;
+}
+
+.section-rail-item {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-height: 3.25rem;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: calc(var(--spacing) * 1);
+  padding: calc(var(--spacing) * 1) 0;
+  font-size: var(--text-nano);
+  line-height: 1.1;
+  text-align: center;
+}
+
+.section-rail-item > span:last-child {
+  max-width: 100%;
+  padding: 0 2px;
+}
+
+.section-rail-item[aria-current="page"] {
+  background: color-mix(in oklab, var(--foreground) 8%, transparent);
+}
+
+/* The phone layout and the desktop layout (below 1024 px) both leave the rail its room, and the room of a
+   status column on the left. */
+html[data-section-rail="true"] .paperclip-app-shell {
+  padding-right: var(--section-rail-inset);
+  padding-left: var(--section-rail-safe-left);
+}
+
+html[data-section-rail="true"] .paperclip-app-shell[data-mobile="true"] #main-content {
+  padding-bottom: calc(var(--spacing) * 4 + var(--sz-safe-bottom));
+}
+
+html[data-section-rail="true"] .paperclip-app-shell[data-mobile="true"]:has([data-task-chat-shell]) #main-content {
+  padding-bottom: var(--sz-safe-bottom);
+}
+
+html[data-section-rail="true"] .paperclip-app-shell[data-mobile="true"][data-keyboard-open="true"]:has([data-task-chat-shell]) #main-content {
+  padding-bottom: 0;
+}
+
+/* Floating cards on the phone keep clear of the rail and no longer wait above a bottom bar. The bottom bar's
+   height is zero while the rail is shown, so every offset built on it (toasts, notices, the selection bar,
+   save bars, the pinned composer's visible-nav offset) sits at the bottom edge instead of above a missing bar. */
+html[data-section-rail="true"] {
+  --mobile-nav-height: 0px;
+  --announcement-available-width: calc(100vw - var(--spacing) * 6 - var(--section-rail-inset));
+  --announcement-mobile-bottom: calc(var(--spacing) * 3 + env(safe-area-inset-bottom, 0px));
+}
+
+/* Pages drawn outside the app shell (component sandboxes) reserve the rail the same way. */
+html[data-section-rail="true"] .section-rail-inset {
+  padding-right: var(--section-rail-inset);
+}
+
+/* Studio.37: while the rail is shown, nothing that floats over the page reaches under it (nor under a status
+   column on the left). Dialogs are centred in the room left between the two, at most that wide; panels stop at
+   the rail; toasts stay narrower than that room. The rail itself sits under their backdrop. Their send and
+   close buttons, placed inside their box, stay clear of the iOS clock and camera. */
+html[data-section-rail="true"] :is([data-slot="dialog-content"], [data-slot="alert-dialog-content"]) {
+  left: calc(var(--section-rail-safe-left) + (100% - var(--section-rail-safe-left) - var(--section-rail-inset)) / 2);
+  width: calc(100% - var(--section-rail-safe-left) - var(--section-rail-inset) - 2rem);
+}
+
+html[data-section-rail="true"] [data-slot="sheet-content"] {
+  right: var(--section-rail-inset);
+}
+
+/* A panel that fills the screen (inset-0, inset-x-0, w-full, w-screen) keeps its left edge and stops at the rail. */
+html[data-section-rail="true"] [data-slot="sheet-content"]:is([class*="inset-0"], [class*="inset-x-0"], [class*="w-full"], [class*="w-screen"]) {
+  left: var(--section-rail-safe-left);
+  width: auto;
+  max-width: none;
+}
+
+html[data-section-rail="true"] [data-toast-viewport] {
+  left: calc(var(--section-rail-safe-left) + var(--spacing) * 3);
+  max-width: min(24rem, calc(100% - var(--section-rail-safe-left) - var(--section-rail-inset) - var(--spacing) * 6));
+}
+
+/* STUDIO-0129: the "× Close" row of the New task window, shown on a phone, closed or open: a narrow screen,
+   a touch screen, or whenever the section rail is shown. A desktop with a mouse keeps the window as it was. */
+.new-task-close-row {
+  display: none;
+}
+
+@media (max-width: 767.98px), (pointer: coarse) {
+  .new-task-close-row {
+    display: flex;
+  }
+}
+
+html[data-section-rail="true"] .new-task-close-row {
+  display: flex;
+}
+
+/* Installed on the Home Screen: the page fills the screen to its edges (viewport-fit=cover and the
+   black-translucent status bar), with the dynamic viewport height, never 100vh. */
+@media (display-mode: standalone) {
+  html,
+  body {
+    min-height: 100dvh;
+    width: 100%;
+  }
+
+  body {
+    overscroll-behavior-y: none;
+  }
+}
+
+.section-rail-editor-row {
+  min-height: 2.75rem;
+}
+
+.section-rail-editor {
+  max-height: calc(100dvh - var(--spacing) * 8);
+  overflow-y: auto;
+}
+
 .paperclip-app-shell {
   --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
 }
@@ -1964,31 +2198,20 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   transform-origin: 50% 50%;
 }
 
+/* The filled BlackBird logo is revealed left to right, then wiped the same way,
+   with an invisible pause: a 1 s loop. */
 @keyframes paperclip-thinking-draw {
   0% {
-    stroke-dasharray: 0 85.717;
-    stroke-dashoffset: -85.717;
-    opacity: 1;
+    clip-path: inset(0 100% 0 0);
     animation-timing-function: cubic-bezier(0.455, 0.03, 0.515, 0.955);
   }
   39.0625% {
-    stroke-dasharray: 85.717 85.717;
-    stroke-dashoffset: 0;
-    opacity: 1;
+    clip-path: inset(0);
     animation-timing-function: cubic-bezier(0.55, 0.055, 0.675, 0.19);
   }
-  78.125% {
-    stroke-dasharray: 0 85.717;
-    stroke-dashoffset: 0;
-    opacity: 1;
-  }
-  78.225% {
-    opacity: 0;
-  }
+  78.125%,
   100% {
-    stroke-dasharray: 0 85.717;
-    stroke-dashoffset: 0;
-    opacity: 0;
+    clip-path: inset(0 0 0 100%);
   }
 }
 
@@ -2051,9 +2274,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 
   .paperclip-thinking-icon-path {
     animation: none;
-    opacity: 1;
-    stroke-dasharray: 85.717 85.717;
-    stroke-dashoffset: 0;
+    clip-path: none;
   }
 }
 
@@ -2653,6 +2874,13 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   color: var(--foreground);
   font-size: 0.9375rem;
   line-height: 1.6;
+}
+
+/* STUDIO-0054: question text keeps the size, line height and colour of its container. */
+.paperclip-markdown.paperclip-markdown-inherit {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
 }
 
 .paperclip-markdown.paperclip-markdown-on-accent {
@@ -3432,8 +3660,8 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --gtc-29: minmax(0,1fr) 18rem; /* Extracted from ui/src/pages/CompanySkills.tsx (grid-cols-[minmax(0,1fr)_18rem]). */
   --gtc-30: 14rem minmax(0,1fr); /* Extracted from ui/src/pages/CompanySkills.tsx (grid-cols-[14rem_minmax(0,1fr)]). */
   --gtc-31: 1.3fr,1fr; /* Extracted from ui/src/pages/Costs.tsx (grid-cols-[1.3fr,1fr]). */
-  --gtc-32: 1.25fr,0.95fr; /* Extracted from ui/src/pages/Costs.tsx (grid-cols-[1.25fr,0.95fr]). */
-  --gtc-33: 1.2fr,0.95fr; /* Extracted from ui/src/pages/Costs.tsx (grid-cols-[1.2fr,0.95fr]). */
+  --gtc-32: minmax(0,1.25fr) minmax(0,0.95fr); /* Studio: the comma form was no valid track list. */ /* Extracted from ui/src/pages/Costs.tsx (grid-cols-[1.25fr,0.95fr]). */
+  --gtc-33: minmax(0,1.2fr) minmax(0,0.95fr); /* Studio: the comma form was no valid track list. */ /* Extracted from ui/src/pages/Costs.tsx (grid-cols-[1.2fr,0.95fr]). */
   --gtc-34: 320px minmax(0,1fr); /* Extracted from ui/src/pages/InstanceAccess.tsx (grid-cols-[320px_minmax(0,1fr)]). */
   --gtc-35: minmax(10rem,14rem) 1fr; /* Extracted from ui/src/pages/InstanceExperimentalSettings.tsx (grid-cols-[minmax(10rem,14rem)_1fr]). */
   --gtc-36: minmax(0,1.15fr) minmax(360px,0.85fr); /* Extracted from ui/src/pages/InviteLanding.tsx (grid-cols-[minmax(0,1.15fr)_minmax(360px,0.85fr)]). */
@@ -3461,6 +3689,8 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --gtc-runner-inspector-fields: 8rem 1fr;
   --gtc-runner-inspector-presentation: minmax(18rem,0.8fr) minmax(20rem,1.2fr);
   --gtc-runner-inspector-trace: 20rem minmax(0,1fr);
+  /* Tiles side by side while each keeps 12rem, stacked otherwise (narrow agent pages, the phone layout). */
+  --gtc-tiles-12rem: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
   --gtr-1: auto auto; /* Extracted from ui/src/components/ui/card.tsx (grid-rows-[auto_auto]). */
   --gtr-2: 1fr; /* Extracted from ui/src/pages/CompanySkills.tsx (grid-rows-[1fr]). */
   --gtr-3: 0fr; /* Extracted from ui/src/pages/CompanySkills.tsx (grid-rows-[0fr]). */
@@ -5052,7 +5282,7 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   display: flex;
   flex-direction: column;
   width: var(--task-filter-panel-width);
-  max-width: calc(100vw - var(--flyout-padding) * 2);
+  max-width: min(calc(100vw - var(--flyout-padding) * 2), var(--radix-popover-content-available-width, 100vw));
   max-height: min(var(--radix-popover-content-available-height, 100dvh), var(--sz-calc-9));
   overflow: hidden;
 }
@@ -5388,7 +5618,17 @@ html:not(.dark) .coordinator-sidebar {
 /* PAP-775 (Paper "A · Compact cards"): a 20px card with a type label, the ask,
    an inset context panel and a footer of 32px actions. */
 .coordinator-decision-card { min-inline-size: 0; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: var(--radius-lg); padding: calc(var(--spacing) * 5); background: var(--card); box-shadow: var(--coordinator-card-shadow); }
-.coordinator-decision-card > .rounded-lg { border: 0; padding: 0; background: transparent; box-shadow: none; }
+/* STUDIO-0133: on a phone an open docked card takes the height left once the
+   breadcrumb, the input, the bottom bar and the safe areas are counted, and
+   scrolls alone inside it. Read on the element itself so the visual viewport
+   height set on the chat shell (it shrinks with the keyboard) applies; never
+   below 12rem. */
+.tc-takeover-mobile-bounded {
+  max-height: max(12rem, calc(var(--mobile-chat-viewport-height, 100dvh) - var(--sz-safe-top) - var(--sz-safe-bottom) - 15rem));
+}
+/* STUDIO-0133: a folded Inbox card is one thin bar. */
+.coordinator-decision-card[data-collapsed="true"] { padding: calc(var(--spacing) * 1.5); }
+.coordinator-decision-card > .rounded-lg, .coordinator-decision-card > [data-decision-card-body] > .rounded-lg { border: 0; padding: 0; background: transparent; box-shadow: none; }
 .coordinator-decision-card [data-testid="interaction-status-badge"], .coordinator-decision-card [data-testid="interaction-addressee-badge"] { display: none; }
 .coordinator-decision-card :is(h2,h3) { font-size: var(--text-base); line-height: var(--text-base--line-height); font-weight: var(--font-weight-medium); }
 .coordinator-decision-card :is(p, label) { font-size: var(--text-sm); line-height: var(--text-sm--line-height); }
@@ -5691,6 +5931,36 @@ html:not(.dark) .coordinator-sidebar {
 .inline-editor-fit > textarea { width: 0; min-width: calc(100% + var(--spacing) * 2); }
 .agent-roster .agent-roster-identity { padding-inline: 0; background: transparent; border: 0; }
 .agent-roster [scope="col"] { vertical-align: middle; }
+/* Studio: the roster sizes to its column, never to its table, and below 48rem of room (the phone layout, the
+   desktop layout beside the section rail) each agent reads as a card: name and status on the first line, harness,
+   model and connection on the second. Nothing scrolls sideways. */
+.agent-roster-frame { container: agent-roster / inline-size; }
+@container agent-roster (max-width: 47.99rem) {
+  .agent-roster, .agent-roster > tbody { display: block; }
+  .agent-roster > thead > tr { display: flex; align-items: center; }
+  .agent-roster > thead th:not([data-col="select"], [data-col="agent"]) { display: none; }
+  .agent-roster > tbody > tr { display: flex; flex-wrap: wrap; align-items: center; padding-bottom: calc(var(--spacing) * 3); }
+  .agent-roster > tbody > tr::before { content: ""; order: 5; flex-basis: 100%; height: 0; }
+  .agent-roster > tbody > tr > td[data-col="select"] { order: 1; flex: none; width: calc(var(--spacing) * 10); }
+  .agent-roster > tbody > tr > td[data-col="agent"] { order: 2; flex: 1 1 0; min-width: 0; padding-inline: 0; }
+  .agent-roster > tbody > tr > td[data-col="status"] { order: 4; flex: none; }
+  /* The hover-only Chat button goes to the end of the second line; a touch screen never shows it, so it takes no room there. */
+  .agent-roster > tbody > tr > td[data-col="chat"] { order: 7; flex: none; margin-left: auto; padding: 0; }
+  @media (hover: none) {
+    .agent-roster > tbody > tr > td[data-col="chat"] { display: none; }
+  }
+  .agent-roster > tbody > tr > td:is([data-col="harness"], [data-col="connection"], [data-col="model"]) {
+    order: 6;
+    padding: 0;
+    color: var(--muted-foreground);
+  }
+  .agent-roster > tbody > tr > td[data-col="harness"] { margin-left: calc(var(--spacing) * 21); }
+  .agent-roster > tbody > tr > td:is([data-col="connection"], [data-col="model"])::before {
+    content: "·";
+    margin-inline: calc(var(--spacing) * 1.5);
+  }
+  .agent-roster > tbody > tr > td[data-col="model"] { min-width: 0; overflow-wrap: anywhere; }
+}
 [data-canonical-toolbar="agent-filters"], [data-canonical-toolbar="gateways"] { justify-content: space-between; }
 [data-canonical-toolbar="audit-activity"], [data-canonical-toolbar="audit-runs"] { align-items: flex-end; }
 @media (prefers-reduced-motion: reduce) {

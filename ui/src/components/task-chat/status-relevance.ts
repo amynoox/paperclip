@@ -22,7 +22,7 @@ function timestamp(value: Date | string | null | undefined): number {
 
 function isAdmissionWait(run: StatusRun): boolean {
   return run.status === "cancelled" && !run.startedAt
-    && ["execution_reconciliation_required", "workspace_busy", "issue_not_in_progress", "issue_terminal_status"].includes(run.errorCode ?? "");
+    && ["execution_reconciliation_required", "workspace_busy", "issue_not_in_progress", "issue_terminal_status", "issue_dependencies_blocked"].includes(run.errorCode ?? "");
 }
 
 /** Presentation only: retain every run and comment in the underlying history. */

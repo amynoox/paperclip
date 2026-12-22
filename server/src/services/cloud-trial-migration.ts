@@ -14,6 +14,7 @@ import {
   type MigratedCloudTrialAgentSummary,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound } from "../errors.js";
+import { recordTaskSessionRemoved } from "./task-session-removal.js";
 import { logger } from "../middleware/logger.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { logActivity } from "./activity-log.js";
@@ -34,6 +35,28 @@ import {
 export interface CloudTrialMigrationActor {
   userId: string;
   actor?: AuthorizationActor;
+}
+
+/**
+ * The task sessions of agents moved to a new harness are removed on purpose. STUDIO-0075: the removal leaves its mark
+ * on each agent, in the same transaction, so that the late result of a run of the former harness, created before the
+ * migration, does not put a session back.
+ */
+export async function resetMigratedAgentTaskSessions(db: Db, companyId: string, agentIds: string[]) {
+  if (agentIds.length === 0) return;
+  await db.transaction(async (tx) => {
+    for (const agentId of agentIds) {
+      await recordTaskSessionRemoved(tx, { companyId, agentId, taskKeys: null, reason: "cloud_trial_migrated" });
+    }
+    await tx
+      .delete(agentTaskSessions)
+      .where(
+        and(
+          eq(agentTaskSessions.companyId, companyId),
+          inArray(agentTaskSessions.agentId, agentIds),
+        ),
+      );
+  });
 }
 
 /**
@@ -229,14 +252,7 @@ export async function migrateCloudTrialAgents(
 
   if (migratedAgentIds.length > 0) {
     // Reset incompatible provider task sessions so resumed work starts fresh on the new harness.
-    await db
-      .delete(agentTaskSessions)
-      .where(
-        and(
-          eq(agentTaskSessions.companyId, companyId),
-          inArray(agentTaskSessions.agentId, migratedAgentIds),
-        ),
-      );
+    await resetMigratedAgentTaskSessions(db, companyId, migratedAgentIds);
 
     await logActivity(db, {
       companyId,

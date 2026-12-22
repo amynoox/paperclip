@@ -139,6 +139,30 @@ export function conversationRecoveryActionPredicate() {
   );
 }
 
+// STUDIO-0066: the next actions of a hold by the previous run's own process, environment lease or remote program.
+// Admission keeps a hand-over wake behind exactly these (queue.ts), and no other `execution_owner_active` hold.
+export const OWNER_PROCESS_STILL_RUNNING_ACTION =
+  "The previous provider process is still running. Stop it before continuing this task.";
+export const OWNER_LEASE_NOT_RELEASED_ACTION =
+  "The previous execution has not released its environment lease. Wait for cleanup before continuing this task.";
+export const OWNER_REMOTE_PROGRAM_STOP_UNPROVEN_ACTION =
+  "The previous execution was stopped, but its machine has not confirmed yet that its program ended there. The machine is asked again until it answers.";
+
+/** Under this key of an ssh lease's metadata (ssh-engine-stop.ts): awaited until `holdUntilMs`, then settled with
+ * what was found. */
+export const SSH_ENGINE_STOP_KEY = "sshEngineStop";
+
+/** A cancelled ssh run whose program is not proven gone holds the task against another agent
+ * only: the same one keeps its own pause, stop and restart rules. Bounded by the deadline written on the lease.
+ * `lease` is the table name or alias the lease is read under. The scalar subquery keeps an indexed read. */
+const remoteProgramStopUnproven = (lease: string) => {
+  const column = (name: string) => sql.raw(`"${lease}"."${name}"`);
+  return sql`(${column("provider")} = 'ssh'
+    and (${column("metadata")}->${sql.raw(`'${SSH_ENGINE_STOP_KEY}'`)}->>'holdUntilMs')::bigint > ${Date.now()}
+    and (select "stop_issue"."assignee_agent_id" from "issues" "stop_issue" where "stop_issue"."id" = ${column("issue_id")})
+      <> "heartbeat_runs"."agent_id")`;
+};
+
 /** OS liveness probes do not signal or stop the process. Unknown ownership holds. */
 function processMayBeAlive(pid: number): boolean {
   try {
@@ -172,6 +196,7 @@ type OwnershipCandidateRow = {
   processStartedAt: Date | null;
   resultJson: Record<string, unknown> | null;
   activeLease: boolean;
+  remoteProgramStopUnproven: boolean;
 };
 
 async function evaluateConversationOwnershipCandidates(
@@ -227,14 +252,13 @@ async function evaluateConversationOwnershipCandidates(
         if (observed && new Date(observed).getTime() !== run.processStartedAt.getTime()) pidAlive = false;
       }
       const groupAlive = run.processGroupId !== null && processMayBeAlive(-run.processGroupId);
-      if (pidAlive || groupAlive || run.activeLease) {
+      if (pidAlive || groupAlive || run.activeLease || run.remoteProgramStopUnproven) {
         result.set(issueId, {
           runId: run.id,
           agentId: run.agentId,
           cause: "execution_owner_active",
-          nextAction: pidAlive || groupAlive
-            ? "The previous provider process is still running. Stop it before continuing this task."
-            : "The previous execution has not released its environment lease. Wait for cleanup before continuing this task.",
+          nextAction: pidAlive || groupAlive ? OWNER_PROCESS_STILL_RUNNING_ACTION
+            : run.activeLease ? OWNER_LEASE_NOT_RELEASED_ACTION : OWNER_REMOTE_PROGRAM_STOP_UNPROVEN_ACTION,
         });
         break;
       }
@@ -279,18 +303,20 @@ export async function listConversationOwnershipBlockers(
     isNotNull(heartbeatRuns.processGroupId),
     sql`${heartbeatRuns.resultJson}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'`,
   );
+  const unsettledLease = or(
+    isNull(environmentLeases.releasedAt),
+    sql`${environmentLeases.status} = 'pending_cleanup'`,
+    sql`${environmentLeases.cleanupStatus} = 'failed'`,
+  );
   const unsettledLeaseProbe = db
-    .select({ present: sql<number>`1`.as("lease_present") })
+    .select({ unsettled: sql<boolean>`((${unsettledLease}) is true)`.as("lease_unsettled") })
     .from(environmentLeases)
     .where(and(
       eq(environmentLeases.companyId, heartbeatRuns.companyId),
       eq(environmentLeases.heartbeatRunId, heartbeatRuns.id),
-      or(
-        isNull(environmentLeases.releasedAt),
-        sql`${environmentLeases.status} = 'pending_cleanup'`,
-        sql`${environmentLeases.cleanupStatus} = 'failed'`,
-      ),
+      or(unsettledLease, remoteProgramStopUnproven("environment_leases")),
     ))
+    .orderBy(desc(sql`lease_unsettled`))
     .limit(1)
     .as("ownership_unsettled_lease");
   const baseFields = {
@@ -302,9 +328,10 @@ export async function listConversationOwnershipBlockers(
     processStartedAt: heartbeatRuns.processStartedAt,
     resultJson: ownershipResultJson.as("ownership_result_json"),
     claimedAdapterType: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType'`.as("claimed_adapter_type"),
-    activeLease: sql<boolean>`(${unsettledLeaseProbe.present} is not null)`.as("ownership_active_lease"),
+    activeLease: sql<boolean>`(${unsettledLeaseProbe.unsettled} is true)`.as("ownership_active_lease"),
+    remoteProgramStopUnproven: sql<boolean>`(${unsettledLeaseProbe.unsettled} is false)`.as("ownership_remote_program_stop_unproven"),
   };
-  const hasOwnershipSignal = or(directOwnershipSignal, isNotNull(unsettledLeaseProbe.present));
+  const hasOwnershipSignal = or(directOwnershipSignal, isNotNull(unsettledLeaseProbe.unsettled));
 
   const ctxBranch = db
     .select({ issueId: sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`.as("ownership_issue_id"), ...baseFields })
@@ -361,6 +388,11 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
       and (${environmentLeases.releasedAt} is null
         or ${environmentLeases.status} = 'pending_cleanup'
         or ${environmentLeases.cleanupStatus} = 'failed'))`;
+  // Written only on a run that recorded its process, so it adds no candidate of its own.
+  const stopUnproven = sql<boolean>`exists (select 1 from "environment_leases" "stop_lease"
+    where "stop_lease"."company_id" = "heartbeat_runs"."company_id"
+      and "stop_lease"."heartbeat_run_id" = "heartbeat_runs"."id"
+      and ${remoteProgramStopUnproven("stop_lease")})`;
   const candidates = await db.select({
     run: {
       id: heartbeatRuns.id,
@@ -371,6 +403,7 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
       resultJson: ownershipResultJson.as("ownership_result_json"),
     },
     activeLease,
+    stopUnproven,
   }).from(heartbeatRuns)
     .where(and(
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.runtimeMode, "legacy"),
@@ -387,7 +420,9 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
   const evaluated = await evaluateConversationOwnershipCandidates(
     db,
     companyId,
-    new Map([[issueId, candidates.map(({ run, activeLease: leaseHeld }) => ({ ...run, activeLease: Boolean(leaseHeld) }))]]),
+    new Map([[issueId, candidates.map(({ run, activeLease: leaseHeld, stopUnproven: programHeld }) => ({
+      ...run, activeLease: Boolean(leaseHeld), remoteProgramStopUnproven: Boolean(programHeld),
+    }))]]),
   );
   return evaluated.get(issueId) ?? null;
 }

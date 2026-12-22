@@ -5,6 +5,7 @@
 // independently maintained copy in either file could silently drift out of
 // sync with the other and change only one of the two gates that read it.
 
+import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, FORMER_SSH_LEASE_OUTAGE_RETRY_REASON } from "../../../lib/environment-provider-wait-reason.js";
 import { WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
 export { WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
 
@@ -27,8 +28,12 @@ export const STORAGE_UNAVAILABLE_WAIT_RETRY_REASON = "storage_unavailable_wait";
 /** Waits for an agent computer that refused new workspaces while it updates. */
 export const RUNTIME_UPDATE_WAIT_RETRY_REASON = "runtime_update_wait";
 export const AGENT_DIRECTORY_BUSY_RETRY_REASON = "agent_directory_busy";
+// Studio (STUDIO-0079): the provider wait lane (services/environment-provider-wait.ts) carries an answered question
+// and a person's Retry like the other preparation waits; an ssh outage keeps a task in it for up to 12 h.
+export { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON };
 export const PREPARATION_WAIT_RETRY_REASONS: ReadonlySet<string> = new Set([
   RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON,
+  ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, FORMER_SSH_LEASE_OUTAGE_RETRY_REASON,
 ]);
 export function isPreparationWaitRetryReason(reason: string | null | undefined): boolean {
   return typeof reason === "string" && PREPARATION_WAIT_RETRY_REASONS.has(reason);
@@ -122,6 +127,13 @@ export function isNonAssigneeWorkspaceBusyRetry(
   );
 }
 
+/**
+ * STUDIO-0063: marks a dependency hold written since that change (`true` in the payload of the admission's skipped
+ * `issue_dependencies_blocked` request, and in the resultJson of a run cancelled with that code). Holds of before carry
+ * no mark: studio.21 held assignments and automatic wakes, never an agent's comment, so they hide nothing to hand over.
+ */
+export const HELD_DEPENDENCY_TRACE_KEY = "heldDependencyTrace";
+
 export function extractWakeCommentIds(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ): string[] {
@@ -207,6 +219,11 @@ export function allowsDependencyBlockedWake(
     verifiedIssueMonitor
   );
 }
+
+// STUDIO-0086 and STUDIO-0093: the mark of a plugin's wake on a blocked issue, shared with services/plugin-blocked-wake.ts.
+export { PLUGIN_BLOCKED_WAKE_KEY, carriesPluginBlockedWake, readPluginBlockedWake } from "../../../lib/plugin-blocked-wake-mark.js";
+// STUDIO-0191: the mark of a coordination run on a blocked issue, shared with services/coordination-run.ts.
+export { COORDINATION_RUN_KEY, COORDINATION_RUN_WAKE_REASON, readCoordinationRun } from "../../../lib/coordination-run-mark.js";
 
 export function isResolvedInteractionContinuationWakeContext(contextSnapshot: unknown): boolean {
   const context = parseObject(contextSnapshot);

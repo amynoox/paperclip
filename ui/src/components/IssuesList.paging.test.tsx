@@ -104,3 +104,15 @@ it.each([
   expect(titles()).toContain("Later supplied task");
   expect(api.listCompact).not.toHaveBeenCalled();
 });
+
+// STUDIO-0057: the studio shows task priority again (SHOW_TASK_PRIORITY_UI on). Carried from IssuesList.test.tsx, which upstream removed.
+it.each(["Sort", "Group"])("offers the Priority option in the %s menu (STUDIO-0057)", async (menu) => {
+  localStorage.setItem("provided-pages:company-1", JSON.stringify({ viewMode: "list", groupBy: "none", nestingEnabled: false }));
+  await render(tasks);
+  const trigger = [...container.querySelectorAll("button")].find(button => button.getAttribute("title") === menu);
+  expect(trigger).toBeTruthy();
+  await act(async () => { trigger!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+  const labels = [...document.body.querySelectorAll("button")].map(button => button.textContent ?? "");
+  expect(labels.some(text => text.includes("Status"))).toBe(true);
+  expect(labels.some(text => text.includes("Priority"))).toBe(true);
+});

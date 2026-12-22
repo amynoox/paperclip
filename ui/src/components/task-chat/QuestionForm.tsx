@@ -28,6 +28,11 @@ import {
 } from "./TaskChatComposerTakeoverContext";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { matchSafeQuestionValidationPattern } from "./question-validation-pattern";
+import {
+  FULL_WIDTH_ACTIONS_BELOW_SM_CLASS,
+  RESPONSIVE_ACTION_BUTTON_CLASS,
+  RESPONSIVE_ACTION_ROW_CLASS,
+} from "./responsive-actions";
 
 type Question = PaperclipQuestionSet["questions"][number];
 type Answer = PaperclipQuestionResponse["answers"][string];
@@ -177,7 +182,8 @@ function SelectOption({
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium leading-5 text-foreground">
-          <span>{label}</span>
+          {/* STUDIO-0113: a long word, path or URL in a label wraps inside the option. */}
+          <span className="min-w-0 [overflow-wrap:anywhere]">{label}</span>
           {recommended ? (
             <span className="rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) font-medium text-muted-foreground">
               Recommended
@@ -185,7 +191,8 @@ function SelectOption({
           ) : null}
         </span>
         {description ? (
-          <span className="block text-xs leading-4 text-muted-foreground">
+          // STUDIO-0134: the line breaks written in a choice's description are kept.
+          <span className="block whitespace-pre-line text-xs leading-4 text-muted-foreground [overflow-wrap:anywhere]">
             {description}
           </span>
         ) : null}
@@ -223,9 +230,9 @@ export function QuestionResponseSummary({
                   {question.header}
                 </span>
               ) : null}
-              <span className="block text-sm text-foreground">
-                {question.prompt}
-              </span>
+              <div className="text-sm text-foreground">
+                <MarkdownBody className="paperclip-markdown-inherit" mediaMode="reference">{question.prompt}</MarkdownBody>
+              </div>
             </dt>
             <dd className="mt-0.5 text-foreground">
               {values.length > 0 ? values.join(", ") : "No answer"}
@@ -530,13 +537,17 @@ function QuestionFormForRequest({
   const decision = presentation === "decision";
   const body = <>
       {questionSet.description ? (
+        // STUDIO-0133: the context reads in the card's own scroll (the page, or
+        // the docked card), never in a second scroll box inside it. Observed on
+        // 3 Dec 2026: a long decision context had its own scroll bar on the
+        // task page and on the Inbox, worst on a phone.
         <div
           role="region"
           aria-label="Question context"
-          tabIndex={0}
-          className={cn("max-h-96 overflow-auto text-muted-foreground", decision ? "text-xs" : "mb-3 text-sm")}
+          className={cn("text-muted-foreground", decision ? "text-xs" : "mb-3 text-sm")}
+          data-testid="question-context"
         >
-          <MarkdownBody mediaMode="reference" linkIssueReferences={false}>{questionSet.description}</MarkdownBody>
+          <MarkdownBody className="paperclip-markdown-inherit" mediaMode="reference">{questionSet.description}</MarkdownBody>
         </div>
       ) : null}
       {question.answerMode === "text" && !decision ? (
@@ -564,14 +575,15 @@ function QuestionFormForRequest({
         <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", decision && promptStated && "sr-only")}>
           <div id={`${id}-${question.id}-prompt`} className="flex items-start gap-1 font-medium text-foreground">
             {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
-            <MarkdownBody mediaMode="reference" linkIssueReferences={false} className={cn("min-w-0", decision && "text-(length:--text-compact)")}>{question.prompt}</MarkdownBody>
+            {/* STUDIO-0054: relative ticket links stay in-app links, and the text keeps its container's size and colour. */}
+            <MarkdownBody mediaMode="reference" className={cn("paperclip-markdown-inherit min-w-0", decision && "text-(length:--text-compact)")}>{question.prompt}</MarkdownBody>
           </div>
           {decision ? <span aria-hidden className="text-muted-foreground"> · {question.required ? "Required" : "Optional"}</span> : null}
         </div>
         {question.helpText ? (
-          <p className="mt-1 text-xs leading-4 text-muted-foreground">
-            {question.helpText}
-          </p>
+          <div className="mt-1 text-xs leading-4 text-muted-foreground">
+            <MarkdownBody className="paperclip-markdown-inherit" mediaMode="reference">{question.helpText}</MarkdownBody>
+          </div>
         ) : null}
       </div>
       {question.answerMode === "text" ? (
@@ -706,12 +718,22 @@ function QuestionFormForRequest({
           </div>
         ) : null}
       </div>
-      <DecisionCardFooter leading={footerSlot} className="mt-3">
-        <div className={cn(!footerSlot && "mt-3", "flex flex-wrap items-center justify-end gap-2")}>
+      {/* STUDIO-0133: docked above the input, the answer buttons stay at the
+          bottom of the card while its content scrolls. */}
+      <div
+        className={cn(takeoverActions && "sticky bottom-0 z-10 bg-card pt-px pb-1")}
+        data-testid="question-form-actions"
+        data-sticky={takeoverActions ? "true" : undefined}
+      >
+      {/* STUDIO-0113: upstream always wraps the actions in a content-sized row (DecisionCardFooter). Without a footer
+          slot, below sm that row and ours take the card's full width, so the stacked buttons stay full width as before. */}
+      <DecisionCardFooter leading={footerSlot} className={cn("mt-3", !footerSlot && FULL_WIDTH_ACTIONS_BELOW_SM_CLASS)}>
+        <div className={cn(!footerSlot && "mt-3 w-full sm:w-auto", RESPONSIVE_ACTION_ROW_CLASS, "sm:justify-end")}>
           {cancelAction ? (
             <Button
               type="button"
               size="sm"
+              className={RESPONSIVE_ACTION_BUTTON_CLASS}
               variant="ghost"
               disabled={busy}
               onClick={cancelAction}
@@ -726,6 +748,7 @@ function QuestionFormForRequest({
             <Button
               type="button"
               size="sm"
+              className={RESPONSIVE_ACTION_BUTTON_CLASS}
               variant="outline"
               disabled={busy}
               onClick={skipQuestion}
@@ -737,6 +760,7 @@ function QuestionFormForRequest({
             type="button"
             size="sm"
             data-wrap-label
+            className={RESPONSIVE_ACTION_BUTTON_CLASS}
             disabled={busy}
             onClick={progressOrSubmit}
           >
@@ -747,6 +771,7 @@ function QuestionFormForRequest({
           </Button>
         </div>
       </DecisionCardFooter>
+      </div>
     </div>
   );
 }

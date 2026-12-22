@@ -1,5 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import { createPostgresRunDispatchAdapter } from "./adapters/postgres.js";
+export { addresseeWakePassesRecoveryHold, verifyAddresseeInteractionWake, verifyNonAssigneeAddresseeInteractionWake, requeueAdoptedCommentsForAssignee } from "./adapters/postgres.js";
+export type { AddresseeInteractionWakeInput } from "./adapters/postgres.js";
 import {
   createCancelStaleQueuedRun,
   createDispatchResolvedInteractionIfCurrent,
@@ -33,10 +35,13 @@ export {
   readWorkspaceBusyWait,
   workspaceBusyWaitKey,
   extractWakeCommentIds,
+  HELD_DEPENDENCY_TRACE_KEY,
   deriveCommentId,
   allowsIssueInteractionWake,
   allowsDependencyBlockedWake,
   isResolvedInteractionContinuationWakeContext,
+  carriesPluginBlockedWake,
+  PLUGIN_BLOCKED_WAKE_KEY,
 } from "./domain/wake-context.js";
 export type {
   RetryReasonKind,

@@ -933,6 +933,7 @@ Choose the input control from the answer you need: use a **text field** for a na
 Omit `addresseeUserId` for ordinary questions.
 Agent Chat uses its conversation owner automatically. On ordinary tasks, explicitly set `addresseeUserId` only when a particular person must answer, using their exact Paperclip user ID, including any prefix. The server validates that the named user can respond in the company before saving the interaction. A chat question cannot name a different user.
 Agent-directed questions instead set `addresseeAgentId` and omit `resolverPolicy`. Do not infer permissions from a title or reporting line. Use confirmations for concrete yes/no decisions, not comment-then-confirm steps for open input.
+A question or confirmation for a person states what it asks in `payload.nature`: `"decision"` when only that person can decide, `"technical_gesture"` when it asks for an action a role could do (a deployment, a command, a pull request to open). Any other value is refused. The server sends a `technical_gesture` card to the company's technical-gesture role (company setting `interactionResolverGovernance.ownerAttention.technicalGestureAgentId`) instead of the person, and says so on the task; a card without `nature` stays with the person, is marked on the task, and is reviewed by the CEO at once. To ask a person for a decision or a gesture, use a card, not a task assigned to that person.
 
 **Text answer (copy this complete payload)**
 
@@ -1428,6 +1429,7 @@ Terminal states: `done`, `cancelled`
 | GET    | `/api/issues/:issueId/comments`    | List comments                                                                            |
 | GET    | `/api/issues/:issueId/comments/:commentId` | Get a specific comment by ID                                                     |
 | POST   | `/api/issues/:issueId/comments`    | Add comment (@-mentions provide context)                                                 |
+| GET    | `/api/issues/:issueId/comments/by-client-request/:clientRequestId` | Read back your own comment by `clientRequestId`: `{ outcome: "recorded", comment }` or 404 `{ outcome: "not_recorded" }` |
 | POST   | `/api/issues/:issueId/inbox-archive` | Archive issue from responsible user's inbox; optional `userId` requires saved target-user opt-in or cross-user grant |
 | DELETE | `/api/issues/:issueId/inbox-archive` | Reverse inbox archive; same target and policy rules                                    |
 | GET    | `/api/issues/:issueId/interactions` | List issue-thread interactions                                                          |

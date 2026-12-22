@@ -35,6 +35,8 @@ import { expirePendingInteractionsOnClosedIssues } from "../services/closed-issu
 import { inboxDismissalService } from "../services/inbox-dismissals.js";
 import { attentionRunHistory, attentionRunHistoryQuery } from "../services/attention-provider-limits.js";
 import { pendingUserRequestRowCondition } from "../services/issue-participation.js";
+import { attentionCardKind } from "@paperclipai/shared";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 
 const TOOL_ACTION = {
   version: 1,
@@ -439,7 +441,9 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     return items.find((item) => item.subject.id === sourceId) ?? null;
   }
 
-  it("lists only current interactions, with the same active-request predicate as Mine", async () => {
+  // STUDIO-0136 (owner rule): on an open task the Inbox keeps listing a deferred request and a question
+  // a later human comment made historical, as before the upgrade; Mine keeps the official active set.
+  it("lists every pending interaction of an open task, while Mine keeps the active-request predicate", async () => {
     const { companyId, workerId } = await seedCompany();
     const task = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
 
@@ -467,17 +471,83 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       .filter((item) => item.sourceKind === "issue_thread_interaction")
       .map((item) => item.subject.id)
       .sort();
-    expect(listed).toEqual([current, governed].sort());
-    expect(listed).not.toContain(deferred);
-    expect(listed).not.toContain(historical);
+    expect(listed).toEqual([current, deferred, governed, historical].sort());
 
-    // Mine (`pendingUserRequestRowCondition`) selects exactly the same cards.
+    // Mine (`pendingUserRequestRowCondition`) selects the active requests only.
     const mine = await db
       .select({ id: issueThreadInteractions.id })
       .from(issueThreadInteractions)
       .innerJoin(issues, eq(issues.id, issueThreadInteractions.issueId))
       .where(pendingUserRequestRowCondition(companyId, SCOTT));
-    expect(mine.map((row) => row.id).sort()).toEqual(listed);
+    expect(mine.map((row) => row.id).sort()).toEqual([current, governed].sort());
+  });
+
+  // STUDIO-0136, bench of 3 Dec 2026: pending cards on open tasks read "This decision is no longer available"
+  // when a stored card of their task no longer reads, so the task's card list fails. They ask no gesture of
+  // the reader: not a decision, neither in the badge count nor in the Decisions section.
+  it("does not count a pending card whose task's card list cannot be read (STUDIO-0136)", async () => {
+    const { companyId, workerId } = await seedCompany();
+    const readableTask = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const brokenTask = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const answerable = await insertInteraction({ companyId, issueId: readableTask, workerId, addresseeUserId: SCOTT });
+    const besideBroken = await insertInteraction({ companyId, issueId: brokenTask, workerId, addresseeUserId: SCOTT });
+    // An older answered card whose payload the current schema refuses (a question with no option).
+    const broken = await insertInteraction({ companyId, issueId: brokenTask, workerId, kind: "ask_user_questions", ageDays: 1,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Why?", selectionMode: "single", options: [] }] } });
+    await db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: new Date() })
+      .where(eq(issueThreadInteractions.id, broken));
+
+    // What the Inbox card reads, through the same service as GET /issues/:id/interactions.
+    const interactions = issueThreadInteractionService(db);
+    await expect(interactions.listForIssue(brokenTask)).rejects.toThrow();
+    expect((await interactions.listForIssue(readableTask)).map((row) => row.id)).toEqual([answerable]);
+
+    const feed = await attentionService(db).list(companyId, { userId: SCOTT, view: "mine" });
+    const byId = new Map(feed.items.map((item) => [item.subject.id, item]));
+    expect(byId.get(answerable)?.notAnswerableReason ?? null).toBeNull();
+    expect(byId.get(besideBroken)?.notAnswerableReason).toBe("unreadable");
+    expect(attentionCardKind(byId.get(answerable)!)).toBe("decision");
+    expect(attentionCardKind(byId.get(besideBroken)!)).toBe("problem");
+    expect(feed.decisionCount).toBe(1);
+    expect((await attentionService(db).summary(companyId, { userId: SCOTT })).decisionCount).toBe(1);
+  });
+
+  // A task in review with no one left to carry it asks its owner to choose how it continues: the answer
+  // is in the row, so it is a decision, in the badge count as in the Decisions section.
+  it("counts a review with no one left to carry it as a decision (STUDIO-0136)", async () => {
+    const { companyId, workerId } = await seedCompany();
+    const stalled = await insertIssue({ companyId, status: "in_review", createdByUserId: SCOTT, assigneeAgentId: workerId });
+
+    const feed = await attentionService(db).list(companyId, { userId: SCOTT, view: "mine" });
+    const card = feed.items.find((item) => item.sourceKind === "review" && item.subject.id === stalled);
+    expect(card?.subject.metadata?.reviewAttentionState).toBe("stalled");
+    expect(attentionCardKind(card!)).toBe("decision");
+    expect(feed.decisionCount).toBe(1);
+    expect((await attentionService(db).summary(companyId, { userId: SCOTT })).decisionCount).toBe(1);
+  });
+
+  it("counts a historical or deferred question of an open task as a decision, and drops one of a closed task (STUDIO-0136)", async () => {
+    const { companyId, workerId } = await seedCompany();
+    const openTask = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const doneTask = await insertIssue({ companyId, status: "done", createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const question = (issueId: string, extra: { dismissedAt?: Date } = {}) => insertInteraction({
+      companyId, issueId, workerId, addresseeUserId: SCOTT, kind: "ask_user_questions", ageDays: 1, ...extra,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Which one?", selectionMode: "single", options: [{ id: "a", label: "A" }] }] },
+    });
+    const historicalOpen = await question(openTask);
+    const deferredOpen = await question(openTask, { dismissedAt: new Date() });
+    const historicalDone = await question(doneTask);
+    await db.insert(issueComments).values([
+      { companyId, issueId: openTask, authorUserId: SCOTT, body: "Use the first one." },
+      { companyId, issueId: doneTask, authorUserId: SCOTT, body: "Answered here." },
+    ]);
+
+    const feed = await attentionService(db).list(companyId, { userId: SCOTT, view: "mine" });
+    const listed = feed.items.filter((item) => item.sourceKind === "issue_thread_interaction").map((item) => item.subject.id);
+    expect(listed.sort()).toEqual([historicalOpen, deferredOpen].sort());
+    expect(listed).not.toContain(historicalDone);
+    expect(feed.decisionCount).toBe(2);
+    expect((await attentionService(db).summary(companyId, { userId: SCOTT })).decisionCount).toBe(2);
   });
 
   it("labels 30-day-old cards stale and escalates a stale approval without withdrawing it", async () => {
@@ -540,7 +610,9 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     expect(find(await list(companyId, SCOTT, "mine"), sourceId)).toBeNull();
   });
 
-  it("labels cards on closed tasks stale", async () => {
+  // STUDIO-0167: a card left pending on a closed task is no longer in the queue (it expires with its
+  // task); an approval linked to a closed task keeps the official stale label.
+  it("labels approvals on closed tasks stale and leaves cards on closed tasks out", async () => {
     const { companyId, workerId } = await seedCompany();
     const doneTask = await insertIssue({ companyId, status: "done", createdByUserId: SCOTT });
     const cancelledTask = await insertIssue({ companyId, status: "cancelled", createdByUserId: SCOTT });
@@ -550,12 +622,18 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       requestedByUserId: SCOTT, payload: { title: "Approve the launch" },
     });
     await db.insert(issueApprovals).values({ companyId, issueId: doneTask, approvalId });
-    // Older code left this card pending when the task was cancelled.
+    // Older code left these cards pending when the task closed.
     const leftover = await insertInteraction({ companyId, issueId: cancelledTask, workerId });
+    const leftoverOnDone = await insertInteraction({ companyId, issueId: doneTask, workerId });
 
     const items = await list(companyId, SCOTT);
     expect(find(items, approvalId)?.stale).toEqual({ reason: "issue_closed" });
-    expect(find(items, leftover)?.stale).toEqual({ reason: "issue_closed" });
+    expect(find(items, leftover)).toBeNull();
+    expect(find(items, leftoverOnDone)).toBeNull();
+    // Only the approval is left for the reader: the leftovers count neither as decisions nor in the badge.
+    const summary = await attentionService(db).summary(companyId, { userId: SCOTT });
+    expect(summary.decisionCount).toBe(1);
+    expect(summary.deskBadgeCount).toBe(1);
   });
 
   it("moves an Unassigned card with no owner for 7 days to Company", async () => {
@@ -645,14 +723,14 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
         payload: { version: 1, questions: [{ id: "q", prompt: "Why?", selectionMode: "single", options: [{ id: "a", label: "A" }] }] } }),
     ];
     const onDone = await insertInteraction({ companyId, issueId: doneTask, workerId });
-    // A done task keeps an ordinary historical question answerable.
+    // STUDIO-0167: an ordinary historical question on a done task expires too.
     const historical = await insertInteraction({ companyId, issueId: answeredTask, workerId, kind: "ask_user_questions",
       ageDays: 1, payload: { version: 1, questions: [{ id: "q", prompt: "Which?", selectionMode: "single", options: [{ id: "a", label: "A" }] }] } });
     await db.insert(issueComments).values({ companyId, issueId: answeredTask, authorUserId: SCOTT, body: "Answered here." });
     const onOpen = await insertInteraction({ companyId, issueId: openTask, workerId });
 
     const first = await expirePendingInteractionsOnClosedIssues(db);
-    expect(first).toEqual({ issues: 2, expired: 3, failed: 0 });
+    expect(first).toEqual({ issues: 3, expired: 4, failed: 0 });
 
     const statusOf = async () => new Map((await db
       .select({ id: issueThreadInteractions.id, status: issueThreadInteractions.status, result: issueThreadInteractions.result })
@@ -660,11 +738,10 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       .where(eq(issueThreadInteractions.companyId, companyId)))
       .map((row) => [row.id, row]));
     const afterFirst = await statusOf();
-    for (const id of [...onCancelled, onDone]) {
+    for (const id of [...onCancelled, onDone, historical]) {
       expect(afterFirst.get(id)?.status).toBe("expired");
       expect(afterFirst.get(id)?.result).toMatchObject({ outcome: "issue_closed" });
     }
-    expect(afterFirst.get(historical)?.status).toBe("pending");
     expect(afterFirst.get(onOpen)?.status).toBe("pending");
 
     const sweepEntries = () => db.select().from(activityLog).where(and(
@@ -673,13 +750,13 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       eq(activityLog.actorId, "attention.closed_issue_sweep"),
     ));
     const entries = await sweepEntries();
-    expect(entries).toHaveLength(3);
+    expect(entries).toHaveLength(4);
     expect(entries.every((entry) => entry.actorType === "system")).toBe(true);
 
     const second = await expirePendingInteractionsOnClosedIssues(db);
     expect(second).toEqual({ issues: 0, expired: 0, failed: 0 });
     expect(await statusOf()).toEqual(afterFirst);
-    expect(await sweepEntries()).toHaveLength(3);
+    expect(await sweepEntries()).toHaveLength(4);
   });
 
   it("keeps sweeping and logs what closed when one card on an issue cannot expire", async () => {

@@ -6,126 +6,82 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { models as codexFallbackModels } from "@paperclipai/adapter-codex-local";
 
-vi.mock("../config-file.js", () => ({
-  readConfigFile: () => null,
-}));
+import { listCodexModels, parseCodexCatalog, resetCodexModelsCacheForTests } from "./codex-models.js";
+import { setModelCatalogCacheDirForTests } from "./model-catalog-cache.js";
 
-import { listCodexModels, refreshCodexModels, resetCodexModelsCacheForTests } from "./codex-models.js";
+// STUDIO-0168: the Codex list comes from the public catalogue of the latest openai/codex release
+// (codex-rs/models-manager/models.json), not from the server's own models_cache.json. These cases
+// check how that catalogue is read; adapter-models.test.ts covers the refresh itself.
 
-function writeCache(dir: string, payload: unknown): void {
-  fs.writeFileSync(
-    path.join(dir, "models_cache.json"),
-    typeof payload === "string" ? payload : JSON.stringify(payload),
-  );
+function entry(overrides: Record<string, unknown>): Record<string, unknown> {
+  return { slug: "gpt-test", visibility: "list", minimal_client_version: "0.100.0", priority: 10, ...overrides };
 }
 
-function cacheEntry(overrides: Record<string, unknown>): Record<string, unknown> {
-  return {
-    slug: "gpt-test",
-    display_name: "GPT Test",
-    visibility: "list",
-    ...overrides,
-  };
-}
-
-describe("codex model discovery via the CLI models cache", () => {
-  let tempHome: string;
-  const originalCodexHome = process.env.CODEX_HOME;
-  const originalOpenAiKey = process.env.OPENAI_API_KEY;
+describe("codex model catalogue", () => {
+  let cacheDir: string;
 
   beforeEach(() => {
-    tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-codex-models-"));
-    process.env.CODEX_HOME = tempHome;
-    delete process.env.OPENAI_API_KEY;
+    cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-codex-models-"));
+    setModelCatalogCacheDirForTests(cacheDir);
     resetCodexModelsCacheForTests();
   });
 
   afterEach(() => {
-    fs.rmSync(tempHome, { recursive: true, force: true });
-    if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = originalCodexHome;
-    if (originalOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = originalOpenAiKey;
+    vi.restoreAllMocks();
+    resetCodexModelsCacheForTests();
+    setModelCatalogCacheDirForTests(null);
+    fs.rmSync(cacheDir, { recursive: true, force: true });
   });
 
-  it("returns the static fallback in its original order when the cache file is missing", async () => {
-    const models = await listCodexModels();
-    expect(models).toEqual(codexFallbackModels);
+  it("lists the shipped models in their order, without any call, before a refresh", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    await expect(listCodexModels()).resolves.toEqual(codexFallbackModels);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("lists cache entries with visibility list and keeps internal slugs out", async () => {
-    writeCache(tempHome, {
+  it("keeps only models the catalogue lists in the picker", () => {
+    const models = parseCodexCatalog({
       models: [
-        cacheEntry({ slug: "gpt-5.5", display_name: "GPT-5.5" }),
-        cacheEntry({ slug: "gpt-reserve", display_name: "GPT Reserve", visibility: "hide" }),
-        cacheEntry({ slug: "codex-auto-review", visibility: null }),
+        entry({ slug: "gpt-5.5" }),
+        entry({ slug: "gpt-reserve", visibility: "hide" }),
+        entry({ slug: "codex-auto-review", visibility: null }),
       ],
     });
-
-    const models = await listCodexModels();
-    const ids = models.map((m) => m.id);
-
-    expect(ids).toContain("gpt-5.5");
-    expect(ids).not.toContain("gpt-reserve");
-    expect(ids).not.toContain("codex-auto-review");
-    // Static fallback ids still merge in.
-    for (const fallback of codexFallbackModels) {
-      expect(ids).toContain(fallback.id);
-    }
-    expect(models.find((m) => m.id === "gpt-5.5")?.label).toBe("GPT-5.5");
+    expect(models.map((model) => model.id)).toEqual(["gpt-5.5"]);
   });
 
-  it("falls back to the slug when a cache entry has no display name", async () => {
-    writeCache(tempHome, {
-      models: [cacheEntry({ slug: "o3-mini", display_name: "" })],
-    });
-
-    const models = await listCodexModels();
-    expect(models.find((m) => m.id === "o3-mini")?.label).toBe("o3-mini");
-  });
-
-  it("returns the static fallback in its original order when the cache file is malformed", async () => {
-    writeCache(tempHome, "{not json");
-
-    const models = await refreshCodexModels();
-    expect(models).toEqual(codexFallbackModels);
-  });
-
-  it("returns the static fallback when the cache payload has no models array", async () => {
-    writeCache(tempHome, { fetched_at: "2026-09-09T00:00:00Z" });
-
-    const models = await listCodexModels();
-    expect(models.length).toBe(codexFallbackModels.length);
-  });
-
-  it("ignores cache entries whose slug is missing or empty", async () => {
-    writeCache(tempHome, {
+  it("ignores entries whose slug is missing or empty, and repeated slugs", () => {
+    const models = parseCodexCatalog({
       models: [
-        cacheEntry({ slug: "", display_name: "Empty" }),
-        { display_name: "No slug", visibility: "list" },
-        cacheEntry({ slug: "gpt-5" }),
+        entry({ slug: "" }),
+        { visibility: "list", priority: 1 },
+        entry({ slug: "gpt-5.5", priority: 2 }),
+        entry({ slug: "gpt-5.5", priority: 3 }),
+        "not an entry",
       ],
     });
-
-    const models = await listCodexModels();
-    const ids = models.map((m) => m.id);
-    expect(ids).toContain("gpt-5");
-    expect(ids).not.toContain("");
+    expect(models.map((model) => model.id)).toEqual(["gpt-5.5"]);
   });
 
-  it("serves repeated listings from the TTL cache and refreshes on demand", async () => {
-    writeCache(tempHome, { models: [cacheEntry({ slug: "gpt-5.5" })] });
-    const first = await listCodexModels();
-    expect(first.map((m) => m.id)).toContain("gpt-5.5");
+  it("reads nothing from a malformed catalogue", () => {
+    expect(parseCodexCatalog(null)).toEqual([]);
+    expect(parseCodexCatalog("{not json")).toEqual([]);
+    expect(parseCodexCatalog({ fetched_at: "2026-09-09T00:00:00Z" })).toEqual([]);
+  });
 
-    // Rewrite the file: an ordinary listing still serves the cached catalog,
-    // while an explicit refresh re-reads the file.
-    writeCache(tempHome, { models: [cacheEntry({ slug: "gpt-6-new" })] });
-    const second = await listCodexModels();
-    expect(second.map((m) => m.id)).toContain("gpt-5.5");
-    expect(second.map((m) => m.id)).not.toContain("gpt-6-new");
-
-    const refreshed = await refreshCodexModels();
-    expect(refreshed.map((m) => m.id)).toContain("gpt-6-new");
+  it("orders by catalogue priority and names the CLI floor only for a model this build does not ship", () => {
+    const shipped = codexFallbackModels[0]!.id;
+    const models = parseCodexCatalog({
+      models: [
+        entry({ slug: shipped, priority: 3, minimal_client_version: "0.100.0" }),
+        entry({ slug: "gpt-new-floor", priority: 1, minimal_client_version: "0.190.0" }),
+        entry({ slug: "gpt-new-no-floor", priority: 2, minimal_client_version: "next" }),
+      ],
+    });
+    expect(models).toEqual([
+      { id: "gpt-new-floor", label: "gpt-new-floor (Codex CLI 0.190.0+)", minimumCliVersion: "0.190.0" },
+      { id: "gpt-new-no-floor", label: "gpt-new-no-floor", minimumCliVersion: null },
+      { id: shipped, label: shipped, minimumCliVersion: null },
+    ]);
   });
 });

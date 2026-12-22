@@ -1,6 +1,7 @@
 import { isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentAcquireErrorDiagnostic, readEnvironmentAcquisitionDiagnostic } from "@paperclipai/plugin-sdk";
 import type { ProviderFailure } from "@paperclipai/shared";
 import { getEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
+import { environmentProviderWaitCeilingText } from "./environment-provider-wait.js";
 
 /**
  * Setup failure code for a lease acquisition that the environment provider
@@ -177,7 +178,9 @@ export class EnvironmentProviderUnavailableError extends Error {
       message: (status
         ? `The provider for "${input.environmentName}" was temporarily unavailable while Paperclip was starting it (${status}). `
         : `The sandbox for "${input.environmentName}" did not finish starting in time. `)
-        + "No agent work had started. Paperclip keeps retrying automatically until the provider is back; if it stays unavailable for 30 minutes, use Retry once it is available.",
+        // Studio (STUDIO-0079): the wait of an ssh environment lasts 12 hours (environment-provider-wait.ts).
+        + "No agent work had started. Paperclip keeps retrying automatically until the provider is back; "
+        + `if it stays unavailable for ${environmentProviderWaitCeilingText(input.driver)}, use Retry once it is available.`,
       ...(input.evidence.httpStatus !== undefined ? { httpStatus: input.evidence.httpStatus } : {}),
       ...(providerCode !== undefined ? { providerCode } : {}),
       retryability: "transient",

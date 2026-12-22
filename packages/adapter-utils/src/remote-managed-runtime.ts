@@ -13,7 +13,7 @@ import {
   type SandboxAdditionalSource,
   type SandboxManagedRuntimeAssetRestoreContext,
 } from "./sandbox-managed-runtime.js";
-import { captureDirectorySnapshot, type DirectorySnapshot } from "./workspace-restore-merge.js";
+import { captureDirectorySnapshot, END_OF_RUN_MERGE_LOCK_WAIT_MS, type DirectorySnapshot } from "./workspace-restore-merge.js";
 import type { RuntimeProgressSink } from "./runtime-progress.js";
 
 // The fixed heavy-directory excludes every referenced project drops,
@@ -75,6 +75,40 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
 }
 
+/**
+ * The per-run directory a copy-mode SSH run stages its workspace copy under
+ * (`<base>/.paperclip-runtime/runs/<runId>`), or null when the path cannot be
+ * proven to be exactly that directory. Removal is refused for a run id that is
+ * not one plain path segment, a base that is not absolute, or a joined path
+ * that does not end in `/.paperclip-runtime/runs/<runId>`.
+ */
+function resolveRemoteRunDirForRemoval(baseWorkspaceRemoteDir: string, runId: string): string | null {
+  if (
+    runId.length === 0 ||
+    runId === "." ||
+    runId === ".." ||
+    runId.includes("/") ||
+    runId.includes("\\") ||
+    runId.includes("\0")
+  ) {
+    return null;
+  }
+  if (!path.posix.isAbsolute(baseWorkspaceRemoteDir)) return null;
+  const runDir = path.posix.join(baseWorkspaceRemoteDir, ".paperclip-runtime", "runs", runId);
+  if (!runDir.endsWith(`/.paperclip-runtime/runs/${runId}`)) return null;
+  if (path.posix.basename(runDir) !== runId) return null;
+  return runDir;
+}
+
+/**
+ * The guarded shell command that removes one run directory: it refuses a
+ * symlink and only then removes the directory itself.
+ */
+function buildRemoteRunDirRemovalCommand(runDir: string): string {
+  const quoted = shellQuote(runDir);
+  return `test ! -L ${quoted} && rm -rf -- ${quoted}`;
+}
+
 async function readRemoteFile(spec: SshRemoteExecutionSpec, remotePath: string): Promise<Buffer> {
   const missingMarker = "paperclip:remote-file-missing";
   const missingExitCode = 44;
@@ -129,6 +163,8 @@ export async function prepareRemoteManagedRuntime(input: {
   adapterKey: string;
   workspaceLocalDir: string;
   workspaceRemoteDir?: string;
+  runtimeRootDir?: string;
+  removeRuntimeRootOnRestore?: boolean;
   syncWorkspace?: boolean;
   privateRuntime?: boolean;
   retainRuntime?: boolean;
@@ -140,7 +176,14 @@ export async function prepareRemoteManagedRuntime(input: {
   // Upload progress sink. Threaded for the byte-counting transport rewrite; the
   // child task wires it into the workspace/asset transfers.
   onProgress?: RuntimeProgressSink;
+  /**
+   * STUDIO-0162: the run's host signal. Checked before each preparation step;
+   * a step already in flight is never cut. Once the workspace is synced, an
+   * abort restores it exactly like a failed asset sync.
+   */
+  signal?: AbortSignal;
 }): Promise<PreparedRemoteManagedRuntime> {
+  input.signal?.throwIfAborted();
   const baseWorkspaceRemoteDir = input.workspaceRemoteDir ?? input.spec.remoteCwd;
   const syncWorkspace = input.syncWorkspace !== false;
   const workspaceRemoteDir = syncWorkspace
@@ -152,13 +195,16 @@ export async function prepareRemoteManagedRuntime(input: {
         "workspace",
       )
     : baseWorkspaceRemoteDir;
-  let runtimeRootDir = path.posix.join(workspaceRemoteDir, ".paperclip-runtime", input.adapterKey);
+  let runtimeRootDir =
+    input.runtimeRootDir ?? path.posix.join(workspaceRemoteDir, ".paperclip-runtime", input.adapterKey);
   let privateRuntimeDir: string | null = null;
   const cleanupPrivateRuntime = async () => {
     if (!privateRuntimeDir) return;
     await runSshCommand(input.spec, `rm -rf -- ${shellQuote(privateRuntimeDir)}`, { timeoutMs: 15_000 });
     privateRuntimeDir = null;
   };
+  // A caller-chosen run-scoped root is removed after the restore. A private runtime has its own cleanup.
+  const removeRunScopedRuntimeRoot = input.removeRuntimeRootOnRestore === true && !input.privateRuntime;
 
   const preparedWorkspace = syncWorkspace
     ? await prepareWorkspaceForSshExecution({
@@ -192,8 +238,24 @@ export async function prepareRemoteManagedRuntime(input: {
     });
   }
 
+  // STUDIO-0162: a stopped preparation unwinds as a failed asset sync does: the synced workspace is restored and
+  // the private runtime is removed.
+  const restorePreparedWorkspace = async () => {
+    try {
+      if (preparedWorkspace && baselineSnapshot) await restoreWorkspaceFromSshExecution({
+        spec: input.spec,
+        localDir: input.workspaceLocalDir,
+        remoteDir: workspaceRemoteDir,
+        baselineSnapshot,
+        restoreGitHistory: preparedWorkspace.gitBacked,
+        onProgress: input.onProgress,
+        repositories: repositoryBaselines,
+      });
+    } finally { await cleanupPrivateRuntime(); }
+  };
   const assetDirs: Record<string, string> = {};
   try {
+    input.signal?.throwIfAborted();
     if (input.privateRuntime) {
       const result = await runSshCommand(input.spec, "umask 077; mktemp -d /tmp/paperclip-ssh-runtime.XXXXXXXXXX", { timeoutMs: 15_000 });
       const directory = result.stdout.trim();
@@ -201,6 +263,7 @@ export async function prepareRemoteManagedRuntime(input: {
       runtimeRootDir = privateRuntimeDir = directory;
     }
     for (const asset of input.assets ?? []) {
+      input.signal?.throwIfAborted();
       if (input.privateRuntime && !/^[A-Za-z0-9_-]+$/.test(asset.key)) throw new Error("Invalid SSH runtime asset key");
       const remoteDir = path.posix.join(runtimeRootDir, asset.key);
       assetDirs[asset.key] = remoteDir;
@@ -214,18 +277,9 @@ export async function prepareRemoteManagedRuntime(input: {
         progressLabel: asset.key,
       });
     }
+    input.signal?.throwIfAborted();
   } catch (error) {
-    try {
-      if (preparedWorkspace && baselineSnapshot) await restoreWorkspaceFromSshExecution({
-        spec: input.spec,
-        localDir: input.workspaceLocalDir,
-        remoteDir: workspaceRemoteDir,
-        baselineSnapshot,
-        restoreGitHistory: preparedWorkspace.gitBacked,
-        onProgress: input.onProgress,
-        repositories: repositoryBaselines,
-      });
-    } finally { await cleanupPrivateRuntime(); }
+    await restorePreparedWorkspace();
     throw error;
   }
 
@@ -236,6 +290,10 @@ export async function prepareRemoteManagedRuntime(input: {
   // the other projects continue (no workspace restore, unlike an asset failure).
   const additionalSourceDirs: Record<string, string> = {};
   for (const source of input.additionalSources ?? []) {
+    if (input.signal?.aborted) {
+      await restorePreparedWorkspace();
+      input.signal.throwIfAborted();
+    }
     const { localPath, projectId, ignoreResolution } = source;
     try {
       if (!path.posix.isAbsolute(localPath)) {
@@ -274,6 +332,10 @@ export async function prepareRemoteManagedRuntime(input: {
       );
     }
   }
+  if (input.signal?.aborted) {
+    await restorePreparedWorkspace();
+    input.signal.throwIfAborted();
+  }
 
   const restore = async (onProgress?: RuntimeProgressSink) => {
     let failure: unknown;
@@ -286,6 +348,9 @@ export async function prepareRemoteManagedRuntime(input: {
         restoreGitHistory: preparedWorkspace.gitBacked,
         onProgress,
         repositories: repositoryBaselines,
+        // STUDIO-0190: end of run; another agent's copy-back into the same
+        // project directory can hold the merge lock past the default wait.
+        lockWaitMs: END_OF_RUN_MERGE_LOCK_WAIT_MS,
       });
     } catch (error) { failure = error; }
     for (const asset of input.assets ?? []) {
@@ -297,6 +362,32 @@ export async function prepareRemoteManagedRuntime(input: {
     }
     if (!input.retainRuntime) {
       try { await cleanupPrivateRuntime(); } catch (error) { failure ??= error; }
+    }
+    if (removeRunScopedRuntimeRoot) {
+      try {
+        await runSshCommand(
+          input.spec,
+          `rm -rf -- ${shellQuote(runtimeRootDir)} && rmdir -- ${shellQuote(path.posix.dirname(runtimeRootDir))} 2>/dev/null || true`,
+        );
+      } catch (error) {
+        console.warn(`[paperclip] Failed to remove remote runtime directory ${runtimeRootDir}. ${String(error)}`);
+      }
+    }
+    // STUDIO-0111. Copy mode only: the run directory (<base>/.paperclip-runtime/runs/<runId>) holds this run's
+    // workspace copy, and its engine assets when the runtime is not private. It is removed only once the workspace
+    // copy-back and every asset restore above have succeeded and the runtime is not retained; a failed restore keeps
+    // it, as it may then hold the only copy of the work. A removal failure only warns.
+    if (!failure && !input.retainRuntime && preparedWorkspace && baselineSnapshot) {
+      const runDir = resolveRemoteRunDirForRemoval(baseWorkspaceRemoteDir, input.runId);
+      if (!runDir || path.posix.join(runDir, "workspace") !== workspaceRemoteDir) {
+        console.warn(`[paperclip] Refused to remove the remote run directory of run ${input.runId}: unexpected path.`);
+      } else {
+        try {
+          await runSshCommand(input.spec, buildRemoteRunDirRemovalCommand(runDir));
+        } catch (error) {
+          console.warn(`[paperclip] Failed to remove remote run directory ${runDir}. ${String(error)}`);
+        }
+      }
     }
     if (failure) throw failure;
   };

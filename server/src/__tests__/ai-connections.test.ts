@@ -685,6 +685,41 @@ describe("managed AI connections", () => {
     } finally { release.resolve(); await Promise.allSettled([probing, refreshing]); lock?.mockRestore(); request.mockRestore(); }
   });
 
+  // STUDIO-0091: a run over ssh refreshed its login on the machine. Its copy is brought back by the adapter's copy-back,
+  // whose target is `auth.json` of the run's generated Codex home: a LINK to the file the server issued. The refreshed
+  // credential must land in that issued file, so that the cleanup of the run saves it into the secret. Every
+  // credential here is FABRICATED (made-up tokens and account): no real login file is read.
+  it("saves into the secret the fabricated credential a run over ssh refreshed, brought back through the managed home's link", async () => {
+    const owner = "ssh-run-refresh-fabricated";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const auth = (hour: string) => JSON.stringify({ tokens: { account_id: owner, id_token: "fabricated-identity", access_token: `fabricated-access-${hour}`,
+      refresh_token: `fabricated-refresh-${hour}` }, last_refresh: `2026-09-10T${hour}:00:00Z` });
+    await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, auth("10"));
+    const [row] = await service.quotaAccounts(companyId, owner);
+    expect(await service.credential(row)).toBe(auth("10"));
+    const generatedHome = await mkdtemp(path.join(home, "generated-codex-home-"));
+    const outcomes: string[] = [];
+    await withManagedAiProbe(db, { companyId, agentId, responsibleUserId: owner, adapterType: "codex_local",
+      binding: { provider: "openai", method: "subscription", mode: "responsible_user" }, config: {} }, async runtime => {
+      const issuedAuthPath = path.join(String(runtime.config.env.CODEX_HOME), "auth.json");
+      expect(await readFile(issuedAuthPath, "utf8")).toBe(auth("10"));
+      // The generated home of the run: `auth.json` is a link to the issued file, as seedManagedCodexHome makes it.
+      const homeAuthPath = path.join(generatedHome, "auth.json");
+      await fs.symlink(issuedAuthPath, homeAuthPath);
+      // The engine refreshed on the machine; the adapter brings its copy back onto the home's `auth.json`.
+      outcomes.push(await codexAdapter.copyBackCodexAuth({ readSandboxAuth: async () => Buffer.from(auth("11"), "utf8"), hostAuthPath: homeAuthPath, log: () => undefined }));
+      expect((await fs.lstat(homeAuthPath)).isSymbolicLink()).toBe(true);
+      expect(await readFile(issuedAuthPath, "utf8")).toBe(auth("11"));
+    });
+    expect(outcomes).toEqual(["copied"]);
+    // The cleanup of the run saved the refreshed credential: the next run starts with it.
+    expect(await service.credential(row)).toBe(auth("11"));
+    await withManagedAiProbe(db, { companyId, agentId, responsibleUserId: owner, adapterType: "codex_local",
+      binding: { provider: "openai", method: "subscription", mode: "responsible_user" }, config: {} }, async runtime => {
+      expect(await readFile(path.join(String(runtime.config.env.CODEX_HOME), "auth.json"), "utf8")).toBe(auth("11"));
+    });
+  });
+
   it("persists native Codex setup's refreshed selected login without changing existing agents", async () => {
     const owner = "native-codex-setup-refresh";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
@@ -3498,6 +3533,48 @@ describe("AI connection recovery delivery", () => {
       }
     }, 30000,
   );
+});
+
+describe("AI chain accounts per agent (STUDIO-0145)", () => {
+  it("accepts an OpenAI subscription kept for one agent on that agent only, and refuses a repeated step", async () => {
+    const { errorHandler } = await import("../middleware/index.js");
+    const secretary = randomUUID();
+    const other = randomUUID();
+    await db.insert(agents).values([
+      { id: secretary, companyId, name: "Studio Secretary", adapterType: "claude_local" },
+      { id: other, companyId, name: "Studio Writer", adapterType: "claude_local" },
+    ]);
+    const secretaryAccount = await service.save(companyId, "alice", { provider: "openai", method: "subscription", ownership: "shared",
+      name: "OpenAI Secretary (secretary only)", loginSessionId: "fixture", agentIds: [secretary], allAgents: false },
+      JSON.stringify({ tokens: { account_id: "secretary", access_token: "a", refresh_token: "r" } }));
+    const ultra = await service.save(companyId, "alice", { provider: "anthropic", method: "subscription", ownership: "shared",
+      name: "Chain Claude account", loginSessionId: "fixture", agentIds: [], allAgents: true }, "chain-claude-secret");
+    const permitted = async (agent: string) => (await service.list(companyId, "alice", agent))
+      .find(entry => entry.id === secretaryAccount.connectionId)?.agentPermitted;
+    expect(await permitted(secretary)).toBe(true);
+    expect(await permitted(other)).toBe(false);
+
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "alice", companyIds: [companyId], isInstanceAdmin: true }; next(); });
+    app.use("/api", agentRoutes(db)); app.use(errorHandler);
+    const claudeStep = { engine: "claude", connectionId: ultra.connectionId, grantId: ultra.grantId };
+    const secretaryStep = { engine: "codex", connectionId: secretaryAccount.connectionId, grantId: secretaryAccount.grantId };
+    const save = (agent: string, steps: unknown[]) => request(app).patch(`/api/agents/${agent}?companyId=${companyId}`)
+      .send({ runtimeConfig: { aiFallback: { enabled: true, steps } } });
+
+    const accepted = await save(secretary, [claudeStep, secretaryStep]);
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+    const refused = await save(other, [claudeStep, secretaryStep]);
+    expect(refused.status).toBe(422);
+    expect(refused.body.error).toBe('Step 2: the OpenAI subscription "OpenAI Secretary (secretary only)" is not permitted for this agent');
+    const repeated = await save(secretary, [claudeStep, { ...claudeStep }]);
+    expect(repeated.status).toBe(422);
+    expect(repeated.body.error).toBe("Invalid AI chain: Step 2 repeats an earlier step (same engine, account, model and effort)");
+    const personal = await create("alice", "Chain personal key");
+    const notShared = await save(secretary, [{ engine: "claude", connectionId: personal.connectionId, grantId: personal.grantId }, secretaryStep]);
+    expect(notShared.status).toBe(422);
+    expect(notShared.body.error).toBe("Step 1: choose a Claude account shared in this company that you may use");
+  });
 });
 
 function deferredSignal() {

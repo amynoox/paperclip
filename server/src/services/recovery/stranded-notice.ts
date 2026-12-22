@@ -1,6 +1,7 @@
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { environmentProviderWaitCeilingText } from "../environment-provider-wait.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import {
@@ -15,6 +16,7 @@ import {
   type NoticeMetadataRow,
   type NoticeMetadataSection,
 } from "./notice-format.js";
+import { routerRefusalBlockBody, routerRefusalText } from "./adapter-declared-wait.js";
 
 /** The saved version is unchanged by a failed restore; the run names the failed step. */
 export const REMOTE_WORKSPACE_RESTORE_NEXT_ACTION =
@@ -32,6 +34,11 @@ export type StrandedRecoveryNoticeSeed = {
   title: string;
   tone: IssueCommentPresentation["tone"];
   nextAction?: string;
+  /**
+   * STUDIO-0083: set by the notice of a worker router refusal alone. It is how the escalation knows it was asked for
+   * by the refusal path, the only one that may hand the ticket to the role's manager instead of blocking it.
+   */
+  routerRefusalCode?: string;
 };
 
 export const SAVED_WORK_HELD_SENTENCE = "Paperclip is holding this task until its saved work is settled.";
@@ -135,6 +142,20 @@ export function buildImmediateExecutionPathRecoveryNoticeSeed(input: {
   workspaceProviderFailure?: StrandedWorkspaceProviderFailureInput;
 }): StrandedRecoveryNoticeSeed {
   return buildNoRunningExecutionNoticeSeed(input);
+}
+
+// STUDIO-0059: a run the worker router refused before any reservation, for a
+// code only a person's gesture lifts. Names the code, its meaning and the
+// gesture.
+export function buildRouterRefusalRecoveryNoticeSeed(code: string): StrandedRecoveryNoticeSeed {
+  const text = routerRefusalText(code);
+  return {
+    body: routerRefusalBlockBody(code),
+    title: text.title,
+    tone: "warning",
+    ...(text.gesture ? { nextAction: text.gesture } : {}),
+    routerRefusalCode: code,
+  };
 }
 
 export function buildWorkspaceValidationRecoveryNoticeSeed(): StrandedRecoveryNoticeSeed {
@@ -403,9 +424,17 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     status: string;
     errorCode?: string | null;
     errorSummary?: string | null;
+    /** `resultJson.providerFailure.provider` of the source run. */
+    providerFailureProvider?: string | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
-  const scanNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  const codeNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  // Studio (STUDIO-0079): the wait of an ssh environment lasted 12 hours (environment-provider-wait.ts).
+  const scanNotice = codeNotice && input.sourceRun?.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+    && input.sourceRun.providerFailureProvider === "ssh"
+    ? { ...codeNotice, nextAction: codeNotice.nextAction.replace("for 30 minutes",
+      `for ${environmentProviderWaitCeilingText(input.sourceRun.providerFailureProvider)}`) }
+    : codeNotice;
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }

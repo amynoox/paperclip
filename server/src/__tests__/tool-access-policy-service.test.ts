@@ -30,6 +30,7 @@ import {
   toolProfiles,
   toolRateLimitCounters,
 } from "@paperclipai/db";
+import type { ToolTrustRuleArgumentFilters } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -1452,6 +1453,75 @@ describeEmbeddedPostgres("tool access policy service", () => {
     });
   });
 
+  it("allows only the named top-level argument fields when onlyFields is set (STUDIO-0170)", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    const svc = toolAccessPolicyService(db);
+    const allowPolicy = await svc.createPolicy(company.id, {
+      name: "Allow named fields only",
+      policyType: "allow",
+      enabled: true,
+      priority: 10,
+      selectors: { toolName: "send_email" },
+      conditions: {
+        arguments: {
+          fieldEquals: { to: "ops@example.com" },
+          onlyFields: ["to", "body", "cc"],
+        },
+      },
+    });
+    const decide = (args: unknown) => svc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: agent.id, agentId: agent.id },
+      request: {
+        connectionId: connection.id,
+        catalogEntryId: catalogEntry.id,
+        toolName: "send_email",
+        arguments: args,
+      },
+    });
+
+    await expect(decide({ to: "ops@example.com", body: "safe" })).resolves.toMatchObject({
+      allowed: true,
+      reasonCode: "allow_policy",
+      matchedPolicyIds: [allowPolicy.id],
+    });
+    await expect(decide({ to: "ops@example.com", body: "safe", cc: "a@example.com" })).resolves.toMatchObject({
+      allowed: true,
+      reasonCode: "allow_policy",
+    });
+    // A nested value under a named field is not a new top-level field.
+    await expect(decide({ to: "ops@example.com", body: { text: "safe", seed: 42 } })).resolves.toMatchObject({
+      allowed: true,
+      reasonCode: "allow_policy",
+    });
+    for (const extra of [{ seed: 42 }, { bcc: "x@example.com" }, { "to.x": 1 }]) {
+      await expect(decide({ to: "ops@example.com", body: "safe", ...extra })).resolves.toMatchObject({
+        allowed: false,
+        matchedPolicyIds: [],
+      });
+    }
+    await expect(decide(["ops@example.com"])).resolves.toMatchObject({ allowed: false, matchedPolicyIds: [] });
+
+    await expect(svc.createPolicy(company.id, {
+      name: "Dotted onlyFields",
+      policyType: "allow",
+      enabled: true,
+      priority: 10,
+      selectors: { toolName: "send_email" },
+      conditions: { arguments: { onlyFields: ["body.text"] } },
+    })).rejects.toThrow("Tool policy conditions include unsupported runtime semantics");
+    await expect(svc.createPolicy(company.id, {
+      name: "Empty onlyFields",
+      policyType: "allow",
+      enabled: true,
+      priority: 10,
+      selectors: { toolName: "send_email" },
+      conditions: { arguments: { onlyFields: [] } },
+    })).rejects.toThrow("Tool policy conditions include unsupported runtime semantics");
+  });
+
   it("fails closed for legacy unsupported redact and validate policies", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
@@ -1727,6 +1797,30 @@ describeEmbeddedPostgres("tool access policy service", () => {
         argumentFilters: { allowAny: true },
       },
     })).rejects.toThrow(/exact reviewed argument hash/);
+  });
+
+  it("rejects a trust-rule promotion that carries an onlyFields condition (STUDIO-0170)", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    await db.insert(toolPolicies).values(reviewSendPolicyRow(company, "Review exact payload sends"));
+    const args = { to: "ops@example.com", body: "same reviewed payload" };
+    const first = await createApprovedToolAction(executedActionInput(db, company, agent, connection, catalogEntry, args));
+    await createApprovedToolAction(executedActionInput(db, company, agent, connection, catalogEntry, args));
+    const promote = (argumentFilters: ToolTrustRuleArgumentFilters) =>
+      toolAccessPolicyService(db).createTrustRuleFromActionRequest({
+        companyId: company.id,
+        actionRequestId: first.actionRequest.id,
+        body: { approvalThreshold: 2, argumentFilters },
+      });
+    const exactHash = first.invocation.argumentsHash!;
+    expect(exactHash).toEqual(expect.any(String));
+
+    // The reviewed hash is given too, so only the onlyFields condition can refuse it.
+    await expect(promote({ exactHash, onlyFields: ["to", "body"] })).rejects.toThrow(
+      "Trust rule promotion only supports the exact reviewed argument hash.",
+    );
+    await expect(promote({ exactHash })).resolves.toMatchObject({ policyType: "trust_rule" });
   });
 
   it("falls back to review when a trusted catalog tool changes", async () => {

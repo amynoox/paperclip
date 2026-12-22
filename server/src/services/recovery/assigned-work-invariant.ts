@@ -27,6 +27,12 @@ export const PENDING_INTENTS = [
   "session_goal",
   "system_recovery_working",
   "saved_work_recovery",
+  // Studio (STUDIO-0042): the assignee's adapter declared a resource wait and
+  // wakes the assignee itself; stranded-work recovery bounds it.
+  "adapter_declared_wait",
+  // Studio (STUDIO-0049): the task's monitor ran out and the scheduler's
+  // settle still owes the assignee its wake with the monitor's context.
+  "exhausted_monitor_settle",
 ] as const;
 export type PendingIntent = (typeof PENDING_INTENTS)[number];
 
@@ -180,6 +186,20 @@ export type AssignedWorkFacts = {
    * task's saved files must be recovered before any run can start. */
   savedWorkRecovery?: SavedWorkRecoveryFact | null;
   workspaceWriterRefused?: boolean;
+  /** Studio (STUDIO-0042): the assignee's latest run on a `todo` or
+   * `in_progress` task ended in an adapter-declared resource wait
+   * (adapter-declared-wait.ts); the adapter wakes the assignee itself until
+   * this time, the end of the wait's bound. */
+  adapterDeclaredWaitUntil?: Date | null;
+  /** Studio (STUDIO-0049): the task's monitor ran out and the scheduler's
+   * settle (heartbeat/issue-monitor-conditions.ts) would wake the assignee on
+   * its next try: the sweep leaves the task to it, one run, not two. */
+  exhaustedMonitorSettleDue?: boolean;
+  /** Studio (STUDIO-0007, settled with STUDIO-0059): the task's latest run is
+   * the assignee's, cancelled before any provider work because its adapter
+   * requires task interactions that are still pending (possibly on another
+   * task); answering them wakes the assignee with the saved input. */
+  adapterInteractionWaitPending?: boolean;
   agent: { status: string; invokable: boolean; updatedAt?: Date } | null;
   companyPaused: boolean;
   pauseHold: boolean;
@@ -291,7 +311,9 @@ function pendingIntent(facts: AssignedWorkFacts, now: Date, queuedRunStalled = f
   if (facts.pendingHandoff) return "pending_handoff";
   if (facts.sessionGoal === "active") return "session_goal";
   if (facts.issue.monitorNextCheckAt && facts.issue.monitorNextCheckAt.getTime() > now.getTime()) return "scheduled_monitor";
+  if (facts.exhaustedMonitorSettleDue) return "exhausted_monitor_settle";
   if (facts.savedWorkRecovery && savedWorkRecoveryPending(facts.savedWorkRecovery, now)) return "saved_work_recovery";
+  if (facts.adapterDeclaredWaitUntil && facts.adapterDeclaredWaitUntil.getTime() > now.getTime()) return "adapter_declared_wait";
   const interruption = facts.interruption;
   if (interruption?.responsibility === "system") {
     if (interruption.state === "working" && !queuedRunStalled && !(facts.latestRun?.finishedAt
@@ -331,6 +353,7 @@ function waitingReason(facts: AssignedWorkFacts, now: Date): WaitingReason | nul
     if (mapped) return mapped;
   }
   if (facts.pendingInteractions > 0) return "question";
+  if (facts.adapterInteractionWaitPending) return "question";
   if (facts.pendingApprovals > 0) return "approval";
   if (facts.openBlockers > 0 || facts.openChildren > 0) return "dependency";
   if (facts.reviewPending) return "review";

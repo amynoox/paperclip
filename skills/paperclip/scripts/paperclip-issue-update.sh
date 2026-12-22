@@ -107,6 +107,10 @@ fi
 # exit code says otherwise, so verify the response instead of inferring success.
 # Two attempts total: the shared heartbeat policy stops a control-plane write
 # after two consecutive failures, so the helper must not send a third.
+# The per-attempt time limit stays above the sandbox callback bridge response
+# deadline (90s by default): under host load the bridge may take that long to
+# return its terminal answer, and a client that gives up first would retry a
+# write the host may already have applied.
 max_attempts=2
 attempt=1
 while :; do
@@ -114,7 +118,7 @@ while :; do
   body=""
   set +e
   response="$(
-    curl -sS -m 30 -X PATCH \
+    curl -sS -m 100 -X PATCH \
       "$PAPERCLIP_API_URL/api/issues/$issue_id" \
       -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
       -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" \

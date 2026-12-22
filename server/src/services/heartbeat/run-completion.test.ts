@@ -36,6 +36,7 @@ import { environmentTaskErrorCodeData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
 import { RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { STORAGE_CREDENTIALS_REJECTED_HELD_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_HELD_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY } from "../../storage/storage-unavailable.js";
 import { withS3FailureDiagnostics } from "../../storage/s3-failure.js";
+import { WORKSPACE_RESTORE_LOCK_BUSY_CODE, WORKSPACE_RESTORE_LOCK_BUSY_EVENT } from "../workspace-restore-lock-busy.js";
 import { WORKSPACE_RUNTIME_UPDATING_RETRY, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 import { logger } from "../../middleware/logger.js";
 import { unprocessable } from "../../errors.js";
@@ -48,6 +49,7 @@ import { createHeartbeatRunCompletion, type CompleteHeartbeatRunInput, type Fail
 import { createHeartbeatAgentStatus } from "./agent-status.js";
 import { createHeartbeatRetries } from "./retries.js";
 import { prepareNativeHeartbeatRun } from "../native-runtime/prepare-native-run.js";
+import { NativePredecessorRetirementUnprovenError } from "../native-runtime/predecessor-retirement.js";
 import { buildNativeCompletionContract } from "../native-runtime/completion-contracts.js";
 import { readPendingNativeRunStop } from "../native-runtime/native-cancellation-request.js";
 import { reserveRunBudget } from "../budget-reservations.js";
@@ -631,6 +633,23 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, expected, expect.any(String), expect.objectContaining({ keepIdleOnFailure: result.errorCode === "provider_quota" }));
   });
 
+  // STUDIO-0155: a run that ends on a wait its adapter declared (adapter-declared-wait.ts) is not a failure of the
+  // role: the run stays `failed` with its code (the wait is honoured on a failed run only), the role stays idle.
+  it.each(["router_waiting_for_resources", "router_provider_stop_unverified", "router_ticket_blocked"])("keeps the role idle when the run ends on the declared wait %s", async errorCode => {
+    const f = await fixture();
+    Object.assign(f.input.adapterResult, { exitCode: 1, errorCode, errorMessage: "Router wait" });
+    await f.completion.completeRun(f.input);
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode });
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "failed", expect.any(String), expect.objectContaining({ keepIdleOnFailure: true }));
+  });
+
+  it("still sets the role in error on a failure code that is not a declared wait", async () => {
+    const f = await fixture();
+    Object.assign(f.input.adapterResult, { exitCode: 1, errorCode: "router_group_participant_mismatch", errorMessage: "Refused" });
+    await f.completion.completeRun(f.input);
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "failed", expect.any(String), expect.objectContaining({ keepIdleOnFailure: false }));
+  });
+
   it.each(["completeRun", "failRun"] as const)("waits for an owned Stop before %s can write a competing outcome", async operation => {
     const f = await fixture();
     let settle!: () => void;
@@ -728,7 +747,9 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       return write(...args);
     });
     await f.completion.completeRun(f.input);
-    expect(await read(f.run.id)).toMatchObject({ status: "cancelled", resultJson: { winner: "Stop" }, sessionIdAfter: null });
+    // STUDIO-0075: the winner's terminal status and result stay as they are; the run only names the session its late
+    // result returned, which is kept for the task so that the next run resumes it.
+    expect(await read(f.run.id)).toMatchObject({ status: "cancelled", resultJson: { winner: "Stop" }, sessionIdAfter: "provider-session" });
     expect(f.deps.setWakeupStatus).not.toHaveBeenCalled();
     expect(f.deps.updateRuntimeState).not.toHaveBeenCalled();
     expect(f.deps.releaseIssueExecutionAndPromote).not.toHaveBeenCalled();
@@ -1017,6 +1038,85 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const run = await read(f.run.id);
     expect(run.errorCode).toBe("provider_quota");
     expect(run.resultJson).not.toHaveProperty("failureCause");
+  });
+
+  // STUDIO-0190: the end-of-run copy-back gave up on a busy shared merge lock.
+  const restoreLockTimeout = () => {
+    const timeout = Object.assign(new Error("Timed out waiting for workspace restore lock at /srv/private/locks/abc"), {
+      code: "ERR_WORKSPACE_RESTORE_LOCK_TIMEOUT",
+      workspaceRestoreLock: { operation: "workspace_merge", holderOperation: "agent_directory_collect", ownerState: "alive",
+        knownLocalHolder: true, ownerSameProcess: true, ownerPredatesProcess: false, ownerAgeMs: 612_000, waitMs: 600_000, pid: 4242 },
+    });
+    return new Error("Failed to restore workspace changes from the remote runtime", { cause: timeout });
+  };
+
+  it("records the lock holder and retries a run whose copy-back found the restore lock busy", async () => {
+    const f = await fixture();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled", run: { id: "retry" } } as never);
+    await f.completion.failRun(f.failure(restoreLockTimeout()));
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: WORKSPACE_RESTORE_LOCK_BUSY_CODE });
+    const [event] = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, f.run.id),
+      eq(heartbeatRunEvents.eventType, WORKSPACE_RESTORE_LOCK_BUSY_EVENT)));
+    expect(event).toMatchObject({ level: "warn", payload: { restoreLock: { operation: "workspace_merge",
+      holderOperation: "agent_directory_collect", ownerState: "alive", ownerAgeMs: 612_000, waitMs: 600_000 } } });
+    expect(JSON.stringify(event!.payload)).not.toContain("/srv/private");
+    expect(JSON.stringify(event!.payload)).not.toContain("4242");
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: true }));
+  });
+
+  it.each(["retry_exhausted", "not_scheduled"] as const)("hands a busy restore lock to issue recovery when the run retry is %s", async outcome => {
+    const f = await fixture();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome } as never);
+    await f.completion.failRun(f.failure(restoreLockTimeout()));
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: WORKSPACE_RESTORE_LOCK_BUSY_CODE });
+    expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).toHaveBeenCalledOnce();
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: false }));
+  });
+
+  describe("a predecessor retirement that met the busy restore lock", () => {
+    const fallback = { version: 1 as const, providerWorkStarted: false as const, predecessorRunId: "previous-run", replacedProviderLeaseIds: ["sandbox-a"] };
+    const retirementFixture = async () => {
+      const f = await fixture({ runtimeMode: "native" });
+      f.deps.scheduleBoundedRetryForRun.mockResolvedValue({ outcome: "scheduled", run: { id: "retry" } } as never);
+      const failure = { ...f.failure(new NativePredecessorRetirementUnprovenError("previous-run", "sandbox-a", restoreLockTimeout())),
+        legacyAdapterEntered: false, nativeDispatchMayHaveStarted: false, predecessorRetirementFallback: fallback };
+      const lockEvents = () => db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, f.run.id),
+        eq(heartbeatRunEvents.eventType, WORKSPACE_RESTORE_LOCK_BUSY_EVENT)));
+      return { ...f, failure, lockEvents };
+    };
+
+    it("keeps the prepared uncharged fallback instead of the bounded lock retry", async () => {
+      const f = await retirementFixture();
+      const [issue] = await db.insert(issues).values({ companyId: f.run.companyId, title: "Reused sandbox" }).returning();
+      await db.update(heartbeatRuns).set({ nativeIssueId: issue.id }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.insert(nativeRunFinalizations).values({ runId: f.run.id, companyId: f.run.companyId, issueId: issue.id, phase: "observed", attempt: 1, leaseOwner: "executor-lease" });
+      await f.completion.failRun(f.failure);
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "adapter_failed", resultJson: {
+        failureCause: "native_predecessor_retirement_unproven", predecessorRetirementFallback: fallback,
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledOnce();
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent,
+        { retryReason: "interrupted_preparation" });
+      expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id)))[0])
+        .toMatchObject({ phase: "terminal_failure", failureCode: "native_pre_dispatch_failure", leaseOwner: null });
+      // No copy-back ran, so the run must not claim that one waited.
+      expect(await f.lockEvents()).toEqual([]);
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }),
+        expect.objectContaining({ suppressImmediateRecovery: true }));
+    });
+
+    it("schedules no lock retry when that run was stopped", async () => {
+      const f = await retirementFixture();
+      f.controller.abort(new Error("stopped"));
+      await f.completion.failRun(f.failure);
+      expect(await read(f.run.id)).toMatchObject({ status: "cancelled", errorCode: "adapter_failed" });
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(await f.lockEvents()).toEqual([]);
+    });
   });
 
   it("keeps an ordinary adapter failure on the normal recovery path", async () => {

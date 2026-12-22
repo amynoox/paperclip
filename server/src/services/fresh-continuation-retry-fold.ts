@@ -1,7 +1,9 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
-import { FRESH_CONTINUATION_SCHEMA, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { notBoundedCoordinationRun } from "./coordination-run.js";
+import { ENGINE_STOP_PROVEN_SESSION_KEPT, FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession,
+  settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
 
@@ -43,7 +45,7 @@ export async function foldWaitingRetriesIntoRecordedContinuation(tx: Db, input: 
   if (record) await foldWaitingRetriesIntoContinuation(tx, input);
 }
 
-export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null };
+export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null; keepsSession: boolean };
 
 /** Caller holds the task row lock. The task's recorded continuation that no run took yet: a run admitted now is that continuation. */
 export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string }): Promise<UndeliveredContinuation | null> {
@@ -57,17 +59,28 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
   const fresh = record.evidence.freshContinuation as { recordedAt?: unknown; isolation?: unknown } | undefined;
   const sourceRunId = (record.evidence.executionReconciliation as { runId?: unknown } | undefined)?.runId;
   if (typeof sourceRunId !== "string" || typeof fresh?.recordedAt !== "string") return null;
+  // STUDIO-0075 (for STUDIO-0040): only a run of the role the continuation returns to intervenes. The run of
+  // another role that answered a card on the task (a verified responder) does not continue the task.
   const [intervening] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), sql`${heartbeatRuns.id}::text <> ${sourceRunId}`,
+    sql`${heartbeatRuns.agentId} = (select source_run.agent_id from heartbeat_runs source_run
+      where source_run.company_id = ${input.companyId} and source_run.id::text = ${sourceRunId})`,
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}::text`),
+    // STUDIO-0191: nor does a bounded coordination run on the blocked task.
+    notBoundedCoordinationRun(),
     sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
   if (intervening) return null;
-  return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null };
+  return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null,
+    keepsSession: freshContinuationKeepsSession(record.evidence) };
 }
 
 export function undeliveredContinuationContext(continuation: UndeliveredContinuation, context: Record<string, unknown>) {
-  return { recoveryActionId: continuation.recoveryActionId, retryOfRunId: continuation.sourceRunId, forceFreshSession: true,
+  // STUDIO-0097 (K): after the proof of the remote engine's stop, a message that takes the continuation goes on in the
+  // cut run's session too, like the delivery pass. A wake that asks for a new conversation itself (a Retry) keeps it.
+  const keepsSession = continuation.keepsSession && context.forceFreshSession !== true;
+  return { recoveryActionId: continuation.recoveryActionId, retryOfRunId: continuation.sourceRunId,
+    ...(keepsSession ? { [ENGINE_STOP_PROVEN_SESSION_KEPT]: true } : { forceFreshSession: true }),
     ...(typeof context.previousRunId === "string" ? {} : { previousRunId: continuation.sourceRunId }),
     ...(continuation.isolation === "fresh_isolated_workspace" ? { freshContinuationIsolation: continuation.recoveryActionId } : {}) };
 }

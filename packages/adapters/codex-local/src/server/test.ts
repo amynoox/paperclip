@@ -194,7 +194,9 @@ async function prepareCodexHelloProbe(input: {
       path.join(os.tmpdir(), `paperclip-codex-envtest-${input.runId}-`),
     );
     preparedRuntime = await prepareAdapterExecutionTargetRuntime({
-      privateRuntime: Boolean(input.managedAiConnection),
+      // STUDIO-0179: an SSH target that says nothing of useHostAuth is tested where a real run works.
+      privateRuntime: Boolean(input.managedAiConnection)
+        && !(input.target?.kind === "remote" && input.target.transport === "ssh" && input.target.spec.useHostAuth === undefined),
       runId: input.runId,
       target: input.target,
       adapterKey: "codex",

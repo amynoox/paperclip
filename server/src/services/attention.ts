@@ -21,7 +21,7 @@ import {
   issues,
   projects,
 } from "@paperclipai/db";
-import { ATTENTION_CLAIMABLE_SOURCE_KINDS, ATTENTION_PERSONAL_VIEWS } from "@paperclipai/shared";
+import { ATTENTION_CLAIMABLE_SOURCE_KINDS, ATTENTION_PERSONAL_VIEWS, attentionCardKind } from "@paperclipai/shared";
 import { normalizedContentHash } from "@paperclipai/shared/portability-hash";
 import type {
   AttentionAudience,
@@ -60,11 +60,12 @@ import {
 } from "./issues.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
+import { listBlockerAttentionRoleWokenIssueIds } from "./recovery/blocker-attention-wakes.js";
 import { authorizationService, canActorReadApproval, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { humanCreatedIssueCondition } from "./issue-participation.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
 import { inboxDismissalService } from "./inbox-dismissals.js";
-import { assertInteractionRoutingRecipientAllowed, issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { assertInteractionRoutingRecipientAllowed, issueThreadInteractionService, storedInteractionIsReadable } from "./issue-thread-interactions.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
@@ -141,6 +142,33 @@ const OPEN_DECISION_MAX_LIMIT = 1_000;
 const ATTENTION_PAGE_DEFAULT_LIMIT = 50;
 const ATTENTION_PAGE_MAX_LIMIT = 100;
 const ATTENTION_GRAPH_QUERY_CHUNK_SIZE = 500;
+
+/**
+ * STUDIO-0136: the open tasks among `issueIds` whose card list (`GET
+ * /issues/:id/interactions`, `listForIssue`) cannot be served because a stored
+ * card of the task no longer reads with the current card schemas. Their pending
+ * cards read "This decision is no longer available" in the Inbox and ask no
+ * gesture of the reader, so they are not counted as decisions. Read on the
+ * bench of 3 Dec 2026 (pending cards of 14-15 Nov).
+ */
+async function unreadableInteractionIssueIds(
+  db: Db,
+  companyId: string,
+  issueStatusById: ReadonlyMap<string, string>,
+) {
+  const unreadable = new Set<string>();
+  for (const issueIds of chunkValues([...issueStatusById.keys()], ATTENTION_GRAPH_QUERY_CHUNK_SIZE)) {
+    const stored = await db.select().from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.companyId, companyId),
+      inArray(issueThreadInteractions.issueId, issueIds),
+    ));
+    for (const row of stored) {
+      if (unreadable.has(row.issueId)) continue;
+      if (!storedInteractionIsReadable(row, issueStatusById.get(row.issueId)!)) unreadable.add(row.issueId);
+    }
+  }
+  return unreadable;
+}
 
 function chunkValues<T>(values: T[], size: number): T[][] {
   const chunks: T[][] = [];
@@ -696,6 +724,12 @@ function betterDuplicate(left: AttentionItem, right: AttentionItem) {
 
 export function approvalTitle(type: string, payload: Record<string, unknown>) {
   const title = typeof payload.title === "string" ? payload.title.trim() : "";
+  // STUDIO-0192: a hire says it is one and names the agent; its bare job title
+  // reads like any other row. The summary feed carries no payload, so no name.
+  if (type === "hire_agent") {
+    const subject = (typeof payload.name === "string" ? payload.name.trim() : "") || title;
+    return subject ? `Hire agent · ${subject}` : "Hire agent";
+  }
   if (title) return title;
   const summary = typeof payload.summary === "string" ? payload.summary.trim() : "";
   if (summary) return summary;
@@ -1112,6 +1146,46 @@ export function audienceMatchesView(
       // A critical incident with a personal owner still shows here (Rule 3).
       return audience.kind === "company" || audience.alsoInCompany === true;
   }
+}
+
+/** Whether this reader may act for the company, an approval included: a viewer of the company only reads it (routes/authz.ts). */
+function readerActsForCompany(companyId: string, options: Pick<AttentionListOptions, "actor" | "userId">): boolean {
+  const { actor, userId } = options;
+  if (!userId || actor?.type !== "board") return false;
+  if (actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
+  return actor.memberships?.some((membership) => membership.companyId === companyId
+    && (membership.status ?? "active") === "active" && membership.membershipRole !== "viewer") === true;
+}
+
+/** STUDIO-0136: what the company itself reports, to be seen by the people who act for it. */
+const COMPANY_ALERT_SOURCE_KINDS: ReadonlySet<AttentionSourceKind> = new Set([
+  "failed_run", "agent_error_alert", "budget_alert", "blocker_attention", "recovery_action", "join_request",
+]);
+
+/**
+ * STUDIO-0192: an approval nobody owns waits for every person who can answer
+ * it, so it is in their own list and count too, whatever its age, and not only
+ * under "No owner yet" or Company. Without this, a hire request on a task a role
+ * created is out of the list the Inbox opens by default, and out of the badge,
+ * until the company names a default decision owner. An approval that has an
+ * owner stays that person's only.
+ *
+ * STUDIO-0136: a company alert (a failed run, an agent in error, a budget with
+ * no owner, a join request, a recovery handed to the Board) is in the same list
+ * for the same people. Without this, a run that failed is out of the list the
+ * Inbox opens by default and nobody sees it. Problems still never count in the
+ * badge, and a question that only grew old in Company does not come with them.
+ */
+function matchesReaderView(
+  item: Pick<AttentionItem, "sourceKind" | "audience">,
+  view: Exclude<AttentionFeedView, "waiting">,
+  userId: string | null | undefined,
+  actsForCompany: boolean,
+): boolean {
+  if (audienceMatchesView(item.audience, view, userId)) return true;
+  if (view !== "mine" || !actsForCompany || item.audience.userId) return false;
+  return item.sourceKind === "approval"
+    || (item.audience.kind === "company" && COMPANY_ALERT_SOURCE_KINDS.has(item.sourceKind));
 }
 
 const DAY_MS = 86_400_000;
@@ -1632,8 +1706,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       if (includeApprovals) {
         for (const approval of pendingApprovals) {
           const linkedIssueId = approval.linkedIssueId ?? null;
-          if (linkedIssueId && !getExecutionIssue(linkedIssueId)) continue;
+          const linkedIssue = getExecutionIssue(linkedIssueId);
+          if (linkedIssueId && !linkedIssue) continue;
           const dedupKey = `approval:${approval.id}`;
+          if (!summaryOnly && linkedIssue) contextIssueIdByDedupKey.set(dedupKey, linkedIssue.id);
           const title = approvalTitle(approval.type, approval.payload);
           add(createItem({
             companyId,
@@ -1668,7 +1744,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             activityAt: toIso(approval.updatedAt),
             createdAt: toIso(approval.createdAt),
             updatedAt: toIso(approval.updatedAt),
-            relatedIssue: null,
+            // STUDIO-0192: the row cites the task the approval was asked on.
+            relatedIssue: linkedIssue ? issueSubject(prefix, linkedIssue) : null,
+            ...issueContext(linkedIssue),
             detail: approvalDetail(approval.type, approval.payload),
           }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId }, {
             // `updatedAt` moves only when the request (re)enters pending, e.g. a
@@ -1680,9 +1758,20 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
       }
 
+      const openInteractionIssueStatus = new Map<string, string>();
+      for (const interaction of visibleInteractionRows) {
+        const status = getInteractionIssue(interaction.issueId)?.status;
+        if (status && status !== "done" && status !== "cancelled") openInteractionIssueStatus.set(interaction.issueId, status);
+      }
+      const unreadableIssueIds = openInteractionIssueStatus.size > 0
+        ? await unreadableInteractionIssueIds(readDb, companyId, openInteractionIssueStatus)
+        : new Set<string>();
       for (const interaction of visibleInteractionRows) {
         const issue = getInteractionIssue(interaction.issueId);
         if (!issue) continue;
+        // STUDIO-0167: a card on a closed task has expired; it is no longer in the queue.
+        // Approvals keep the official stale label.
+        if (issue.status === "done" || issue.status === "cancelled") continue;
         const payload = readRecord(interaction.payload);
         const isPlanTarget = interaction.kind === "request_confirmation" && isPlanDocumentTarget(payload);
         const dedupKey = `interaction:${interaction.id}`;
@@ -1734,6 +1823,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             interaction,
             (agentId) => companyAgentMap.get(agentId)?.name ?? null,
           ),
+          // STUDIO-0136: no decision when the task's card list cannot be read.
+          ...(unreadableIssueIds.has(interaction.issueId) ? { notAnswerableReason: "unreadable" as const } : {}),
         }), { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId }, {
           content: interaction.changeContent,
           since: interaction.createdAt,
@@ -1920,6 +2011,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           state: "stalled" | "needs_attention";
         }>>();
 
+        // STUDIO-0121: a needs_attention state for which a role was woken (recovery/blocker-attention-wakes.ts) is that
+        // role's to move; the entry stays only when nobody could be woken, or when the owner must decide (below).
+        const roleWokenIssueIds = await listBlockerAttentionRoleWokenIssueIds(readDb, companyId,
+          blockedIssues.map((issue) => ({ ...issue, blockerAttention: blockerAttentionOf(issue) })));
         for (const issue of blockedIssues) {
           const descriptor = issue.unblockDescriptor;
           const humanOwnerMatches = descriptor?.owner === "board"
@@ -1970,6 +2065,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           }
           const blockerAttention = blockerAttentionOf(issue);
           if (!terminalBlockerRequiresAttention(blockerAttention)) continue;
+          if (blockerAttention.state === "needs_attention" && roleWokenIssueIds.has(issue.id)) continue;
           const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
           const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
           const terminalSummary = (countsOnly && terminalIssueId === issue.id
@@ -2443,6 +2539,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const waitingForViewer = (item: AttentionItem) => hiddenForViewer(item)
         ? item.dismissal?.kind === "snooze"
         : automatic(item) && (item.audience.kind !== "user" || item.audience.userId === options.userId);
+      const actsForCompany = readerActsForCompany(companyId, options);
       const visibleItems = enrichedItems.filter((member) => {
         const item = obligationLeadOf(member);
         if (view === "waiting") {
@@ -2450,7 +2547,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         } else if (view === "archived") {
           if (!hiddenForViewer(item)) return false;
         } else {
-          if (view !== "all" && !audienceMatchesView(item.audience, view, options.userId)) return false;
+          if (view !== "all" && !matchesReaderView(item, view, options.userId, actsForCompany)) return false;
           if (!includeDismissed && (hiddenForViewer(item) || automatic(item))) return false;
         }
         if (options.archived === true ? !item.archivedAt : Boolean(item.archivedAt)) return false;
@@ -2473,6 +2570,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       let waitingCount = 0;
       let nextSnoozeAt: string | null = null;
       const viewCounts: AttentionViewCounts = { mine: 0, unassigned: 0, company: 0, archived: 0, all: 0 };
+      // STUDIO-0136: the Inbox badge counts the reader's decisions only: the For
+      // you leads whose card is a decision, the cards the Inbox page lists under
+      // Decisions, not its problems (3 Dec 2026: the badge showed 6 beside 2
+      // decision cards).
+      let decisionCount = 0;
       for (const item of enrichedItems) {
         if (obligationLeadOf(item) !== item) continue;
         if (item.archivedAt) continue;
@@ -2487,12 +2589,13 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         if (automatic(item)) continue;
         for (const countedView of ATTENTION_PERSONAL_VIEWS) {
           if (countedView === "archived") continue;
-          if (audienceMatchesView(item.audience, countedView, options.userId)) viewCounts[countedView] += 1;
+          if (matchesReaderView(item, countedView, options.userId, actsForCompany)) viewCounts[countedView] += 1;
         }
+        if (matchesReaderView(item, "mine", options.userId, actsForCompany) && attentionCardKind(item) === "decision") decisionCount += 1;
       }
 
       const waiting = { ...(waitingCount ? { waitingCount } : {}), ...(nextSnoozeAt ? { nextSnoozeAt } : {}) };
-      const summary: AttentionSummary = { companyId, ...waiting, generatedAt: new Date().toISOString(), totalCount: visibleItems.length, deskBadgeCount: viewCounts.mine, viewCounts, countsBySourceKind };
+      const summary: AttentionSummary = { companyId, ...waiting, generatedAt: new Date().toISOString(), totalCount: visibleItems.length, deskBadgeCount: viewCounts.mine, decisionCount, viewCounts, countsBySourceKind };
       if (summaryOnly) {
         setRootAttrs({
           "attention.read.total_count": summary.totalCount,
@@ -2715,6 +2818,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         // The badge is the "For you" count. It has no day boundary: an open
         // card stays in it until a person answers it.
         deskBadgeCount: viewCounts.mine,
+        decisionCount,
         viewCounts,
         nextCursor,
         countsBySourceKind,

@@ -20,7 +20,7 @@ export function InboxFilter<T extends string>({ label, heading, value, options, 
         <ChevronDown aria-hidden className="size-3.5 text-muted-foreground" />
       </Button>
     </DropdownMenuTrigger>
-    <DropdownMenuContent align="start" collisionPadding={8} className="w-(--sz-260px)" aria-label={heading}>
+    <DropdownMenuContent align="start" collisionPadding={8} stayBelow className="w-(--sz-260px)" aria-label={heading}>
       <DropdownMenuLabel>{heading}</DropdownMenuLabel>
       {options.map(option => <DropdownMenuItem key={option.value} aria-current={option.value === value || undefined}
         className="items-start gap-2" onSelect={() => onChange(option.value)}>

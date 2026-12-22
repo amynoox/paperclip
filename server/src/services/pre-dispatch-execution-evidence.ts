@@ -9,9 +9,12 @@ export function isPreDispatchResourceWait(run: Pick<typeof heartbeatRuns.$inferS
   "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
   const evidence = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
   return run.runtimeMode === "legacy" && run.status === "cancelled" && evidence?.providerWorkStarted === false &&
-    (run.errorCode === "workspace_busy" && evidence.kind === "workspace_wait" ||
+    (run.errorCode === "adapter_interaction_pending" && evidence.kind === "bootstrap" &&
+      (run.resultJson?.adapterInteractionWait as Record<string, unknown> | undefined)?.version === 1 ||
+      run.errorCode === "workspace_busy" && evidence.kind === "workspace_wait" ||
       run.errorCode === "agent_directory_busy" && evidence.kind === "agent_directory_wait" ||
-      ["ai_connection_busy", "ai_connection_pool_exhausted", "provider_limit_wait"].includes(run.errorCode ?? "") &&
+      // STUDIO-0138: ai_fallback_move, a run held one second after its agent moved along the AI fallback chain.
+      ["ai_connection_busy", "ai_connection_pool_exhausted", "provider_limit_wait", "ai_fallback_move"].includes(run.errorCode ?? "") &&
       evidence.kind === "ai_connection_wait");
 }
 
@@ -28,6 +31,29 @@ export function agentDirectoryPreparationWaitPredicate() {
   return sql`(${heartbeatRuns.runtimeMode} = 'legacy' and ${heartbeatRuns.status} = 'cancelled'
     and ${heartbeatRuns.errorCode} = 'agent_directory_busy'
     and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'agent_directory_wait'
+    and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb
+    and ${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'
+    and ${heartbeatRuns.resultJson}#>'{cancellation,expected}' = 'true'::jsonb)`;
+}
+
+/**
+ * STUDIO-0138: dispatch held this run for its account, before any provider work: the agent moved along its AI fallback
+ * chain (`ai_fallback_move`), or its account is at its usage limit (`provider_limit_wait`).
+ */
+export function isAccountLimitWait(run: Pick<typeof heartbeatRuns.$inferSelect,
+  "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
+  const evidence = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
+  const cancellation = run.resultJson?.cancellation as Record<string, unknown> | undefined;
+  return run.runtimeMode === "legacy" && run.status === "cancelled"
+    && ["ai_fallback_move", "provider_limit_wait"].includes(run.errorCode ?? "")
+    && evidence?.kind === "ai_connection_wait" && evidence.providerWorkStarted === false
+    && cancellation?.source === "control_plane" && cancellation.expected === true;
+}
+
+export function accountLimitWaitPredicate() {
+  return sql`(${heartbeatRuns.runtimeMode} = 'legacy' and ${heartbeatRuns.status} = 'cancelled'
+    and ${heartbeatRuns.errorCode} in ('ai_fallback_move', 'provider_limit_wait')
+    and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'ai_connection_wait'
     and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb
     and ${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'
     and ${heartbeatRuns.resultJson}#>'{cancellation,expected}' = 'true'::jsonb)`;

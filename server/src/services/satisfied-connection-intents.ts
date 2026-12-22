@@ -4,7 +4,7 @@ import { enqueueTerminalIssueInteractionChatPublications } from "./chat-interact
 import { connectionManagementService } from "./connection-management.js";
 import { chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
 import { and, asc, desc, eq, gt, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
-import { approvals, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, heartbeatRuns, toolConnections, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { approvals, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, heartbeatRuns, toolConnections, companyMemberships, connectionGrants, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { connectionIntentPayloadSchema } from "@paperclipai/shared";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { chatCredentialRotationId, connectionIntentService } from "./connection-intents.js";
@@ -134,8 +134,27 @@ export async function findSatisfiedConnection(db: Db, task: Task, intent: Intent
 }
 
 /** Recheck both live requests and system-retired cards against the next run. */
+// STUDIO-0046: the worker router's "executor interrupted" card for one cut run
+// (key `interruption/<generation>/<cut run id>`, request_confirmation, policy
+// none, addressed to an agent, created by the plugin). It never resumes the
+// executor's conversation, so the retry of that very run does not wait for it.
+// Every other card keeps holding the retry (OAuth connection card, native
+// questions, any card of another run).
+// The worker router keys its card `interruption/<generation>/<cut run>`, or
+// `interruption/<generation>/<cut run>/to/<addressee agent>` when the task's
+// manager changed since the reservation.
+function isRouterInterruptionCardOfRun(interaction: typeof issueThreadInteractions.$inferSelect, cutRunIds: readonly string[]) {
+  const key = interaction.idempotencyKey;
+  if (interaction.status !== "pending" || interaction.kind !== "request_confirmation" ||
+    interaction.continuationPolicy !== "none" || !interaction.addresseeAgentId || interaction.addresseeUserId ||
+    interaction.createdByAgentId || interaction.createdByUserId ||
+    typeof key !== "string" || !key.startsWith("interruption/")) return false;
+  const redirected = "/to/" + interaction.addresseeAgentId;
+  return cutRunIds.some((runId) => key.endsWith("/" + runId) || key.endsWith("/" + runId + redirected));
+}
+
 export async function connectionContinuationPendingResponse(db: Db, task: Task, responsibleUserId: string | null,
-  policyRunId?: string | null): Promise<"interaction" | "approval" | null> {
+  policyRunId?: string | null, options: { routerInterruptionOfRunIds?: readonly string[] } = {}): Promise<"interaction" | "approval" | null> {
   const interactions = await db.select().from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, task.companyId), eq(issueThreadInteractions.issueId, task.id),
     or(eq(issueThreadInteractions.status, "pending"), and(eq(issueThreadInteractions.kind, "connection_intent"), eq(issueThreadInteractions.status, "expired"))),
@@ -144,6 +163,7 @@ export async function connectionContinuationPendingResponse(db: Db, task: Task, 
     const retired = interaction.status === "expired" && interaction.result?.outcome === "expired"
       && "connectionId" in interaction.result && typeof interaction.result.connectionId === "string";
     if (interaction.status !== "pending" && !retired) continue;
+    if (options.routerInterruptionOfRunIds?.length && isRouterInterruptionCardOfRun(interaction, options.routerInterruptionOfRunIds)) continue;
     if (retired && (interaction.payload as { requestingAgentId?: string }).requestingAgentId !== task.assigneeAgentId) continue;
     const payload = connectionIntentPayloadSchema.safeParse(interaction.payload).data;
     if (retired && payload?.purpose === "ai" && await connectionIntentService(db).aiRequestHasSupersededProvider(
@@ -161,6 +181,27 @@ export async function connectionContinuationPendingResponse(db: Db, task: Task, 
   )).where(and(eq(issueApprovals.companyId, task.companyId), eq(issueApprovals.issueId, task.id),
     inArray(approvals.status, ["pending", "revision_requested"]))).limit(1);
   return approval ? "approval" : null;
+}
+
+/**
+ * STUDIO-0090: when a repair card stays for the person although its account looks usable, so that a dead sign-in
+ * never restarts a task in a loop:
+ * - one automatic restart in a row: the run a retired card started failed on the account again;
+ * - the provider refused this very account, and nothing put it back in service since (its grant did not move).
+ * A run stopped before the engine (`configuration_incomplete`) keeps the first bound only: what was missing is there.
+ */
+async function repairWaitsForPerson(db: Db, intent: Pick<Intent, "companyId"> & { sourceRunId: string | null }, connectionId: string) {
+  if (!intent.sourceRunId) return false;
+  const [source] = await db.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, intent.sourceRunId), eq(heartbeatRuns.companyId, intent.companyId)));
+  if (!source) return false;
+  if (source.contextSnapshot?.connectionIntentResolution === "existing_connection") return true;
+  const refused = source.contextSnapshot?.aiConnection as { connectionId?: unknown; grantId?: unknown } | null | undefined;
+  if (isAiConnectionConfigurationFailure(source) || refused?.connectionId !== connectionId || typeof refused.grantId !== "string") return false;
+  const [restored] = await db.select({ id: connectionGrants.id }).from(connectionGrants).where(and(
+    eq(connectionGrants.id, refused.grantId), eq(connectionGrants.companyId, intent.companyId),
+    eq(connectionGrants.status, "active"), gt(connectionGrants.updatedAt, source.finishedAt ?? source.updatedAt)));
+  return !restored;
 }
 
 export function satisfiedConnectionIntentService(db: Db) {
@@ -202,6 +243,7 @@ export function satisfiedConnectionIntentService(db: Db) {
             const connection = continues ? await findSatisfiedConnection(txDb, task, intent)
               : ["done", "cancelled"].includes(task.status) ? null : await findAvailableConnection(txDb, task, intent);
             if (!connection) return false;
+            if (aiRepair && await repairWaitsForPerson(txDb, intent, connection.id)) return false;
             await notifyIssueReviewState(tx, candidate);
             const now = new Date();
             // Retire the obsolete request without inventing a human approval.

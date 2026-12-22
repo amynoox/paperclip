@@ -23,6 +23,10 @@ export const DELIVERY_QUEUES = {
   taskRetryReceiptSettlement: "task-retry-receipt-settlement",
   nativeStatusWakeIntents: "native-status-wake-intents",
   orphanBlockers: "orphan-blockers",
+  // STUDIO-0128: what waits on a person (recovery/owner-attention.ts).
+  ownerAttention: "owner-attention",
+  // STUDIO-0089: the blocked tasks the resolved-dependencies queue leaves out (recovery/blocked-task-review.ts).
+  blockedTaskReview: "blocked-task-review",
   activeRecoveryActions: "active-recovery-actions",
   strandedAssignments: "stranded-assignments",
   assignedWorkInvariant: "assigned-work-invariant",
@@ -90,6 +94,7 @@ export const DELIVERY_QUEUES = {
   secretProposalExpiry: "secret-proposal-expiry",
   customImageExpiry: "custom-image-expiry",
   historicalCleanup: "historical-cleanup",
+  sshEngineStops: "ssh-engine-stops",
   adapterLoginCleanup: "adapter-login-cleanup",
   setupTokenCleanup: "setup-token-cleanup",
   localLoginCleanup: "local-login-cleanup",

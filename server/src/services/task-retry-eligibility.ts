@@ -47,26 +47,30 @@ export function heldRetryOffersRetry(reason: string | null | undefined, cleanupS
  * Index-backed batched latest attempt run lookup across issues using three
  * `LEFT JOIN LATERAL` probes (`issue_id`, `native_issue_id`, `context_snapshot->>'issueId'`)
  * without casting indexed UUID columns to text.
+ * STUDIO-0070: an issue given an agent in `agentIdByIssue` reads that agent's latest attempt only.
  */
 export async function loadLatestAttemptRunIdsForIssues(
   db: Pick<Db, "select">,
   companyId: string,
   issueIds: readonly string[],
+  agentIdByIssue?: ReadonlyMap<string, string>,
 ): Promise<Map<string, string>> {
   const uniqueIds = [...new Set(issueIds)];
   const latestByIssue = new Map<string, string>();
   if (!uniqueIds.length) return latestByIssue;
-  const requested = sql`unnest(${sql.param(uniqueIds)}::text[]) as req_attempt_issues(issue_id)`;
+  const agentIds = uniqueIds.map((id) => agentIdByIssue?.get(id) ?? null);
+  const requested = sql`unnest(${sql.param(uniqueIds)}::text[], ${sql.param(agentIds)}::text[]) as req_attempt_issues(issue_id, agent_id)`;
   const reqIssueId = sql<string>`"req_attempt_issues"."issue_id"`;
   const reqUuid = canonicalExecutionUuid(reqIssueId);
+  const reqAgent = sql`("req_attempt_issues"."agent_id" is null or ${heartbeatRuns.agentId} = "req_attempt_issues"."agent_id"::uuid)`;
   const byIssueId = db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-    .where(and(sql`${reqUuid} is not null`, eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, reqUuid), taskAttemptCondition()))
+    .where(and(sql`${reqUuid} is not null`, eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, reqUuid), reqAgent, taskAttemptCondition()))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1).as("latest_attempt_by_issue");
   const byNativeIssueId = db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-    .where(and(sql`${reqUuid} is not null`, eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, reqUuid), taskAttemptCondition()))
+    .where(and(sql`${reqUuid} is not null`, eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, reqUuid), reqAgent, taskAttemptCondition()))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1).as("latest_attempt_by_native");
   const byCtxIssueId = db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${reqIssueId}`, taskAttemptCondition()))
+    .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${reqIssueId}`, reqAgent, taskAttemptCondition()))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1).as("latest_attempt_by_ctx");
   const rows = await db.select({
     issueId: reqIssueId, issueRunId: byIssueId.id, issueRunCreatedAt: byIssueId.createdAt,
@@ -89,11 +93,15 @@ export async function loadLatestAttemptRunIdsForIssues(
 export async function resolveHeldTaskRetryRefusals(
   db: Pick<Db, "select">,
   companyId: string,
-  candidates: ReadonlyMap<string, { sourceRunId: string; reason: string }>,
+  candidates: ReadonlyMap<string, { sourceRunId: string; reason: string; agentId?: string | null }>,
 ): Promise<Map<string, string>> {
   const resolved = new Map<string, string>();
   if (!candidates.size) return resolved;
-  const latestByIssue = await loadLatestAttemptRunIdsForIssues(db, companyId, [...candidates.keys()]);
+  // STUDIO-0070: a held Retry continues its own agent's work. It stays current until that agent runs again on the
+  // task; a run of another agent (a review, a card answer) does not supersede it (retireSupersededTaskRetry).
+  const agentIdByIssue = new Map<string, string>();
+  for (const [issueId, candidate] of candidates) if (candidate.agentId) agentIdByIssue.set(issueId, candidate.agentId);
+  const latestByIssue = await loadLatestAttemptRunIdsForIssues(db, companyId, [...candidates.keys()], agentIdByIssue);
   for (const [issueId, candidate] of candidates) {
     if (candidate.sourceRunId === latestByIssue.get(issueId)) resolved.set(issueId, candidate.reason);
   }
@@ -109,6 +117,7 @@ export async function heldTaskRetryRefusals(
   const issueId = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
   const rows = await db.selectDistinctOn([issueId], {
     issueId,
+    agentId: agentWakeupRequests.agentId,
     sourceRunId: sql<string | null>`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`,
     reason: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
   }).from(agentWakeupRequests).where(and(
@@ -119,9 +128,9 @@ export async function heldTaskRetryRefusals(
     inArray(issueId, issueIds),
     sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' is not null`,
   )).orderBy(issueId, desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id));
-  const candidates = new Map<string, { sourceRunId: string; reason: string }>();
+  const candidates = new Map<string, { sourceRunId: string; reason: string; agentId: string }>();
   for (const row of rows) {
-    if (row.reason && row.sourceRunId) candidates.set(row.issueId, { sourceRunId: row.sourceRunId, reason: row.reason });
+    if (row.reason && row.sourceRunId) candidates.set(row.issueId, { sourceRunId: row.sourceRunId, reason: row.reason, agentId: row.agentId });
   }
   return resolveHeldTaskRetryRefusals(db, companyId, candidates);
 }

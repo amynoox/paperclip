@@ -32,7 +32,7 @@ export function ProjectsToolbar({ query, onQueryChange, sortField, sortDir, onSo
           <span>Sort: {sortLabel}</span>
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-44 p-0">
+      <PopoverContent align="start" stayBelow className="w-44 p-0">
         <div className="p-2 space-y-0.5">
           {PROJECT_SORT_OPTIONS.map((option) => (
             <button

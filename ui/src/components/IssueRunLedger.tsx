@@ -147,6 +147,12 @@ const RETRY_PENDING_LIVENESS_COPY: LivenessCopy = {
   description: "Paperclip queued an automatic retry that has not started yet.",
 };
 
+const BLOCKER_WAIT_LIVENESS_COPY: LivenessCopy = {
+  label: "Waiting",
+  tone: "border-border bg-background text-muted-foreground",
+  description: "The task is waiting for its blocking tasks. The agent is woken when they are done.",
+};
+
 const MISSING_LIVENESS_COPY: LivenessCopy = {
   label: "No liveness data",
   tone: "border-border bg-background text-muted-foreground",
@@ -293,6 +299,15 @@ function isActiveRun(run: Pick<LedgerRun, "status" | "isLive">) {
   return run.isLive || ACTIVE_RUN_STATUSES.has(run.status);
 }
 
+/** STUDIO-0164: a wake refused before any start because the task waits for its blockers is a wait, not a failure. */
+function isBlockerWait(run: Pick<LedgerRun, "status" | "errorCode" | "startedAt">) {
+  return (
+    run.status === "cancelled" &&
+    run.errorCode === "issue_dependencies_blocked" &&
+    !run.startedAt
+  );
+}
+
 function runSummary(
   run: LedgerRun,
   agentMap: ReadonlyMap<string, Pick<Agent, "name">>,
@@ -302,11 +317,13 @@ function runSummary(
   if (run.status === "queued") return `Queued for ${agentName}`;
   if (run.status === "scheduled_retry")
     return `Automatic retry scheduled for ${agentName}`;
+  if (isBlockerWait(run)) return `Waiting for blocking tasks: ${agentName}`;
   return `${statusLabel(run.status)} by ${agentName}`;
 }
 
 function livenessCopyForRun(run: LedgerRun) {
   if (run.status === "scheduled_retry") return RETRY_PENDING_LIVENESS_COPY;
+  if (isBlockerWait(run)) return BLOCKER_WAIT_LIVENESS_COPY;
   if (run.livenessState) return LIVENESS_COPY[run.livenessState];
   return isActiveRun(run) ? PENDING_LIVENESS_COPY : MISSING_LIVENESS_COPY;
 }
@@ -346,6 +363,7 @@ function stopReasonLabel(run: RunForIssue) {
 }
 
 function stopStatusLabel(run: LedgerRun, stopReason: string | null) {
+  if (isBlockerWait(run)) return "Waiting for blocking tasks";
   if (stopReason) return stopReason;
   if (run.status === "scheduled_retry") return "Retry pending";
   if (run.status === "queued") return "Waiting to start";
@@ -356,6 +374,7 @@ function stopStatusLabel(run: LedgerRun, stopReason: string | null) {
 
 function lastUsefulActionLabel(run: LedgerRun) {
   if (run.status === "scheduled_retry") return "Waiting for next attempt";
+  if (isBlockerWait(run)) return "Waiting for blocking tasks";
   if (run.lastUsefulActionAt) return relativeTime(run.lastUsefulActionAt);
   if (isActiveRun(run)) return "No action recorded yet";
   if (
@@ -893,7 +912,7 @@ export function IssueRunLedgerContent({
                     </span>
                   ) : null}
                   <span className="rounded-md border border-border px-1.5 py-0.5 text-(length:--text-micro) capitalize text-muted-foreground">
-                    {statusLabel(run.status)}
+                    {isBlockerWait(run) ? "waiting" : statusLabel(run.status)}
                   </span>
                   {run.isLive && !isWaitingToStart(run) ? (
                     <span className="inline-flex items-center gap-1 rounded-md border border-blue-500/30 bg-blue-500/10 px-1.5 py-0.5 text-(length:--text-micro) text-blue-700 dark:text-blue-300">

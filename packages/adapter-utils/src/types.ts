@@ -100,6 +100,10 @@ export type AdapterExecutionErrorFamily =
   | "refresh_token_invalidated";
 
 export interface AdapterExecutionResult {
+  /** Only before provider work and after transport preparation has settled.
+   * The host must advertise taskAdmissionWaitVersion=1; older hosts must keep
+   * the named failure. Never use this to hide an uncertain live provider. */
+  taskAdmissionWait?: AdapterTaskInteractionWait & { providerWorkStarted: false; transportSettled: true };
   /** Positive evidence for retrying bootstrap; absent evidence never authorizes replay. */
   executionRecovery?: { kind: "bootstrap"; providerWorkStarted: false } | {
     kind: "interrupted";
@@ -234,7 +238,43 @@ export interface AgentRuntimeIdentity {
   privateKeyPem: string;
 }
 
+export interface AdapterInteractiveControl {
+  readonly protocol: "adapter_interactive_v1";
+  /** Local provider observation; must not perform I/O or expose message contents. */
+  snapshot(): { activeTurnId: string | null; steering: boolean };
+  steer(input: {
+    expectedTurnId: string;
+    correlationId: string;
+    message: string;
+    signal: AbortSignal;
+  }): Promise<{ turnId: string; correlationId: string }>;
+}
+
+export interface CodexPreparedProcessInput {
+  runId: string;
+  target: Parameters<typeof import("./execution-target.js").runAdapterExecutionTargetProcess>[1];
+  command: string;
+  args: string[];
+  options: import("./execution-target.js").AdapterExecutionTargetProcessOptions;
+  resumeSessionId: string | null;
+  model: string | null;
+}
+
+/** Same prepared-process boundary for the native Claude CLI engine. */
+export type ClaudePreparedProcessInput = CodexPreparedProcessInput;
+
 export interface AdapterExecutionContext {
+  taskAdmissionWaitVersion?: 1;
+  /** Host-scoped opt-in control. Revoked on cancellation/settlement; no stop authority. */
+  registerInteractiveControl?: (control: AdapterInteractiveControl) => () => void;
+  /** Trusted wrapper hook after native Codex preparation. Off by default. */
+  codexPreparedProcess?: (input: CodexPreparedProcessInput) => ReturnType<
+    typeof import("./execution-target.js").runAdapterExecutionTargetProcess
+  >;
+  /** Trusted wrapper hook after native Claude CLI preparation. Off by default. */
+  claudePreparedProcess?: (input: ClaudePreparedProcessInput) => ReturnType<
+    typeof import("./execution-target.js").runAdapterExecutionTargetProcess
+  >;
   /** Company-owned exporter credentials. Transient; never persist or merge into config. */
   observability?: import("./agent-observability.js").ProviderObservabilityLaunch;
   /** Server-owned credentials. Never persist this object or merge it into config. */
@@ -251,6 +291,14 @@ export interface AdapterExecutionContext {
   /** Host-owned collection after the final provider invocation is confirmed stopped,
    * before remote workspace restore or disposal. Never call on an unverified timeout. */
   onProviderStopped?: () => Promise<void>;
+  /** STUDIO-0097: host-owned record of what a prepared interactive process hands with its stop callback (the
+   * engine's stop as its adapter saw it). The host checks it and keeps it as a trace; it never throws and proves
+   * nothing by itself: the host's own observation does (`ServerAdapterModule.readProviderStop`). */
+  onProviderStopProof?: (proof: unknown) => Promise<void>;
+  /** STUDIO-0097: host-owned record of the announcement a prepared interactive process hands when its engine
+   * started (`paperclip.provider-identity.v1`: the engine's process number and start time on its machine). The host
+   * checks it, keeps it, and hands it back to `readProviderStop`. Never throws. */
+  onProviderIdentity?: (identity: unknown) => Promise<void>;
   /** Server-owned, actor-attributed snapshot also rendered by legacy wake prompts. */
   executionContinuation?: ExecutionContinuationEnvelope | null;
   runId: string;
@@ -507,6 +555,14 @@ export interface AcpTargetDescriptor {
 
 export interface ServerAdapterModule {
   type: string;
+  /** Read-only admission restriction. Never reserves resources or starts a provider.
+   * Null is not execution authority: every native admission gate still applies.
+   * A pending interaction wait is rechecked on promotion and before dispatch. */
+  getTaskAdmission?: (input: {
+    companyId: string; agentId: string; issueId: string;
+    defaultEnvironmentId: string | null;
+    config: Record<string, unknown>; context: Record<string, unknown>;
+  }) => Promise<AdapterTaskInteractionWait | null>;
   execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult>;
   testEnvironment(ctx: AdapterEnvironmentTestContext): Promise<AdapterEnvironmentTestResult>;
   acp?: AcpTargetDescriptor;
@@ -543,6 +599,22 @@ export interface ServerAdapterModule {
    * without knowing provider-specific credential paths or API shapes.
    */
   getQuotaWindows?: () => Promise<ProviderQuotaResult>;
+  /**
+   * STUDIO-0097. Optional: look, after a steered run ended, at what is left of its engine on its machine.
+   * Called by the host only, never by a run: with the announcement the host kept for the run
+   * (`paperclip.provider-identity.v1`) and the execution target of the environment the run used. Returns a
+   * `paperclip.provider-stop-observation.v1` (`absent`, `alive` or `unreadable`; the announced engine if it still
+   * exists; the other processes of the session's account born since it started; what was stopped): process numbers,
+   * start times and program names, never arguments. With `stop`, it may stop the announced engine, and only it with
+   * what is still attached to it, then looks again. It never throws for a machine that does not answer.
+   */
+  readProviderStop?: (input: {
+    runId: string;
+    announcement: Record<string, unknown>;
+    target: AdapterExecutionTarget;
+    stop: boolean;
+    signal: AbortSignal;
+  }) => Promise<unknown>;
   /**
    * Optional: detect the currently configured model from local config files.
    * Returns the detected model/provider and the config source, or null if
@@ -599,6 +671,11 @@ export interface ServerAdapterModule {
    * API-key-only vendor) omits it. The capability data holds no secret.
    */
   loginCapability?: import("./login-capability.js").AdapterLoginCapability;
+}
+
+export interface AdapterTaskInteractionWait {
+  kind: "pending_interaction";
+  blockers: Array<{ issueId: string; interactionId: string }>;
 }
 
 // ---------------------------------------------------------------------------

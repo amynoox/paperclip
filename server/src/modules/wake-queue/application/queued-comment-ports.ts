@@ -196,7 +196,8 @@ interface QueuedCommentSteeringTransaction<Identity> {
   readReplayQueue(): Promise<QueuedCommentQueueSnapshot>;
   readPendingQueue(): Promise<QueuedCommentQueueSnapshot>;
   assertDeliveryAllowed(): Promise<void>;
-  deliver(message: string, identity: Identity | null): Promise<{ turnId: string }>;
+  /** The protocol of the locked pending queue chooses the host-owned delivery transport. */
+  deliver(message: string, identity: Identity | null, protocol: QueuedCommentQueueSnapshot["protocol"]): Promise<{ turnId: string }>;
   /** Locks the run after provider acknowledgement and commits the receipt and queue change together. */
   acceptAcknowledgement(input: {
     identity: Identity | null;

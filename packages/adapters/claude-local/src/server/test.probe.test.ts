@@ -218,6 +218,55 @@ describe("claude sandbox hello probe diagnostics", () => {
     warnSpy.mockRestore();
   });
 
+  // STUDIO-0064: the result event of a signed-out CLI can carry no error mark.
+  // The exit code of the probe then tells a lost login from a healthy answer.
+  const loginPrompt = "Not logged in · Please run /login";
+  const unmarkedResult =
+    '{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"abc"}';
+
+  it.each([
+    ["stderr", [initLine, unmarkedResult].join("\n"), loginPrompt],
+    ["a plain stdout line", [initLine, loginPrompt, unmarkedResult].join("\n"), ""],
+  ])("offers the sign-in when a failed probe has its login prompt only on %s", async (_place, stdout, stderr) => {
+    probeResult.value = { exitCode: 1, stdout, stderr };
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "claude_local",
+      config: { model: "claude-opus-5", engine: "cli", command: "claude" },
+      executionTarget: sandboxTarget,
+      environmentName: "Daytona",
+    });
+
+    const codes = result.checks.map((check) => check.code);
+    expect(codes).toContain("claude_hello_probe_auth_required");
+    expect(codes).toContain("adapter_auth_missing");
+    expect(codes).not.toContain("claude_hello_probe_failed");
+    warnSpy.mockRestore();
+  });
+
+  it("keeps a successful probe healthy when stderr repeats the login prompt", async () => {
+    probeResult.value = {
+      exitCode: 0,
+      stdout: [initLine, unmarkedResult].join("\n"),
+      stderr: loginPrompt,
+    };
+
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "claude_local",
+      config: { model: "claude-opus-5", engine: "cli", command: "claude" },
+      executionTarget: sandboxTarget,
+      environmentName: "Daytona",
+    });
+
+    const codes = result.checks.map((check) => check.code);
+    expect(codes).toContain("claude_hello_probe_passed");
+    expect(codes).not.toContain("claude_hello_probe_auth_required");
+    expect(codes).not.toContain("adapter_auth_missing");
+  });
+
   it("classifies an invalid or expired token as adapter_auth_missing without leaking the token", async () => {
     // Grounded on the real Claude CLI output for CLAUDE_CODE_OAUTH_TOKEN=invalid.
     // The probe exits non-zero and the result event reports a 401 authentication

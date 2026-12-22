@@ -5,14 +5,19 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { assignmentWakePayloadSql, type DeferredExecutionScope, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
-import { dependencyResolvedWakePayloadSql } from "../issue-dependency-wakeups.js";
+import { dependencyResolvedWakePayloadSql, ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../issue-dependency-wakeups.js";
 import { DEFERRED_CHAT_WAKE_RETRY_KEY, deferredChatWakeNextAttemptAt } from "../durable-chat-wakeup.js";
+import { QUESTION_REDELIVERY_PENDING, QUESTION_REDELIVERY_REASON } from "../recovery/question-redelivery.js";
 
 type Entry = { id: string; companyId: string; dueAt: number; immediate: boolean; operatorRetry?: boolean; forced?: boolean };
 type NativeIntentOptions = DeferredExecutionScope & {
   onDeferredDeadline(at: number): void;
   onError(error: unknown): void;
 };
+
+/** STUDIO-0117: how often a dependency wake kept behind a recovery action is looked at again. Most writers that settle an
+ * action hint this queue, but not all of them, and the resolved-dependency backstop counts a kept wake as delivered. */
+const KEPT_DEPENDENCY_WAKE_RECHECK_MS = 30_000;
 
 export function registerDeferredReceiptWork(
   db: Db,
@@ -79,8 +84,11 @@ export function registerDeferredReceiptWork(
             eq(agentWakeupRequests.requestedByActorType, "system"),
             eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
             inArray(agentWakeupRequests.status, ["queued", "claimed"]), isNull(agentWakeupRequests.runId),
-          ) : and(eq(agentWakeupRequests.status, "deferred_issue_execution"),
-            kind === "task_chat" ? and(eq(agentWakeupRequests.reason, "task_retry"),
+          ) : or(
+            kind === "deferred" ? and(eq(agentWakeupRequests.status, QUESTION_REDELIVERY_PENDING),
+              eq(agentWakeupRequests.reason, QUESTION_REDELIVERY_REASON)) : undefined,
+            and(eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              kind === "task_chat" ? and(eq(agentWakeupRequests.reason, "task_retry"),
               sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}' is not null`) : or(
               eq(agentWakeupRequests.reason, "task_retry"),
               sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
@@ -94,7 +102,7 @@ export function registerDeferredReceiptWork(
               sql`exists (select 1 from heartbeat_runs r where r.company_id = ${agentWakeupRequests.companyId}
                 and r.runtime_mode = 'legacy' and r.status = 'cancelled'
                 and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
-            )),
+            ))),
         );
         const prioritized = kind === "deferred" && !cursor
           ? await db.select(columns).from(agentWakeupRequests).where(and(eligible, operatorRetry))
@@ -111,6 +119,8 @@ export function registerDeferredReceiptWork(
           const chatRetryAt = kind === "deferred" && !forced && row.chatRetryAt ? Date.parse(row.chatRetryAt) : NaN;
           const deadline = kind === "native" && row.status === "claimed" && row.claimedAt ? row.claimedAt.getTime() + 60_000
             : kind === "native" && row.error ? row.updatedAt.getTime() + 30_000
+            : kind === "deferred" && row.status === QUESTION_REDELIVERY_PENDING && row.error
+              ? row.updatedAt.getTime() + 30_000
             : kind === "deferred" && row.delayed && !row.interruptedLegacy ? Math.max(row.updatedAt.getTime() + 30_000, chatRetryAt || 0)
             : Number.isFinite(chatRetryAt) ? chatRetryAt
             : null;
@@ -121,8 +131,10 @@ export function registerDeferredReceiptWork(
       },
       check: async entry => {
         if (!enabled) return null;
+        let isQuestionRedelivery = false, isKeptDependencyWake = false;
         if (kind !== "task_chat") {
           const [current] = await db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload,
+            reason: agentWakeupRequests.reason,
             updatedAt: agentWakeupRequests.updatedAt, claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
             interruptedLegacy: sql<boolean>`exists (select 1 from heartbeat_runs r
               where r.company_id = ${agentWakeupRequests.companyId} and r.agent_id = ${agentWakeupRequests.agentId}
@@ -131,11 +143,17 @@ export function registerDeferredReceiptWork(
           }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, entry.companyId),
             eq(agentWakeupRequests.id, entry.id)));
           if (!current) return null;
+          isQuestionRedelivery = current.status === QUESTION_REDELIVERY_PENDING;
+          isKeptDependencyWake = kind === "deferred" && current.status === "deferred_issue_execution"
+            && current.reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON
+            && typeof (current.payload?.executionWait as { recoveryActionId?: unknown } | undefined)?.recoveryActionId === "string";
           const chatRetryAt = kind === "deferred" && !entry.forced && current.status === "deferred_issue_execution"
             ? deferredChatWakeNextAttemptAt(current.payload) : null;
           const delayedDue = kind === "native" && current.status === "claimed" && current.claimedAt
             ? current.claimedAt.getTime() + 60_000
             : kind === "native" && current.status === "queued" && current.error ? current.updatedAt.getTime() + 30_000
+              : kind === "deferred" && current.status === QUESTION_REDELIVERY_PENDING && current.error
+                ? current.updatedAt.getTime() + 30_000
               : kind === "deferred" && current.status === "deferred_issue_execution" && !current.interruptedLegacy
                 && (current.payload?.queuedCommentInterrupt || current.payload?.executionWait)
                 ? current.updatedAt.getTime() + 30_000 : null;
@@ -157,6 +175,18 @@ export function registerDeferredReceiptWork(
           catch (error) { failed(error); }
         }
         if (errors.length) throw new AggregateError(errors, `Deferred receipt ${entry.id} could not settle`);
+        if (isQuestionRedelivery) {
+          const [pending] = await db.select({ updatedAt: agentWakeupRequests.updatedAt }).from(agentWakeupRequests)
+            .where(and(eq(agentWakeupRequests.id, entry.id), eq(agentWakeupRequests.companyId, entry.companyId),
+              eq(agentWakeupRequests.status, QUESTION_REDELIVERY_PENDING)));
+          if (pending) next = pending.updatedAt.getTime() + 30_000;
+        }
+        if (isKeptDependencyWake) {
+          const [kept] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+            .where(and(eq(agentWakeupRequests.id, entry.id), eq(agentWakeupRequests.companyId, entry.companyId),
+              eq(agentWakeupRequests.status, "deferred_issue_execution")));
+          if (kept) next = Math.min(next ?? Infinity, Date.now() + KEPT_DEPENDENCY_WAKE_RECHECK_MS);
+        }
         return next === null ? null : { ...entry, dueAt: next, immediate: false, forced: false };
       },
     }, canRun);

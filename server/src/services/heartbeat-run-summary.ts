@@ -7,6 +7,54 @@ export const HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS = 500;
 export const HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS = 4_096;
 export const HEARTBEAT_RUN_SAFE_RESULT_JSON_MAX_BYTES = 64 * 1024;
 
+// STUDIO-0153: adapter stdout/stderr kept in result_json is bounded to a head
+// and a tail. The complete, redacted output stays in the run log (log_ref).
+export const HEARTBEAT_RUN_STORED_OUTPUT_HEAD_CHARS = 16_384;
+export const HEARTBEAT_RUN_STORED_OUTPUT_TAIL_CHARS = 49_152;
+const STORED_OUTPUT_KEYS = ["stdout", "stderr"] as const;
+
+function isHighSurrogate(code: number) {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number) {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function boundStoredOutputText(text: string) {
+  const headLimit = HEARTBEAT_RUN_STORED_OUTPUT_HEAD_CHARS;
+  const tailLimit = HEARTBEAT_RUN_STORED_OUTPUT_TAIL_CHARS;
+  if (text.length <= headLimit + tailLimit) return null;
+  let head = text.slice(0, headLimit);
+  const headLineEnd = head.lastIndexOf("\n");
+  if (headLineEnd >= headLimit / 2) head = head.slice(0, headLineEnd + 1);
+  else if (isHighSurrogate(head.charCodeAt(head.length - 1))) head = head.slice(0, -1);
+  let tail = text.slice(text.length - tailLimit);
+  const tailLineStart = tail.indexOf("\n");
+  if (tailLineStart >= 0 && tailLineStart < tailLimit / 2) tail = tail.slice(tailLineStart + 1);
+  else if (isLowSurrogate(tail.charCodeAt(0))) tail = tail.slice(1);
+  const omitted = text.length - head.length - tail.length;
+  const separator = head.endsWith("\n") ? "" : "\n";
+  return `${head}${separator}…[${omitted} characters omitted; full output in the run log]\n${tail}`;
+}
+
+/** Bounds the adapter output kept in a run's result_json; other keys are untouched. */
+export function boundHeartbeatRunStoredOutput<T extends Record<string, unknown> | null | undefined>(resultJson: T): T {
+  if (!resultJson || typeof resultJson !== "object" || Array.isArray(resultJson)) return resultJson;
+  let bounded: Record<string, unknown> | null = null;
+  for (const key of STORED_OUTPUT_KEYS) {
+    const value = resultJson[key];
+    if (typeof value !== "string") continue;
+    const text = boundStoredOutputText(value);
+    if (text === null) continue;
+    bounded ??= { ...resultJson };
+    bounded[key] = text;
+    bounded[`${key}Truncated`] = true;
+    bounded[`${key}OriginalChars`] = value.length;
+  }
+  return (bounded ?? resultJson) as T;
+}
+
 /** Operator diagnostics are untrusted provider data, not model handoff prose. */
 export function summarizeRunErrorForModel(error: string | null, terminalFailureCategory?: unknown): string | null {
   if (terminalFailureCategory == null) return error;
@@ -183,6 +231,37 @@ export function summarizeHeartbeatRunResultJson(
 // declarative status summary would not begin with ("Fixed X", "13/13 pass").
 const NARRATION_OPENERS =
   /^(let me\b|i['’]ll\b|i['’]m going\b|i need to\b|i can see\b|now i['’]ll\b|next,? i['’]ll\b|looking at\b|fetching\b|checking\b|first,)/i;
+
+// STUDIO-0080. An adapter's summary is posted as a comment of the agent whatever the run's outcome, and a run
+// that did not succeed returns one too: what the engine last said before it was cut (a timeout, a lost link, a
+// kill). Posted bare, in the agent's name, that half-way message reads like a finished report. It stays posted,
+// since it often says why the run stopped or what it did, and is told for what it is: a first line of the server
+// gives the run's status. The status is read from the stop reason the server itself writes into the result at
+// completion (heartbeat-stop-metadata.ts); `completed`, an absent or an unknown reason add no line.
+const UNFINISHED_RUN_STATUS_BY_STOP_REASON: Readonly<Record<string, UnfinishedRunStatus>> = Object.freeze({
+  timeout: "timed_out",
+  adapter_failed: "failed",
+  process_lost: "failed",
+  max_turns_exhausted: "failed",
+  cancelled: "cancelled",
+  paused: "cancelled",
+  budget_paused: "cancelled",
+  interrupted: "interrupted",
+});
+
+export type UnfinishedRunStatus = "timed_out" | "failed" | "cancelled" | "interrupted";
+
+export const UNFINISHED_RUN_STATUS_LINE_REASON_CODE = "unfinished_run_status_line";
+
+export function readUnfinishedRunStatus(resultJson: Record<string, unknown> | null | undefined): UnfinishedRunStatus | null {
+  const stopReason = resultJson?.stopReason;
+  if (typeof stopReason !== "string" || !Object.hasOwn(UNFINISHED_RUN_STATUS_BY_STOP_REASON, stopReason)) return null;
+  return UNFINISHED_RUN_STATUS_BY_STOP_REASON[stopReason]!;
+}
+
+export function unfinishedRunStatusLine(status: UnfinishedRunStatus): string {
+  return `This run ended \`${status}\` before it finished. Its last message:`;
+}
 
 export const LEGACY_WITHHELD_RUN_COMMENT =
   "Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).";
@@ -498,6 +577,9 @@ export function resolveHeartbeatRunResponse(input: {
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
   nativeConversationFinalResponse?: boolean;
+  /** STUDIO-0155: the run ended on a wait its adapter declared (adapter-declared-wait.ts); it is not
+   * presented as a run that ended before it finished. */
+  adapterDeclaredWait?: boolean;
   externalChatResponseWakeSummaryAuthorized?: boolean;
   /** Server-only proof of the exact accepted response after durable status
    * finalization. Never read this capability from provider/context JSON. */
@@ -620,11 +702,20 @@ export function resolveHeartbeatRunResponse(input: {
       readCommentText(resultJson.result) ??
       readCommentText(resultJson.message);
     if (allowCompatibility && legacyText && !NARRATION_OPENERS.test(legacyText.trimStart())) {
+      // STUDIO-0080: the summary of a run that did not succeed is posted under a line that says so.
+      // Not on a response bound to an external chat: that text is what a person outside reads in their own chat
+      // tool, and it is left as it was.
+      // STUDIO-0155: nor on a run that ended on a wait its adapter declared; the wait note says what it waits for.
+      const unfinished = input.preferFinalResponseOverExistingComment === true || input.adapterDeclaredWait === true
+        ? null
+        : readUnfinishedRunStatus(resultJson);
       return {
-        text: legacyText,
+        text: unfinished ? `${unfinishedRunStatusLine(unfinished)}\n\n${legacyText}` : legacyText,
         decision: decision("adapter_final_response", {
           commentAction: "create",
-          reasonCodes: ["legacy_adapter_summary_compatibility"],
+          reasonCodes: unfinished
+            ? ["legacy_adapter_summary_compatibility", UNFINISHED_RUN_STATUS_LINE_REASON_CODE]
+            : ["legacy_adapter_summary_compatibility"],
         }),
       } satisfies ResolvedHeartbeatRunResponse;
     }

@@ -44,6 +44,15 @@ export function isInlineResolvable(item: AttentionItem): boolean {
 }
 
 /**
+ * STUDIO-0192: an approval the coordinator Inbox answers in place. A budget stop
+ * is settled from the budget controls, as on its approval page.
+ */
+export function isAnswerableApproval(item: AttentionItem): boolean {
+  return item.sourceKind === "approval" && isInlineResolvable(item)
+    && item.subject.metadata?.type !== "budget_override_required";
+}
+
+/**
  * Per-source wording only. The icon used to live here too — one glyph per
  * source kind — but rows now borrow the task-status glyph for their kind (see
  * `attentionStatus` below), so a source contributes its *name* and nothing
@@ -162,13 +171,9 @@ export function attentionStatus(item: AttentionItem): "blocked" | "in_review" {
  * `relatedIssue` wins when both are present: it is the *other* record, so it
  * is the one the subject alone can't tell you about.
  *
- * Returns null for rows genuinely not attached to a task — a hire approval, an
- * agent error — which should show no key rather than a borrowed one.
- *
- * Known gap (server-side, not resolvable here): an approval can carry
- * `subject.metadata.issueId` while `relatedIssue` is null. That is a bare UUID
- * with no key or href, so there is nothing to render; the feed builder has to
- * populate `relatedIssue` for those.
+ * Returns null for rows genuinely not attached to a task — an approval with no
+ * linked task, an agent error — which should show no key rather than a borrowed
+ * one.
  */
 export function attentionTaskRef(item: AttentionItem): { identifier: string; href: string | null } | null {
   const related = item.relatedIssue;

@@ -60,6 +60,7 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+import { queueDecisionPush } from "./decision-push.js";
 export {
   eventMatchesFiltersAndAccess,
   filterBoardEventsBatchForSubscriber,
@@ -450,6 +451,11 @@ export async function askOnIssue(
   for (const ev of committed.events) {
     publishCommittedBoardEvent(ev);
   }
+  // STUDIO-0140: a new card (not an idempotent replay) rings the devices of the
+  // people for whom it counts as a decision, after commit.
+  if (committed.events.length > 0) {
+    queueDecisionPush(db, actor.companyId, { sourceKind: "issue_thread_interaction", subjectId: committed.view.id });
+  }
   return committed.view;
 }
 
@@ -676,6 +682,10 @@ export async function confirmOnIssue(
 
   for (const ev of committed.events) {
     publishCommittedBoardEvent(ev);
+  }
+  // STUDIO-0140: as in askOnIssue, a new confirmation card rings after commit.
+  if (committed.events.length > 0) {
+    queueDecisionPush(db, actor.companyId, { sourceKind: "issue_thread_interaction", subjectId: committed.view.id });
   }
   return committed.view;
 }

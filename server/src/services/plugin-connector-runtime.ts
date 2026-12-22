@@ -7,11 +7,12 @@
  * not running" into a retryable unavailable error.
  */
 import { and, eq } from "drizzle-orm";
-import { plugins, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issues, plugins, type Db } from "@paperclipai/db";
 import {
   PLUGIN_CONNECTOR_TOOL_DEFAULT_TIMEOUT_MS,
   PLUGIN_CONNECTOR_TOOL_NAME,
   getConnectableAppDefinition,
+  isUuidLike,
   parsePluginAppSlug,
   type AppDefinition,
   type ConnectionMethodDef,
@@ -26,6 +27,7 @@ import type {
 import type { PaperclipDefinedToolDefinition } from "./connectors/paperclip-defined-tools.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 
 let workers: PluginWorkerManager | null = null;
 
@@ -62,6 +64,40 @@ export function pluginConnectionIdentity(connection: {
     settings: settings && typeof settings === "object" && !Array.isArray(settings) ? settings as Record<string, unknown> : {},
     legacyTools: connection.config.legacyPluginTools === true,
   };
+}
+
+/**
+ * STUDIO-0012: the legacy plugin connections a run's runtime MCP builders leave out of its assigned connections.
+ * A legacy plugin connection serves only top-level plugin tools (provider type `paperclip_plugin`), which the tool
+ * access policy withholds from a task outside standard work mode (planning, ask, skill_test). The run's task is
+ * read as the gateway reads it (the run's bound issue) and its work mode as the policy reads it, so a task whose
+ * only tools are plugin tools gets no runtime MCP binding and no server. Every other connection is left as it is.
+ * Both builders call this with the same connections, so their assignment digests stay equal.
+ */
+export async function legacyPluginConnectionIdsWithheldForRun(
+  db: Db,
+  run: { companyId: string; agentId: string; runId: string },
+  connections: ReadonlyArray<{ id: string; transport: string; config?: unknown }>,
+): Promise<Set<string>> {
+  const legacy = connections.filter((connection) => pluginConnectionIdentity({
+    transport: connection.transport,
+    config: connection.config && typeof connection.config === "object" ? connection.config as Record<string, unknown> : {},
+  })?.legacyTools).map((connection) => connection.id);
+  if (!legacy.length || !isUuidLike(run.runId)) return new Set();
+  const [bound] = await db
+    .select({ issueId: boundRunIssueIdSql() })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, run.runId), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId)))
+    .limit(1);
+  const issueId = bound?.issueId?.trim();
+  if (!issueId || !isUuidLike(issueId)) return new Set();
+  const [issue] = await db
+    .select({ companyId: issues.companyId, workMode: issues.workMode })
+    .from(issues)
+    .where(eq(issues.id, issueId))
+    .limit(1);
+  if (!issue || issue.companyId !== run.companyId) return new Set();
+  return (issue.workMode ?? "standard") !== "standard" ? new Set(legacy) : new Set();
 }
 
 /** The method a plugin connection was made with, from the current catalog. */

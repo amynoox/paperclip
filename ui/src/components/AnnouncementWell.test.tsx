@@ -6,7 +6,6 @@ import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
 import { AnnouncementWell, useOnboardingInProgress } from "./AnnouncementWell";
-import { GitHubStarPrompt, STAR_PROMPT_SEEN_KEY } from "./GitHubStarPrompt";
 
 const issuesApiMock = vi.hoisted(() => ({
   list: vi.fn(),
@@ -30,7 +29,8 @@ vi.mock("@/lib/router", () => ({ useLocation: () => ({ pathname: "/issues" }) })
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-describe("onboarding first-task gating in AnnouncementWell and GitHubStarPrompt", () => {
+// STUDIO-0137: the GitHub star prompt is removed, and its case with it.
+describe("onboarding first-task gating in AnnouncementWell", () => {
   let container: HTMLDivElement;
   let root: Root;
   let queryClient: QueryClient;
@@ -106,24 +106,5 @@ describe("onboarding first-task gating in AnnouncementWell and GitHubStarPrompt"
       root.render(<QueryClientProvider client={queryClient}><AnnouncementWell /></QueryClientProvider>);
     });
     expect(issuesApiMock.listCompact).toHaveBeenCalledTimes(1);
-  });
-
-  it("skips onboarding first-task and done queries in GitHubStarPrompt on Cloud or once already seen", async () => {
-    issuesApiMock.listCompact.mockResolvedValue([]);
-    queryClient.setQueryData(queryKeys.health, { cloud: { stackSlug: "demo", cloudBaseUrl: "https://cloud.example" } });
-    await act(async () => {
-      root.render(<QueryClientProvider client={queryClient}><GitHubStarPrompt /></QueryClientProvider>);
-    });
-    expect(issuesApiMock.listCompact).not.toHaveBeenCalled();
-
-    // Self-hosted, already seen on a fresh visit -> still no queries.
-    await act(async () => root.unmount());
-    root = createRoot(container);
-    window.localStorage.setItem(STAR_PROMPT_SEEN_KEY, "2026-10-01T00:00:00.000Z");
-    queryClient.setQueryData(queryKeys.health, { cloud: null });
-    await act(async () => {
-      root.render(<QueryClientProvider client={queryClient}><GitHubStarPrompt /></QueryClientProvider>);
-    });
-    expect(issuesApiMock.listCompact).not.toHaveBeenCalled();
   });
 });

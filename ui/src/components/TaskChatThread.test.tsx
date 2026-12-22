@@ -3001,6 +3001,8 @@ describe("TaskChatThread runtime transcript selection", () => {
     ["native", "issue_not_in_progress"],
     ["legacy", "issue_terminal_status"],
     ["native", "issue_terminal_status"],
+    ["legacy", "issue_dependencies_blocked"],
+    ["native", "issue_dependencies_blocked"],
   ] as const)(
     "hides a redundant cancelled continuation (%s, %s)",
     (runtimeMode, errorCode) => {

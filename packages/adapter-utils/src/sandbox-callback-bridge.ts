@@ -27,7 +27,24 @@ import type { RunProcessResult } from "./server-utils.js";
 
 const DEFAULT_BRIDGE_TOKEN_BYTES = 24;
 const DEFAULT_BRIDGE_POLL_INTERVAL_MS = 100;
-const DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS = 30_000;
+const DEFAULT_BRIDGE_LIST_WAIT_MS = 5_000;
+// In-sandbox response deadline (PAPERCLIP_BRIDGE_RESPONSE_TIMEOUT_MS): how long
+// the file-mode gateway waits for the host to write a response file before it
+// gives up on the caller. The host budgets nest under it:
+//   forward fetch (30s, execution-target) < handler budget (45s)
+//   < handler budget + aborted-handler grace + the bounded response write
+//     attempts (about 80s at most)
+//   < this deadline (90s).
+// So the host always answers a request it picked up, even when the host API is
+// slow, before the caller stops waiting. The queue is served one request at a
+// time, so the margin above the handler budget also covers a short request
+// that waited behind a slow one.
+const DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS = 90_000;
+// Default timeout of one shell exec on the bridge channel (a queue read, write,
+// list or remove, and the gateway start command). It stays at its earlier
+// value and is deliberately separate from the response deadline above, so a
+// longer response deadline never lengthens a single exec.
+const DEFAULT_BRIDGE_COMMAND_TIMEOUT_MS = 30_000;
 const MAX_BRIDGE_CONTROL_COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_BRIDGE_STOP_TIMEOUT_MS = 2_000;
 const DEFAULT_BRIDGE_MAX_QUEUE_DEPTH = 64;
@@ -48,20 +65,35 @@ const DEFAULT_BRIDGE_MAX_QUEUE_DEPTH = 64;
 // never fails at the bridge before the server ever sees it.
 const BRIDGE_MULTIPART_FRAMING_HEADROOM_BYTES = 64 * 1024;
 const DEFAULT_BRIDGE_MAX_BODY_BYTES = 10 * 1024 * 1024 + BRIDGE_MULTIPART_FRAMING_HEADROOM_BYTES;
-// Per-iteration timeout for one poll-loop client call. A healthy control-plane
-// round trip finishes in well under one second, so 10s is far above a normal
-// iteration and never false-fires on a slow-but-live call. It is also well
-// under the in-sandbox 30s response deadline
-// (PAPERCLIP_BRIDGE_RESPONSE_TIMEOUT_MS), so the host loop fails fast and writes
-// 503 responses before the in-sandbox client gives up. A silently unresponsive
-// sandbox channel makes a client call hang with no reject; this timeout turns
-// that hang into a caught error, so the poll loop can back off and retry while
-// the watchdog below decides when to fail the queued requests.
+// Per-call timeout for one bridge channel call (a listing, a request read, a
+// response write, a remove). A healthy control-plane round trip finishes in
+// well under one second, so 10s is far above a normal call and never
+// false-fires on a slow-but-live call. It is also well under the in-sandbox
+// response deadline (PAPERCLIP_BRIDGE_RESPONSE_TIMEOUT_MS), so the host loop
+// fails fast and writes 503 responses before the in-sandbox client gives up. A
+// silently unresponsive sandbox channel makes a client call hang with no
+// reject; this timeout turns that hang into a caught error, so the poll loop
+// can back off and retry while the watchdog below decides when to fail the
+// queued requests. It bounds channel calls only: the host API handler has its
+// own budget below, because a slow host is not a dead channel.
 const DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS = 10_000;
-// Watchdog backstop for a hang that the per-iteration timeout does not catch
-// (for example many slow-but-under-timeout calls, or a stall outside the awaited
-// calls). It is larger than one iteration timeout, so a single slow iteration
-// never trips it, and it stays under the in-sandbox 30s response deadline.
+// Budget of the host API handler for one request (the local forward to the
+// Paperclip API). It is separate from the channel timeout above: under load
+// the host API can take far longer than one channel round trip while the
+// channel itself is healthy. Cutting the handler at the channel timeout turned
+// every slow host answer into a recorded write reported as an indeterminate
+// 504, and ran the full recovery that 503s every queued request. The budget is
+// above the 30s forward timeout of the host forward (so that timeout, not this
+// one, normally ends a slow forward) and, with the aborted-handler grace and
+// one bounded response write, stays under the in-sandbox response deadline.
+const DEFAULT_BRIDGE_HANDLER_TIMEOUT_MS = 45_000;
+// Watchdog backstop for a hang that the per-call timeout does not catch (for
+// example many slow-but-under-timeout calls, or a stall outside the awaited
+// calls). It is larger than one channel-call timeout, so a single slow call
+// never trips it, and it stays under the in-sandbox response deadline. It
+// measures channel progress only: time a request spends inside its host API
+// handler is not counted, because the handler has its own budget and a slow
+// host is not an unresponsive channel.
 const DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS = 20_000;
 // Grace period the recovery path gives an aborted in-flight handler to finalize
 // its own response. The recovery path aborts the handler, then waits this long.
@@ -70,19 +102,19 @@ const DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS = 20_000;
 // handler that ignores the signal and never settles does not write inside the
 // grace; the recovery path then writes a non-retryable 504 backstop, so the
 // request never strands with no response. The grace is well under the in-sandbox
-// 30s response deadline, so the backstop lands before the in-sandbox client
-// gives up.
+// response deadline, so the backstop lands before the in-sandbox client gives
+// up.
 const DEFAULT_BRIDGE_ABORTED_HANDLER_GRACE_MS = 5_000;
 // The recovery path retries the 504 backstop write this many times before it
 // gives up. A single transient write failure, or one that exceeds the iteration
 // timeout, then does not strand the caller with no terminal response.
 const MAX_BACKSTOP_WRITE_ATTEMPTS = 3;
 // The delay between two 504 backstop write attempts. It is short, so all retries
-// finish well under the in-sandbox 30s response deadline.
+// finish well under the in-sandbox response deadline.
 const BACKSTOP_WRITE_RETRY_MS = 50;
 // Backoff cap between poll-loop retries after a transient iteration failure.
 // The cap keeps a recovering loop probing often enough to resume before the
-// in-sandbox 30s response deadline strands queued callers, while the
+// in-sandbox response deadline strands queued callers, while the
 // exponential ramp below it keeps a hard-down channel from burning an exec
 // call every poll interval.
 const MAX_TRANSIENT_ITERATION_BACKOFF_MS = 5_000;
@@ -136,6 +168,11 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "GET", path: /^\/api\/agents\/[^/]+\/skills$/ },
   { method: "POST", path: /^\/api\/agents\/[^/]+\/skills\/sync$/ },
   { method: "PATCH", path: /^\/api\/agents\/[^/]+\/instructions-path$/ },
+  // An agent's instructions bundle: read it, read one file, write one file. The server decides who may
+  // (agent_config:read for a peer's read, agent_instructions:update plus its change grant and consent for a write).
+  { method: "GET", path: /^\/api\/agents\/[^/]+\/instructions-bundle$/ },
+  { method: "GET", path: /^\/api\/agents\/[^/]+\/instructions-bundle\/file$/ },
+  { method: "PUT", path: /^\/api\/agents\/[^/]+\/instructions-bundle\/file$/ },
 
   // Read-only schema discovery for validated control-plane requests.
   { method: "GET", path: /^\/api\/openapi\.json$/ },
@@ -153,6 +190,7 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "GET", path: /^\/api\/companies\/[^/]+\/skills$/ },
   { method: "GET", path: /^\/api\/companies\/[^/]+\/skills\/[^/]+$/ },
   { method: "GET", path: /^\/api\/companies\/[^/]+\/skills\/[^/]+\/files$/ },
+  { method: "GET", path: /^\/api\/companies\/[^/]+\/labels$/ },
   { method: "GET", path: /^\/api\/companies\/[^/]+\/summary-slots\/[^/]+\/[^/]+$/ },
   { method: "GET", path: /^\/api\/companies\/[^/]+\/summary-slots\/[^/]+\/[^/]+\/revisions$/ },
   { method: "PUT", path: /^\/api\/companies\/[^/]+\/summary-slots\/[^/]+\/[^/]+$/ },
@@ -167,6 +205,10 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "GET", path: /^\/api\/heartbeat-runs\/[^/]+$/ },
   { method: "GET", path: /^\/api\/heartbeat-runs\/[^/]+\/(?:events|log|workspace-operations|issues)$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/(?:runs|recovery-actions)$/ },
+  // Settle a recovery action (e.g. a stranded assigned task) of a task the role holds or manages. The server decides who
+  // may (requireRecoveryActionAuthority) and keeps the Board-only outcomes there: false positive, cancel, execution
+  // reconciliation of a replay-blocked hold, workspace repair. The other recovery actions stay denied.
+  { method: "POST", path: /^\/api\/issues\/[^/]+\/recovery-actions\/resolve$/ },
 
   // Task-bound email actions. Company, inbox ownership, task/run authority,
   // and action policies are enforced by the controller; mailbox setup stays denied.
@@ -184,12 +226,16 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   // The controller still checks company membership and issue read authority.
   { method: "GET", path: /^\/api\/issues\/[^/]+\/activity$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/comments(?:\/[^/]+)?$/ },
+  // Read back an agent's own comment by its clientRequestId after a lost response.
+  { method: "GET", path: /^\/api\/issues\/[^/]+\/comments\/by-client-request\/[^/]+$/ },
   { method: "POST", path: /^\/api\/issues\/[^/]+\/comments$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/documents(?:\/[^/]+)?$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/documents\/[^/]+\/revisions$/ },
   { method: "PUT", path: /^\/api\/issues\/[^/]+\/documents\/[^/]+$/ },
   { method: "POST", path: /^\/api\/issues\/[^/]+\/checkout$/ },
   { method: "POST", path: /^\/api\/issues\/[^/]+\/release$/ },
+  // STUDIO-0191: one bounded run on an issue that waits on a blocker; the controller decides who may ask.
+  { method: "POST", path: /^\/api\/issues\/[^/]+\/coordination-run$/ },
   { method: "PATCH", path: /^\/api\/issues\/[^/]+$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/approvals$/ },
 
@@ -290,6 +336,11 @@ export interface SandboxCallbackBridgeDirectories {
   logFile: string;
 }
 
+export interface SandboxCallbackBridgeListOptions {
+  waitMs?: number;
+  pollIntervalMs?: number;
+}
+
 export interface SandboxCallbackBridgeQueueClient {
   makeDir(remotePath: string): Promise<void>;
   // Optional batched directory create. The built-in clients create every
@@ -297,7 +348,8 @@ export interface SandboxCallbackBridgeQueueClient {
   // omits it; the worker falls back to sequential `makeDir` calls, so an
   // external implementation stays compatible without a change.
   makeDirs?(remotePaths: string[]): Promise<void>;
-  listJsonFiles(remotePath: string): Promise<string[]>;
+  listJsonFiles(remotePath: string, options?: SandboxCallbackBridgeListOptions): Promise<string[]>;
+  supportsListWait?: boolean;
   fileSize?(remotePath: string): Promise<number>;
   readTextFile(remotePath: string, maxBytes?: number): Promise<string>;
   writeTextFile(remotePath: string, body: string): Promise<void>;
@@ -320,13 +372,81 @@ export interface StartedSandboxCallbackBridgeServer {
   baseUrl: string;
   host: string;
   port: number;
+  /** The bridge's own process, as it reported it in `ready.json`. */
   pid: number;
+  /** The process the launching shell started and recorded in `server.pid`: the bridge itself, or the shim that runs it. */
+  launchPid: number;
+  /** The bridge a previous run had left in this folder and that this launch stopped first; 0 when there was none. */
+  stoppedStalePid: number;
   directories: SandboxCallbackBridgeDirectories;
   stop(): Promise<void>;
 }
 
 function shellQuote(value: string) {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
+}
+
+// STUDIO-0082. The runs of one worker-router reservation share their task folder, on purpose, and so their bridge
+// folder with its `server.pid` and `ready.json`. A bridge kept after an unproven provider stop is stopped up to ten
+// minutes later, when the next run has already launched its own bridge there: reading the process to stop from
+// `server.pid` at that moment killed the bridge of the run at work and removed its files, and left the old one alive.
+// So a bridge is known by the processes of its own launch, and the shell lines below hold three rules:
+// - `stop()` ends those processes and no other, and removes `server.pid` and `ready.json` only while they are still
+//   its own. Its processes are the bridge itself, by the number it reported in `ready.json`, and the one the launching
+//   shell started when that is another: a version-manager shim that runs `node` as its child (upstream
+//   paperclipai/paperclip#18724, which stops the bridge by the number of `ready.json` for that reason);
+// - a launch first stops the bridge a previous run left in the folder, by the numbers that run recorded;
+// - neither ends a process that the system shows to be something else (a number reused after a restart), and a stop
+//   leaves a number of its own that the folder's files now give to another bridge.
+
+/**
+ * Shell function `bridge_end <number>`: ends the process when its command line holds the entrypoint of THIS folder's
+ * bridge (a path under the bridge's own folder, so no other folder's bridge has it), and returns 0 when it ended one.
+ * - `strict`, in a launch, for a number another run recorded: a process whose command line cannot be read is left.
+ * - `own`, in a stop, for a number of the bridge's own launch: a live process whose command line cannot be read is
+ *   ended too, as before this patch.
+ * The whole command line is asked for (`-ww`): a `ps` that cuts it to a width would hide the path of a bridge's
+ * entrypoint, which is long. The studio's worker Macs give the whole line without it (read on 20 Nov 2026); the flag
+ * is kept for a `ps` that would cut.
+ */
+function bridgeEndShellFunction(entrypoint: string, mode: "strict" | "own"): string[] {
+  // A stop keeps the name `pid` for the number it ends, as it had; a launch has its own `pid`, the new bridge's.
+  const number = mode === "own" ? '"$pid"' : '"$old"';
+  return [
+    "bridge_end() {",
+    mode === "own" ? '  pid="$1"' : '  old="$1"',
+    `  case ${number} in ''|*[!0-9]*) return 1 ;; esac`,
+    `  bridge_args="$(ps -ww -p ${number} -o args= 2>/dev/null || true)"`,
+    `  if [ -z "$bridge_args" ]; then`,
+    mode === "strict" ? "    return 1" : `    kill -0 ${number} 2>/dev/null || return 1`,
+    "  else",
+    `    case "$bridge_args" in *${shellQuote(entrypoint)}*) ;; *) return 1 ;; esac`,
+    "  fi",
+    `  kill ${number} 2>/dev/null || true`,
+    "  i=0",
+    `  while kill -0 ${number} 2>/dev/null && [ "$i" -lt 40 ]; do`,
+    "    i=$((i + 1))",
+    "    sleep 0.05",
+    "  done",
+    "  return 0",
+    "}",
+  ];
+}
+
+/** The last `{"pid":N,...}` line a launch printed. */
+function parseBridgeLaunchReport(stdout: string): { pid: number; stoppedStalePid: number } {
+  for (const line of stdout.split(/\r?\n/).reverse()) {
+    const text = line.trim();
+    if (!text.startsWith("{")) continue;
+    try {
+      const report = JSON.parse(text) as { pid?: unknown; stoppedStalePid?: unknown };
+      const positive = (value: unknown) => (typeof value === "number" && Number.isInteger(value) && value > 0 ? value : 0);
+      if (positive(report.pid)) return { pid: positive(report.pid), stoppedStalePid: positive(report.stoppedStalePid) };
+    } catch {
+      // Not the report: a wrapper's own line.
+    }
+  }
+  return { pid: 0, stoppedStalePid: 0 };
 }
 
 function normalizeMethod(value: string | null | undefined): string {
@@ -649,12 +769,13 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
   timeoutMs?: number | null;
   shellCommand?: "bash" | "sh" | null;
 }): SandboxCallbackBridgeQueueClient {
-  const timeoutMs = normalizeTimeoutMs(input.timeoutMs, DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS);
+  const timeoutMs = normalizeTimeoutMs(input.timeoutMs, DEFAULT_BRIDGE_COMMAND_TIMEOUT_MS);
   const shellCommand = preferredShellForSandbox(input.shellCommand);
   const runChecked = async (action: string, script: string) =>
     requireSuccessfulResult(action, await runShell(input.runner, input.remoteCwd, script, timeoutMs, shellCommand));
 
   return {
+    supportsListWait: true,
     makeDir: async (remotePath) => {
       await runChecked(`mkdir ${remotePath}`, `mkdir -p ${shellQuote(remotePath)}`);
     },
@@ -665,19 +786,46 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
       const quoted = remotePaths.map((remotePath) => shellQuote(remotePath));
       await runChecked(`mkdir ${remotePaths.join(" ")}`, `mkdir -p ${quoted.join(" ")}`);
     },
-    listJsonFiles: async (remotePath) => {
+    listJsonFiles: async (remotePath, options = {}) => {
+      const listScript = [
+        `if [ -d ${shellQuote(remotePath)} ]; then`,
+        `  for file in ${shellQuote(remotePath)}/*.json; do`,
+        `    [ -f "$file" ] || continue`,
+        "    basename \"$file\"",
+        "  done",
+        "fi",
+      ];
+      const waitMs = typeof options.waitMs === "number" && Number.isFinite(options.waitMs) && options.waitMs > 0
+        ? Math.trunc(options.waitMs)
+        : 0;
+      const pollMs = normalizeTimeoutMs(options.pollIntervalMs, DEFAULT_BRIDGE_POLL_INTERVAL_MS);
+      const script = waitMs === 0
+        ? listScript
+        : [
+            "if sleep 0.001 2>/dev/null; then",
+            `  paperclip_step=${(pollMs / 1000).toFixed(3)}`,
+            `  paperclip_left=${Math.floor(waitMs / pollMs)}`,
+            "else",
+            "  paperclip_step=1",
+            `  paperclip_left=${Math.floor(waitMs / 1000)}`,
+            "fi",
+            "while :; do",
+            `  paperclip_listed=$(${listScript.join("\n")}`,
+            "  )",
+            "  if [ -n \"$paperclip_listed\" ]; then",
+            "    printf '%s\\n' \"$paperclip_listed\"",
+            "    break",
+            "  fi",
+            "  [ \"$paperclip_left\" -gt 0 ] || break",
+            "  paperclip_left=$(( paperclip_left - 1 ))",
+            "  sleep \"$paperclip_step\"",
+            "done",
+          ];
       const result = await runShell(
         input.runner,
         input.remoteCwd,
-        [
-          `if [ -d ${shellQuote(remotePath)} ]; then`,
-          `  for file in ${shellQuote(remotePath)}/*.json; do`,
-          `    [ -f "$file" ] || continue`,
-          "    basename \"$file\"",
-          "  done",
-          "fi",
-        ].join("\n"),
-        timeoutMs,
+        script.join("\n"),
+        timeoutMs + waitMs,
         shellCommand,
       );
       requireSuccessfulResult(`list ${remotePath}`, result);
@@ -823,10 +971,19 @@ export async function startSandboxCallbackBridgeWorker(input: {
   client: SandboxCallbackBridgeQueueClient;
   queueDir: string;
   pollIntervalMs?: number | null;
-  // Per-iteration timeout for one poll-loop client call (the `listJsonFiles`
-  // poll and one `processRequestFile`). On timeout the loop `catch` runs
-  // `failPendingRequests`. Defaults to DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS.
+  listWaitMs?: number | null;
+  // Per-call timeout for one bridge channel call (the `listJsonFiles` poll, a
+  // request read, a response write, a remove). A channel call that exceeds it
+  // makes the loop `catch` run `failPendingRequests`. It does not bound the
+  // host API handler; `handlerTimeoutMs` does. Defaults to
+  // DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS.
   iterationTimeoutMs?: number | null;
+  // Budget of `handleRequest` for one request. When it runs out, the worker
+  // aborts that request's handler only and answers it with the non-retryable
+  // 504 (the handler's own, or the backstop when the handler ignores the
+  // abort). The other queued requests keep their normal processing. Defaults
+  // to DEFAULT_BRIDGE_HANDLER_TIMEOUT_MS.
+  handlerTimeoutMs?: number | null;
   // Watchdog threshold. When the loop makes no successful iteration within this
   // time, the watchdog runs `failPendingRequests` and surfaces a run-level error
   // through `runtimeSpan`. Defaults to DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS.
@@ -837,8 +994,8 @@ export async function startSandboxCallbackBridgeWorker(input: {
   abortedHandlerGraceMs?: number | null;
   authorizeRequest?: (request: SandboxCallbackBridgeRequest) => string | null | Promise<string | null>;
   // Handle one bridge request. The worker passes an `AbortSignal` through
-  // `options.signal`. The per-iteration timeout, the watchdog, and worker
-  // failure recovery abort it, so a handler that threads the signal into its
+  // `options.signal`. The handler budget, the watchdog, and worker failure
+  // recovery abort it, so a handler that threads the signal into its
   // work (for example a `fetch`) stops and rejects instead of running forever.
   // The handler then finalizes with its own error response, so the request does
   // not strand with no response. A handler that ignores the signal keeps its
@@ -868,6 +1025,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
   const pollIntervalMs = normalizeTimeoutMs(input.pollIntervalMs, DEFAULT_BRIDGE_POLL_INTERVAL_MS);
   const iterationTimeoutMs = normalizeTimeoutMs(input.iterationTimeoutMs, DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS);
   const watchdogTimeoutMs = normalizeTimeoutMs(input.watchdogTimeoutMs, DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS);
+  const handlerTimeoutMs = normalizeTimeoutMs(input.handlerTimeoutMs, DEFAULT_BRIDGE_HANDLER_TIMEOUT_MS);
+  const listWaitMs = !input.client.supportsListWait || input.listWaitMs === 0
+    ? 0
+    : Math.min(
+        normalizeTimeoutMs(input.listWaitMs, DEFAULT_BRIDGE_LIST_WAIT_MS),
+        Math.floor(watchdogTimeoutMs / 2),
+      );
   const abortedHandlerGraceMs = normalizeTimeoutMs(
     input.abortedHandlerGraceMs,
     DEFAULT_BRIDGE_ABORTED_HANDLER_GRACE_MS,
@@ -895,6 +1059,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
   }
 
   let stopping = false;
+  let listWaitActive = false;
   let inFlight = 0;
   let settled = false;
   let stopDeadline = Number.POSITIVE_INFINITY;
@@ -902,6 +1067,21 @@ export async function startSandboxCallbackBridgeWorker(input: {
   const settledPromise = new Promise<void>((resolve) => {
     settleResolve = resolve;
   });
+  // `stop()` wakes the loop's current backoff wait or idle long-poll listing, so
+  // the loop ends at once instead of issuing another sandbox exec. One waiter at
+  // a time; nothing stays attached between iterations.
+  let wakeOnStop: (() => void) | null = null;
+  const untilStopped = <T>(work: Promise<T>): Promise<T | "stopped"> =>
+    new Promise<T | "stopped">((resolve, reject) => {
+      if (stopping) {
+        resolve("stopped");
+        return;
+      }
+      wakeOnStop = () => resolve("stopped");
+      work.then(resolve, reject);
+    }).finally(() => {
+      wakeOnStop = null;
+    });
   const authorizeRequest = input.authorizeRequest ??
     ((request: SandboxCallbackBridgeRequest) => authorizeSandboxCallbackBridgeRequestWithRoutes(request));
   const buildWorkerFailureMessage = (error: unknown) =>
@@ -963,6 +1143,88 @@ export async function startSandboxCallbackBridgeWorker(input: {
   };
   const inFlightRequestGuards = new Map<string, RequestFinalizeGuard>();
 
+  // Remove a request file after its terminal response landed. Bounded by the
+  // channel-call timeout like every other channel call, so a hung remove never
+  // holds the poll loop; a failed remove is ignored, as before (the response
+  // already reached the caller, and the guard keeps a retry from re-running the
+  // mutation while the attempt is live).
+  const removeRequestFile = (requestPath: string) =>
+    withTimeout(
+      input.client.remove(requestPath),
+      iterationTimeoutMs,
+      `Sandbox callback bridge remove ${path.posix.basename(requestPath)}`,
+    ).catch(() => undefined);
+
+  // The number of requests currently inside their host API handler phase. The
+  // queue is served one request at a time, so it is 0 or 1 in practice; a
+  // counter stays correct even if an attempt outlives the loop's last-resort
+  // bound below. The watchdog does not count time spent in this phase: the
+  // handler has its own budget, and a slow host API is not an unresponsive
+  // channel.
+  let activeHandlerPhases = 0;
+
+  type HandlerResult = Awaited<ReturnType<typeof input.handleRequest>>;
+  type HandlerOutcome =
+    | { kind: "settled"; result: HandlerResult }
+    | { kind: "stuck"; pending: Promise<HandlerResult>; message: string };
+
+  // Run one request's host API handler inside its own budget. A handler that
+  // settles inside the budget returns its real result (or rejects with its own
+  // error) exactly as before. When the budget runs out, abort this request's
+  // guard controller only, then give the handler `abortedHandlerGraceMs` to
+  // settle: a cooperating handler rejects on the abort and the caller's catch
+  // turns that into the non-retryable 504 indeterminate (the host operation may
+  // have committed). A handler that ignores the abort is reported as `stuck`,
+  // and the caller writes the same 504 through the backstop. Nothing here
+  // touches the other queued requests: a slow host is not a dead channel, so
+  // the 503 recovery for the whole queue stays reserved for channel failures
+  // and the watchdog.
+  const runHandlerWithinBudget = async (
+    start: () => Promise<HandlerResult>,
+    guard: RequestFinalizeGuard,
+    requestId: string,
+  ): Promise<HandlerOutcome> => {
+    activeHandlerPhases += 1;
+    lastSuccessfulIterationAt = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const pending = start();
+      const settled = pending.then((result) => ({ kind: "settled" as const, result }));
+      const first = await Promise.race([
+        settled,
+        new Promise<{ kind: "budget" }>((resolve) => {
+          timer = setTimeout(() => resolve({ kind: "budget" }), handlerTimeoutMs);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (first.kind === "settled") {
+        return first;
+      }
+      const message = `Sandbox callback bridge handler for ${requestId} exceeded its ${handlerTimeoutMs}ms budget; the request outcome is indeterminate.`;
+      console.warn(`[paperclip] ${message}`);
+      guard.controller.abort(new Error(message));
+      const second = await Promise.race([
+        settled,
+        new Promise<{ kind: "grace" }>((resolve) => {
+          timer = setTimeout(() => resolve({ kind: "grace" }), abortedHandlerGraceMs);
+        }),
+      ]);
+      if (second.kind === "settled") {
+        return second;
+      }
+      // The handler ignored the abort. Keep a late rejection from surfacing as
+      // an unhandled rejection; its result can no longer reach the caller.
+      settled.catch(() => undefined);
+      return { kind: "stuck", pending, message };
+    } finally {
+      clearTimeout(timer);
+      activeHandlerPhases -= 1;
+      // Leaving the handler phase restarts the channel-progress clock, so the
+      // response write that follows gets a full watchdog window of its own.
+      lastSuccessfulIterationAt = Date.now();
+    }
+  };
+
   const processRequestFile = async (fileName: string) => {
     // Skip a request that already has an active attempt. The guard map holds only
     // in-flight attempts; the attempt's finally removes its guard when it ends. A
@@ -981,6 +1243,9 @@ export async function startSandboxCallbackBridgeWorker(input: {
     };
     inFlightRequestGuards.set(fileName, guard);
     const reservation = createBridgeBodyReservation();
+    // Set when the handler outlived its budget and ignored the abort; the body
+    // reservation is then released when that handler finally settles.
+    let stuckHandler: Promise<unknown> | undefined;
     const envelopeReadReservation = createBridgeBodyReservation();
     // Claim the request for the handler. Return `false` when the recovery path
     // already claimed it; the caller must then not run the mutation and must not
@@ -1028,7 +1293,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
             iterationTimeoutMs,
             `Sandbox callback bridge write response for ${response.id}`,
           );
-          await input.client.remove(requestPath).catch(() => undefined);
+          await removeRequestFile(requestPath);
           return;
         } catch (error) {
           lastWriteError = error instanceof Error ? error.message : String(error);
@@ -1055,7 +1320,11 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // clients stat first so a high configured file limit does not reserve that
       // whole limit for a tiny request. Older clients use the conservative cap.
       const envelopeBytes = input.client.fileSize
-        ? await input.client.fileSize(requestPath).catch(() => maxEnvelopeBytes)
+        ? await withTimeout(
+            input.client.fileSize(requestPath),
+            iterationTimeoutMs,
+            `Sandbox callback bridge size request ${fileName}`,
+          ).catch(() => maxEnvelopeBytes)
         : maxEnvelopeBytes;
       if (envelopeBytes > maxEnvelopeBytes) {
         await finalize({
@@ -1077,7 +1346,11 @@ export async function startSandboxCallbackBridgeWorker(input: {
       }
       let raw: string;
       try {
-        raw = await input.client.readTextFile(requestPath, readLimit);
+        raw = await withTimeout(
+          input.client.readTextFile(requestPath, readLimit),
+          iterationTimeoutMs,
+          `Sandbox callback bridge read request ${fileName}`,
+        );
       } catch (error) {
         // The gateway deletes a request file when its caller stops waiting
         // (client-side timeout cleanup). A read that fails because the file is
@@ -1085,7 +1358,11 @@ export async function startSandboxCallbackBridgeWorker(input: {
         // vanished and skip quietly instead of escalating into a recovery
         // pass. A file that is still listed rethrows, so a real read fault
         // keeps its existing handling.
-        const remaining = await input.client.listJsonFiles(directories.requestsDir).catch(() => null);
+        const remaining = await withTimeout(
+          input.client.listJsonFiles(directories.requestsDir),
+          iterationTimeoutMs,
+          "Sandbox callback bridge list requests after a failed read",
+        ).catch(() => null);
         if (remaining !== null && !remaining.includes(fileName)) {
           return;
         }
@@ -1118,7 +1395,14 @@ export async function startSandboxCallbackBridgeWorker(input: {
           completedAt: new Date().toISOString() });
         return;
       }
-      const denialReason = await authorizeRequest(request);
+      // The route check is a quick in-memory decision, so it shares the
+      // per-call bound of the channel steps around it. The request is still
+      // unclaimed here, so a hang ends in the retry-safe recovery 503.
+      const denialReason = await withTimeout(
+        Promise.resolve(authorizeRequest(request)),
+        iterationTimeoutMs,
+        `Sandbox callback bridge authorize request ${request.id}`,
+      );
       if (denialReason) {
         await finalize({
           id: request.id,
@@ -1140,14 +1424,34 @@ export async function startSandboxCallbackBridgeWorker(input: {
       }
 
       // Build the response, then finalize once. The handler already holds the
-      // claim, so `finalize` writes the real response.
+      // claim, so `finalize` writes the real response. The handler runs inside
+      // its own budget (`handlerTimeoutMs`), not the channel-call timeout.
       let response: SandboxCallbackBridgeResponse;
       let handlerReturned = false;
       try {
         const { bodyEncoding, ...forwardRequest } = request;
-        const result = await input.handleRequest({ ...forwardRequest,
-          body: bodyEncoding === "base64" ? decodeSandboxBridgeBody(request, maxBodyBytes) : request.body,
-        }, { signal: guard.controller.signal, reservation });
+        const outcome = await runHandlerWithinBudget(
+          () => input.handleRequest({ ...forwardRequest,
+            body: bodyEncoding === "base64" ? decodeSandboxBridgeBody(request, maxBodyBytes) : request.body,
+          }, { signal: guard.controller.signal, reservation }),
+          guard,
+          request.id,
+        );
+        if (outcome.kind === "stuck") {
+          // The handler outlived its budget and ignored the abort. Write the
+          // non-retryable 504 indeterminate through the backstop path, inline,
+          // so the caller gets its terminal answer now and the poll loop moves
+          // on to the next queued request. Drop a backstop timer an earlier
+          // recovery pass may have armed; this write replaces it.
+          if (guard.backstopTimer !== undefined) {
+            clearTimeout(guard.backstopTimer);
+            guard.backstopTimer = undefined;
+          }
+          stuckHandler = outcome.pending;
+          await writeAbortedHandlerBackstop(fileName, guard, outcome.message);
+          return;
+        }
+        const result = outcome.result;
         handlerReturned = true;
         const responseBytes = Buffer.byteLength(result.body ?? "");
         if (responseBytes > maxBodyBytes) throw new Error("Bridge response body exceeded the configured size limit.");
@@ -1166,17 +1470,29 @@ export async function startSandboxCallbackBridgeWorker(input: {
         console.warn(
           `[paperclip] sandbox callback bridge handler failed for ${request.id}: ${error instanceof Error ? error.message : String(error)}`,
         );
-        // Tell a worker abort apart from a normal handler failure. The recovery
-        // path aborts `guard.controller` when the per-iteration timeout or the
-        // watchdog fires. The abort reaches this catch only after the handler
-        // claimed the request and started the host operation. The bridge cannot
-        // cancel a host operation that is in flight, so the mutation may have
-        // committed. A 502 (or 503) is a retryable status: the caller retries it
-        // and applies the mutation twice. So return a non-retryable 504 and mark
-        // the outcome indeterminate. The caller must not retry a 504 from the
-        // bridge, unlike the retry-safe 503 that the recovery path writes only
-        // before the host operation starts.
-        if (guard.controller.signal.aborted || (handlerReturned && !["GET", "HEAD", "OPTIONS", "TRACE"].includes(request.method))) {
+        // Tell a worker abort apart from a normal handler failure. The worker
+        // aborts `guard.controller` when the handler budget runs out, or when the
+        // watchdog or a channel failure runs the recovery. The abort reaches this
+        // catch only after the handler claimed the request and started the host
+        // operation. The bridge cannot cancel a host operation that is in
+        // flight, so the mutation may have committed. A 502 (or 503) is a
+        // retryable status: the caller retries it and applies the mutation
+        // twice. So return a non-retryable 504 and mark the outcome
+        // indeterminate. The caller must not retry a 504 from the bridge, unlike
+        // the retry-safe 503 that the recovery path writes only before the host
+        // operation starts.
+        //
+        // A handler that gave up on its own deadline (the host forward's fetch
+        // timeout rejects with a `TimeoutError`, an aborted fetch with an
+        // `AbortError`) is the same case for an unsafe method: the host may
+        // have received and applied the request before the deadline, so the
+        // outcome is indeterminate too. A safe method keeps the retryable 502.
+        const unsafeMethod = !["GET", "HEAD", "OPTIONS", "TRACE"].includes(request.method);
+        const errorName = typeof error === "object" && error !== null && "name" in error
+          ? String((error as { name: unknown }).name)
+          : "";
+        const handlerDeadline = errorName === "TimeoutError" || errorName === "AbortError";
+        if (guard.controller.signal.aborted || ((handlerReturned || handlerDeadline) && unsafeMethod)) {
           response = {
             id: request.id,
             status: 504,
@@ -1206,7 +1522,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
       await finalize(response);
     } finally {
       envelopeReadReservation.release();
-      reservation.release();
+      // A stuck handler may still hold body bytes; release its reservation only
+      // when it finally settles, so the process-wide body ceiling stays honest.
+      if (stuckHandler) {
+        void stuckHandler.then(() => reservation.release(), () => reservation.release());
+      } else {
+        reservation.release();
+      }
       // Drop the guard only when it still points to this attempt. A retry can
       // register a new attempt under the same file name; that new guard must
       // stay in the map. Keep the guard when a backstop is still pending: a
@@ -1258,7 +1580,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
         );
         // The 504 backstop reached the caller. Remove the request file, so the
         // poll loop does not list it again and re-run the mutation.
-        await input.client.remove(requestPath).catch(() => undefined);
+        await removeRequestFile(requestPath);
         return;
       } catch (error) {
         console.warn(
@@ -1434,7 +1756,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       if (wrote503) {
         // The 503 landed. Remove the request file, so the poll loop does not
         // re-process it.
-        await input.client.remove(requestPath).catch(() => undefined);
+        await removeRequestFile(requestPath);
       } else {
         // Every 503 write failed. Keep the request file for a later recovery pass.
         console.warn(
@@ -1463,15 +1785,19 @@ export async function startSandboxCallbackBridgeWorker(input: {
     console.warn(`[paperclip] ${error.message}`);
   };
 
-  // The timestamp of the last successful loop iteration. The watchdog compares
-  // it to the current time. The idle branch and every processed request update
-  // it, so steady progress keeps the watchdog re-armed.
+  // The timestamp of the last channel progress: a successful loop iteration,
+  // and the entry into and exit from a request's handler phase (entering it
+  // means the request read just succeeded). The watchdog compares it to the
+  // current time. The idle branch and every processed request update it, so
+  // steady progress keeps the watchdog re-armed.
   let lastSuccessfulIterationAt = Date.now();
   let watchdogTrippedAt: number | null = null;
   let watchdogTripInFlight = false;
   // Check often enough to fire soon after the threshold, but not so often that
   // the check adds load. One fifth of the threshold, with a 10ms floor.
   const watchdogCheckIntervalMs = Math.max(10, Math.floor(watchdogTimeoutMs / 5));
+  // Last-resort bound of one request attempt in the poll loop (see its use).
+  const requestAttemptBoundMs = handlerTimeoutMs + abortedHandlerGraceMs + 6 * iterationTimeoutMs;
 
   const handleWatchdogTrip = async (idleMs: number) => {
     const message = `Sandbox callback bridge made no successful poll iteration for ${idleMs}ms; the sandbox connection is unresponsive.`;
@@ -1498,6 +1824,11 @@ export async function startSandboxCallbackBridgeWorker(input: {
     // process open. The loop `finally` clears it on every exit.
     const watchdogTimer = setInterval(() => {
       if (settled || stopping) return;
+      // A request inside its host API handler is not a channel stall: the
+      // handler has its own budget and the worker answers it when that budget
+      // runs out. Skip the check for that phase; the phase exit restarts the
+      // clock, so a channel call that hangs after it still trips the watchdog.
+      if (activeHandlerPhases > 0) return;
       const idleMs = Date.now() - lastSuccessfulIterationAt;
       if (idleMs < watchdogTimeoutMs) return;
       // Fire once per hang period. Re-arm only after the loop advances
@@ -1527,12 +1858,21 @@ export async function startSandboxCallbackBridgeWorker(input: {
       let consecutivePollFailures = 0;
       while (true) {
         let fileNames: string[];
+        const waitMs = !stopping && inFlightRequestGuards.size === 0 ? listWaitMs : 0;
         try {
-          fileNames = await withTimeout(
-            input.client.listJsonFiles(directories.requestsDir),
-            iterationTimeoutMs,
+          listWaitActive = waitMs > 0;
+          const listing = withTimeout(
+            input.client.listJsonFiles(directories.requestsDir, { waitMs, pollIntervalMs }),
+            iterationTimeoutMs + waitMs,
             "Sandbox callback bridge list requests",
           );
+          // An idle long-poll serves nothing after stop (stop sets the deadline
+          // to now): leave it to settle on its own and end the loop.
+          const listed = waitMs > 0 ? await untilStopped(listing) : await listing;
+          if (listed === "stopped") {
+            break;
+          }
+          fileNames = listed;
           consecutivePollFailures = 0;
         } catch (error) {
           if (stopping) {
@@ -1551,8 +1891,20 @@ export async function startSandboxCallbackBridgeWorker(input: {
             pollIntervalMs * 2 ** consecutivePollFailures,
             MAX_TRANSIENT_ITERATION_BACKOFF_MS,
           );
-          await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          let backoffTimer: ReturnType<typeof setTimeout> | undefined;
+          await untilStopped(
+            new Promise<void>((resolve) => {
+              backoffTimer = setTimeout(resolve, backoffMs);
+            }),
+          );
+          clearTimeout(backoffTimer);
+          // A failing channel must not get one more exec once the bridge is stopped.
+          if (stopping) {
+            break;
+          }
           continue;
+        } finally {
+          listWaitActive = false;
         }
         // A file whose attempt is still in flight (or waiting on its 504
         // backstop) is not actionable: `processRequestFile` would skip it via
@@ -1581,8 +1933,15 @@ export async function startSandboxCallbackBridgeWorker(input: {
             // live parent switches to `agent.turn` during the turn and back to
             // `task.run` after it. Without a runner, the request runs under the
             // run parent with no wrapper span, exactly like the earlier behavior.
-            // The per-iteration timeout wraps the whole request, so a hung
-            // request rejects and the catch below runs the recovery pass.
+            // Each channel call inside the request has its own per-call
+            // timeout, and the handler has its own budget, so a slow host API
+            // never reaches this bound. It is a last resort for a request that
+            // hangs outside both (for example a channel that keeps failing
+            // every bounded write): the bounded steps before the handler (size,
+            // read, the vanished-file check, the route check), the handler
+            // budget and its abort grace, then one response write and its
+            // remove. Past that the channel is failing, so the catch below runs
+            // the full recovery pass.
             await withTimeout(
               input.runtimeSpan
                 ? input.runtimeSpan(CALLBACK_BRIDGE_RELAY_REQUEST_SPAN, () =>
@@ -1591,15 +1950,17 @@ export async function startSandboxCallbackBridgeWorker(input: {
                 : runWithRuntimeParent(input.getRuntimeParentContext?.(), () =>
                     processRequestFile(fileName),
                   ),
-              iterationTimeoutMs,
+              requestAttemptBoundMs,
               `Sandbox callback bridge process request ${fileName}`,
             );
             lastSuccessfulIterationAt = Date.now();
           } catch (error) {
-            // A single request attempt failed or hung. Run the same recovery
-            // pass the loop previously died on — abort the in-flight handler
-            // (its 504 backstop keeps the caller from stranding) and 503 the
-            // unclaimed queued requests — but keep the loop alive afterward. A
+            // A single request attempt failed or hung on the channel. A slow
+            // handler never lands here: its own budget answers it alone. Run
+            // the same recovery pass the loop previously died on — abort the
+            // in-flight handler (its 504 backstop keeps the caller from
+            // stranding) and 503 the unclaimed queued requests — but keep the
+            // loop alive afterward. A
             // caller that sees the retry-safe 503 re-queues, and the recovered
             // loop serves the retry; the old terminal catch left every later
             // request to strand instead.
@@ -1645,9 +2006,12 @@ export async function startSandboxCallbackBridgeWorker(input: {
   return {
     stop: async (options = {}) => {
       stopping = true;
+      wakeOnStop?.();
       const drainMs = normalizeTimeoutMs(options.drainTimeoutMs, DEFAULT_BRIDGE_STOP_TIMEOUT_MS);
       stopDeadline = Date.now() + drainMs;
-      if (!settled) {
+      if (listWaitActive) {
+        stopDeadline = Date.now();
+      } else if (!settled) {
         await Promise.race([
           settledPromise,
           new Promise<void>((resolve) => setTimeout(resolve, drainMs)),
@@ -1713,7 +2077,7 @@ export async function startSandboxCallbackBridgeServer(input: {
   maxQueueDepth?: number | null;
   maxBodyBytes?: number | null;
 }): Promise<StartedSandboxCallbackBridgeServer> {
-  const timeoutMs = normalizeTimeoutMs(input.timeoutMs, DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS);
+  const timeoutMs = normalizeTimeoutMs(input.timeoutMs, DEFAULT_BRIDGE_COMMAND_TIMEOUT_MS);
   const shellCommand = preferredShellForSandbox(input.shellCommand);
   const directories = sandboxCallbackBridgeDirectories(input.queueDir);
   let remoteEntrypoint = path.posix.join(input.assetRemoteDir, SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT);
@@ -1744,12 +2108,20 @@ export async function startSandboxCallbackBridgeServer(input: {
     args: shellCommandArgs(
       [
         `mkdir -p ${shellQuote(directories.requestsDir)} ${shellQuote(directories.responsesDir)} ${shellQuote(directories.logsDir)}`,
+        // STUDIO-0082: the bridge a previous run left in this folder is stopped first, by the numbers that run
+        // recorded, and only when the system shows each to be a bridge of this folder.
+        ...bridgeEndShellFunction(remoteEntrypoint, "strict"),
+        "stale=0",
+        `old_launch="$(cat ${shellQuote(directories.pidFile)} 2>/dev/null || true)"`,
+        `old_bridge="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' ${shellQuote(directories.readyFile)} 2>/dev/null | head -n 1)"`,
+        'if bridge_end "$old_launch"; then stale="$old_launch"; fi',
+        'if bridge_end "$old_bridge"; then stale="$old_bridge"; fi',
         `rm -f ${shellQuote(directories.readyFile)} ${shellQuote(directories.pidFile)}`,
         `nohup ${shellQuote(nodeCommand)} ${shellQuote(remoteEntrypoint)} ` +
           `>> ${shellQuote(directories.logFile)} 2>&1 < /dev/null &`,
         "pid=$!",
         `printf '%s\\n' \"$pid\" > ${shellQuote(directories.pidFile)}`,
-        "printf '{\"pid\":%s}\\n' \"$pid\"",
+        "printf '{\"pid\":%s,\"stoppedStalePid\":%s}\\n' \"$pid\" \"$stale\"",
       ].join("\n"),
     ),
     cwd: input.remoteCwd,
@@ -1760,6 +2132,7 @@ export async function startSandboxCallbackBridgeServer(input: {
     timeoutMs,
   });
   requireSuccessfulResult("start sandbox callback bridge", startResult);
+  const launchReport = parseBridgeLaunchReport(startResult.stdout);
 
   const readyResult = await runShell(
     input.runner,
@@ -1808,27 +2181,46 @@ export async function startSandboxCallbackBridgeServer(input: {
       ? readyData.baseUrl.trim()
       : `http://${host}:${port}`;
 
+  // STUDIO-0082: the processes of this launch, and `ready.json` as this bridge wrote it.
+  const bridgePid = typeof readyData.pid === "number" && Number.isInteger(readyData.pid) && readyData.pid > 0 ? readyData.pid : 0;
+  const launchPid = launchReport.pid || bridgePid;
+  const ownReadyText = readyResult.stdout.trim();
+  const numberOrNothing = (pid: number) => shellQuote(pid > 0 ? String(pid) : "");
+
   return {
     baseUrl,
     host,
     port,
-    pid: typeof readyData.pid === "number" && Number.isFinite(readyData.pid) ? readyData.pid : 0,
+    pid: bridgePid,
+    launchPid,
+    stoppedStalePid: launchReport.stoppedStalePid,
     directories,
     stop: async () => {
       const stopResult = await runSandboxBridgeControlCommand(input.runner, {
         command: shellCommand,
         args: shellCommandArgs(
           [
-            `if [ -s ${shellQuote(directories.pidFile)} ]; then`,
-            `  pid="$(cat ${shellQuote(directories.pidFile)})"`,
-            "  kill \"$pid\" 2>/dev/null || true",
-            "  i=0",
-            "  while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 40 ]; do",
-            "    i=$((i + 1))",
-            "    sleep 0.05",
-            "  done",
-            "fi",
-            `rm -f ${shellQuote(directories.pidFile)} ${shellQuote(directories.readyFile)}`,
+            // End the processes of this launch, and no other. Whatever `server.pid` holds by now belongs to whoever
+            // wrote it last: the bridge of a later run of the same folder, at work.
+            ...bridgeEndShellFunction(remoteEntrypoint, "own"),
+            // What the folder says now. `ready.json` is this bridge's only while it still reads what this bridge
+            // wrote; otherwise the two files belong to whoever wrote them last.
+            `recorded="$(cat ${shellQuote(directories.pidFile)} 2>/dev/null || true)"`,
+            `ready_now="$(cat ${shellQuote(directories.readyFile)} 2>/dev/null || true)"`,
+            `ready_number="$(printf '%s' "$ready_now" | sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' | head -n 1)"`,
+            "mine=0",
+            `if [ "$ready_now" = ${shellQuote(ownReadyText)} ]; then mine=1; fi`,
+            // A number of this launch that the folder's files now give to another bridge is that bridge's: the
+            // system reused it (a restart of the machine) for the bridge of the run at work. It is left.
+            "end_own() {",
+            `  if [ "$mine" = 0 ] && [ -n "$1" ] && { [ "$1" = "$recorded" ] || [ "$1" = "$ready_number" ]; }; then return 0; fi`,
+            `  bridge_end "$1" || true`,
+            "}",
+            `end_own ${numberOrNothing(bridgePid)}`,
+            `end_own ${numberOrNothing(launchPid)}`,
+            // The two files are removed only while they are still this bridge's.
+            `if [ "$mine" = 1 ] && [ -n "$recorded" ] && { [ "$recorded" = ${numberOrNothing(launchPid)} ] || [ "$recorded" = ${numberOrNothing(bridgePid)} ]; }; then rm -f ${shellQuote(directories.pidFile)}; fi`,
+            `if [ "$mine" = 1 ]; then rm -f ${shellQuote(directories.readyFile)}; fi`,
           ].join("\n"),
         ),
         cwd: input.remoteCwd,
@@ -2601,6 +2993,19 @@ function runHttp2Gateway() {
     });
     session.on("close", () => {
       unavailable = true;
+      // STUDIO-0047: the host session rides this process's stdin/stdout, so a
+      // closed session never comes back (openSession keeps the dead session,
+      // and the host never reopens the channel of a run). Stop listening and
+      // exit, instead of leaving an orphan bound to the run's port on the
+      // worker after a cut link (production: a laptop worker, PID 1463, run 44d28dd6).
+      diag("host session closed; the gateway stops");
+      try {
+        server.close();
+      } catch (error) {
+        diag("server close error: " + (error && error.message ? error.message : String(error)));
+      }
+      const exitTimer = setTimeout(() => process.exit(0), 250);
+      if (exitTimer && typeof exitTimer.unref === "function") exitTimer.unref();
     });
     session.on("goaway", (errorCode, lastStreamId) => {
       diag("host sent GOAWAY (errorCode=" + errorCode + ", lastStreamId=" + lastStreamId + ")");

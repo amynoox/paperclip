@@ -1,6 +1,7 @@
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
+import { startShortCommandLauncher } from "@paperclipai/adapter-utils/short-command-launcher";
 import { closeProcessRunAdmission, isProcessRunAdmissionClosed } from "./services/heartbeat/run-admission.js";
 import { registerReattachPhaseWork } from "./services/heartbeat/reattach-phase.js";
 import { createRunStartHandover, registerRunStartHandover } from "./services/run-start-handover.js";
@@ -46,6 +47,7 @@ import { registerSecretProposalExpiryWork } from "./services/secret-proposal-exp
 import { registerCustomImageCleanupWork } from "./services/custom-image-cleanup-work.js";
 import { registerWorkspaceRecoveryWork } from "./services/workspace-recovery-work.js";
 import { registerEnvironmentCleanupWork } from "./services/environment-cleanup-work.js";
+import { registerSshEngineStopWork } from "./services/ssh-engine-stop.js";
 import { loginCleanupSchedule } from "./services/login-cleanup-state.js";
 import { registerLoginCleanupWork } from "./services/login-cleanup-work.js";
 import { timeStartupRecovery } from "./startup-recovery-timing.js";
@@ -67,6 +69,7 @@ import {
 } from "./services/native-runtime/native-workspace-sync-retention.js";
 import { markGitRestorePointExpired } from "./services/git-restore-point-storage.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
+import { subscribeMissingGesturePushes } from "./services/missing-gesture-push.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { caseHandoffDeliveryService } from "./services/case-handoff-delivery.js";
@@ -101,13 +104,14 @@ import { logNativeCleanupQuarantines } from "./services/native-runtime/native-cl
 import { embeddedPostgresOwnerPort } from "./embedded-postgres-owner.js";
 import { deliverExecutionStatuses } from "./services/execution-status-delivery.js";
 import { registerNativeRestartRecheck } from "./services/recovery/ownership-registry.js";
-import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./services/execution-recovery-resolution.js";
+import { deliverReconciledExecutions, resumeWithdrawnAwaitingReconciliations, settleUnrecoverableExecutions } from "./services/execution-recovery-resolution.js";
 import { deliverPendingPauseResumes } from "./services/issue-tree-resume.js";
 import { deliverBudgetResumeContinuations, type BudgetResumeDelivery } from "./services/budget-resume-continuation.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./services/native-runtime/native-safe-replacement.js";
 import { reconcileAbandonedExecutionControl } from "./services/execution-control-reconciliation.js";
 import { acknowledgeNativeStartupCleanup } from "./services/native-runtime/native-startup-cleanup.js";
 import { NATIVE_STARTUP_TIMEOUT_CANCELLATION_REASON } from "./services/native-runtime/native-startup-requeue.js";
+import { settlePreDispatchCancellationHolds } from "./services/legacy-execution-recovery.js";
 import { executionControlSchedule, registerExecutionControlWork } from "./services/execution-control-work.js";
 import { connectionIntentDeliveryService } from "./services/connection-intent-delivery.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
@@ -1146,6 +1150,19 @@ async function startServerWithDatabaseTeardown(
   });
   // A failed startup closes the listener without the ordered shutdown path.
   server.once("close", () => eventLoopStallMonitor.stop());
+  // Short commands (ssh, git) start from a small helper process, so that their
+  // fork does not copy the page tables of this process on the event loop.
+  // PAPERCLIP_SHORT_COMMAND_LAUNCHER=off keeps every start in this process.
+  // The helper exits by itself when this process exits.
+  const shortCommandLauncher = startShortCommandLauncher({
+    onEvent: (event) => {
+      if (event.type === "started") logger.info({ pid: event.pid }, "short-command launcher started");
+      // The ordered shutdown stops the helper on purpose: not a warning.
+      else if (event.reason === "stopped") logger.info(event, "short-command launcher stopped");
+      else logger.warn(event, "short-command launcher exited; commands start directly until it is back");
+    },
+  });
+  if (!shortCommandLauncher.enabled) logger.info("short-command launcher is off; commands start from this process");
   // The factory publishes the verified numeric endpoint on listening. Native
   // recovery must never fall back to a configured/public URL if it is absent.
   resolveLocalRuntimeApiUrl();
@@ -1250,6 +1267,16 @@ async function startServerWithDatabaseTeardown(
     })
     .catch((err) => {
       logger.error({ err }, "startup sweep of pending interactions on closed issues failed");
+    }));
+
+  // STUDIO-0158: legacy holds left on runs already marked as stopped before their process launch (made before this
+  // fix, or whose settlement at marking time failed) are settled once at start. Idempotent: nothing to do next time.
+  void trackIdleWork(settlePreDispatchCancellationHolds(db as any)
+    .then((settled) => {
+      if (settled > 0) logger.warn({ settled }, "settled legacy holds of runs stopped before process launch");
+    })
+    .catch((err) => {
+      logger.error({ err }, "startup settlement of holds of runs stopped before process launch failed");
     }));
 
   // Force the instance onto the Kubernetes sandbox provider when configured via
@@ -1512,6 +1539,8 @@ async function startServerWithDatabaseTeardown(
     ...(heartbeat ? [
       { queue: DELIVERY_QUEUES.executionReplacement, run: () => reconcileSafeNativeReplacements(db, new Date(), { verifyStoppedSession: run => verifyStoppedNativeSessionForAutomaticReplacement(db, run) }), next: executionSchedule.replacement, onSettled: () => invalidateNativeReplacementDiscovery(db), settleEmptyWhilePaused: true },
       { queue: DELIVERY_QUEUES.executionContinuation, run: async () => {
+        await resumeWithdrawnAwaitingReconciliations(db).catch(err =>
+          logger.warn({ err }, "withdrawn awaiting reconciliations could not be handed to delivery"));
         await deliverReconciledExecutions(db, heartbeat.wakeup);
         await deliverPendingPauseResumes(db, heartbeat.wakeup);
         await deliverBudgetResumeContinuations(db, { ...budgetResumeDelivery,
@@ -1573,6 +1602,9 @@ async function startServerWithDatabaseTeardown(
       .catch(err => logger.error({ err }, "post-commit chat completion delivery failed")));
   });
   server.on("close", unsubscribeChatCompletions);
+  // A "[Geste manquant]" task notifies the board's devices once; a warm standby leaves it to the live server.
+  const unsubscribeMissingGesturePushes = subscribeMissingGesturePushes(db as any, () => !isWarmStandby());
+  server.on("close", unsubscribeMissingGesturePushes);
   const cleanupInspectionRuntime = environmentRuntimeService(db as any, { pluginWorkerManager });
   const environmentCustomImages = environmentCustomImageService(db as any, { pluginWorkerManager });
   const historicalCleanup = historicalCleanupVerificationService(db as any, {
@@ -1593,6 +1625,9 @@ async function startServerWithDatabaseTeardown(
       minimumSpacingMs: config.heartbeatSchedulerIntervalMs,
     });
     server.on("close", worker.stop);
+    // The machines of cancelled ssh runs are asked apart from that sweep: a silent one must not delay it, and
+    // another agent waits for the answer.
+    registerSshEngineStopWork(db, deliveryWork, () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
     await worker.ready;
   };
   const githubConnectionEvents = githubConnectionEventService(db as any, {
@@ -2285,6 +2320,7 @@ async function startServerWithDatabaseTeardown(
     nativeRunnerEvidenceRetentionWorker?.unsubscribe();
     await preDrain.run("skill_source_sync_stop", () => skillSourceSync.stop());
     unsubscribeChatCompletions();
+    unsubscribeMissingGesturePushes();
     unsubscribeNativeResponsePresentation?.();
     unsubscribeNativeWorkspaceFinalization?.();
     unsubscribeRetainedNativeSessionCleanup?.();
@@ -2460,6 +2496,8 @@ async function startServerWithDatabaseTeardown(
       });
     }
 
+    // Last: commands of the ordered shutdown above still went through the helper.
+    await shortCommandLauncher.stop();
     if (exitProcess) process.exit(0);
   };
 

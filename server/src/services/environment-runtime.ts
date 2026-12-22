@@ -45,6 +45,7 @@ import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRe
 import { createHash, randomUUID } from "node:crypto";
 import { currentControllerProcess } from "./controller-process-identity.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
+import { readProcessStartedAt } from "./hot-restart.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, companySecretVersions, environmentLeases, heartbeatRuns } from "@paperclipai/db";
@@ -82,6 +83,7 @@ import {
   type StartupSpanContext,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { environmentService, KEPT_SANDBOX_LEASE_POLICIES } from "./environments.js";
+import { awaitSshEngineStop, settleSshEngineStopSoon } from "./ssh-engine-stop.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { hasSandboxSnapshotQualification, qualifiedSandboxSnapshotId, usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
@@ -816,8 +818,10 @@ function getLeaseDriverKey(
 ): string {
   const leaseDriver = typeof lease.metadata?.driver === "string" ? lease.metadata.driver : null;
   // An orphan `pending_cleanup` row whose environment a delete removed keeps its
-  // driver in the metadata, so the sweep still finds the sandbox driver. Fall
-  // back to "sandbox" because only sandbox leases record orphan cleanup.
+  // driver in the metadata, so the sweep still finds its driver (a sandbox, or
+  // an ssh lease that orphan run-lease settlement moved to pending_cleanup).
+  // Fall back to "sandbox" for a row that recorded no driver: only sandbox
+  // leases recorded orphan cleanup before the driver was stamped.
   return leaseDriver ?? environment?.driver ?? "sandbox";
 }
 
@@ -1226,6 +1230,31 @@ function createLocalEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
   };
 }
 
+const SSH_LEASE_TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
+
+function processAbsent(pid: number): boolean {
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+}
+
+/** STUDIO-0116: the run's recorded local ssh client (and its process group) is
+ * gone: absent, or its pid now belongs to another program. The same reading as
+ * the ssh client rule of the pause stop proof (STUDIO-0043). A run that
+ * recorded no client has none to wait for. */
+async function sshClientGone(run: { processPid: number | null; processGroupId: number | null;
+  processStartedAt: Date | null }): Promise<boolean> {
+  if (run.processPid) {
+    let alive = !processAbsent(run.processPid);
+    if (alive && run.processStartedAt) {
+      const observed = await readProcessStartedAt(run.processPid).catch(() => null);
+      if (observed && new Date(observed).getTime() !== run.processStartedAt.getTime()) alive = false;
+    }
+    if (alive) return false;
+  }
+  if (run.processGroupId && run.processGroupId !== run.processPid && !processAbsent(-run.processGroupId)) return false;
+  return true;
+}
+
 function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
   const environmentsSvc = environmentService(db);
 
@@ -1267,7 +1296,43 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
     },
 
     async releaseRunLease(input) {
-      return await environmentsSvc.releaseLease(input.lease.id, input.status);
+      // The program of a cancelled run can outlive its local ssh client. Written before the release, so the task
+      // passes from the lease's hold to this one without a gap.
+      const stopAwaited = await awaitSshEngineStop(db, input.lease);
+      const released = await environmentsSvc.releaseLease(input.lease.id, input.status);
+      if (stopAwaited) void settleSshEngineStopSoon(db, input.environment, input.lease);
+      return released;
+    },
+
+    // STUDIO-0116: orphan run-lease settlement moves an active ssh lease whose
+    // run ended to pending_cleanup, and the sweep releases an ephemeral lease
+    // through this method. An ssh lease holds nothing remote to tear down. So the
+    // release waits for the run to be terminal and, when the run recorded its
+    // ssh client, for that client to be gone; otherwise it throws and the sweep
+    // retries later. It returns no receipt: no remote termination is proven,
+    // so termination and the pause keep their own stop proof (STUDIO-0043). The
+    // program of a cancelled run is awaited apart from this sweep, which never
+    // waits for the machine.
+    async retryPendingSandboxTeardown({ lease }) {
+      if (lease.provider !== "ssh" || hasStopOnlyCleanup(lease)) {
+        throw new Error("SSH lease cleanup cannot release a provider resource.");
+      }
+      if (!lease.heartbeatRunId) return undefined;
+      const [run] = await db.select({
+        status: heartbeatRuns.status,
+        processPid: heartbeatRuns.processPid,
+        processGroupId: heartbeatRuns.processGroupId,
+        processStartedAt: heartbeatRuns.processStartedAt,
+      }).from(heartbeatRuns).where(eq(heartbeatRuns.id, lease.heartbeatRunId));
+      if (!run) return undefined;
+      if (!SSH_LEASE_TERMINAL_RUN_STATUSES.includes(run.status)) {
+        throw new Error("The run of this SSH lease is still active.");
+      }
+      if (!(await sshClientGone(run))) {
+        throw new Error("The SSH client of this lease's run is still alive.");
+      }
+      await awaitSshEngineStop(db, lease);
+      return undefined;
     },
 
     async realizeWorkspace(input) {

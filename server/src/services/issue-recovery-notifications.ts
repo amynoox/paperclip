@@ -29,6 +29,16 @@ const COMPANY_QUEUES: DeliveryQueue[] = [DELIVERY_QUEUES.orphanBlockers, DELIVER
 export const ISSUE_RECOVERY_TASK_QUEUES: readonly DeliveryQueue[] = [DELIVERY_QUEUES.strandedAssignments,
   DELIVERY_QUEUES.assignedWorkInvariant, DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks];
 const TASK_QUEUES = ISSUE_RECOVERY_TASK_QUEUES;
+/** Our own company queues, apart from the shared lists above. Every recovery notice wakes them: their deadlines (the
+ * CEO's after a card or a task given to a person, STUDIO-0128; the relaunch of a question between roles on a blocked
+ * task, STUDIO-0089) are set by a pass, and nothing else starts one. */
+const REVIEW_QUEUES: readonly DeliveryQueue[] = [DELIVERY_QUEUES.ownerAttention, DELIVERY_QUEUES.blockedTaskReview];
+
+/** Wakes our own company queues. An agent configuration write calls it beside notifyCompanyRecovery. */
+export async function notifyCompanyReviews(transaction: object, companyId?: string) {
+  const companyHint = companyId ? JSON.stringify({ companyId }) : "*";
+  for (const queue of REVIEW_QUEUES) await notifyDeliveryWork(transaction, queue, companyHint);
+}
 
 export async function notifyIssueRecovery(transaction: object,
   scope?: { companyId: string; issueId?: string; everyTask?: boolean }) {
@@ -36,6 +46,7 @@ export async function notifyIssueRecovery(transaction: object,
   const taskHint = !scope ? "*" : JSON.stringify({ companyId: scope.companyId,
     ...(scope.issueId ? { issueId: scope.issueId } : scope.everyTask ? { everyTask: true } : {}) });
   for (const queue of COMPANY_QUEUES) await notifyDeliveryWork(transaction, queue, companyHint);
+  await notifyCompanyReviews(transaction, scope?.companyId);
   for (const queue of TASK_QUEUES) await notifyDeliveryWork(transaction, queue, taskHint);
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.managedChannelPools, taskHint);
 }
@@ -46,6 +57,7 @@ export async function notifyAgentRecovery(transaction: object, scope: { companyI
   const companyHint = JSON.stringify({ companyId: scope.companyId });
   const agentHint = JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId });
   for (const queue of COMPANY_QUEUES) await notifyDeliveryWork(transaction, queue, companyHint);
+  await notifyCompanyReviews(transaction, scope.companyId);
   for (const queue of TASK_QUEUES) await notifyDeliveryWork(transaction, queue, agentHint);
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.managedChannelPools, agentHint);
 }
@@ -94,6 +106,7 @@ export async function notifyIssueGraphRecovery(transaction: object,
   if (!scope.runId && !scope.issueId) return notifyIssueRecovery(transaction, { companyId: scope.companyId });
   const companyHint = JSON.stringify({ companyId: scope.companyId });
   for (const queue of COMPANY_QUEUES) await notifyDeliveryWork(transaction, queue, companyHint);
+  await notifyCompanyReviews(transaction, scope.companyId);
   const graphHint = JSON.stringify({ companyId: scope.companyId, graphRunId: scope.runId ?? undefined, graphIssueId: scope.issueId ?? undefined });
   for (const queue of TASK_QUEUES) await notifyDeliveryWork(transaction, queue, graphHint);
 }

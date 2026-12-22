@@ -50,6 +50,7 @@ export type AttentionReviewLivenessSubPhase =
   | "approvals"
   | "recovery_actions"
   | "recovery_issues"
+  | "blockers"
   | "tool_continuations"
   | "external_waits"
   | "external_waits.candidates"

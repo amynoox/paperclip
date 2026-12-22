@@ -38,12 +38,15 @@ import type {
 import type { CreateIssueThreadInteraction, InviteJoinType, IssueDocumentSummary, IssueRelationIssueSummary, PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { pluginOperationIssueOriginKind, RUN_STARTUP_STAGES, type RunStartupStage } from "@paperclipai/shared";
 import { reportPluginStartupStage } from "./run-startup-stage.js";
+import { PLUGIN_BLOCKED_WAKE_CONTEXT_SOURCE, pluginBlockedWakeMark } from "./plugin-blocked-wake.js";
+import { addresseeWakeTarget, refuseAddresseeWakeIssue } from "./addressee-wake-issue.js";
 import { companyService } from "./companies.js";
 import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { issueService } from "./issues.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { issueThreadInteractionAttentionAgentAllowed } from "./issue-thread-interaction-resolution.js";
 import { goalService } from "./goals.js";
 import { documentService } from "./documents.js";
 import { heartbeatService } from "./heartbeat.js";
@@ -2451,7 +2454,9 @@ export function buildHostServices(
         }
         const relations = await issues.getRelationSummaries(issue.id);
         const unresolvedBlockers = relations.blockedBy.filter((blocker) => blocker.status !== "done");
-        if (unresolvedBlockers.length > 0) {
+        // STUDIO-0086: a reason of the closed list, from the plugin that holds the right, passes the blockers.
+        const blockedWake = pluginBlockedWakeMark({ pluginId, pluginKey, reason: params.reason, manifest: options.manifest });
+        if (unresolvedBlockers.length > 0 && !blockedWake) {
           throw new Error("Issue is blocked by unresolved blockers");
         }
         const budgetBlock = await budgets.getInvocationBlock(companyId, issue.assigneeAgentId, {
@@ -2461,7 +2466,8 @@ export function buildHostServices(
         if (budgetBlock) {
           throw new Error(budgetBlock.reason);
         }
-        const contextSource = params.contextSource ?? "plugin.issue.requestWakeup";
+        // STUDIO-0086: such a wake carries fixed data only; the plugin's own source text is not passed on.
+        const contextSource = blockedWake ? PLUGIN_BLOCKED_WAKE_CONTEXT_SOURCE : params.contextSource ?? "plugin.issue.requestWakeup";
         const run = await heartbeat.wakeup(issue.assigneeAgentId, {
           source: "assignment",
           triggerDetail: "system",
@@ -2483,6 +2489,7 @@ export function buildHostServices(
             source: contextSource,
             pluginId,
             pluginKey,
+            ...(blockedWake ? { pluginBlockedWake: blockedWake } : {}),
           },
         });
         await logPluginActivity({
@@ -2519,7 +2526,9 @@ export function buildHostServices(
           }
           const relations = await issues.getRelationSummaries(issue.id);
           const unresolvedBlockers = relations.blockedBy.filter((blocker) => blocker.status !== "done");
-          if (unresolvedBlockers.length > 0) {
+          // STUDIO-0086: as for the single wake.
+          const blockedWake = pluginBlockedWakeMark({ pluginId, pluginKey, reason: params.reason, manifest: options.manifest });
+          if (unresolvedBlockers.length > 0 && !blockedWake) {
             throw new Error("Issue is blocked by unresolved blockers");
           }
           const budgetBlock = await budgets.getInvocationBlock(companyId, issue.assigneeAgentId, {
@@ -2529,7 +2538,7 @@ export function buildHostServices(
           if (budgetBlock) {
             throw new Error(budgetBlock.reason);
           }
-          const contextSource = params.contextSource ?? "plugin.issue.requestWakeups";
+          const contextSource = blockedWake ? PLUGIN_BLOCKED_WAKE_CONTEXT_SOURCE : params.contextSource ?? "plugin.issue.requestWakeups";
           const run = await heartbeat.wakeup(issue.assigneeAgentId, {
             source: "assignment",
             triggerDetail: "system",
@@ -2551,6 +2560,7 @@ export function buildHostServices(
               source: contextSource,
               pluginId,
               pluginKey,
+              ...(blockedWake ? { pluginBlockedWake: blockedWake } : {}),
             },
           });
           await logPluginActivity({
@@ -2764,7 +2774,15 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
-        const interaction = await issueThreadInteractionService(db).create(issue, params.interaction as CreateIssueThreadInteraction, {
+        // STUDIO-0092: the plugin must be able to read the task it names for the wake; otherwise the same refusal as
+        // for any task that cannot be used.
+        const namedWakeIssueId = (params.interaction as CreateIssueThreadInteraction).addresseeWakeIssueId;
+        if (namedWakeIssueId && namedWakeIssueId !== issue.id) {
+          const named = await issues.getById(namedWakeIssueId);
+          if (!inCompany(named, companyId) || !(await pluginCanReadIssue(named))) refuseAddresseeWakeIssue();
+        }
+        // STUDIO-0128: a card a role addresses to a person as a technical gesture goes to the technical-gesture role.
+        const interaction = await issueThreadInteractionService(db).createFromRole(issue, params.interaction as CreateIssueThreadInteraction, {
           agentId: params.authorAgentId ?? null,
         });
         await logPluginActivity({
@@ -2781,6 +2799,63 @@ export function buildHostServices(
             continuationPolicy: interaction.continuationPolicy,
           },
         });
+        // STUDIO-0026: a card a plugin addresses to an agent reaches that agent
+        // exactly like a card created through the issue interaction route
+        // (same attention rule, same idempotency key). A plugin cannot request
+        // this wake itself: requestWakeup only targets the issue assignee.
+        if (
+          interaction.addresseeAgentId &&
+          interaction.status === "pending" &&
+          issueThreadInteractionAttentionAgentAllowed({
+            agentId: interaction.addresseeAgentId,
+            interaction,
+            governedAction:
+              interaction.kind === "request_confirmation" &&
+              typeof interaction.payload === "object" &&
+              interaction.payload !== null &&
+              "toolAction" in interaction.payload &&
+              interaction.payload.toolAction !== undefined,
+          })
+        ) {
+          // STUDIO-0087: on the task of the addressee named at creation, when there is one.
+          const wakeTarget = addresseeWakeTarget(issue.id, (params.interaction as CreateIssueThreadInteraction).addresseeWakeIssueId);
+          void heartbeat
+            .wakeup(interaction.addresseeAgentId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: "interaction_pending",
+              payload: {
+                issueId: wakeTarget.issueId,
+                interactionId: interaction.id,
+                interactionKind: interaction.kind,
+                sourceCommentId: interaction.sourceCommentId ?? null,
+                sourceRunId: interaction.sourceRunId ?? null,
+                mutation: "interaction",
+                pluginId,
+              },
+              idempotencyKey: `interaction-pending:${interaction.id}`,
+              requestedByActorType: "system",
+              requestedByActorId: pluginId,
+              contextSnapshot: {
+                issueId: wakeTarget.issueId,
+                taskId: wakeTarget.issueId,
+                ...wakeTarget.context,
+                interactionId: interaction.id,
+                interactionKind: interaction.kind,
+                sourceCommentId: interaction.sourceCommentId ?? null,
+                sourceRunId: interaction.sourceRunId ?? null,
+                wakeReason: "interaction_pending",
+                source: "plugin.issue.interaction.created",
+                pluginId,
+              },
+            })
+            .catch((err) =>
+              logger.warn(
+                { err, issueId: issue.id, interactionId: interaction.id, agentId: interaction.addresseeAgentId, pluginId },
+                "failed to wake addressee on plugin interaction creation",
+              ),
+            );
+        }
         return interaction as any;
       },
       async listInteractions(params) {

@@ -2003,10 +2003,19 @@ describe("createHttp2BridgeServer + createSandboxHttp2BridgeGateway", () => {
         expect(seen.at(-1)).toMatchObject({ method: "GET", pathname: requestPath, query });
         expect(seen.at(-1)?.headers.authorization).toBeUndefined();
       }
+      // Our fork forwards the resolution of a recovery action (STUDIO-0108); the
+      // server decides who may do it. Every other recovery action stays denied.
+      const resolvePath = "/api/issues/issue-1/recovery-actions/resolve";
+      const resolved = await gateway.forwardRequest({
+        method: "POST", path: resolvePath, query: "", headers: {},
+        body: Buffer.from("{}"), receivedToken: BRIDGE_TOKEN,
+      });
+      expect(resolved.status).toBe(200);
+      expect(seen.at(-1)).toMatchObject({ method: "POST", pathname: resolvePath });
       const forwardedCount = seen.length;
       for (const requestPath of [
         "/api/heartbeat-runs/run-1/cancel",
-        "/api/issues/issue-1/recovery-actions/resolve",
+        "/api/issues/issue-1/recovery-actions/confirm-run-stopped",
       ]) {
         const response = await gateway.forwardRequest({
           method: "POST", path: requestPath, query: "", headers: {},

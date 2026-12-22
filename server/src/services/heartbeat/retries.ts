@@ -2,7 +2,9 @@ import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
+import { aiFallbackRetryDecision, isAiFallbackLimitStop } from "../ai-fallback-chain.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
+import { isAccountLimitWait } from "../pre-dispatch-execution-evidence.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
@@ -21,7 +23,10 @@ import {
   CONVERSATION_CONTINUATION_POLICY,
   hasConversationContinuationPolicy,
 } from "../conversation-continuation.js";
-import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
+import {
+  isSuppressedLegacyDispositionDispatch,
+  legacyExecutionNeedsReconciliationWithEvidence,
+} from "../legacy-execution-recovery.js";
 import {
   executionFailureRetryCount,
   executionRetryAttemptCount,
@@ -42,8 +47,11 @@ import { REVIEWED_CHAT_BINDING_NOT_READY } from "../reviewed-chat-binding-diagno
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_REVISION_WAIT_RETRY_REASON } from "../runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "../workspace-provider-failure.js";
+import { WORKSPACE_RESTORE_LOCK_BUSY_CODE } from "../workspace-restore-lock-busy.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
-import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitFor, environmentProviderWaitRetry } from "../environment-provider-wait.js";
+import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitFor, environmentProviderWaitRetry,
+  isSshEnvironmentProviderFailure } from "../environment-provider-wait.js";
+import { readSshLeaseOutageStart } from "./ssh-lease-outage-start.js";
 import { randomUUID } from "node:crypto";
 import {
   and,
@@ -71,6 +79,8 @@ import {
 import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
 import { logActivity } from "../activity-log.js";
+import { issueService } from "../issues.js";
+import { QUESTION_REDELIVERY_SOURCE } from "../recovery/question-redelivery.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
@@ -138,7 +148,7 @@ export interface HeartbeatRetryDependencies {
     run: HeartbeatRun | null;
   }>;
   setWakeupStatus: (wakeupRequestId: string | null | undefined, status: string, patch?: Partial<typeof agentWakeupRequests.$inferInsert>) => Promise<void>;
-  releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">) => Promise<unknown>;
+  releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">, options?: { suppressImmediateRecovery?: boolean }) => Promise<unknown>;
   finalizeAgentStatus: (
     agentId: string,
     outcome: "succeeded" | "interrupted" | "failed" | "cancelled" | "timed_out",
@@ -411,7 +421,8 @@ function isRetryableInteractionContinuationInfrastructureFailure(
     run.errorCode === CONTROLLER_LEASE_LOST_FAILURE_CODE ||
     isInteractionOwnedTransientSetupCode(run.errorCode) ||
     run.errorCode === RUNNER_REVISION_MISMATCH_CODE ||
-    run.errorCode === STORAGE_UNAVAILABLE_CODE
+    run.errorCode === STORAGE_UNAVAILABLE_CODE ||
+    run.errorCode === WORKSPACE_RESTORE_LOCK_BUSY_CODE
   ) {
     return true;
   }
@@ -479,6 +490,9 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+/** STUDIO-0138: the chain step a retry was to move away from (its index), kept on the retry's context. */
+const FALLBACK_MOVE_FROM_KEY = "aiFallbackMoveFrom";
+
 /** Retry persistence uses the service database and explicit lifecycle callbacks. */
 export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDependencies) {
   const {
@@ -514,9 +528,42 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       forceFreshSession?: boolean;
     },
   ) {
-    if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
+    if (run.contextSnapshot?.source === QUESTION_REDELIVERY_SOURCE) {
+      return { outcome: "not_scheduled" as const, reason: "The question has used its final redelivery.",
+        issueId: readNonEmptyString(run.contextSnapshot.issueId) };
+    }
+    // STUDIO-0138: with an AI fallback chain, a usage limit does not hold the
+    // retry until the failed account's reset. A usable step: the retry starts at
+    // once and moves the agent before it runs (provider-limit-wait). The whole
+    // chain full: the retry waits for the chain's earliest reset, and the
+    // chain_full alert is recorded once. Read before the refusal of a limit with
+    // no reported reset, which would stop the role while its chain still has a
+    // way forward.
+    const fallback = isAiFallbackLimitStop(run)
+      ? await aiFallbackRetryDecision(db, agent, { runId: run.id, now: opts?.now ?? new Date() }).catch((err: unknown) => {
+        logger.warn({ err, runId: run.id }, "AI fallback chain unavailable for the retry schedule");
+        return null;
+      })
+      : null;
+    const fallbackStepFree = fallback?.kind === "move";
+    if (!fallback && isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    // STUDIO-0138: a move along the chain, or a full chain's wait, waits for an
+    // account; it is not a failed attempt. It takes the account-wait lane, which
+    // spends no failure retry, so moves in a row never exhaust the role's two
+    // failure retries (three moves then a full chain still get their retry).
+    // A retry that dispatch started without a move (a conversation turn, an SSH
+    // host's own sign-in) and that stops again on the same step is a failed
+    // attempt: it takes the failure lane, whose two retries end the repeat.
+    const moveFromStep = fallback?.kind === "move" ? fallback.from : null;
+    const moveNotMade = moveFromStep !== null && run.contextSnapshot?.[FALLBACK_MOVE_FROM_KEY] === moveFromStep;
+    if (fallback && !moveNotMade && opts?.retryReason === undefined) {
+      const at = opts?.now ?? new Date();
+      opts = { ...opts, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
+        maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
+        delayMs: fallback.kind === "full" ? Math.max(1000, fallback.resetAt.getTime() - at.getTime() + 1000) : 0 };
+    }
     const preparation = parseObject(run.resultJson?.executionRecovery);
     if (typeof preparation.preparationSettledAt === "string" && await isInterruptedNativePreparation(db, run)) {
       const children = await db.select().from(heartbeatRuns).where(and(
@@ -534,10 +581,18 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!opts?.retryReason && run.errorCode === RUNNER_REVISION_MISMATCH_CODE) opts = { ...RUNNER_REVISION_MISMATCH_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === STORAGE_UNAVAILABLE_CODE) opts = { ...STORAGE_UNAVAILABLE_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE) opts = { ...WORKSPACE_RUNTIME_UPDATING_RETRY, ...opts };
+    // Studio (STUDIO-0079): a run woken by something else during an ssh outage carries no saved wait; it belongs to the
+    // outage under way, whose 12 hours it does not start again.
+    const sshOutageStartedAt = run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE && isSshEnvironmentProviderFailure(run)
+      ? await readSshLeaseOutageStart(db, run) : undefined;
     if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
-          || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS)) {
-      const providerWait = environmentProviderWaitRetry(run, opts?.now ?? new Date());
+          || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
+          // Studio (STUDIO-0079): an ssh outage takes the wait at its first failure. It is no failed attempt of the
+          // run: it spends none of the two fast retries, which stay whole for the run's own failures, and the
+          // continuation of an answered question stays known as that continuation.
+          || isSshEnvironmentProviderFailure(run))) {
+      const providerWait = environmentProviderWaitRetry(run, opts?.now ?? new Date(), sshOutageStartedAt);
       if (providerWait) opts = { ...providerWait, ...opts };
     }
     if (await hasCaseHandoffForRun(run)) return { outcome: "not_scheduled" as const,
@@ -562,6 +617,23 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       return { outcome: "not_scheduled" as const,
         reason: "Repair the invalid tool definitions before starting a new attempt.",
         issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    }
+    if (isSuppressedLegacyDispositionDispatch(run)) {
+      return { outcome: "not_scheduled" as const, reason: "This disposition repair was intentionally suppressed before provider dispatch; a new genuine event must use normal admission.",
+        errorCode: "legacy_disposition_repair_suppressed" as const, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    }
+    // STUDIO-0164: a wake refused because the task waits for its blockers is not a failed attempt. A retry would be
+    // refused by the same gate, and the resolution of the last blocker wakes the assignee. When the blockers were
+    // resolved meanwhile, that wake may already be past: the retry is kept.
+    if (run.status === "cancelled" && run.errorCode === "issue_dependencies_blocked" && !run.startedAt) {
+      const blockedIssueId = readNonEmptyString(run.contextSnapshot?.issueId);
+      const readiness = blockedIssueId
+        ? (await issueService(db).listDependencyReadiness(run.companyId, [blockedIssueId])).get(blockedIssueId)
+        : null;
+      if (blockedIssueId && readiness?.isDependencyReady === false) {
+        return { outcome: "not_scheduled" as const, reason: "The task is waiting for its blockers; their resolution wakes its assignee.",
+          errorCode: "issue_dependencies_blocked" as const, issueId: blockedIssueId };
+      }
     }
     if (Array.isArray(run.contextSnapshot?.chatCompletionDeliveryIds) &&
         run.contextSnapshot.chatCompletionDeliveryIds.some(id => typeof id === "string")) {
@@ -648,7 +720,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       transientRecovery?.errorFamily === "transient_upstream"
         ? resolveCodexTransientFallbackMode(nextAttempt)
         : null;
-    const transientRetryNotBefore = transientRecovery?.retryNotBefore ?? null;
+    let transientRetryNotBefore = transientRecovery?.retryNotBefore ?? null;
     const contextSnapshot = parseObject(run.contextSnapshot);
     // A retry inherits the durable authorization scope of its source run. Do
     // not promote an untrusted or legacy contextSnapshot.issueId into a new
@@ -670,8 +742,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         retryExhaustion: exhaustion,
       });
       // An answered interaction whose preparation wait ran out gets the same handoff as an exhausted interaction retry.
+      // Studio (STUDIO-0079): an answered interaction that an ssh outage held in the provider wait lane too.
       if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON || ((retryReason === STORAGE_UNAVAILABLE_WAIT_RETRY_REASON
-          || retryReason === WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason)
+          || retryReason === WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason || retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON)
           && isResolvedInteractionContinuationWakeContext(run.contextSnapshot))) {
         await escalatePlanApprovalResumeFailureNeedsAttention({
           run,
@@ -696,6 +769,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     };
     if (!baseSchedule) return reportRetryExhausted();
 
+    // STUDIO-0138: a full chain retries at its earliest reset, not the failed account's.
+    if (fallback?.kind === "full") transientRetryNotBefore = fallback.resetAt;
     if (await legacyExecutionNeedsReconciliationWithEvidence(db, run)) {
       return {
         outcome: "not_scheduled" as const,
@@ -734,7 +809,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     }
 
     const schedule =
-      transientRetryNotBefore &&
+      transientRetryNotBefore && !fallbackStepFree &&
       transientRetryNotBefore.getTime() > baseSchedule.dueAt.getTime()
         ? {
             ...baseSchedule,
@@ -750,6 +825,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       interruptedPreparation || retryReason === "interrupted_preparation" ||
       (run.status === "interrupted" && run.errorCode === "server_shutdown_interrupted") ||
       isTransientWorkspacePreparationCode(run.errorCode) ||
+      // STUDIO-0190: retry only while the issue still admits this run's successor.
+      run.errorCode === WORKSPACE_RESTORE_LOCK_BUSY_CODE ||
       hasConversationContinuationPolicy(run.resultJson) ||
       (retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) ||
       retryReason === MAX_TURN_CONTINUATION_RETRY_REASON ||
@@ -821,7 +898,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(opts?.forceFreshSession ? { forceFreshSession: true } : {}),
         ...(interactionRunnerWait ? { mutation: "interaction" } : {}),
         ...(retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
-          ? { [ENVIRONMENT_PROVIDER_WAIT_KEY]: environmentProviderWaitFor(run, now) }
+          ? { [ENVIRONMENT_PROVIDER_WAIT_KEY]: environmentProviderWaitFor(run, now, sshOutageStartedAt) }
           : {}),
         ...(retryReason === WORKSPACE_BUSY_RETRY_REASON
           ? {
@@ -873,6 +950,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.skillSelectionSnapshot;
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
+    if (moveFromStep !== null) retryContextSnapshot[FALLBACK_MOVE_FROM_KEY] = moveFromStep;
+    // A wait for the chain, or the hold of a move made at dispatch: the step it was to leave no longer counts.
+    else if (fallback?.kind === "full" || isAccountLimitWait(run)) delete retryContextSnapshot[FALLBACK_MOVE_FROM_KEY];
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,
@@ -923,13 +1003,23 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           await tx.execute(
             sql`select id from heartbeat_runs where company_id = ${run.companyId} and id = ${run.id} for update`,
           );
+          // STUDIO-0184: the assigned-work sweep continues a cut run too, and names it only in its context
+          // (previousRunId). Both inserts hold the issue row, so whichever comes second finds the first here.
           const [existing] = await tx
             .select()
             .from(heartbeatRuns)
             .where(
               and(
                 eq(heartbeatRuns.companyId, run.companyId),
-                eq(heartbeatRuns.retryOfRunId, run.id),
+                or(
+                  eq(heartbeatRuns.retryOfRunId, run.id),
+                  issueId
+                    ? and(
+                        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+                        sql`${heartbeatRuns.contextSnapshot} ->> 'previousRunId' = ${run.id}`,
+                      )
+                    : undefined,
+                ),
               ),
             )
             .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -1201,7 +1291,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           }
           const continuation = issueId && (retryReason === "transient_failure" || retryReason === SERVER_RESTART_RETRY_REASON
             || retryReason === INTERRUPTED_PREPARATION_RETRY_REASON || isPreparationWaitRetryReason(retryReason)
-            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON)
+            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON
+            // STUDIO-0138: the account wait of a person's reply or Retry, after its run reached a usage limit with a chain
+            // to follow, and after dispatch held it for its account.
+            || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON && (Boolean(fallback) || isAccountLimitWait(run)))
             ? await admitExplicitContinuationRetry({
             db: tx as unknown as Db, companyId: run.companyId, issueId, agentId: run.agentId,
             parentRunId: run.id, successorRunId: scheduledRunId, now,
@@ -1979,7 +2072,21 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       cutoff,
     });
     applyRunDispatchPostCommitEffects(result.postCommitEffects);
+    await promoteBehindSuppressedRetries(result.suppressedRuns ?? []);
     return { promoted: result.promoted, runIds: result.runIds };
+  }
+
+  // STUDIO-0095: a scheduled retry the gate cancels (a disposition repair superseded by a wake that waits behind it,
+  // for example) never ran, so no end of run promotes the wakes that waited behind it. Production, 22 Nov 2026,
+  // TR-2562: the retry was cancelled as superseded by a card's wake, and that wake stayed deferred with no run left
+  // on the issue. The same release as at the end of a run: holds, pauses and operator stops still apply. It only
+  // promotes what waited: the gate refused the retry for the task's state, so the release starts no recovery of
+  // its own when nothing waited.
+  async function promoteBehindSuppressedRetries(runs: Array<{ id: string; companyId: string }>) {
+    for (const run of runs) {
+      await releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }).catch(err =>
+        logger.warn({ err, runId: run.id }, "failed to promote the wakes that waited behind a suppressed scheduled retry"));
+    }
   }
 
   async function getIssueRetryRun(
@@ -2194,6 +2301,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
     if (promotion.outcome === "gate_suppressed") {
+      await promoteBehindSuppressedRetries([{ id: updated.id, companyId: updated.companyId }]);
       return {
         outcome: "gate_suppressed" as const,
         message: promotion.reason,

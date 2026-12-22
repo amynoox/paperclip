@@ -130,6 +130,9 @@ export {
   sidebarOrderPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   type UpsertSidebarOrderPreference,
+  sidebarNavigationKeysSchema,
+  upsertUserSidebarPreferenceSchema,
+  type UpsertUserSidebarPreference,
 } from "./sidebar-preferences.js";
 export {
   importRecentTasksSchema,
@@ -368,6 +371,7 @@ export {
   standardAgentKeyScopeSchema,
   taskBridgeAgentKeyScopeSchema,
   skillTestAgentKeyScopeSchema,
+  projectCommenterAgentKeyScopeSchema,
   createAgentKeySchema,
   agentMineInboxQuerySchema,
   wakeAgentSchema,
@@ -388,6 +392,7 @@ export {
   type AgentApiKeyScope,
   type TaskBridgeAgentKeyScope,
   type SkillTestAgentKeyScope,
+  type ProjectCommenterAgentKeyScope,
   type CreateAgentKey,
   type AgentMineInboxQuery,
   type WakeAgent,
@@ -399,6 +404,8 @@ export {
 export {
   projectDiscoverySchema,
   createProjectSchema,
+  createProjectToolInputSchema,
+  createProjectToolInputJsonSchema,
   updateProjectSchema,
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,

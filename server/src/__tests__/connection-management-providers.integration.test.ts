@@ -39,7 +39,7 @@ vi.mock("../services/chat-channels/github/webhook-recovery-work.js", async impor
     original.registerGitHubWebhookRecoveryWork(args[0], args[1], () => false) };
 });
 
-import { createConnectionManagementHarness, type ConnectionManagementLifecycle, type ConnectionManagementProviderHandler, type ConnectionManagementServer } from "./helpers/connection-management-harness.js";
+import { createConnectionManagementHarness, type ConnectionManagementFixtureOptions, type ConnectionManagementLifecycle, type ConnectionManagementProviderHandler, type ConnectionManagementServer } from "./helpers/connection-management-harness.js";
 
 // All requests traverse the assembled server and production bearer middleware.
 // No req.actor injection or special permission grants establish access.
@@ -52,7 +52,7 @@ describe("connection management Slack, GitHub, email, activity, and local-login 
     server = harness.server;
     lifecycle = harness.lifecycle;
   });
-  const fixture = () => harness.fixture();
+  const fixture = (options?: ConnectionManagementFixtureOptions) => harness.fixture(options);
 
   it("persists meaningful Slack and GitHub endpoint configuration for the responsible user", async () => {
     const f = await fixture();
@@ -246,7 +246,7 @@ describe("connection management Slack, GitHub, email, activity, and local-login 
 
   it.each(["linked", "invitation"] as const)("checks caller and target policy for delegated Slack %s sends", async recipient => {
     for (const mode of ["caller-block", "caller-ask", "caller-rate", "target-block", "target-rate", "shared-rate"] as const) {
-      const f = await fixture();
+      const f = await fixture({ configuresOtherAgents: true });
       const cookie = await server.humanSession(f.userId);
       const targetResponse = await fetch(`${server.apiUrl}/api/companies/${f.companyId}/agents`, {
         method: "POST", headers: { cookie, origin: server.apiUrl, "Content-Type": "application/json" },

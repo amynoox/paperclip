@@ -75,7 +75,7 @@ export function createSteerQueuedComment<Identity>(steering: QueuedCommentSteeri
 
         const queue = await tx.readPendingQueue();
         requireQueuedCommentMutationTarget(queue, input.queueId, input.revision);
-        if (queue.protocol !== "paperclip_runner_v1") {
+        if (queue.protocol === "legacy") {
           throw new QueuedCommentMutationError("steering_unsupported", "This runner does not support same-turn steering");
         }
         const entry = queue.entries.find((candidate) => candidate.comment.id === input.commentId);
@@ -88,7 +88,7 @@ export function createSteerQueuedComment<Identity>(steering: QueuedCommentSteeri
         }
         await tx.assertDeliveryAllowed();
         attempted = true;
-        const { turnId } = await tx.deliver(entry.comment.body, identity);
+        const { turnId } = await tx.deliver(entry.comment.body, identity, queue.protocol);
         const remainingIds = queue.entries.map(({ comment }) => comment.id).filter((id) => id !== input.commentId);
         const updatedQueue = await tx.acceptAcknowledgement({ identity, turnId, remainingIds });
         if (!updatedQueue) {

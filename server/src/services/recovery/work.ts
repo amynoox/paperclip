@@ -1,6 +1,6 @@
 import { registerTaskWatchdogWork } from "../task-watchdog-work.js";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
-import { issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
+import { companies, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "../delivery-work-notifications.js";
 import { decodeIssueRecoveryHint, ISSUE_RECOVERY_BACKSTOP_MS, ISSUE_RECOVERY_FULL_BACKSTOP_MS, ISSUE_RECOVERY_RELOAD_HINT, issueRecoveryBackstopHint,
@@ -38,6 +38,10 @@ export function registerIssueRecoveryWork(
   owner: {
     stranded(scope: Scope): Promise<unknown>;
     orphanBlockers(scope: { companyId: string }): Promise<unknown>;
+    /** STUDIO-0128: what waits on a person (owner-attention.ts); gives back the next time worth a pass. */
+    ownerAttention?(scope: { companyId: string }): Promise<number | null>;
+    /** STUDIO-0089: the blocked tasks `dependencies` never sees (blocked-task-review.ts); gives back the same. */
+    blockedTasks?(scope: { companyId: string }): Promise<number | null>;
     recoveryActions(scope: { companyId: string }): Promise<{ blockerStallWakeFailures?: number; blockerStallRetryAt?: number | null } | unknown>;
     dependencies(scope: Scope): Promise<{ enqueueFailed: number }>;
     locks(scope: Scope): Promise<unknown>;
@@ -362,7 +366,7 @@ export function registerIssueRecoveryWork(
     }, canRun);
     return worker;
   }
-  function registerCompany(queue: DeliveryQueue, kind: "blockers" | "actions", check: (scope: { companyId: string }) => Promise<number | null | void>) {
+  function registerCompany(queue: DeliveryQueue, kind: "blockers" | "actions" | "owner" | "blocked", check: (scope: { companyId: string }) => Promise<number | null | void>) {
     const cursors = new Map<string, string>();
     let enabled = false;
     return registerScopedDeadlineWork<Entry, IssueRecoveryScope>(coordinator, {
@@ -375,7 +379,34 @@ export function registerIssueRecoveryWork(
         const key = scope?.companyId ?? "*";
         if (!enabled) { cursors.delete(key); return []; }
         const cursor = cursors.get(key);
-        const rows = kind === "actions"
+        const rows = kind === "owner"
+          // STUDIO-0128: the companies with a pending card a role addressed to a person, or a task held by a person
+          // (or by nobody in todo/backlog) that blocks an open task of a role.
+          ? await db.select({ id: companies.id, companyId: companies.id }).from(companies).where(and(
+              scope ? eq(companies.id, scope.companyId) : undefined,
+              cursor ? gt(companies.id, cursor) : undefined,
+              or(
+                sql`exists (select 1 from ${issueThreadInteractions} card where card.company_id = ${companies.id}
+                  and card.status = 'pending' and card.kind in ('ask_user_questions', 'request_confirmation')
+                  and card.created_by_agent_id is not null and card.addressee_agent_id is null)`,
+                sql`exists (select 1 from ${issues} held inner join ${issueRelations} r
+                  on r.company_id = held.company_id and r.issue_id = held.id and r.type = 'blocks'
+                  inner join ${issues} dependent on dependent.id = r.related_issue_id and dependent.company_id = r.company_id
+                  where held.company_id = ${companies.id} and held.status not in ('done', 'cancelled') and held.hidden_at is null
+                  and (held.assignee_user_id is not null or (held.assignee_agent_id is null and held.status in ('todo', 'backlog')))
+                  and dependent.status not in ('done', 'cancelled') and dependent.hidden_at is null
+                  and dependent.assignee_agent_id is not null)`,
+              ),
+            )).orderBy(asc(companies.id)).limit(PAGE_SIZE)
+          : kind === "blocked"
+          // STUDIO-0089: the companies with a blocked task of a role.
+          ? await db.select({ id: companies.id, companyId: companies.id }).from(companies).where(and(
+              scope ? eq(companies.id, scope.companyId) : undefined,
+              cursor ? gt(companies.id, cursor) : undefined,
+              sql`exists (select 1 from ${issues} blocked where blocked.company_id = ${companies.id} and blocked.status = 'blocked'
+                and blocked.hidden_at is null and blocked.assignee_agent_id is not null and blocked.assignee_user_id is null)`,
+            )).orderBy(asc(companies.id)).limit(PAGE_SIZE)
+          : kind === "actions"
           ? await db.selectDistinct({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
             .from(issueRecoveryActions).where(and(recoveryActionSweepCondition(),
               scope ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
@@ -404,6 +435,12 @@ export function registerIssueRecoveryWork(
   }
   const assignments = register(DELIVERY_QUEUES.strandedAssignments, ["todo", "in_progress", "in_review"], owner.stranded);
   const orphanBlockers = registerCompany(DELIVERY_QUEUES.orphanBlockers, "blockers", async scope => { await owner.orphanBlockers(scope); });
+  const ownerAttentionCheck = owner.ownerAttention?.bind(owner);
+  const ownerAttention = ownerAttentionCheck
+    ? registerCompany(DELIVERY_QUEUES.ownerAttention, "owner", scope => ownerAttentionCheck(scope)) : null;
+  const blockedTasksCheck = owner.blockedTasks?.bind(owner);
+  const blockedTasks = blockedTasksCheck
+    ? registerCompany(DELIVERY_QUEUES.blockedTaskReview, "blocked", scope => blockedTasksCheck(scope)) : null;
   const recoveryActions = registerCompany(DELIVERY_QUEUES.activeRecoveryActions, "actions", async scope => {
     const result = await owner.recoveryActions(scope);
     // A stall wake that failed to enqueue must be retried, not dropped with the entry.
@@ -427,9 +464,12 @@ export function registerIssueRecoveryWork(
   const watchdogs = registerTaskWatchdogWork(db, coordinator, {
     reconcile: owner.watchdogs, enabled: async () => !(await owner.schedulingSuppressed()),
   }, canRun);
-  const workers = [assignments, orphanBlockers, recoveryActions, dependencies, locks, watchdogs,
+  const workers = [assignments, orphanBlockers, ...(ownerAttention ? [ownerAttention] : []), ...(blockedTasks ? [blockedTasks] : []),
+    recoveryActions, dependencies, locks, watchdogs,
     ...(assignedWork ? [assignedWork] : [])];
-  const queues: string[] = [DELIVERY_QUEUES.strandedAssignments, DELIVERY_QUEUES.orphanBlockers, DELIVERY_QUEUES.activeRecoveryActions,
+  const queues: string[] = [DELIVERY_QUEUES.strandedAssignments, DELIVERY_QUEUES.orphanBlockers,
+    ...(ownerAttention ? [DELIVERY_QUEUES.ownerAttention] : []), ...(blockedTasks ? [DELIVERY_QUEUES.blockedTaskReview] : []),
+    DELIVERY_QUEUES.activeRecoveryActions,
     DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks, DELIVERY_QUEUES.taskWatchdogs,
     ...(assignedWork ? [DELIVERY_QUEUES.assignedWorkInvariant] : [])];
   return { watchdogs, assignments, assignedWork, ready: Promise.all(workers.map(worker => worker.ready)),

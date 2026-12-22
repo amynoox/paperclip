@@ -1,6 +1,7 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
+import { ADAPTER_DECLARED_WAIT_ERROR_CODES, ROUTER_REFUSAL_ERROR_CODES } from "./recovery/adapter-declared-wait.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -28,6 +29,12 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "provider_quota", "provider_limit_wait", "native_provider_usage_limit",
   // An approval the person must give.
   "approval_required", "formal_approval_unavailable",
+  // Studio (STUDIO-0007, settled with STUDIO-0059): the assignee's adapter
+  // admits no run while task interactions it requires are pending; the run
+  // was cancelled before any provider work and its input is saved. Answering
+  // the interaction wakes the assignee; continuing it automatically would only
+  // be cancelled the same way.
+  "adapter_interaction_pending",
 ] as const;
 
 export function isPersonOwnedFailureCode(code: string | null | undefined): boolean {
@@ -42,6 +49,11 @@ export const PERMANENT_FAILURE_CODES = [
   "agent_interaction_delivery_denied", "adapter_engine_unavailable", "agent_not_invokable", "agent_not_found",
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
+  // Studio (STUDIO-0059): the worker router refused the run before any
+  // reservation; asking again cannot pass. Stranded-work recovery blocks the
+  // issue with the router's gesture, or leaves a finished participant's
+  // review as it is; no lane continues it automatically.
+  ...ROUTER_REFUSAL_ERROR_CODES,
 ] as const;
 
 export const RESTART_CLASS_FAILURE_CODES = [
@@ -89,9 +101,21 @@ export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_C
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
+/**
+ * Studio (STUDIO-0042): an adapter-declared resource wait
+ * (recovery/adapter-declared-wait.ts) is neither the person's nor the
+ * system's to continue: the adapter keeps the request and wakes the assignee
+ * itself, and stranded-work recovery bounds the wait. A continuation (or a
+ * fresh continuation in a new workspace) would only repeat the request, or
+ * start a second engine while an unproven stop is still being proven.
+ */
+function isAdapterDeclaredWaitCode(code: string): boolean {
+  return ADAPTER_DECLARED_WAIT_ERROR_CODES.includes(code);
+}
+
 export function isSystemOwnedFailureCode(code: string | null | undefined): boolean {
   return typeof code === "string" && code.length > 0 && !isPersonOwnedFailureCode(code)
-    && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code);
+    && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code) && !isAdapterDeclaredWaitCode(code);
 }
 
 export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson">): boolean {
@@ -148,7 +172,7 @@ export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
   const code = column("error_code");
   return sql`(${column("status")} in (${list(UNFINISHED_RUN_STATUSES)}) and ${code} is not null and ${code} <> ''
-    and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES])})
+    and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES, ...ADAPTER_DECLARED_WAIT_ERROR_CODES])})
     and coalesce(${column("runner_profile_json")}#>>'{nativeExecutionInput,provider,kind}', '') not in (${list(EXTERNAL_STOP_UNCONFIRMED_PROVIDERS)})
     and (${code} <> ${REUSABLE_SANDBOX_RESUME_FAILED}
       or substring(coalesce(${column("error")}, '') from '\\(cause=([a-z_]+)') in (${list(TRANSIENT_SANDBOX_CAUSES)})))`;

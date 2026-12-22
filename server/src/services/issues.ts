@@ -194,6 +194,7 @@ import { conflict, forbidden, HttpError, notFound, unprocessable } from "../erro
 import { isForeignKeyViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
+import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import {
   activeWakeupRequestStatusCondition,
   hydrateSuccessfulRunHandoffLiveness,
@@ -324,6 +325,26 @@ export const ISSUE_LIST_MAX_LIMIT = 1000;
 export const ISSUE_BLOCKER_DIAGNOSTICS_MAX_BLOCKERS = 100;
 export const ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS = 50;
 export const ISSUE_WAKE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS = 50;
+
+export const CLIENT_REQUEST_ID_REUSED_CODE = "client_request_id_reused";
+
+export function clientRequestIdReusedError() {
+  return conflict("clientRequestId was already used for different content", {
+    code: CLIENT_REQUEST_ID_REUSED_CODE,
+  });
+}
+
+/**
+ * Thrown by addComment when an agent re-sends a comment it already wrote
+ * under the same clientRequestId. Carries the stored comment so the route can
+ * answer the retry exactly like the first write, without its side effects.
+ */
+export class IssueCommentClientRequestReplay extends Error {
+  constructor(readonly comment: IssueComment) {
+    super("Issue comment already recorded under this clientRequestId");
+    this.name = "IssueCommentClientRequestReplay";
+  }
+}
 export const ISSUE_WAKE_DIAGNOSTICS_LOOKBACK_DAYS = 14;
 export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_DEPTH = 8;
 export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_NODES = 100;
@@ -358,6 +379,27 @@ export type IssuePostCommitAction = {
   runId: string;
   issueId: string;
   issueStatus: string;
+} | IssueDependenciesChangedAction;
+
+/**
+ * STUDIO-0063: a committed change that can make dependents ready, or leave them waiting only on cancelled blockers.
+ * Queued explicitly by the callers that commit such a change outside the issue routes (the native status decision,
+ * the decision cards) and executed after commit by wakeDependentsAfterDependencyChange (dependency-change-wakes.ts),
+ * the one function that decides those wakes. issueService.update does not queue it (moved to the next batch); the
+ * periodic hand-over backstop covers the other writers.
+ */
+export type IssueDependenciesChangedAction = {
+  type: "dependencies_changed";
+  companyId: string;
+  kind: "blocker_done" | "blocker_cancelled" | "blockers_edited";
+  /** The issue whose status changed (a blocker), or whose blocker set was edited (a dependent). */
+  issueId: string;
+  identifier: string | null;
+  completedAt: Date | string | null;
+  at: Date | string;
+  actor: { type: "user" | "agent" | "system"; id: string | null };
+  /** The committing transaction already woke the ready dependents (see wakeDependentsAfterDependencyChange). */
+  readyAlreadyWoken?: boolean;
 };
 
 /** Execute side effects that must never run before the issue transaction commits. */
@@ -370,6 +412,35 @@ export async function executeIssuePostCommitActions(
   const heartbeat = heartbeatService(db);
   const cancelledRunIds = new Set<string>();
   for (const action of actions) {
+    if (action.type === "dependencies_changed") {
+      try {
+        const { wakeDependentsAfterDependencyChange } = await import("./dependency-change-wakes.js");
+        const dependentIssueIds = action.kind === "blockers_edited"
+          ? [action.issueId]
+          : await db.select({ id: issueRelations.relatedIssueId }).from(issueRelations).where(and(
+            eq(issueRelations.companyId, action.companyId),
+            eq(issueRelations.type, "blocks"),
+            eq(issueRelations.issueId, action.issueId),
+          )).then(rows => rows.map(row => row.id));
+        await wakeDependentsAfterDependencyChange(db, {
+          companyId: action.companyId,
+          dependentIssueIds,
+          kind: action.kind,
+          changedBlocker: action.kind === "blockers_edited" ? null
+            : { id: action.issueId, identifier: action.identifier, completedAt: action.completedAt },
+          actor: action.actor,
+          at: new Date(action.at),
+          readyAlreadyWoken: action.readyAlreadyWoken === true,
+          wake: async (agentId, request) => {
+            await heartbeat.wakeup(agentId, request as never).catch((err: unknown) =>
+              logger.warn({ err, issueId: action.issueId, agentId }, "dependency change wake failed"));
+          },
+        });
+      } catch (err) {
+        logger.warn({ err, issueId: action.issueId, kind: action.kind }, "dependency change wakes deferred to the backstop");
+      }
+      continue;
+    }
     if (cancelledRunIds.has(action.runId)) continue;
     cancelledRunIds.add(action.runId);
     try {
@@ -1989,6 +2060,8 @@ export interface IssueFilters {
   hasPlanDocument?: boolean;
   lowTrustBoundary?: LowTrustBoundary & { companyId: string };
   readCondition?: SQL<boolean>;
+  /** STUDIO-0102: search titles, identifiers, descriptions and comments, not documents (a project commenter key). */
+  excludeDocumentSearch?: boolean;
   q?: string;
   limit?: number;
   offset?: number;
@@ -2024,6 +2097,7 @@ type IssueScheduledRetryRow = {
   scheduledRetryAt: Date | null;
   scheduledRetryAttempt: number;
   scheduledRetryReason: string | null;
+  waitingForEnvironmentDriver?: string | null;
   retryExhaustedReason?: string | null;
   error?: string | null;
   errorCode?: string | null;
@@ -6922,6 +6996,9 @@ export function issueService(db: Db) {
         scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
         scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
         scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+        // Studio (STUDIO-0079): only the wait of an ssh environment saves its own ceiling (environment-provider-wait.ts).
+        waitingForEnvironmentDriver: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
+          and ${heartbeatRuns.contextSnapshot} -> ${ENVIRONMENT_PROVIDER_WAIT_KEY} ? 'ceilingMs' then 'ssh' end`,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
       })
@@ -6960,7 +7037,8 @@ export function issueService(db: Db) {
         status !== "running"
       )
         continue;
-      currentByIssueId.set(row.issueId, { ...row, status });
+      const { waitingForEnvironmentDriver, ...retry } = row;
+      currentByIssueId.set(row.issueId, { ...retry, status, ...(waitingForEnvironmentDriver ? { waitingForEnvironmentDriver } : {}) });
     }
     return currentByIssueId;
   }
@@ -8158,6 +8236,102 @@ export function issueService(db: Db) {
     return { comment, parent };
   }
 
+  /**
+   * STUDIO-0029, adapted from paperclipai/paperclip#19843: a cancelled blocker
+   * never resolves its dependents, so tell each assigned, open dependent once.
+   * The dependency stays unresolved; the comment asks the assignee to replace or
+   * remove it. One comment per dependent and cancellation (the marker names the
+   * cancellation time), serialized per dependent.
+   */
+  async function addCancelledBlockerHandoffComments(
+    blocker: typeof issues.$inferSelect,
+  ) {
+    if (blocker.status !== "cancelled") return [];
+    const dependents = await db
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        assigneeAgentId: issues.assigneeAgentId,
+        status: issues.status,
+      })
+      .from(issueRelations)
+      .innerJoin(
+        issues,
+        and(
+          eq(issueRelations.relatedIssueId, issues.id),
+          eq(issues.companyId, blocker.companyId),
+        ),
+      )
+      .where(
+        and(
+          eq(issueRelations.companyId, blocker.companyId),
+          eq(issueRelations.issueId, blocker.id),
+          eq(issueRelations.type, "blocks"),
+          isNotNull(issues.assigneeAgentId),
+          isNull(issues.conversationAgentId),
+          inArray(issues.status, ["todo", "in_progress", "in_review", "blocked"]),
+        ),
+      );
+    if (dependents.length === 0) return [];
+
+    const blockerIdentifier = blocker.identifier?.trim() || blocker.id;
+    const blockerPrefix = blockerIdentifier.split("-")[0] || "PAP";
+    const cancelledAt = blocker.cancelledAt
+      ? new Date(blocker.cancelledAt).toISOString()
+      : "unknown";
+    const body =
+      `System dependency handoff: [${blockerIdentifier}](/${blockerPrefix}/issues/${blockerIdentifier}) was cancelled. ` +
+      "A cancelled blocker never resolves, so this task stays blocked on it until its blocker set changes.\n\n" +
+      "As the assignee, reassess this dependency: replace it with the task that now carries the work, or remove it " +
+      "if nothing is left to wait for (set_dependencies, or `blockedByIssueIds` with the blockers to keep; the same " +
+      "update may also change the status). Keep the other blockers and human approvals intact.\n\n" +
+      `<!-- cancelled-blocker-handoff:${blocker.id}:${cancelledAt} -->`;
+
+    const handoffs: Array<{
+      comment: Awaited<ReturnType<typeof insertIssueComment>>[number];
+      dependent: (typeof dependents)[number] & { assigneeAgentId: string };
+    }> = [];
+    for (const dependent of dependents) {
+      const comment = await db.transaction(async (tx) => {
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtextextended(${`cancelled-blocker-handoff:${dependent.id}`}, 0))`,
+        );
+        const existing = await tx
+          .select({ id: issueComments.id })
+          .from(issueComments)
+          .where(
+            and(
+              eq(issueComments.companyId, dependent.companyId),
+              eq(issueComments.issueId, dependent.id),
+              eq(issueComments.authorType, "system"),
+              eq(issueComments.body, body),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
+        if (existing) return null;
+        const [inserted] = await insertIssueComment(tx, {
+          companyId: dependent.companyId,
+          issueId: dependent.id,
+          authorType: "system",
+          body,
+        });
+        await tx
+          .update(issues)
+          .set({ updatedAt: new Date() })
+          .where(eq(issues.id, dependent.id));
+        return inserted ?? null;
+      });
+      if (comment && dependent.assigneeAgentId) {
+        handoffs.push({
+          comment,
+          dependent: { ...dependent, assigneeAgentId: dependent.assigneeAgentId },
+        });
+      }
+    }
+    return handoffs;
+  }
+
   async function archiveInbox(
     companyId: string,
     issueId: string,
@@ -8234,6 +8408,7 @@ export function issueService(db: Db) {
     clearExecutionRunIfTerminal,
     clearCheckoutRunIfTerminal,
     addStopRelayCommentIfNeeded,
+    addCancelledBlockerHandoffComments,
 
     listNativeSearchBatch: async (companyId: string, filters: {
       readCondition: SQL<boolean>;
@@ -8526,7 +8701,9 @@ export function issueService(db: Db) {
       // Phase 1 of two-phase candidate paths: rank page ids first (with exact
       // canonical last-activity timestamps when computed), so the select-list
       // subqueries below run only for the returned page instead of every row.
-      const candidateSelection = await selectIssueListCandidatePage(db, {
+      // STUDIO-0102: a search that may not read documents takes the single-phase query below, whose search leaves
+      // documents out; the candidate pages search them.
+      const candidateSelection = hasSearch && filters?.excludeDocumentSearch ? null : await selectIssueListCandidatePage(db, {
         companyId,
         filters,
         participationCandidates,
@@ -8551,6 +8728,7 @@ export function issueService(db: Db) {
             ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), undefined, {
               includeDisplayStatus: false,
               scopeFilter: and(...conditions),
+              excludeDocuments: filters?.excludeDocumentSearch,
             })}
             SELECT m.id, ${taskSearchScore(taskSearch)} AS score FROM matched m
           ) task_search`, sql`task_search.id = ${issues.id}`)
@@ -12360,8 +12538,8 @@ export function issueService(db: Db) {
             await finalizeSummarySlotsForTerminalIssue(tx, updated);
             // Every terminal transition funnels through here, including direct
             // service callers (tree control, recovery, status cards)
-            // that never touch the HTTP routes. Governed cards expire; ordinary
-            // historical questions remain answerable after completion.
+            // that never touch the HTTP routes. Governed cards expire, and so do
+            // ordinary historical questions (STUDIO-0167).
             // Dynamic import breaks the module
             // cycle (issue-thread-interactions.js imports issueService).
             const { issueThreadInteractionService } =
@@ -13530,6 +13708,72 @@ export function issueService(db: Db) {
       );
     },
 
+    /**
+     * Finds the comment an author wrote on an issue under a client request id.
+     * Exactly one of agentId or userId names the author; the lookup never
+     * crosses authors, so one caller cannot read another caller's keys.
+     */
+    findCommentByClientRequest: async (
+      issueId: string,
+      author: { agentId: string; userId?: never } | { userId: string; agentId?: never },
+      clientRequestId: string,
+    ) => {
+      const { censorUsernameInLogs } = await instanceSettings.getGeneral();
+      const comment = await db
+        .select()
+        .from(issueComments)
+        .where(and(
+          eq(issueComments.issueId, issueId),
+          author.agentId
+            ? eq(issueComments.authorAgentId, author.agentId)
+            : eq(issueComments.authorUserId, author.userId!),
+          eq(issueComments.clientRequestId, clientRequestId),
+        ))
+        .then((rows) => rows[0] ?? null);
+      if (!comment) return null;
+      const [projectedComment] = await projectHistoricalRunComments([comment]);
+      const [enrichedComment] = await enrichCommentsWithDerivedAgentAttribution(
+        [projectedComment ?? comment],
+      );
+      return redactIssueComment(
+        enrichedComment ?? projectedComment ?? comment,
+        censorUsernameInLogs,
+      );
+    },
+
+    /**
+     * Agent retry guard: returns the stored comment when this agent already
+     * wrote `body` under `clientRequestId` on the issue, null when the key is
+     * unused, and a 409 when the key was used for different content.
+     */
+    findAgentCommentReplay: async (
+      issueId: string,
+      agentId: string,
+      clientRequestId: string,
+      body: string,
+    ) => {
+      const [existing] = await db.select().from(issueComments).where(and(
+        eq(issueComments.issueId, issueId),
+        eq(issueComments.authorAgentId, agentId),
+        eq(issueComments.clientRequestId, clientRequestId),
+      ));
+      if (!existing) return null;
+      const { censorUsernameInLogs } = await instanceSettings.getGeneral();
+      // Compare with the body as addComment stores an agent's text: links on
+      // a made-up host made relative first, then the current-user redaction.
+      const linkedBody = mayContainInventedHostLink(body)
+        ? relativizeInventedHostLinks(body, {
+          companyPrefix: await db.select({ issuePrefix: companies.issuePrefix }).from(companies)
+            .where(eq(companies.id, existing.companyId)).then((rows) => rows[0]?.issuePrefix ?? null),
+          ownOrigin: instancePublicOrigin(),
+        })
+        : body;
+      if (existing.body !== redactCurrentUserText(linkedBody, { enabled: censorUsernameInLogs })) {
+        throw clientRequestIdReusedError();
+      }
+      return redactIssueComment(existing, censorUsernameInLogs);
+    },
+
     removeComment: async (commentId: string, actorAgentId?: string | null) => {
       const currentUserRedactionOptions = {
         enabled: (await instanceSettings.getGeneral()).censorUsernameInLogs,
@@ -13752,6 +13996,19 @@ export function issueService(db: Db) {
           return existing;
         }
       }
+      if (actor.agentId && options?.clientRequestId && !options.proactiveChatMessage) {
+        const [existing] = await dbOrTx.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
+          eq(issueComments.authorAgentId, actor.agentId), eq(issueComments.clientRequestId, options.clientRequestId)));
+        if (existing) {
+          if (existing.body !== redactedBody) throw clientRequestIdReusedError();
+          // Throw rather than return: the caller must not repeat the side
+          // effects of the first write, and a caller-owned transaction must
+          // roll back whatever it wrote before reaching this point.
+          throw new IssueCommentClientRequestReplay(
+            redactIssueComment(existing, currentUserRedactionOptions.enabled),
+          );
+        }
+      }
       if (options?.metadata?.chatMessage && !options.proactiveChatMessage) {
         throw forbidden("Chat message provenance is server-owned");
       }
@@ -13927,7 +14184,7 @@ export function issueService(db: Db) {
             : (options?.metadata ?? null),
         );
       let comment: typeof issueComments.$inferSelect | null = null;
-      if (createdByRunId && !options?.proactiveChatMessage && !(actor.userId && options?.clientRequestId)) {
+      if (createdByRunId && !options?.proactiveChatMessage && !((actor.userId || actor.agentId) && options?.clientRequestId)) {
         const existing = await dbOrTx
           .select()
           .from(issueComments)

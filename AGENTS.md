@@ -5,6 +5,26 @@ Guidance for human and AI contributors working in this repository.
 This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
 The invariants and rules below record what has been decided so far. If you think one of them is wrong, say so and propose the change; do not work around it.
 
+## Studio fork maintenance
+
+For this downstream fork, also follow [studio/README.md](studio/README.md).
+Before changing Paperclip behavior, isolate the problem and search current
+`paperclipai/paperclip` pull requests, including open, draft, merged and closed
+work. Prefer a suitable existing PR over reimplementation; review its actual
+diff and compatibility, and preserve its source URL and commit provenance.
+Only start a custom downstream fix after a documented search finds no suitable
+upstream PR and the user explicitly approves that specific fix. An incomplete
+or unavailable search is not evidence that no PR exists. General permission to
+maintain this fork does not replace this approval. See the upstream-first policy
+in `studio/README.md` for the required evidence and integration boundaries.
+Every downstream behavior change needs a stable patch record in
+`studio/patches.json`, its reason, relevant tests and limits, and a condition for
+retirement when upstream provides an equivalent fix. Preserve the pinned
+upstream baseline and original commit provenance during upgrades.
+Use available local/LAN machines for validation. GitHub Actions is disabled on
+this fork; enabling or triggering it requires the user's explicit permission.
+Never commit production credentials, dumps, private logs or instance settings.
+
 ## 1. Purpose
 
 Paperclip is a control plane for AI-agent companies.
@@ -219,3 +239,8 @@ A change is done when all are true:
 3. Contracts are synced across db/shared/server/ui
 4. Docs updated when behavior or commands change. `doc/DEVELOPING.md` holds setup, commands, and everyday workflow only, and `doc/DATABASE.md` holds database setup and the rules for every schema change. Put a note about how a subsystem behaves in that subsystem's doc (see "More documentation" in `doc/DEVELOPING.md`), or leave it in the PR description when the code and tests already say it.
 5. PR description follows the [PR template](.github/PULL_REQUEST_TEMPLATE.md) with all sections filled in (including Model Used)
+
+## Attribution and names
+
+- A commit message or a pull request never carries an attribution line or a co-author line for a tool.
+- No assistant, chat or session name appears in the code, in comments, in commit messages, or in pull request titles and bodies.

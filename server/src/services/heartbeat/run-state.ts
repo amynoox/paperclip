@@ -5,6 +5,8 @@ import { conversationEventCondition, conversationEventColumns } from "./conversa
 import { deriveTaskKey } from "./run-preparation.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
+import { conversationCancelledRunKeepsSession } from "../cut-run-session.js";
+import { recordTaskSessionRemoved, taskSessionRemovedAfterRun } from "../task-session-removal.js";
 import fs from "node:fs/promises";
 import {
   and,
@@ -395,6 +397,8 @@ const heartbeatRunIssueControlColumns = {
     else null end`,
   runnerProfileJson: sql<Record<string, unknown> | null>`case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object'
     then jsonb_build_object('adapterDispatch', jsonb_build_object('adapterType', ${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->'adapterType'))
+      || case when ${heartbeatRuns.runnerProfileJson}->>'adapterInteractiveProtocol' = 'adapter_interactive_v1'
+        then jsonb_build_object('adapterInteractiveProtocol', 'adapter_interactive_v1') else '{}'::jsonb end
     else null end`,
 } as const;
 
@@ -500,6 +504,45 @@ export function summarizeHeartbeatRunListResultJson(input: {
   }
 
   return Object.keys(summary).length > 0 ? summary : null;
+}
+
+// Usage fields that run lists read: token counts, cost, provider and model, the
+// billing hints that decide how tokens and cost display, and the cost status and
+// ledger scope that the unpriced-cost report tells agents to read from this list
+// (UNPRICED_COST_REPORT_DESCRIPTION in routes/openapi.ts). Receipt fences,
+// per-model breakdowns and budget details stay on the single-run route, or on
+// the list with `fullUsage`.
+const HEARTBEAT_RUN_LIST_USAGE_KEYS = [
+  "inputTokens",
+  "input_tokens",
+  "outputTokens",
+  "output_tokens",
+  "cachedInputTokens",
+  "cached_input_tokens",
+  "cache_read_input_tokens",
+  "totalTokens",
+  "provider",
+  "model",
+  "billingType",
+  "accountingReceiptId",
+  "cacheAdjustedCostUsd",
+  "costUsdExact",
+  "costUsd",
+  "cost_usd",
+  "total_cost_usd",
+  "costStatus",
+  "ledgerScope",
+] as const;
+
+export function summarizeHeartbeatRunListUsageJson(
+  usage: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return usage;
+  const summary: Record<string, unknown> = {};
+  for (const key of HEARTBEAT_RUN_LIST_USAGE_KEYS) {
+    if (Object.hasOwn(usage, key)) summary[key] = usage[key];
+  }
+  return summary;
 }
 
 export function normalizeLedgerBillingType(value: unknown): BillingType {
@@ -849,6 +892,14 @@ export function shouldResetTaskSessionForWake(
 export function describeSessionResetReason(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ) {
+  // STUDIO-0097: a run that starts after a steered run a pause cut, whose engine stop is not proven.
+  const unprovenRunId = readNonEmptyString(contextSnapshot?.engineStopUnprovenRunId);
+  if (contextSnapshot?.forceFreshSession === true && unprovenRunId)
+    return `a new conversation starts in a new folder: the stop of the engine of the cut run ${unprovenRunId} is not proven`;
+  // STUDIO-0075: a continuation that would have gone on in the session of the run it continues.
+  const cutRunId = readNonEmptyString(contextSnapshot?.cutRunSessionNotKept);
+  if (contextSnapshot?.forceFreshSession === true && cutRunId)
+    return `a new conversation starts: the session of the cut run ${cutRunId} was not kept for this task (yet)`;
   if (contextSnapshot?.forceFreshSession === true)
     return "forceFreshSession was requested";
 
@@ -1668,14 +1719,37 @@ export function createHeartbeatRunState(db: Db) {
     sessionDisplayId: string | null;
     lastRunId: string | null;
     lastError: string | null;
+    /**
+     * STUDIO-0075: the write of a result that arrived after its run was settled. It is refused (null) when the
+     * task's session was last written by another run created at the same time as this one, or later. Read under the
+     * task's lock, which every session write takes: a later run cannot write between this check and this write.
+     */
+    lateResultOfRun?: { id: string; createdAt: Date };
   }) {
     return db.transaction(async (tx) => {
       const [issue] = await tx.select().from(issues).where(and(sql`${issues.id}::text = ${input.taskKey}`, eq(issues.companyId, input.companyId))).for("update");
       if (isConversation(issue)) {
         const [run] = input.lastRunId ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.lastRunId)) : [];
-        if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
+        // STUDIO-0075: a conversation keeps the session of a cancelled run (the owner's rule, cut-run-session.ts);
+        // only a run a person stopped is left aside, when the owner's switch is off. The product's own rule was that
+        // a conversation takes no session from a cancelled run. The generation rule is unchanged.
+        if ((run?.status === "cancelled" && !conversationCancelledRunKeepsSession(run))
+          || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
       }
-    const existing = await tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey))).then((rows) => rows[0] ?? null);
+    // STUDIO-0075: a session removed on purpose after this run was created never comes back with its late result
+    // (a person's reset, the session of a cut run dropped by recovery, a guard that gave the session up). The
+    // removal left its mark under this same task lock (task-session-removal.ts).
+    if (input.lateResultOfRun && await taskSessionRemovedAfterRun(tx, { companyId: input.companyId, agentId: input.agentId,
+      taskKey: input.taskKey, adapterType: input.adapterType, runId: input.lateResultOfRun.id })) return null;
+    // STUDIO-0075: a late write also locks the session row itself. Every writer of that row then waits or is seen,
+    // whether or not it takes the task's lock, and whether or not the key names a task.
+    const existingQuery = tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey)));
+    const existing = await (input.lateResultOfRun ? existingQuery.for("update") : existingQuery).then((rows) => rows[0] ?? null);
+    if (existing?.lastRunId && input.lateResultOfRun && existing.lastRunId !== input.lateResultOfRun.id) {
+      const [writer] = await tx.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, existing.lastRunId)).limit(1);
+      if (writer && writer.createdAt.getTime() >= input.lateResultOfRun.createdAt.getTime()) return null;
+    }
     // Only `agentSessions.create` opens a plugin session row, and
     // `agentSessions.close` deletes it. A run that finalizes after the plugin
     // closed its session must not re-create the row.
@@ -1720,6 +1794,8 @@ export function createHeartbeatRunState(db: Db) {
       adapterType?: string | null;
       expectedRunId?: string;
       includeIssueAliases?: boolean;
+      /** STUDIO-0075: a late result's request to forget the session; same rule as `upsertTaskSession`. */
+      lateResultOfRun?: { id: string; createdAt: Date };
     },
   ) {
     const conditions = [
@@ -1764,10 +1840,33 @@ export function createHeartbeatRunState(db: Db) {
           if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return 0;
         }
       }
+      if (opts?.taskKey && opts.lateResultOfRun) {
+        const late = opts.lateResultOfRun;
+        await tx.select({ id: issues.id }).from(issues).where(and(sql`${issues.id}::text = ${opts.taskKey}`, eq(issues.companyId, companyId))).for("update");
+        const written = await tx.select({ lastRunId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(...conditions)).for("update");
+        for (const row of written) {
+          if (!row.lastRunId || row.lastRunId === late.id) continue;
+          const [writer] = await tx.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, row.lastRunId)).limit(1);
+          if (writer && writer.createdAt.getTime() >= late.createdAt.getTime()) return 0;
+        }
+      }
       const goals = await tx.select({ id: agentTaskSessions.id }).from(agentTaskSessions)
         .where(and(...conditions, sql`${agentTaskSessions.goalStatus} is not null`, sql`${agentTaskSessions.goalStatus} <> 'complete'`)).limit(1);
       if (goals.length) await notifyExternalConversationSettlement(tx, { companyId });
-      return tx.delete(agentTaskSessions).where(and(...conditions)).returning().then((rows) => rows.length);
+      if (opts?.lateResultOfRun) return tx.delete(agentTaskSessions).where(and(...conditions)).returning().then((rows) => rows.length);
+      // STUDIO-0075: a removal made on purpose leaves its mark, so that the late result of a run created before it
+      // does not put the session back. The task's row is locked first, as every session write does: a late write
+      // either sees the mark or is deleted with the rest.
+      const aliases = opts?.taskKey ? await tx.select({ id: issues.id, identifier: issues.identifier }).from(issues)
+        .where(and(eq(issues.companyId, companyId), or(sql`${issues.id}::text = ${opts.taskKey}`,
+          opts.includeIssueAliases ? eq(issues.identifier, opts.taskKey.toUpperCase()) : sql`false`))).for("update") : [];
+      const removed = await tx.delete(agentTaskSessions).where(and(...conditions)).returning();
+      const taskKeys = opts?.taskKey ? [...new Set([opts.taskKey, ...removed.map(row => row.taskKey),
+        ...aliases.flatMap(issue => opts.includeIssueAliases ? [issue.id, ...(issue.identifier ? [issue.identifier] : [])] : [issue.id])])] : null;
+      await recordTaskSessionRemoved(tx, { companyId, agentId, taskKeys, adapterType: opts?.adapterType ?? null,
+        reason: opts?.expectedRunId ? "cleared_by_run" : "cleared" });
+      return removed.length;
     });
   }
 
@@ -1822,10 +1921,11 @@ export function createHeartbeatRunState(db: Db) {
       companyId: string,
       agentId?: string,
       limit?: number,
-      options: { summary?: boolean; offset?: number; latestFailuresOnly?: boolean } = {},
+      options: { summary?: boolean; offset?: number; latestFailuresOnly?: boolean; fullUsage?: boolean } = {},
     ) => {
       const safeForLegacyEncoding = await hasUnsafeTextProjectionDatabase();
       const summary = options.summary === true;
+      const fullUsage = options.fullUsage === true;
       const latestFailuresOnly = options.latestFailuresOnly === true;
       const offset =
         typeof options.offset === "number" &&
@@ -1959,6 +2059,7 @@ export function createHeartbeatRunState(db: Db) {
           ...rest,
           // Saved runs from earlier releases may promise a storage retry no wait owns.
           ...("error" in rest ? { error: presentStorageFailureMessage(rest) ?? null } : {}),
+          usageJson: fullUsage ? rest.usageJson : summarizeHeartbeatRunListUsageJson(rest.usageJson),
           contextSnapshot: summarizeHeartbeatRunContextSnapshot({
             issueId: contextIssueId,
             taskId: contextTaskId,

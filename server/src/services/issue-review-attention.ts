@@ -9,6 +9,7 @@ import {
   heartbeatRuns,
   issueApprovals,
   issueRecoveryActions,
+  issueRelations,
   issueThreadInteractions,
   issues,
   toolActionDeliveries,
@@ -197,6 +198,8 @@ function reviewPathLabel(
         : "Queued review wake";
     case "recovery":
       return "Open review recovery";
+    case "blocker":
+      return detail ? `Waiting on blocker ${detail}` : "Waiting on an open blocker";
   }
 }
 
@@ -657,6 +660,7 @@ export async function listIssueReviewAttentionMap(
     approvalRows,
     recoveryActionRows,
     recoveryIssueRows,
+    openBlockerRows,
     userRows,
   ] = await Promise.all([
     externalWaitsPromise,
@@ -816,6 +820,31 @@ export async function listIssueReviewAttentionMap(
       setAttrs({ "attention.read.review_liveness.row_count": combined.length });
       return combined;
     }),
+    // STUDIO-0166: an open blocker is a maintained path: resolving the last one wakes the assignee
+    // (issue_blockers_resolved). A done or cancelled blocker never wakes, so it does not count.
+    runSubPhase("blockers", async (setAttrs) => {
+      const rows = await dbOrTx
+        .select({
+          id: issueRelations.issueId,
+          companyId: issueRelations.companyId,
+          issueId: issueRelations.relatedIssueId,
+          status: issues.status,
+          identifier: issues.identifier,
+          createdAt: issueRelations.createdAt,
+        })
+        .from(issueRelations)
+        .innerJoin(issues, eq(issueRelations.issueId, issues.id))
+        .where(
+          and(
+            eq(issueRelations.companyId, companyId),
+            sql`${issueRelations.type} = 'blocks'`,
+            sql`${issueRelations.relatedIssueId} = any(${sql.param(activeReviewIds)}::uuid[])`,
+            sql`${issues.status} NOT IN ('done', 'cancelled')`,
+          ),
+        );
+      setAttrs({ "attention.read.review_liveness.row_count": rows.length });
+      return rows;
+    }),
     userIds.size > 0
       ? runSubPhase("users", async (setAttrs) => {
           const rows = await dbOrTx
@@ -882,6 +911,7 @@ export async function listIssueReviewAttentionMap(
       pendingApprovals: approvalRows,
       externalResponseWaits,
       openRecoveryIssues: recoveryPaths,
+      openBlockers: openBlockerRows,
       now: new Date(),
     };
     const findingsByIssueId = new Map(
@@ -901,6 +931,9 @@ export async function listIssueReviewAttentionMap(
     );
     const interactionAudienceById = new Map(
       interactionRows.map((row) => [row.id, row]),
+    );
+    const blockerIdentifierById = new Map(
+      openBlockerRows.map((row) => [row.id, row.identifier]),
     );
     const wakeReasonById = new Map(
       [...wakeRows, ...toolReviewContinuationPaths].map((row) => [
@@ -937,7 +970,9 @@ export async function listIssueReviewAttentionMap(
               ? (interactionKindById.get(path.ref) ?? null)
               : path.kind === "queued_wake" && path.ref
                 ? (wakeReasonById.get(path.ref) ?? null)
-                : null,
+                : path.kind === "blocker" && path.ref
+                  ? (blockerIdentifierById.get(path.ref) ?? null)
+                  : null,
           ),
           responder: path.agentId
             ? (agentNameById.get(path.agentId) ?? path.agentId)

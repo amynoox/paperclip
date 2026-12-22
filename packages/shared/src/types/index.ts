@@ -72,6 +72,7 @@ export type {
   AttentionPersonalView,
   AttentionProjectRef,
   AttentionQueueRef,
+  AttentionNotAnswerableReason,
   AttentionResolverAudience,
   AttentionSeverity,
   AttentionSortMode,
@@ -327,6 +328,7 @@ export type {
   AgentAccessState,
   AgentChainOfCommandEntry,
   AgentDetail,
+  AgentAiChainNow,
   ClearAgentErrorResponse,
   AgentPermissions,
   AgentProjectAccess,
@@ -1081,7 +1083,7 @@ export type {
   UserProfileWindowStats,
 } from "./user-profile.js";
 export type { SidebarBadges } from "./sidebar-badges.js";
-export type { SidebarOrderPreference } from "./sidebar-preferences.js";
+export type { SidebarOrderPreference, UserSidebarPreference } from "./sidebar-preferences.js";
 export { RECENT_TASKS_MAX_ENTRIES, type RecentTaskList, type RecentTaskRecord } from "./recent-tasks.js";
 export type {
   ResourceMembershipResourceType,

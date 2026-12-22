@@ -46,7 +46,7 @@ import {
   rethrowNativeCancellationLockConflict,
 } from "../native-runtime/native-cancellation-request.js";
 import { cancellationResultJson } from "../run-cancellation.js";
-import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
+import { CONTROLLER_LEASE_LOST_FAILURE_CODE, legacyControllerBootId } from "../legacy-controller-lease.js";
 import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
@@ -62,7 +62,11 @@ import {
   CONVERSATION_CONTINUATION_POLICY,
   isConversationContinuationEligible,
 } from "../conversation-continuation.js";
-import { terminalizeLegacyExecution } from "../legacy-execution-recovery.js";
+import {
+  LEGACY_DISPOSITION_SUPPRESSION_KEY,
+  isSuppressedLegacyDispositionDispatch,
+  terminalizeLegacyExecution,
+} from "../legacy-execution-recovery.js";
 import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
@@ -71,6 +75,7 @@ import {
   and,
   desc,
   eq,
+  gt,
   inArray,
   isNull,
   ne,
@@ -1178,7 +1183,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     }
     if (
       status === "cancelled" &&
-      previousStatus?.status === "queued" &&
+      // Studio (STUDIO-0016): a scheduled retry that is stopped while it waits
+      // never started either; without this proof its Stop left a no-replay hold.
+      (previousStatus?.status === "queued" || previousStatus?.status === "scheduled_retry") &&
       previousStatus.runtimeMode !== "native" &&
       !previousStatus.startedAt &&
       !previousStatus.processPid
@@ -1272,6 +1279,35 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       return { updated: false, run: previousStatus };
     }
 
+    let suppressionProof = patch?.runnerProfileJson?.[LEGACY_DISPOSITION_SUPPRESSION_KEY];
+    if (suppressionProof && previousStatus?.runtimeMode !== "legacy") {
+      const { runnerProfileJson: _legacyOnlyProof, ...nativePatch } = patch!;
+      patch = nativePatch;
+      suppressionProof = undefined;
+    }
+    if (suppressionProof) {
+      patch = { ...patch, runnerProfileJson: {
+        ...previousStatus?.runnerProfileJson,
+        [LEGACY_DISPOSITION_SUPPRESSION_KEY]: suppressionProof,
+      } };
+      if (!previousStatus || previousStatus.controllerBootId !== legacyControllerBootId
+        || fromStatuses.length !== 1 || fromStatuses[0] !== "running"
+        || !isSuppressedLegacyDispositionDispatch({ ...previousStatus, status, ...patch })) {
+        return { run: previousStatus, updated: false as const };
+      }
+    }
+    const suppressionWrite = suppressionProof ? {
+      runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) ||
+        ${JSON.stringify({ [LEGACY_DISPOSITION_SUPPRESSION_KEY]: suppressionProof })}::jsonb` as unknown as Record<string, unknown>,
+    } : {};
+    const suppressionConditions = suppressionProof ? [
+      eq(heartbeatRuns.runtimeMode, "legacy"),
+      eq(heartbeatRuns.executionStage, "dispatching"),
+      eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
+      gt(heartbeatRuns.controllerLeaseExpiresAt, sql`clock_timestamp()`),
+      isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId),
+    ] : [];
+
     if (previousStatus && (status === "cancelled" || status === "interrupted")) {
       patch = { ...patch, resultJson: cancellationResultJson(previousStatus, status, patch?.resultJson, patch?.errorCode, patch?.error) };
     }
@@ -1288,7 +1324,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     // positive bootstrap evidence. It must not hold unrelated queued messages.
     if (
       status === "cancelled" &&
-      previousStatus?.status === "queued" &&
+      // Studio (STUDIO-0016): a scheduled retry that is stopped while it waits
+      // never started either; without this proof its Stop left a no-replay hold.
+      (previousStatus?.status === "queued" || previousStatus?.status === "scheduled_retry") &&
       previousStatus.runtimeMode !== "native" &&
       !previousStatus.startedAt &&
       !previousStatus.processPid
@@ -1321,10 +1359,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             db: writer,
             run: previousStatus,
             status,
-            patch,
+            patch: { ...patch, ...suppressionWrite },
             fromStatuses,
             reconcileIfNeeded: true,
-            writeConditions: [nativeRunnerOwnershipNotHeldCondition(), ...(cancellationCondition ? [cancellationCondition] : [])],
+            writeConditions: [nativeRunnerOwnershipNotHeldCondition(), ...(cancellationCondition ? [cancellationCondition] : []), ...suppressionConditions],
           })
         : writer
             .update(heartbeatRuns)

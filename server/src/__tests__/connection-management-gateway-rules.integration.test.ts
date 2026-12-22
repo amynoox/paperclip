@@ -39,7 +39,7 @@ vi.mock("../services/chat-channels/github/webhook-recovery-work.js", async impor
     original.registerGitHubWebhookRecoveryWork(args[0], args[1], () => false) };
 });
 
-import { createConnectionManagementHarness, type ConnectionManagementLifecycle, type ConnectionManagementProviderHandler, type ConnectionManagementServer } from "./helpers/connection-management-harness.js";
+import { createConnectionManagementHarness, type ConnectionManagementFixtureOptions, type ConnectionManagementLifecycle, type ConnectionManagementProviderHandler, type ConnectionManagementServer } from "./helpers/connection-management-harness.js";
 
 // All requests traverse the assembled server and production bearer middleware.
 // No req.actor injection or special permission grants establish access.
@@ -52,7 +52,7 @@ describe("connection management gateway issuer and target rules", () => {
     server = harness.server;
     lifecycle = harness.lifecycle;
   });
-  const fixture = () => harness.fixture();
+  const fixture = (options?: ConnectionManagementFixtureOptions) => harness.fixture(options);
 
   async function legacyAgentIssuedGatewayToken(f: Awaited<ReturnType<typeof fixture>>, gatewayId: string, name: string) {
     const id = randomUUID(), token = `pcgw_${id}.${randomBytes(32).toString("base64url")}`;
@@ -63,7 +63,7 @@ describe("connection management gateway issuer and target rules", () => {
   }
 
   it.each(["block", "ask", "ask-board", "ask-revoked", "ask-rate", "ask-new-rate", "ask-new-shared-rate", "ask-new-rate-target-block", "ask-token-revoked", "ask-token-deleted", "ask-token-scope", "ask-grant-revoked", "ask-one-connection", "ask-one-connection-recovery", "ask-one-connection-revoked", "rate", "shared-rate", "target-block", "credential"] as const)("intersects gateway issuer and target rules (%s)", async mode => {
-    const f = await fixture();
+    const f = await fixture({ configuresOtherAgents: true });
     const cookie = await server.humanSession(f.userId);
     const createdTarget = await fetch(`${server.apiUrl}/api/companies/${f.companyId}/agents`, { method: "POST", headers: { cookie, origin: server.apiUrl, "Content-Type": "application/json" },
       body: JSON.stringify({ name: "Gateway target", role: "engineer", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" }, permissions: {}, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } } }) });

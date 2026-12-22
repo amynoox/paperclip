@@ -1221,7 +1221,7 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
       await denySource(() => db.update(agentWakeupRequests).set({ requestedByActorId: "another-user" }).where(eq(agentWakeupRequests.id, sourceWake.id)),
         () => db.update(agentWakeupRequests).set({ requestedByActorId: sourceWake.requestedByActorId }).where(eq(agentWakeupRequests.id, sourceWake.id)));
       for (const patch of [
-        { responsibleUserId: "another-user" }, { agentId: f.fixture.replacementAgentId },
+        { responsibleUserId: "another-user" },
         { contextSnapshot: { ...failed.contextSnapshot, issueId: randomUUID() } },
         { activeIdentityContextId: null }, { sessionIdAfter: "provider-started" }, { processPid: 999999 },
         { controllerLeaseExpiresAt: new Date(Date.now() + 60000) }, { stdoutExcerpt: "provider output" },
@@ -1230,7 +1230,23 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
       ]) {
         const restore = Object.fromEntries(Object.keys(patch).map(key => [key, failed[key as keyof typeof failed]]));
         await denySource(() => db.update(heartbeatRuns).set(patch).where(eq(heartbeatRuns.id, failed.id)),
-          () => db.update(heartbeatRuns).set(restore).where(eq(heartbeatRuns.id, failed.id)), "agentId" in patch);
+          () => db.update(heartbeatRuns).set(restore).where(eq(heartbeatRuns.id, failed.id)));
+      }
+      // STUDIO-0070 (fork): once the clicked run belongs to another agent, Retry continues the assignee's own latest
+      // run while that run is interrupted (f.runId, failed). The click is stale once the assignee's own work is finished.
+      await db.update(heartbeatRuns).set({ agentId: f.fixture.replacementAgentId }).where(eq(heartbeatRuns.id, failed.id));
+      try {
+        const continued = await request(app).post(`/api/issues/${issueId}/retry`)
+          .send({ idempotencyKey: randomUUID(), observedRunId: current!.id }).expect(202);
+        expect(continued.body).toMatchObject({ accepted: true, stale: false, observedRunId: f.runId });
+        // The continued run is a chat turn: its Retry saved a chat retry action. Both go before the next checks.
+        await db.delete(chatActions).where(and(eq(chatActions.companyId, companyId), eq(chatActions.kind, "failed_run_retry")));
+        await db.delete(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.reason, "task_retry")));
+        await denySource(() => db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.runId)),
+          () => db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.runId)), true);
+      } finally {
+        await db.update(heartbeatRuns).set({ agentId: failed.agentId }).where(eq(heartbeatRuns.id, failed.id));
       }
       const contractId = randomUUID(), resultId = randomUUID();
       await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,

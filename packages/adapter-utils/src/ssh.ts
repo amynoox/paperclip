@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { constants as fsConstants, createReadStream, createWriteStream, promises as fs } from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -7,6 +7,7 @@ import path from "node:path";
 import { pipeline, Transform } from "node:stream";
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
 import { MAX_SANDBOX_SYNC_TIMEOUT_MS, type SandboxSyncOperation, type SandboxSyncResult } from "./sandbox-managed-runtime.js";
+import { execFileText, spawnText } from "./short-command-launcher.js";
 import {
   createUnrelatedHistoryGraftCommit,
   GIT_SYNC_COMMIT_IDENTITY_ARGS,
@@ -17,6 +18,7 @@ import {
   resetLocalGitIndexToHead,
 } from "./git-workspace-sync.js";
 import type { RunProcessResult } from "./server-utils.js";
+import { isSshEngineRunId, readSshEngineProbeAnswer, sshEngineProbeScript, sshEngineRecordStep, type SshEngineAnswer } from "./ssh-engine-record.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
 
 import { mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
@@ -238,147 +240,6 @@ export function parseSshRemoteExecutionSpec(value: unknown): SshRemoteExecutionS
     strictHostKeyChecking:
       typeof parsed.strictHostKeyChecking === "boolean" ? parsed.strictHostKeyChecking : true,
   };
-}
-
-async function execFileText(
-  file: string,
-  args: string[],
-  options: {
-    timeout?: number;
-    maxBuffer?: number;
-  } = {},
-): Promise<SshCommandResult> {
-  return await new Promise<SshCommandResult>((resolve, reject) => {
-    execFile(
-      file,
-      args,
-      {
-        timeout: options.timeout ?? 15_000,
-        maxBuffer: options.maxBuffer ?? 1024 * 128,
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          reject(Object.assign(error, { stdout: stdout ?? "", stderr: stderr ?? "" }));
-          return;
-        }
-        resolve({
-          stdout: stdout ?? "",
-          stderr: stderr ?? "",
-        });
-      },
-    );
-  });
-}
-
-async function spawnText(
-  file: string,
-  args: string[],
-  options: {
-    stdin?: string;
-    timeout?: number;
-    maxBuffer?: number;
-  } = {},
-): Promise<SshCommandResult> {
-  return await new Promise<SshCommandResult>((resolve, reject) => {
-    const child = spawn(file, args, {
-      stdio: [options.stdin != null ? "pipe" : "ignore", "pipe", "pipe"],
-    });
-
-    const maxBuffer = options.maxBuffer ?? 1024 * 128;
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let timedOut = false;
-
-    const finishReject = (error: Error & { stdout?: string; stderr?: string; code?: number | null; killed?: boolean }) => {
-      if (settled) return;
-      settled = true;
-      error.stdout = stdout;
-      error.stderr = stderr;
-      error.killed = timedOut;
-      reject(error);
-    };
-
-    const append = (
-      streamName: "stdout" | "stderr",
-      chunk: unknown,
-    ) => {
-      const text = String(chunk);
-      if (streamName === "stdout") {
-        stdout += text;
-      } else {
-        stderr += text;
-      }
-      if (Buffer.byteLength(stdout, "utf8") > maxBuffer || Buffer.byteLength(stderr, "utf8") > maxBuffer) {
-        child.kill("SIGTERM");
-        finishReject(Object.assign(new Error(`Process output exceeded maxBuffer of ${maxBuffer} bytes.`), {
-          code: null,
-        }));
-      }
-    };
-
-    let killEscalation: NodeJS.Timeout | null = null;
-    const timeout = options.timeout && options.timeout > 0
-      ? setTimeout(() => {
-          timedOut = true;
-          child.kill("SIGTERM");
-          // Escalate to SIGKILL after a 5s grace window so a hung remote
-          // command that ignores SIGTERM cannot keep the child alive
-          // indefinitely.
-          killEscalation = setTimeout(() => {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // child may have already exited between the SIGTERM and the
-              // escalation — that's fine.
-            }
-          }, 5_000);
-          killEscalation.unref?.();
-        }, options.timeout)
-      : null;
-
-    const clearTimers = () => {
-      if (timeout) clearTimeout(timeout);
-      if (killEscalation) clearTimeout(killEscalation);
-    };
-
-    child.stdout?.on("data", (chunk) => {
-      append("stdout", chunk);
-    });
-    child.stderr?.on("data", (chunk) => {
-      append("stderr", chunk);
-    });
-
-    child.on("error", (error) => {
-      clearTimers();
-      finishReject(Object.assign(error, { code: null }));
-    });
-
-    child.on("close", (code, signal) => {
-      clearTimers();
-      if (settled) return;
-      settled = true;
-      if (code === 0) {
-        resolve({ stdout, stderr });
-        return;
-      }
-      reject(Object.assign(new Error(stderr.trim() || stdout.trim() || `Process exited with code ${code ?? -1}`), {
-        stdout,
-        stderr,
-        code,
-        signal,
-        killed: timedOut,
-      }));
-    });
-
-    if (options.stdin != null && child.stdin) {
-      child.stdin.on("error", (error) => {
-        child.kill("SIGTERM");
-        finishReject(Object.assign(error, { code: null }));
-      });
-      child.stdin.end(options.stdin);
-    }
-  });
 }
 
 async function runLocalGit(
@@ -751,6 +612,14 @@ async function streamLocalFileToSsh(input: {
       settled = true;
       source.destroy();
       ssh.kill("SIGTERM");
+      // A destination EPIPE usually means the remote script exited early; if
+      // it left a diagnostic on stderr, surface that instead of the bare
+      // EPIPE so the run log shows the real cause.
+      const remoteStderr = sshStderr.trim();
+      if ((error as NodeJS.ErrnoException).code === "EPIPE" && remoteStderr) {
+        reject(new Error(remoteStderr));
+        return;
+      }
       reject(error);
     };
 
@@ -761,6 +630,10 @@ async function streamLocalFileToSsh(input: {
     });
     source.on("error", fail);
     ssh.on("error", fail);
+    // pipe() does not forward destination errors: when the remote script exits
+    // early, the kernel answers our continued writes with EPIPE on ssh.stdin,
+    // which crashes the whole server process as an unhandled 'error' event.
+    ssh.stdin?.on("error", fail);
     if (input.progress) {
       input.progress.counter.on("error", fail);
       source.pipe(input.progress.counter).pipe(ssh.stdin ?? null);
@@ -1383,6 +1256,46 @@ const LOGIN_PROFILE_SOURCE_LINES = [
   'if [ -f "$HOME/.zprofile" ]; then command . "$HOME/.zprofile" >/dev/null 2>&1 || true; fi',
 ];
 
+// STUDIO-0052 (TR-999, 15 Nov 2026): `ssh` exits 255 when it cannot connect,
+// with no structured error code, so a lease probe to a sleeping or briefly
+// unreachable machine was classified as a permanent setup failure. Only here,
+// where the command is known to be `ssh`, its own connection diagnostics are
+// read and mapped to the network code they mean. Authentication, host key and
+// name resolution failures keep no code (never retried).
+export type SshConnectFailureCode = "ETIMEDOUT" | "ECONNREFUSED" | "ENETUNREACH" | "ECONNRESET" | "EAI_AGAIN";
+
+const SSH_CONNECT_FAILURES: Array<[RegExp, SshConnectFailureCode]> = [
+  [/^ssh: connect to host \S+ port \d+: (Connection|Operation) timed out$/m, "ETIMEDOUT"],
+  [/^Connection timed out during banner exchange$/m, "ETIMEDOUT"],
+  [/^ssh: connect to host \S+ port \d+: Connection refused$/m, "ECONNREFUSED"],
+  [/^ssh: connect to host \S+ port \d+: (No route to host|Network is unreachable)$/m, "ENETUNREACH"],
+  // STUDIO-0079: the connection was cut before the key exchange or the
+  // authentication ended (a link that drops while ssh connects), or the name
+  // could not be resolved for now. Nothing ran remotely in any of them.
+  // "Name or service not known" (an unknown host) keeps no code.
+  [/^(kex_exchange_identification|ssh_exchange_identification): (read: )?Connection (reset by peer|closed by remote host)$/m, "ECONNRESET"],
+  [/^Connection (closed|reset) by \S+ port \d+$/m, "ECONNRESET"],
+  [/^ssh: Could not resolve hostname \S+: Temporary failure in name resolution$/m, "EAI_AGAIN"],
+];
+
+/** The network code an `ssh` exit 255 stands for, when its stderr says the connection never happened. */
+export function sshConnectFailureCode(error: unknown): SshConnectFailureCode | null {
+  const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown } | null;
+  if (!failure || failure.code !== 255 || typeof failure.stderr !== "string") return null;
+  // Nothing may have run remotely: a remote command that printed anything is never retried.
+  if (typeof failure.stdout === "string" && failure.stdout !== "") return null;
+  for (const [pattern, code] of SSH_CONNECT_FAILURES) if (pattern.test(failure.stderr)) return code;
+  return null;
+}
+
+export function withSshConnectFailureCause(error: unknown) {
+  const code = sshConnectFailureCode(error);
+  if (code && error instanceof Error && error.cause === undefined) {
+    error.cause = Object.assign(new Error(`ssh could not connect (${code})`), { code });
+  }
+  return error;
+}
+
 export async function runSshCommand(
   config: SshConnectionConfig,
   remoteCommand: string,
@@ -1432,13 +1345,38 @@ export async function runSshCommand(
       `sh -c ${shellQuote(SSH_STDIN_COMMAND)}`,
     );
 
-    return await spawnText("ssh", sshArgs, {
-      stdin: Buffer.from(remoteScript).toString("base64") + "\n" + (options.stdin ?? ""),
-      timeout: options.timeoutMs ?? 15_000,
-      maxBuffer: options.maxBuffer ?? 1024 * 128,
-    });
+    // STUDIO-0052: the environment is left as is. Forcing a locale here would be
+    // forwarded to the machine (the default client config sends LANG and LC_*), and
+    // OpenSSH sets only LC_CTYPE itself, so its connection diagnostics stay in English.
+    try {
+      return await spawnText("ssh", sshArgs, {
+        stdin: Buffer.from(remoteScript).toString("base64") + "\n" + (options.stdin ?? ""),
+        timeout: options.timeoutMs ?? 15_000,
+        maxBuffer: options.maxBuffer ?? 1024 * 128,
+      });
+    } catch (error) {
+      throw withSshConnectFailureCause(error);
+    }
   } finally {
     await cleanup();
+  }
+}
+
+/**
+ * Asks a machine, over a connection of its own, which of these runs have no program left on it, and which left no
+ * record there. Null when the machine did not give a complete answer (silent, refused, cut): nothing is proven then.
+ * Never throws, never sends a signal.
+ */
+export async function readSshEngines(
+  config: SshConnectionConfig,
+  runIds: readonly string[],
+  options: { timeoutMs?: number } = {},
+): Promise<SshEngineAnswer | null> {
+  try {
+    const { stdout } = await runSshCommand(config, sshEngineProbeScript(runIds), { timeoutMs: options.timeoutMs });
+    return readSshEngineProbeAnswer(stdout, runIds);
+  } catch {
+    return null;
   }
 }
 
@@ -1447,6 +1385,11 @@ export async function buildSshSpawnTarget(input: {
   command: string;
   args: string[];
   env: Record<string, string>;
+  /**
+   * The run this program works for: its pid is then kept on the machine, so its end can be observed later. A caller
+   * that does not name it is still recorded when the program's own environment does (PAPERCLIP_RUN_ID).
+   */
+  runId?: string;
 }): Promise<{
   command: string;
   args: string[];
@@ -1458,6 +1401,7 @@ export async function buildSshSpawnTarget(input: {
       throw new Error(`Invalid SSH environment variable key: ${key}`);
     }
   }
+  const recordedRunId = [input.runId, input.env.PAPERCLIP_RUN_ID].find(isSshEngineRunId);
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [...auth.args];
   const envArgs = Object.entries(input.env)
@@ -1478,6 +1422,8 @@ export async function buildSshSpawnTarget(input: {
   const remoteScript = [
     ...LOGIN_PROFILE_SOURCE_LINES,
     `cd ${shellQuote(input.spec.remoteCwd)}`,
+    // Last before the exec, which keeps the pid of this shell.
+    ...(recordedRunId ? [sshEngineRecordStep(recordedRunId)] : []),
     envArgs.length > 0
       ? `exec env ${envArgs.join(" ")} ${remoteCommandParts}`
       : `exec ${remoteCommandParts}`,
@@ -1585,9 +1531,19 @@ export async function syncDirectoryToSsh(input: {
       settled = true;
       tar.kill("SIGTERM");
       ssh.kill("SIGTERM");
+      // Prefer the remote diagnostic over a bare EPIPE (see
+      // streamLocalFileToSsh).
+      const remoteStderr = sshStderr.trim();
+      if ((error as NodeJS.ErrnoException).code === "EPIPE" && remoteStderr) {
+        reject(new Error(remoteStderr));
+        return;
+      }
       reject(error);
     };
 
+    // pipe() does not forward destination errors: an early ssh exit surfaces
+    // as EPIPE on ssh.stdin and would crash the server if left unhandled.
+    ssh.stdin?.on("error", fail);
     if (progress) {
       progress.counter.on("error", fail);
       tar.stdout?.pipe(progress.counter).pipe(ssh.stdin ?? null);
@@ -1697,9 +1653,20 @@ export async function syncDirectoryFromSsh(input: {
         settled = true;
         ssh.kill("SIGTERM");
         tar.kill("SIGTERM");
+        // The EPIPE destination is the local tar, but the actual failure is
+        // usually the remote side (ssh stderr), so prefer that diagnostic
+        // over the bare EPIPE (see streamLocalFileToSsh).
+        const remoteStderr = sshStderr.trim();
+        if ((error as NodeJS.ErrnoException).code === "EPIPE" && remoteStderr) {
+          reject(new Error(remoteStderr));
+          return;
+        }
         reject(error);
       };
 
+      // pipe() does not forward destination errors: an early tar exit surfaces
+      // as EPIPE on tar.stdin and would crash the server if left unhandled.
+      tar.stdin?.on("error", fail);
       if (progress) {
         progress.counter.on("error", fail);
         ssh.stdout?.pipe(progress.counter).pipe(tar.stdin ?? null);
@@ -1806,6 +1773,8 @@ export async function restoreWorkspaceFromSshExecution(input: {
   restoreGitHistory?: boolean;
   onProgress?: RuntimeProgressSink;
   repositories?: Array<{ path: string; baselineSnapshot?: DirectorySnapshot }>;
+  /** Merge-lock wait for the copy-back into `localDir`; end-of-run callers pass END_OF_RUN_MERGE_LOCK_WAIT_MS. */
+  lockWaitMs?: number;
 }): Promise<void> {
   const remoteDir = input.remoteDir ?? input.spec.remoteCwd;
   const repositories = input.repositories ?? [];
@@ -1836,6 +1805,7 @@ export async function restoreWorkspaceFromSshExecution(input: {
       restoreGitHistory: input.restoreGitHistory,
       onProgress: input.onProgress,
       progressLabel: repository.path,
+      lockWaitMs: input.lockWaitMs,
     });
   }
   await restoreWorkspaceRootFromSsh({
@@ -1847,6 +1817,7 @@ export async function restoreWorkspaceFromSshExecution(input: {
     onProgress: input.onProgress,
     progressLabel: "workspace",
     hasProjectRepositories: repositories.length > 0,
+    lockWaitMs: input.lockWaitMs,
   });
 }
 
@@ -1859,6 +1830,7 @@ async function restoreWorkspaceRootFromSsh(input: {
   onProgress?: RuntimeProgressSink;
   progressLabel: string;
   hasProjectRepositories?: boolean;
+  lockWaitMs?: number;
 }): Promise<void> {
   const remoteDir = input.remoteDir;
   if (input.baselineSnapshot) {
@@ -1889,6 +1861,7 @@ async function restoreWorkspaceRootFromSsh(input: {
         baseline: input.baselineSnapshot,
         sourceDir: stagingDir,
         targetDir: input.localDir,
+        lockWaitMs: input.lockWaitMs,
         // Git history advances via integrateImportedGitHead; the working tree
         // still comes from the remote file snapshot so dirty remote edits win.
         beforeApply: importedHead
@@ -1951,13 +1924,44 @@ async function restoreWorkspaceRootFromSsh(input: {
   });
 }
 
+// STUDIO-0079 (TR-2093, 20 Nov 2026): the lease probe of an ssh environment
+// was killed by its own local timeout, 16 s after it started, with nothing on
+// stderr: `ssh` neither answered nor gave up. It never exited, so there was no
+// exit 255 and no diagnostic to read, and the run was a permanent setup
+// failure. For the lease probe only, whose command creates
+// the workspace folder and prints its path (safe to run again), a local
+// timeout that printed nothing is a network failure too.
+export function sshLeaseProbeFailureCode(error: unknown): SshConnectFailureCode | null {
+  const connect = sshConnectFailureCode(error);
+  if (connect) return connect;
+  const failure = error as { code?: unknown; killed?: unknown; stdout?: unknown } | null;
+  if (!failure || failure.killed !== true) return null;
+  if (failure.code !== null && failure.code !== undefined) return null;
+  // The probe prints the folder it reached: any output means it answered.
+  if (typeof failure.stdout === "string" && failure.stdout !== "") return null;
+  return "ETIMEDOUT";
+}
+
+export function withSshLeaseProbeFailureCause(error: unknown) {
+  const code = sshLeaseProbeFailureCode(error);
+  if (code && error instanceof Error && error.cause === undefined) {
+    error.cause = Object.assign(new Error(`ssh lease probe got no answer (${code})`), { code });
+  }
+  return error;
+}
+
 export async function ensureSshWorkspaceReady(
   config: SshConnectionConfig,
 ): Promise<{ remoteCwd: string }> {
-  const result = await runSshCommand(
-    config,
-    `mkdir -p ${shellQuote(config.remoteWorkspacePath)} && cd ${shellQuote(config.remoteWorkspacePath)} && pwd`,
-  );
+  let result: SshCommandResult;
+  try {
+    result = await runSshCommand(
+      config,
+      `mkdir -p ${shellQuote(config.remoteWorkspacePath)} && cd ${shellQuote(config.remoteWorkspacePath)} && pwd`,
+    );
+  } catch (error) {
+    throw withSshLeaseProbeFailureCause(error);
+  }
   return {
     remoteCwd: result.stdout.trim(),
   };

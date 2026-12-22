@@ -12119,11 +12119,12 @@ describe("native warm session supervision", () => {
             expect(compact).toMatchObject({ materializationRunId, cleanupPending: false });
             expect(compact?.baseline).toBeUndefined();
             await expect(access(originalRoot)).rejects.toMatchObject({ code: "ENOENT" });
-            if (ending === "claim-edit") expect(await readFile(join(canonical, "AGENTS.md"), "utf8")).toBe("Remote edit before next claim\n");
+            // STUDIO-0055: a run never saves its own entry file; its edit is set aside and the published entry stays.
+            if (ending === "claim-edit") expect(await readFile(join(canonical, "AGENTS.md"), "utf8")).toBe("Retain this exact directory.\n");
             if (ending === "claim-add") expect(await readFile(join(canonical, "memory.txt"), "utf8")).toBe("Remote addition before next claim\n");
             if (ending === "claim-remove") await expect(access(join(canonical, "optional-memory.txt"))).rejects.toMatchObject({ code: "ENOENT" });
             if (ending === "claim-remove-entry") {
-              expect((await copies.get(companyId, runId))!).toMatchObject({ state: "unavailable", errorCode: "AGENT_FILES_SAVE_FAILED" });
+              expect((await copies.get(companyId, runId))!).toMatchObject({ state: "unchanged", errorCode: null });
               expect(await readFile(join(canonical, "AGENTS.md"), "utf8")).toBe("Retain this exact directory.\n");
             }
             if (ending === "claim-canonical") expect(await readFile(join(canonical, "AGENTS.md"), "utf8")).toBe("Canonical edit before next claim\n");

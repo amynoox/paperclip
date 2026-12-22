@@ -825,6 +825,7 @@ export async function probeClaudeAcpSandboxLogin(input: {
     parsed: parsedStream.resultJson,
     stdout: probe.stdout,
     stderr: probe.stderr,
+    processFailed: (probe.exitCode ?? 1) !== 0,
   });
   if (loginMeta.requiresLogin) {
     return buildAcpAuthMissingChecks({ targetIsSandbox, loginUrl: loginMeta.loginUrl });

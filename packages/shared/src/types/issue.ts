@@ -536,7 +536,8 @@ export type IssueReviewAttentionPathKind =
   | "human_reviewer"
   | "active_run"
   | "queued_wake"
-  | "recovery";
+  | "recovery"
+  | "blocker";
 
 export interface IssueReviewAttentionPath {
   kind: IssueReviewAttentionPathKind;
@@ -714,6 +715,8 @@ export interface IssueScheduledRetry {
   scheduledRetryAt: Date | string | null;
   scheduledRetryAttempt: number;
   scheduledRetryReason: string | null;
+  /** Studio (STUDIO-0079): `ssh` while the retry waits for the machine of an `ssh` environment to answer again. */
+  waitingForEnvironmentDriver?: string | null;
   retryExhaustedReason?: string | null;
   error?: string | null;
   errorCode?: string | null;
@@ -1196,7 +1199,7 @@ export interface IssueComment {
   updatedAt: Date;
 }
 
-export type IssueQueuedCommentProtocol = "paperclip_runner_v1" | "legacy";
+export type IssueQueuedCommentProtocol = "paperclip_runner_v1" | "adapter_interactive_v1" | "legacy";
 export type IssueQueuedCommentQueueState = "deferred" | "queued";
 export type IssueQueuedCommentSteeringDisposition =
   | "available"
@@ -1494,7 +1497,11 @@ export interface AskUserQuestionsPayload {
   questionSet?: PaperclipQuestionSetPayload;
   /** Correlates a recovered interaction with the live runtime request it replaces. */
   runtimeRequestId?: string | null;
+  /** STUDIO-0128: a card a role addresses to a person: a decision, or a technical gesture a role can do. */
+  nature?: IssueThreadInteractionNature;
 }
+
+export type IssueThreadInteractionNature = "decision" | "technical_gesture";
 
 export interface AskUserQuestionsAnswer {
   questionId: string;
@@ -1694,6 +1701,8 @@ export interface RequestConfirmationPayload {
   toolAction?: RequestConfirmationToolActionPayload;
   secretProposal?: RequestConfirmationSecretProposalPayload;
   connectionAuthorization?: RequestConfirmationConnectionAuthorizationPayload;
+  /** STUDIO-0128: see AskUserQuestionsPayload.nature. */
+  nature?: IssueThreadInteractionNature;
 }
 
 export interface RequestCheckboxConfirmationOption {

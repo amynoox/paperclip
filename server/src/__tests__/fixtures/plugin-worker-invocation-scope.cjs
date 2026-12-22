@@ -29,7 +29,13 @@ function sendNestedHostRequest(originalRequest, invocationId) {
         workspaceId: originalRequest.params.operation.source.id,
       }
     : hostMethod === "state.get"
-    ? {
+    ? params.nestedScopeKind === "instance"
+      ? {
+          scopeKind: "instance",
+          namespace: params.namespace || "ns",
+          stateKey: params.stateKey || "key",
+        }
+      : {
         // Company-scoped state key — the shape a proactive gateway loop uses
         // (ctx.state.get with scopeKind "company"). The host derives the
         // requested company from scopeId, not companyId.
@@ -37,6 +43,15 @@ function sendNestedHostRequest(originalRequest, invocationId) {
         scopeId: requestedCompanyId,
         namespace: params.namespace || "ns",
         stateKey: params.stateKey || "key",
+      }
+    : hostMethod === "db.query" || hostMethod === "db.execute"
+    ? {
+        // The plugin's own database: SQL and parameters only (STUDIO-0017).
+        // nestedCompanyId adds a top-level company to prove that a call naming
+        // a company keeps the ordinary proactive rule.
+        sql: params.sql || "select 1",
+        params: [],
+        ...(params.nestedCompanyId ? { companyId: params.nestedCompanyId } : {}),
       }
     : hostMethod === "events.subscribe"
     ? {
@@ -110,13 +125,24 @@ rl.on("line", (line) => {
       id: message.id,
       result: {
         ok: true,
-        supportedMethods: ["getData", "performAction", "resourceLifecycle", "workspaceOperation", "workspacePrepare", "executeTool"],
+        supportedMethods: ["getData", "performAction", "resourceLifecycle", "workspaceOperation", "workspacePrepare", "executeTool", "runJob"],
       },
     });
     return;
   }
 
-  if (["getData", "performAction", "resourceLifecycle", "workspaceOperation", "workspacePrepare", "executeTool"].includes(method)) {
+  if (method === "onEvent" && !message.id) {
+    if (message.paperclipInvocation?.id) {
+      send({
+        jsonrpc: "2.0",
+        method: "paperclip.invocationSettled",
+        params: { invocationId: message.paperclipInvocation.id },
+      });
+    }
+    return;
+  }
+
+  if (["getData", "performAction", "resourceLifecycle", "workspaceOperation", "workspacePrepare", "executeTool", "runJob"].includes(method)) {
     sendNestedHostRequest(message, message.paperclipInvocation?.id);
     return;
   }

@@ -92,6 +92,7 @@ import {
 } from "../secrets.js";
 import { createToolGatewayService } from "../tool-gateway.js";
 import { toolAccessService } from "../tool-access.js";
+import { legacyPluginConnectionIdsWithheldForRun, pluginConnectionIdentity } from "../plugin-connector-runtime.js";
 import {
   buildDocumentReviewContext,
   buildPlanReviewContext,
@@ -181,6 +182,7 @@ const ISSUE_RESPONSIBLE_USER_WAKE_REASONS = new Set([
   "issue_blockers_resolved",
   "issue_children_completed",
   "issue_blocker_stalled",
+  "issue_coordination_requested",
   "issue_status_changed",
   "issue_tree_restored",
   "issue_recovery_action_restored",
@@ -987,9 +989,14 @@ export async function buildPaperclipRuntimeMcpServers(input: {
         identityContextId: runIdentity?.activeIdentityContextId,
       })).map(tool => tool.connectionId))
     : new Set<string>();
+  // STUDIO-0012: a task outside standard work mode gets no legacy plugin connection (its plugin tools are withheld).
+  const withheldLegacyPluginConnectionIds = await legacyPluginConnectionIdsWithheldForRun(input.db, {
+    companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId,
+  }, resolvedInstalledConnections);
   const assignedConnections = resolvedInstalledConnections.filter(
     (connection) =>
       permittedConnectionIds.has(connection.id) &&
+      !withheldLegacyPluginConnectionIds.has(connection.id) &&
       connection.status === "active" &&
       connection.enabled &&
       ((Boolean(runIdentity?.activeIdentityContextId) &&
@@ -1012,6 +1019,23 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   const assignedTools = effective.allowedTools.filter((tool) =>
     assignedConnectionIds.has(tool.connectionId),
   );
+  // A legacy top-level plugin tool is called by its namespaced name
+  // (`<pluginKey>:<tool>`) and carries no connection or catalog entry, so the
+  // connection and catalog selectors of the run's profile below never match
+  // it. Name each action this agent may use on a legacy plugin connection, so
+  // the run's gateway allows the same tools as before plugin connectors. The
+  // names derive from the assigned catalog entries and connections, which the
+  // assignment digest already covers; the connector's own action rules still
+  // apply at each call.
+  const legacyPluginKeys = new Map<string, string>();
+  for (const connection of assignedConnections) {
+    const identity = pluginConnectionIdentity({ transport: connection.transport, config: connection.config ?? {} });
+    if (identity?.legacyTools) legacyPluginKeys.set(connection.id, identity.pluginKey);
+  }
+  const legacyPluginToolNames = [...new Set(assignedTools.flatMap((tool) => {
+    const pluginKey = legacyPluginKeys.get(tool.connectionId);
+    return pluginKey ? [`${pluginKey}:${tool.toolName}`] : [];
+  }))].sort();
   const service = createToolGatewayService(input.db);
   if (assignedConnections.length === 0) {
     await service.recordRuntimeMcpDeliveryDiagnostic({
@@ -1064,6 +1088,11 @@ export async function buildPaperclipRuntimeMcpServers(input: {
         .map((entry) => entry.connectionId!),
     );
     const entries = [
+      ...legacyPluginToolNames.map((toolName) => ({
+        selectorType: "tool_name" as const,
+        effect: "include" as const,
+        toolName,
+      })),
       ...assignedConnections
         .filter((connection) => fullConnectionIds.has(connection.id))
         .map((connection) => ({
@@ -1207,9 +1236,11 @@ export async function buildPaperclipRuntimeMcpServers(input: {
       subjectType: "heartbeat_run",
       subjectId: input.runId,
       clientLabel: `${input.agent.name} heartbeat run`,
-      ownerNote: `Short-lived runtime MCP token for heartbeat run ${input.runId}.`,
+      ownerNote: `Run-scoped runtime MCP token for heartbeat run ${input.runId}.`,
       allowedActions: ["tools/list", "tools/call"],
-      expiresAt: new Date(Date.now() + 60 * 60 * 1_000),
+      // Long tasks retain their original credential. Terminal revocation and
+      // current run/permission checks still apply; this is only an expiry cap.
+      expiresAt: new Date(Date.now() + 4 * 24 * 60 * 60 * 1_000),
     },
     actor: { agentId: input.agent.id },
   });
@@ -1518,7 +1549,7 @@ export async function createManagedMcpRunConfig(input: {
   if (gateways.length === 0) return null;
 
   const service = createToolGatewayService(input.db);
-  const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+  const expiresAt = new Date(Date.now() + 4 * 24 * 60 * 60 * 1000);
   const managedGateways: ManagedMcpGatewayRunConfig["gateways"] = [];
   for (const gateway of gateways) {
     const token = await service.createNamedGatewayToken({
@@ -1529,7 +1560,7 @@ export async function createManagedMcpRunConfig(input: {
         subjectType: "heartbeat_run",
         subjectId: input.runId,
         clientLabel: `${input.agent.name} managed local adapter`,
-        ownerNote: `Short-lived Paperclip-managed MCP token for heartbeat run ${input.runId}.`,
+        ownerNote: `Run-scoped Paperclip-managed MCP token for heartbeat run ${input.runId}.`,
         allowedActions: ["tools/list", "tools/call"],
         expiresAt,
       },
@@ -1859,6 +1890,29 @@ export function mergeCoalescedContextSnapshot(
     ...existing,
     ...incoming,
   };
+  // STUDIO-0063: a dependency-resolved wake admitted with the issue ready, merged into a bounded run still waiting
+  // (a person's comment run queued while the issue was blocked), makes it a run of the ready issue: the bounded mode
+  // and its blocker snapshot go, so the run works the issue and can settle the held comments it carries.
+  // Only for a run that has not started (the callers pass preserveExistingInteractionContinuation for a queued or
+  // scheduled run): a started run keeps the mode and the hand-over it was started with, since its engine never sees
+  // what a later wake computed; that hand-over stays due and the next run (or the backstop) delivers it.
+  const targetNotStarted = options.preserveExistingInteractionContinuation === true;
+  if (!targetNotStarted) {
+    for (const key of ["heldDependencyCommentIds", "heldDependencyOlderCount", "heldDependencyReason", "heldDependencyHandoverAt"]) {
+      if (key in existing) merged[key] = existing[key]; else delete merged[key];
+    }
+  }
+  if (
+    targetNotStarted &&
+    existing.dependencyBlockedInteraction === true &&
+    incoming.dependencyBlockedInteraction !== true &&
+    readNonEmptyString(incoming.wakeReason) === "issue_blockers_resolved"
+  ) {
+    delete merged.dependencyBlockedInteraction;
+    delete merged.unresolvedBlockerIssueIds;
+    delete merged.unresolvedBlockerCount;
+    delete merged.unresolvedBlockerSummaries;
+  }
   // Only executeRun can mint this proof. Coalescence may retain an unchanged
   // admitted proof, but must never accept a new marker from an incoming wake.
   delete merged[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
@@ -2404,7 +2458,19 @@ export async function buildPaperclipWakePayload(input: {
   simplifiedEnglishInteractions?: boolean;
 }) {
   const executionStage = parseObject(input.contextSnapshot.executionStage);
-  const commentIds = extractWakeCommentIds(input.contextSnapshot);
+  const wakeCommentIds = extractWakeCommentIds(input.contextSnapshot);
+  // STUDIO-0063: agent comments the assignee may not have seen (held while the issue waited on its blockers), handed
+  // over by the run that can act on them. Shown like the wake's own comments, after them: the latest 20; the count of
+  // older ones (heldDependencyOlderCount) is written in the payload and marks it truncated, so the agent reads the
+  // thread.
+  const allHeldDependencyCommentIds = (Array.isArray(input.contextSnapshot.heldDependencyCommentIds)
+    ? input.contextSnapshot.heldDependencyCommentIds : [])
+    .map((id) => readNonEmptyString(id)).filter((id): id is string => Boolean(id) && !wakeCommentIds.includes(id!));
+  const heldDependencyCommentIds = allHeldDependencyCommentIds.slice(-20);
+  const heldDependencyOlderCount = allHeldDependencyCommentIds.length - heldDependencyCommentIds.length
+    + (typeof input.contextSnapshot.heldDependencyOlderCount === "number" && input.contextSnapshot.heldDependencyOlderCount > 0
+      ? Math.floor(input.contextSnapshot.heldDependencyOlderCount) : 0);
+  const commentIds = [...wakeCommentIds, ...heldDependencyCommentIds];
   const annotationCommentId = readNonEmptyString(
     input.contextSnapshot.annotationCommentId,
   );
@@ -2452,9 +2518,14 @@ export async function buildPaperclipWakePayload(input: {
   )
     return null;
 
-  const commentRows = input.wakeCommentRows
-    ? input.wakeCommentRows.filter(row => row.companyId === input.companyId && (!issueId || row.issueId === issueId) && commentIds.includes(row.id))
-    : await readHeartbeatWakeComments(input.db, input.companyId, issueId, commentIds);
+  const commentRows = [
+    ...(input.wakeCommentRows
+      ? input.wakeCommentRows.filter(row => row.companyId === input.companyId && (!issueId || row.issueId === issueId) && wakeCommentIds.includes(row.id))
+      : await readHeartbeatWakeComments(input.db, input.companyId, issueId, wakeCommentIds)),
+    ...(heldDependencyCommentIds.length
+      ? await readHeartbeatWakeComments(input.db, input.companyId, issueId, heldDependencyCommentIds)
+      : []),
+  ];
 
   const commentsById = new Map(
     commentRows.map((comment) => [comment.id, comment]),
@@ -2753,6 +2824,7 @@ export async function buildPaperclipWakePayload(input: {
     : null;
   const payloadTruncated =
     truncated ||
+    heldDependencyOlderCount > 0 ||
     issueDescriptionTruncated ||
     planReviewContext?.truncated === true ||
     documentReviewContext?.truncated === true;
@@ -2778,6 +2850,14 @@ export async function buildPaperclipWakePayload(input: {
   const recoveryStillActive = recoveryAction
     ? ["active", "escalated"].includes(recoveryAction.status)
     : !recoveryActionId && Boolean(recoveryCause);
+  // STUDIO-0044: a disposition repair is addressed to the task's own owner,
+  // who stays responsible for the work. The recovery contract ("recover, do
+  // not do the work, hand back to the original assignee") is written for an
+  // agent recovering someone else's task; given to the owner (production
+  // TR-825, 14 Nov 2026) it left no way forward but a Board manual review. The
+  // "Task disposition repair" block (attempt, instruction) still reaches it.
+  const ownerDispositionRepair = recoveryAction?.kind === "deliberate_wait_without_target" &&
+    Boolean(input.agentId) && recoveryAction.ownerAgentId === input.agentId;
   const originalAssigneeId =
     recoveryAction?.returnOwnerAgentId ??
     recoveryAction?.previousOwnerAgentId ??
@@ -2833,7 +2913,7 @@ export async function buildPaperclipWakePayload(input: {
           commentIds: externalChatProvider === "github" ? commentIds : [] })
       : [],
     recovery:
-      recoveryStillActive
+      recoveryStillActive && !ownerDispositionRepair
         ? {
             cause: recoveryAction?.cause ?? recoveryCause,
             failureSummary: readNonEmptyString(recoveryEvidence.failureSummary),
@@ -2902,6 +2982,7 @@ export async function buildPaperclipWakePayload(input: {
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
     blockerStall: input.contextSnapshot.blockerStall ?? null,
+    coordinationRun: input.contextSnapshot.coordinationRun ?? null,
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??
       (input.contextSnapshot.legacyDispositionEpisode ? {
@@ -3000,6 +3081,16 @@ export async function buildPaperclipWakePayload(input: {
       cutCommentIds,
       cutAttachmentCount,
     },
+    ...(allHeldDependencyCommentIds.length > 0 ? {
+      heldDependencyComments: {
+        heldCount: heldDependencyCommentIds.length + heldDependencyOlderCount,
+        shownCount: heldDependencyCommentIds.length,
+        olderInThreadCount: heldDependencyOlderCount,
+        note: input.contextSnapshot.heldDependencyReason === "reassignment"
+          ? "Comments from other agents written on this issue before you took it over, since your last completed run on it."
+          : "Comments from other agents written while this issue waited on its blockers, since your last completed run on it.",
+      },
+    } : {}),
     truncated: payloadTruncated,
     fallbackFetchNeeded: payloadTruncated || missingCommentCount > 0,
   };

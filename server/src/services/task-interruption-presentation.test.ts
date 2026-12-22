@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { projectTaskInterruption } from "./task-interruption-presentation.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
+import { scheduledRetrySuppressionReceipt } from "./suppressed-scheduled-retry.js";
 
 const issue = { id: "task", companyId: "11111111-1111-4111-8111-111111111111", status: "blocked", assigneeAgentId: "agent", projectId: "22222222-2222-4222-8222-222222222222" };
 const run = { id: "run", agentId: "agent", status: "failed", scheduledRetryAt: null,
@@ -82,6 +83,15 @@ describe("queued dependency wait presentation", () => {
     expect(projectTaskInterruption(issue, { run: dispatchedWait, agent, paused: false, approval: false }))
       .toMatchObject({ state: "resolved", canRetry: false });
     expect(projectTaskInterruption(issue, { run: { ...dispatchedWait, startedAt: new Date() }, agent, paused: false, approval: false }))
+      .toMatchObject({ state: "failed", canRetry: true });
+  });
+
+  it("keeps a scheduled retry refused for open blockers out of the failed-attempt UI", () => {
+    const refusedRetry = { ...waitingRun, resultJson: { ...scheduledRetrySuppressionReceipt("issue_dependencies_blocked"),
+      cancellation: { source: "unknown", expected: false } } };
+    expect(projectTaskInterruption(issue, { run: refusedRetry, agent, paused: false, approval: false }))
+      .toMatchObject({ state: "resolved", canRetry: false });
+    expect(projectTaskInterruption(issue, { run: { ...refusedRetry, startedAt: new Date() }, agent, paused: false, approval: false }))
       .toMatchObject({ state: "failed", canRetry: true });
   });
 
@@ -726,6 +736,20 @@ describe("automatic scheduled retry", () => {
           .toMatchObject({ state: "working", canRetry: false });
       }
     });
+
+  // STUDIO-0079: the wait for an ssh machine is a scheduled retry people can bring forward; other providers wait quietly.
+  it("shows the wait for an ssh environment with its next try and a Retry, and that of another provider as working", () => {
+    const wait = (provider: string) => ({ ...scheduled, scheduledRetryReason: "environment_provider_wait", environmentProviderWaitName: "Infra server",
+      resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider, phase: "startup", category: "timeout",
+        message: "The provider for \"Infra server\" was temporarily unavailable.", retryability: "transient" } } });
+    const project = (provider: string, dueAt = now + 60_000) => projectTaskInterruption(issue, { run: { ...wait(provider), scheduledRetryAt: new Date(dueAt) },
+      agent, paused: false, approval: false }, now);
+    expect(project("ssh")).toMatchObject({ state: "retry_scheduled", responsibility: "system", canRetry: true,
+      nextRetryAt: new Date(now + 60_000).toISOString(), providerFailure: { provider: "ssh", message: expect.stringContaining("Infra server") } });
+    expect(project("ssh")).not.toHaveProperty("retryWait");
+    expect(project("ssh", now - 1_000)).toMatchObject({ state: "working", canRetry: false });
+    expect(project("daytona")).toMatchObject({ state: "working", canRetry: false, retryWait: { reason: "environment_provider_wait" } });
+  });
 
   it("offers Retry once the scheduled retry is past due with nothing else pending", () => {
     expect(projectTaskInterruption(issue, { run: { ...scheduled, scheduledRetryAt: new Date(now - 10 * 60_000) }, agent,

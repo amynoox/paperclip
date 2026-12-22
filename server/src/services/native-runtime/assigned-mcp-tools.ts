@@ -141,7 +141,15 @@ async function admitAssignedToolSchema(key: string, schema: Record<string, unkno
   return outcome.ok ? { ok: true, schema: canonicalToolInputSchema(schema)!.schema } : outcome;
 }
 
-type AssignedTool = Readonly<{ name: string; displayName: string; description: string; risk: ToolGatewayDescriptor["risk"] }>;
+type AssignedTool = Readonly<{ name: string; displayName: string; description: string; risk: ToolGatewayDescriptor["risk"]; providerType: ToolGatewayDescriptor["providerType"] }>;
+
+/**
+ * STUDIO-0012: outside standard work mode only read tools are offered, and never a plugin tool: a plugin tool's read
+ * risk is inferred from its name, so plugin tools serve only tasks in standard work mode.
+ */
+function servesRestrictedMode(tool: Pick<ToolGatewayDescriptor, "risk" | "providerType">): boolean {
+  return tool.risk === "read" && tool.providerType !== "paperclip_plugin";
+}
 type AssignedCatalogTool = Readonly<{ tool: AssignedTool; schema: Readonly<Record<string, unknown>>; definition: Readonly<ToolDefinition> }>;
 type AssignedCatalog = Readonly<{
   identity: string;
@@ -336,7 +344,7 @@ async function buildAssignedCatalog(identity: string, listing: readonly Assigned
   return Object.freeze({
     identity, bytes, tools,
     definitions: Object.freeze(entries.map(entry => entry.definition)),
-    readDefinitions: Object.freeze(entries.filter(entry => entry.tool.risk === "read").map(entry => entry.definition)),
+    readDefinitions: Object.freeze(entries.filter(entry => servesRestrictedMode(entry.tool)).map(entry => entry.definition)),
     unavailable: deepFreeze(unavailable),
     unchecked: Object.freeze(unchecked),
   });
@@ -389,7 +397,7 @@ function createSessionRelease(key: string, holder: SharedCatalogEntry) {
 
 async function resolveAssignedCatalog(companyId: string | undefined, listing: readonly AssignedListingEntry[]) {
   const identity = JSON.stringify([companyId ?? null, listing.map(entry =>
-    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest])]);
+    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.tool.providerType, entry.digest])]);
   if (!companyId) {
     return {
       catalog: await buildAssignedCatalog(identity, listing),
@@ -459,7 +467,7 @@ export async function createAssignedMcpTools(input: {
     const serialized = JSON.stringify(raw);
     listing.push({
       name, raw, bytes: Buffer.byteLength(serialized, "utf8"), digest: sha256(serialized),
-      tool: Object.freeze({ name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk }),
+      tool: Object.freeze({ name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk, providerType: descriptor.providerType }),
     });
   }
   const { catalog, key: catalogKey, release, drop } = await resolveAssignedCatalog(input.companyId, listing);
@@ -474,7 +482,8 @@ export async function createAssignedMcpTools(input: {
         "assigned MCP tools whose input schema is over the compile budget are offered only through assigned-tool search");
     }
   }
-  const permits = (tool: Pick<ToolGatewayDescriptor, "risk">, mode: WorkMode = input.workMode ?? "standard") => mode === "standard" || tool.risk === "read";
+  const permits = (tool: Pick<ToolGatewayDescriptor, "risk" | "providerType">, mode: WorkMode = input.workMode ?? "standard") =>
+    mode === "standard" || servesRestrictedMode(tool);
   const overlong = [...tools.values()]
     .filter(entry => permits(entry.tool) && Buffer.byteLength(String(entry.definition.description ?? ""), "utf8") > RUNNER_TOOL_DESCRIPTION_MAX_BYTES)
     .map(entry => entry.tool.name);
@@ -626,8 +635,18 @@ export async function createAssignedMcpTools(input: {
       }
       // The gateway normally throws provider errors. Keep a malformed or older
       // provider response from being reported as successful through PRP.
-      if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
-        throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
+      const toolResult = result.result;
+      if (toolResult && typeof toolResult === "object" && (
+        ("isError" in toolResult && toolResult.isError === true) ||
+        ("error" in toolResult && typeof toolResult.error === "string")
+      )) {
+        // STUDIO-0014: a plugin tool reports its failure as a string `error` in
+        // its own result. The runner gets the plugin's bare message (or a
+        // generic one) as a 502 tool error, as before.
+        if ("error" in toolResult && typeof toolResult.error === "string") {
+          throw new ToolGatewayHttpError(502, toolResult.error.length > 0 ? toolResult.error : "The assigned tool returned an error.", "tool_error");
+        }
+        throw toolReportedError({ ...toolResultErrorDetails(toolResult as Record<string, unknown>), paperclipRefusal: undefined });
       }
       return result.result;
     },

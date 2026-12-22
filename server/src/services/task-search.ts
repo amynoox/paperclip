@@ -156,6 +156,8 @@ export type TaskSearchCtesOptions = {
    * that do not inspect `comment_match`/`document_match` on fuzzy fallback rows.
    */
   literalCandidateIds?: readonly string[];
+  /** STUDIO-0102: a reader that may not read documents does not search in them either (a project commenter key). */
+  excludeDocuments?: boolean;
 };
 
 export function taskSearchIssueBitmask(search: TaskSearch): SQL<number> {
@@ -174,10 +176,13 @@ export function taskSearchContextMaskQueries(
   options?: {
     includeContext?: boolean;
     literalCandidateIds?: readonly string[];
+    /** STUDIO-0102: false for a reader that may not read documents. */
+    includeDocuments?: boolean;
   },
 ): { comments: SQL; documents: SQL } {
   const n = search.tokens.length;
   const includeContext = options?.includeContext !== false;
+  const includeDocuments = options?.includeDocuments !== false;
   const literalCandidateIds = options?.literalCandidateIds;
   const commentIssueGuard = literalCandidateIds !== undefined
     ? literalCandidateIds.length === 0
@@ -208,7 +213,7 @@ export function taskSearchContextMaskQueries(
         sql` UNION ALL `,
       );
 
-  const documentHits = !includeContext || n === 0 || literalCandidateIds?.length === 0
+  const documentHits = !includeContext || !includeDocuments || n === 0 || literalCandidateIds?.length === 0
     ? sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`
     : sql.join(
         search.patterns.map((_, index) => sql`
@@ -320,6 +325,7 @@ export function taskSearchCtes(
   const { comments, documents } = taskSearchContextMaskQueries(companyId, search, {
     includeContext,
     literalCandidateIds,
+    includeDocuments: options?.excludeDocuments !== true,
   });
 
   const titleTerms = taskSearchTitleTerms(search);

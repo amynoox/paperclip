@@ -86,6 +86,10 @@ import {
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import {
+  RESPONSIVE_ACTION_BUTTON_CLASS,
+  RESPONSIVE_ACTION_ROW_CLASS,
+} from "./responsive-actions";
 
 const TAKEOVER_TEXTAREA_CLASS =
   "min-h-16 resize-y border-0 bg-muted/35 text-sm shadow-none focus-visible:ring-0 focus-visible:ring-offset-0";
@@ -207,7 +211,8 @@ function InteractionShell({
   const title = (
     <div className="flex min-w-0 items-center gap-2">
       <Icon aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
-      <strong className="min-w-0 truncate text-sm font-medium text-foreground">
+      {/* STUDIO-0113: the whole title wraps on a phone instead of ending in an ellipsis. */}
+      <strong className="min-w-0 text-sm font-medium text-foreground [overflow-wrap:anywhere]">
         {interaction.title ?? kind.fallbackTitle}
       </strong>
       {interaction.kind === "request_confirmation" &&
@@ -229,7 +234,10 @@ function InteractionShell({
   return (
     <article
       className={cn(
-        "overflow-hidden",
+        // STUDIO-0133: docked above the input the card clips without becoming
+        // a scroll box (overflow: clip), so its answer row sticks to the
+        // bottom of the docked card's scroll, not to the end of this article.
+        presentation === "takeover" ? "overflow-clip" : "overflow-hidden",
         presentation === "timeline" &&
           "rounded-md border border-border bg-card/60",
       )}
@@ -294,12 +302,18 @@ function ActionRow({
   children: ReactNode;
   hint?: string | null;
 }) {
+  // STUDIO-0133: docked above the input, the answer buttons stay at the bottom
+  // of the card while its content scrolls.
+  const docked = useTaskChatComposerTakeoverActions() != null;
   return (
-    <div className="mt-3 flex flex-wrap items-center gap-2">
+    <div
+      className={cn("mt-3", RESPONSIVE_ACTION_ROW_CLASS, docked && "sticky bottom-0 z-10 bg-card py-1")}
+      data-testid="interaction-action-row"
+    >
       {hint ? (
         <span className="mr-auto text-xs text-muted-foreground">{hint}</span>
       ) : (
-        <span className="mr-auto" />
+        <span className="mr-auto hidden sm:block" />
       )}
       {children}
     </div>
@@ -350,14 +364,14 @@ function CompactTarget({
         href={href}
         target={target.type === "issue_attachment" ? "_blank" : undefined}
         rel={target.type === "issue_attachment" ? "noreferrer" : undefined}
-        className="inline-flex rounded-sm border border-border px-2 py-0.5 font-mono text-xs text-foreground hover:bg-muted/60"
+        className="inline-flex max-w-full rounded-sm border border-border px-2 py-0.5 font-mono text-xs text-foreground [overflow-wrap:anywhere] hover:bg-muted/60"
       >
         {label}
       </a>
     );
   }
   return (
-    <span className="inline-flex rounded-sm border border-border px-2 py-0.5 font-mono text-xs text-muted-foreground">
+    <span className="inline-flex max-w-full rounded-sm border border-border px-2 py-0.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
       {label}
     </span>
   );
@@ -448,9 +462,9 @@ function ReceiptDisclosure({
     request = (
       <div className="grid gap-3">
         {questionSet.description ? (
-          <p className="text-sm text-muted-foreground">
-            {questionSet.description}
-          </p>
+          <div className="text-sm text-muted-foreground" data-testid="answered-question-context">
+            <MarkdownBody className="paperclip-markdown-inherit" externalReferences={externalReferences} mediaMode="reference">{questionSet.description}</MarkdownBody>
+          </div>
         ) : null}
         {questionSet.questions.map((question) => {
           const answer = response?.answers[question.id];
@@ -469,11 +483,13 @@ function ReceiptDisclosure({
                   {question.header}
                 </p>
               ) : null}
-              <p className="text-sm text-foreground">{question.prompt}</p>
+              <div className="text-sm text-foreground">
+                <MarkdownBody className="paperclip-markdown-inherit" externalReferences={externalReferences} mediaMode="reference">{question.prompt}</MarkdownBody>
+              </div>
               {question.helpText ? (
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                  {question.helpText}
-                </p>
+                <div className="mt-0.5 text-xs text-muted-foreground">
+                  <MarkdownBody className="paperclip-markdown-inherit" externalReferences={externalReferences} mediaMode="reference">{question.helpText}</MarkdownBody>
+                </div>
               ) : null}
               <p className="mt-1 text-sm font-medium text-foreground">
                 Answer: {values.length > 0 ? values.join(", ") : "No answer"}
@@ -1113,6 +1129,7 @@ function ConfirmationCard({
             <Button
               type="button"
               size="sm"
+              className={RESPONSIVE_ACTION_BUTTON_CLASS}
               variant="ghost"
               disabled={working !== null}
               onClick={() => {
@@ -1124,6 +1141,7 @@ function ConfirmationCard({
             <Button
               type="button"
               size="sm"
+              className={RESPONSIVE_ACTION_BUTTON_CLASS}
               variant="outline"
               disabled={
                 working !== null ||
@@ -1145,6 +1163,7 @@ function ConfirmationCard({
             <Button
               type="button"
               size="sm"
+              className={RESPONSIVE_ACTION_BUTTON_CLASS}
               variant="ghost"
               disabled={working !== null || !onRejectInteraction}
               onClick={() =>
@@ -1158,6 +1177,7 @@ function ConfirmationCard({
             <Button
               type="button"
               size="sm"
+              className={RESPONSIVE_ACTION_BUTTON_CLASS}
               disabled={working !== null || preparingApproval || !onAcceptInteraction}
               onClick={() => void resolve("accept")}
             >
@@ -1311,8 +1331,9 @@ function CheckboxConfirmationCard({
               <span className="block text-sm leading-5 text-foreground">
                 {option.label}
               </span>
+              {/* STUDIO-0134: the line breaks written in a choice's description are kept. */}
               {option.description ? (
-                <span className="block text-xs leading-4 text-muted-foreground">
+                <span className="block whitespace-pre-line text-xs leading-4 text-muted-foreground">
                   {option.description}
                 </span>
               ) : null}
@@ -1480,6 +1501,7 @@ function SuggestedTasksCard({
   draftKey?: string;
   coordinator?: boolean;
 }) {
+  const takeoverActions = useTaskChatComposerTakeoverActions();
   const roots = useMemo(
     () => buildSuggestedTaskTree(interaction.payload.tasks),
     [interaction.payload.tasks],
@@ -1580,7 +1602,9 @@ function SuggestedTasksCard({
         </label>
       ) : null}
       <ul
-        className="mt-2 max-h-(--sz-28dvh) overflow-y-auto scrollbar-auto-hide"
+        // STUDIO-0133: docked above the input, the card is already the scroll;
+        // the list keeps its own bound only in the thread.
+        className={cn("mt-2", !takeoverActions && "max-h-(--sz-28dvh) overflow-y-auto scrollbar-auto-hide")}
         aria-label="Suggested tasks"
       >
         {visibleRoots.map((node) => (
@@ -2067,7 +2091,19 @@ export function TaskChatCompactInteractionCard({
     && interaction.kind !== "connection_intent"
     && interaction.kind !== "request_item_verdicts"
     && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization))) {
-    return <CoordinatorInteractionReceipt interaction={interaction} />;
+    // STUDIO-0054: an answered question keeps its context readable under the receipt.
+    const answeredContext = interaction.kind === "ask_user_questions" && interaction.status === "answered"
+      ? interaction.payload.questionSet?.description?.trim() : null;
+    if (!answeredContext) return <CoordinatorInteractionReceipt interaction={interaction} />;
+    return <div className="grid gap-1">
+      <CoordinatorInteractionReceipt interaction={interaction} />
+      <details className="px-1" data-testid="answered-question-context">
+        <summary className="cursor-pointer text-xs font-medium text-muted-foreground">Question context</summary>
+        <div className="mt-1 text-sm text-muted-foreground">
+          <MarkdownBody className="paperclip-markdown-inherit" externalReferences={externalReferences} mediaMode="reference">{answeredContext}</MarkdownBody>
+        </div>
+      </details>
+    </div>;
   }
 
   if (interaction.kind === "suggest_routine") {

@@ -1,6 +1,10 @@
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
-import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
+import {
+  createProviderStoppedBoundary,
+  deferOrphanedBridgeStop,
+  ORPHANED_BRIDGE_STOP_MAX_DELAY_MS,
+} from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import { prepareSshConversationState } from "@paperclipai/adapter-utils/ssh-conversation-state";
 import fs from "node:fs/promises";
@@ -30,6 +34,7 @@ import {
   runAdapterExecutionTargetProcess,
   runAdapterExecutionTargetShellCommand,
   startAdapterExecutionTargetPaperclipBridge,
+  type AdapterExecutionTargetProcessOptions,
 } from "@paperclipai/adapter-utils/execution-target";
 import {
   asString,
@@ -70,7 +75,8 @@ import {
 import {
   claudeModelUsageTotals,
   claudeModelReceipts,
-  parseClaudeStreamJson, createClaudeStreamParser,
+  claudeInvocationModelUsage,
+  parseClaudeStreamJson, createClaudeStreamParser, readClaudeSessionTotals, type ClaudeSessionTotals,
   describeClaudeFailure,
   detectClaudeLoginRequired,
   extractClaudeRetryNotBefore,
@@ -137,6 +143,12 @@ interface ClaudeRuntimeConfig {
   extraArgs: string[];
 }
 
+/**
+ * Usage and cost reported by `execute` are this invocation's share, also for a
+ * resumed session (STUDIO-0013). Hosts may read this to rely on per-run amounts.
+ */
+export const usageAccounting = "per_invocation" as const;
+
 export function claudeSessionCwdMatchesExecutionTarget(input: {
   runtimeSessionCwd: string;
   effectiveExecutionCwd: string;
@@ -176,6 +188,29 @@ function isBedrockAuth(env: Record<string, string>): boolean {
 function resolveClaudeBillingType(env: Record<string, string>): "api" | "subscription" | "metered_api" {
   if (isBedrockAuth(env)) return "metered_api";
   return hasNonEmptyEnvValue(env, "ANTHROPIC_API_KEY") ? "api" : "subscription";
+}
+
+export function resolveClaudeRunScopedRuntimeRoot(
+  executionTarget: ReturnType<typeof readAdapterExecutionTarget>,
+  runId: string,
+): { runtimeRootDir: string; removeRuntimeRootOnRestore: true } | Record<string, never> {
+  if (
+    executionTarget?.kind !== "remote" ||
+    executionTarget.transport !== "ssh" ||
+    executionTarget.workspaceRealization?.mode !== "in_place"
+  ) {
+    return {};
+  }
+  return {
+    runtimeRootDir: path.posix.join(
+      executionTarget.workspaceRealization.authoritativeRoot,
+      ".paperclip-runtime",
+      "runs",
+      runId,
+      "claude",
+    ),
+    removeRuntimeRootOnRestore: true,
+  };
 }
 
 async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<ClaudeRuntimeConfig> {
@@ -412,6 +447,11 @@ export async function runClaudeLogin(input: {
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
+  // A prepared interactive process may outlive this call until its owner
+  // proves the provider stopped; keep the bridge and remote workspace until then.
+  let interactiveInvocationPending = false;
+  // Late provider-stop receipt for a bridge kept past this call (see finally).
+  let releaseOrphanedBridge: (() => void) | null = null;
   const engineSelection = await resolveClaudeExecutionEngineForRun(ctx);
   if (engineSelection.unavailableReason) {
     return {
@@ -460,6 +500,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         (value): value is Record<string, unknown> => typeof value === "object" && value !== null,
       )
     : [];
+  const targetWorkspaceRealization = executionTarget?.workspaceRealization ?? null;
   const configuredCwd = asString(config.cwd, "");
   const useConfiguredInsteadOfAgentHome = workspaceSource === "agent_home" && configuredCwd.length > 0;
   const effectiveWorkspaceCwd = useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
@@ -632,16 +673,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     ? await (async () => {
         await onLog(
           "stdout",
-          `[paperclip] Syncing workspace and Claude runtime assets to ${describeAdapterExecutionTarget(executionTarget)}.\n`,
+          `[paperclip] Syncing ${targetWorkspaceRealization?.mode === "in_place" ? "Claude runtime assets" : "workspace and Claude runtime assets"} to ${describeAdapterExecutionTarget(executionTarget)}.\n`,
         );
         return await prepareAdapterExecutionTargetRuntime({
-          privateRuntime: Boolean(config.managedAiConnection),
+          // STUDIO-0179: an SSH target that says nothing of useHostAuth keeps its runtime files beside the work.
+          privateRuntime: Boolean(config.managedAiConnection)
+            && !(executionTarget?.kind === "remote" && executionTarget.transport === "ssh" && executionTarget.spec.useHostAuth === undefined),
           runId,
           target: executionTarget,
           adapterKey: "claude",
           timeoutSec,
           workspaceLocalDir: cwd,
-          syncWorkspace: executionTarget?.workspaceRealization?.mode !== "in_place",
+          workspaceRemoteDir:
+            targetWorkspaceRealization?.mode === "in_place"
+              ? targetWorkspaceRealization.authoritativeRoot
+              : undefined,
+          ...resolveClaudeRunScopedRuntimeRoot(executionTarget, runId),
+          syncWorkspace: targetWorkspaceRealization?.mode !== "in_place",
           installCommand: SANDBOX_INSTALL_COMMAND,
           detectCommand: command,
           onProgress: (line) => onLog("stdout", line),
@@ -694,6 +742,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       executionTargetIsRemote,
       executionCwd: effectiveExecutionCwd,
     });
+    if (targetWorkspaceRealization) {
+      env.PAPERCLIP_WORKSPACE_REALIZATION_MODE = targetWorkspaceRealization.mode;
+      env.PAPERCLIP_WORKSPACE_AUTHORITATIVE_ROOT = targetWorkspaceRealization.authoritativeRoot;
+    }
     const effectivePromptBundleAddDir = executionTargetIsRemote
       ? preparedExecutionTargetRuntime?.assetDirs.skills ??
         path.posix.join(effectiveExecutionCwd, ".paperclip-runtime", "claude", "skills")
@@ -824,6 +876,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       hasMatchingSessionCwd &&
       hasMatchingExecutionTarget;
     const sessionId = canResumeSession ? runtimeSessionId : null;
+    // Totals the resumed session had reported when its previous run ended; the
+    // CLI's result ledger is cumulative over a resumed session.
+    const resumedSessionTotals = readClaudeSessionTotals(runtimeSessionParams.claudeSessionTotals, sessionId);
     if (runtimeSessionId && !isValidUuid) {
       await onLog(
         "stdout",
@@ -994,16 +1049,22 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         });
       }
 
-      const consumeAccounting = createClaudeStreamParser();
+      const sessionBaseline = resumeSessionId ? resumedSessionTotals : null;
+      const consumeAccounting = createClaudeStreamParser({ sessionBaseline });
       const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
         const parsed = consumeAccounting(stdout);
         return { usage: parsed.usage ?? undefined, usageBasis: "per_run", costUsd: parsed.costUsd,
           provider: "anthropic", biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
           billingType, model: Object.keys(parseObject(parsed.resultJson?.modelUsage)).length > 1 ? "mixed" : parsed.model || model,
-            usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage), complete: parsed.resultJson !== null };
+            usageByModel: claudeModelReceipts(parsed.invocationModelUsage), complete: parsed.resultJson !== null };
       });
-      const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
-        onProcessStopped: providerStop.beginInvocation(),
+      const processStopped = providerStop.beginInvocation();
+      const processOptions: AdapterExecutionTargetProcessOptions = {
+        // STUDIO-0097: what a prepared interactive process hands with the stop, and the announcement of its engine,
+        // go on to the host as they are.
+        onProcessStopped: (proof?: unknown) => { processStopped(); interactiveInvocationPending = false; releaseOrphanedBridge?.();
+          return proof === undefined ? undefined : ctx.onProviderStopProof?.(proof); },
+        onProviderStarted: (identity: unknown) => ctx.onProviderIdentity?.(identity),
         cwd,
         env,
         stdin: prompt,
@@ -1019,27 +1080,75 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           hasTerminalResult: ({ stdout }) => parseClaudeStreamJson(stdout).resultJson !== null,
         },
         localProcessSandbox,
-      });
+      };
+      if (ctx.claudePreparedProcess && (ctx.config.experimentalLiveSteering !== true || !ctx.registerInteractiveControl)) {
+        throw new Error("Prepared interactive process requires host opt-in and live control ownership");
+      }
+      if (ctx.claudePreparedProcess) interactiveInvocationPending = true;
+      const proc = ctx.claudePreparedProcess
+        ? await ctx.claudePreparedProcess({ runId, target: runtimeExecutionTarget, command, args,
+            options: processOptions, resumeSessionId: resumeSessionId ?? null, model: model ?? null })
+        : await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, processOptions);
       await accountingLog.flush();
 
-      const parsedStream = parseClaudeStreamJson(proc.stdout);
+      const parsedStream = parseClaudeStreamJson(proc.stdout, { sessionBaseline });
       const parsed = parsedStream.resultJson ?? parseJson(proc.stdout);
-      return { proc, parsedStream, parsed };
+      return { proc, parsedStream, parsed, sessionBaseline };
     };
 
     const toAdapterResult = (
       attempt: {
         proc: RunProcessResult;
         parsedStream: ReturnType<typeof parseClaudeStreamJson>;
+        sessionBaseline: ClaudeSessionTotals | null;
         parsed: Record<string, unknown> | null;
       },
       opts: { fallbackSessionId: string | null; clearSessionOnMissingSession?: boolean },
     ): AdapterExecutionResult => {
-      const { proc, parsedStream, parsed } = attempt;
+      const { proc, parsedStream, parsed, sessionBaseline } = attempt;
+      // STUDIO-0080: the parameters kept with a session of this run, the same whether the run succeeded or was
+      // cut after Claude announced its session.
+      const sessionParamsFor = (id: string): Record<string, unknown> => ({
+        sessionId: id,
+        ...(sshSessionState ? { sshClaudeConversationId: sshSessionState.conversationId, sshClaudeAccountScope: sshSessionState.scope } : {}),
+        cwd,
+        promptBundleKey: promptBundle.bundleKey,
+        mcpServerIdentity: runtimeMcpIdentity,
+        ...(executionTargetIsRemote
+          ? {
+              remoteExecution: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
+            }
+          : {}),
+        ...(workspaceId ? { workspaceId } : {}),
+        ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
+        ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
+        ...(() => {
+          // Persist the cumulative ledger so the next resumed run reports only
+          // its own share; a run without a final result keeps the old baseline.
+          const totals = parsedStream.sessionTotals?.sessionId === id
+            ? parsedStream.sessionTotals
+            : sessionBaseline?.sessionId === id ? sessionBaseline : null;
+          return totals ? { claudeSessionTotals: totals } : {};
+        })(),
+      });
+      // STUDIO-0080: a run that ends without Claude's final `result` (the engine killed by a pause or by a lost
+      // link, or the run's own timeout) returned no session, so the conversation Claude had opened was lost and
+      // the next run started from nothing. The session Claude announced in this attempt (`system`/`init`) is
+      // returned with the failure. A session Claude cannot reopen afterwards is handled where it always was:
+      // the resume is refused as unknown and this adapter retries on a fresh session, clearing the kept one.
+      const announcedSession = parsedStream.sessionId
+        ? {
+            sessionId: parsedStream.sessionId,
+            sessionParams: sessionParamsFor(parsedStream.sessionId),
+            sessionDisplayId: parsedStream.sessionId,
+          }
+        : null;
       const loginMeta = detectClaudeLoginRequired({
         parsed,
         stdout: proc.stdout,
         stderr: proc.stderr,
+        // Paperclip's own stop of a background task left after the result is not a failure of the CLI.
+        processFailed: !proc.terminalResultCleanup && ((proc.exitCode ?? 0) !== 0 || Boolean(proc.signal)),
       });
       const errorMeta =
         loginMeta.loginUrl != null
@@ -1049,6 +1158,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           : undefined;
 
       if (proc.timedOut) {
+        // STUDIO-0080: the guard of the analysed path below (shouldDropSessionForPoison). A run can reach its
+        // timeout after Claude wrote its final `result`; when that result reports a poisoned previous message id,
+        // every later resume of the session fails the same way, so the session is dropped and cleared, never
+        // returned. The path without a final result has nothing of the kind to read: Claude reports the poison
+        // in its `result` only, and the run's raw output is not searched for it (the agent's own tool output
+        // lands there). The next resume reports it, and the fallback further down starts that run fresh.
+        const poisonedAtTimeout = parsed ? isClaudePoisonedPreviousMessageIdError(parsed) : false;
+        const sessionAtTimeout = poisonedAtTimeout ? null : announcedSession;
         return {
           exitCode: proc.exitCode,
           signal: proc.signal,
@@ -1059,13 +1176,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           provider: "anthropic",
           biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
           model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
-          usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
+          usageByModel: claudeModelReceipts(parsedStream.invocationModelUsage),
           billingType,
           costUsd: parsedStream.costUsd,
           errorMessage: `Timed out after ${timeoutSec}s`,
           errorCode: "timeout",
           errorMeta,
-          clearSession: Boolean(opts.clearSessionOnMissingSession),
+          ...(sessionAtTimeout ?? {}),
+          clearSession: poisonedAtTimeout || Boolean(opts.clearSessionOnMissingSession && !sessionAtTimeout),
         };
       }
 
@@ -1129,7 +1247,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           provider: "anthropic",
           biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
           model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
-          usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
+          usageByModel: claudeModelReceipts(parsedStream.invocationModelUsage),
           billingType,
           costUsd: parsedStream.costUsd,
           errorMessage: fallbackErrorMessage,
@@ -1151,12 +1269,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
               : {}),
             ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
+            ...(parsedStream.rateLimit ? { claudeRateLimit: parsedStream.rateLimit } : {}),
           },
-          clearSession: Boolean(opts.clearSessionOnMissingSession),
+          ...(announcedSession ?? {}),
+          clearSession: Boolean(opts.clearSessionOnMissingSession && !announcedSession),
         };
       }
 
-      const fallbackModelUsageTotals = parsedStream.usage ? null : claudeModelUsageTotals(parsed.modelUsage);
+      const invocationModelUsage = parsedStream.resultJson
+        ? parsedStream.invocationModelUsage
+        : claudeInvocationModelUsage(parsed.modelUsage, sessionBaseline);
+      const fallbackModelUsageTotals = parsedStream.usage ? null : claudeModelUsageTotals(invocationModelUsage);
       const usage =
         parsedStream.usage ??
         fallbackModelUsageTotals ??
@@ -1197,23 +1320,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       // calls clearTaskSessions on the next heartbeat. See RED-978 / RED-976.
       const shouldDropSessionForPoison = poisonedPreviousMessageId;
       const resolvedSessionId = shouldDropSessionForPoison ? null : rawResolvedSessionId;
-      const resolvedSessionParams = resolvedSessionId
-        ? ({
-          sessionId: resolvedSessionId,
-          ...(sshSessionState ? { sshClaudeConversationId: sshSessionState.conversationId, sshClaudeAccountScope: sshSessionState.scope } : {}),
-          cwd,
-          promptBundleKey: promptBundle.bundleKey,
-          mcpServerIdentity: runtimeMcpIdentity,
-          ...(executionTargetIsRemote
-            ? {
-                remoteExecution: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
-              }
-            : {}),
-          ...(workspaceId ? { workspaceId } : {}),
-          ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
-          ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
-        } as Record<string, unknown>)
-        : null;
+      const resolvedSessionParams = resolvedSessionId ? sessionParamsFor(resolvedSessionId) : null;
       const errorMessage = promptBlockedReason
         ? `Claude prompt was blocked by a UserPromptSubmit hook: ${promptBlockedReason}`
         : failed
@@ -1304,6 +1411,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ...(transientRetryNotBefore ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(providerQuota && transientRetryNotBefore ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
+        // STUDIO-0144: included usage or paid credits, as the run itself reported it.
+        ...(parsedStream.rateLimit ? { claudeRateLimit: parsedStream.rateLimit } : {}),
       };
 
       return {
@@ -1317,7 +1426,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         retryNotBefore: transientRetryNotBefore ? transientRetryNotBefore.toISOString() : null,
         errorMeta,
         usage,
-        usageByModel: claudeModelReceipts(parsed.modelUsage),
+        usageByModel: claudeModelReceipts(invocationModelUsage),
         ...(usageBasis ? { usageBasis } : {}),
         sessionId: resolvedSessionId,
         sessionParams: resolvedSessionParams,
@@ -1416,6 +1525,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
     const initial = await runAttempt(sessionId ?? null);
     const sessionErrorKind =
+      !ctx.claudePreparedProcess &&
       sessionId &&
       !initial.proc.timedOut &&
       (initial.proc.exitCode ?? 0) !== 0 &&
@@ -1470,14 +1580,22 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       await providerStop.collectBeforeRestore();
     } finally {
       try {
-        if (paperclipBridge) {
+        if (paperclipBridge && !interactiveInvocationPending) {
           await paperclipBridge.stop();
+        } else if (paperclipBridge) {
+          // The provider may still use the bridge until its stop is proven, but the
+          // bridge must not outlive the run: hand it to a bounded deferred stop.
+          await Promise.resolve(onLog(
+            "stdout",
+            `[paperclip] Provider stop not proven; keeping the callback bridge until stop proof, run cancellation or ${ORPHANED_BRIDGE_STOP_MAX_DELAY_MS / 60_000} min.\n`,
+          )).catch(() => undefined);
+          releaseOrphanedBridge = deferOrphanedBridgeStop({ bridge: paperclipBridge, signal: ctx.signal });
         }
       } finally {
         try {
-          await sshSessionState?.cleanup();
+          if (!interactiveInvocationPending) await sshSessionState?.cleanup();
         } finally {
-          if (restoreRemoteWorkspace) {
+          if (restoreRemoteWorkspace && !interactiveInvocationPending) {
             await onLog(
               "stdout",
               `[paperclip] Restoring workspace changes from ${describeAdapterExecutionTarget(executionTarget)}.\n`,

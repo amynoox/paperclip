@@ -808,6 +808,39 @@ describe("sandbox callback bridge", () => {
     expect(listCalls).toBeGreaterThan(3);
   });
 
+  it("issues no further poll once stopped during a transient-failure backoff", async () => {
+    // An unreachable worker keeps every poll failing. Stop must end the loop
+    // during its backoff wait, without one more sandbox exec.
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-stop-backoff-"));
+    cleanupDirs.push(rootDir);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let listCalls = 0;
+    const fsClient = createFileSystemSandboxCallbackBridgeQueueClient();
+    try {
+      const worker = await startSandboxCallbackBridgeWorker({
+        client: {
+          ...fsClient,
+          listJsonFiles: async (_remotePath, options) => {
+            // Poll-loop calls carry wait options; stop's own final listing does not.
+            if (options) listCalls += 1;
+            throw new Error("list requests failed with exit code 255: ssh: connect to host port 22: No route to host");
+          },
+        },
+        queueDir: path.join(rootDir, "queue"),
+        pollIntervalMs: 200,
+        authorizeRequest: async () => null,
+        handleRequest: async () => ({ status: 200, body: "{}" }),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(listCalls).toBe(1);
+      await worker.stop({ drainTimeoutMs: 50 });
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(listCalls).toBe(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("keeps the queue-directory setup on the startup step but resets the poll loop store", async () => {
     // The worker starts inside the measured `bridge.paperclip` step. Its awaited
     // queue-directory setup is startup work, so a `makeDir` `sandbox.exec` span
@@ -1125,6 +1158,153 @@ describe("sandbox callback bridge", () => {
         entries.filter((entry) => entry.endsWith(".tmp") || entry.includes(".paperclip-write.lock")),
       ),
     ).resolves.toEqual([]);
+  });
+
+  it("waits inside the sandbox for a request file in one exec on the command-managed queue client", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-list-wait-"));
+    cleanupDirs.push(rootDir);
+    const requestsDir = path.join(rootDir, "requests");
+    await mkdir(requestsDir, { recursive: true });
+    const inner = createExecRunner();
+    const runner = { execute: vi.fn((input: Parameters<typeof inner.execute>[0]) => inner.execute(input)) };
+    const client = createCommandManagedSandboxCallbackBridgeQueueClient({ runner, remoteCwd: rootDir, timeoutMs: 30_000 });
+
+    const startedAt = Date.now();
+    setTimeout(() => {
+      void writeFile(path.join(requestsDir, "req-1.json"), "{}", "utf8");
+    }, 300);
+    await expect(client.listJsonFiles(requestsDir, { waitMs: 5_000, pollIntervalMs: 50 })).resolves.toEqual(["req-1.json"]);
+    expect(Date.now() - startedAt).toBeLessThan(2_500);
+    expect(runner.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns an empty listing after the wait when no request file arrives", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-list-wait-empty-"));
+    cleanupDirs.push(rootDir);
+    const requestsDir = path.join(rootDir, "requests");
+    await mkdir(requestsDir, { recursive: true });
+    await writeFile(path.join(requestsDir, "partial.json.tmp"), "{}", "utf8");
+    const inner = createExecRunner();
+    const runner = { execute: vi.fn((input: Parameters<typeof inner.execute>[0]) => inner.execute(input)) };
+    const client = createCommandManagedSandboxCallbackBridgeQueueClient({ runner, remoteCwd: rootDir, timeoutMs: 30_000 });
+
+    const startedAt = Date.now();
+    await expect(client.listJsonFiles(requestsDir, { waitMs: 1_000, pollIntervalMs: 50 })).resolves.toEqual([]);
+    expect(Date.now() - startedAt).toBeLessThan(3_000);
+    expect(runner.execute).toHaveBeenCalledTimes(1);
+    await expect(client.listJsonFiles(path.join(rootDir, "missing"))).resolves.toEqual([]);
+    expect(runner.execute).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the in-sandbox wait within a short wait limit", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-list-wait-short-"));
+    cleanupDirs.push(rootDir);
+    const requestsDir = path.join(rootDir, "requests");
+    await mkdir(requestsDir, { recursive: true });
+    const inner = createExecRunner();
+    const runner = { execute: vi.fn((input: Parameters<typeof inner.execute>[0]) => inner.execute(input)) };
+    const client = createCommandManagedSandboxCallbackBridgeQueueClient({ runner, remoteCwd: rootDir, timeoutMs: 30_000 });
+
+    const startedAt = Date.now();
+    await expect(client.listJsonFiles(requestsDir, { waitMs: 200, pollIntervalMs: 50 })).resolves.toEqual([]);
+    expect(Date.now() - startedAt).toBeLessThan(800);
+  });
+
+  it("does not sleep past a short wait limit when the target rejects a fractional sleep", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-list-wait-whole-"));
+    cleanupDirs.push(rootDir);
+    const requestsDir = path.join(rootDir, "requests");
+    const binDir = path.join(rootDir, "bin");
+    const sleepLog = path.join(rootDir, "sleeps.log");
+    await mkdir(requestsDir, { recursive: true });
+    await mkdir(binDir, { recursive: true });
+    await writeFile(
+      path.join(binDir, "sleep"),
+      [
+        "#!/bin/sh",
+        'case "$1" in *[!0-9]*) exit 1 ;; esac',
+        `echo "$1" >> '${sleepLog}'`,
+        'exec /bin/sleep "$1"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const inner = createExecRunner();
+    const runner = {
+      execute: vi.fn((input: Parameters<typeof inner.execute>[0]) =>
+        inner.execute({ ...input, env: { ...input.env, PATH: `${binDir}:${process.env.PATH}` } })),
+    };
+    const client = createCommandManagedSandboxCallbackBridgeQueueClient({ runner, remoteCwd: rootDir, timeoutMs: 30_000 });
+
+    const startedAt = Date.now();
+    await expect(client.listJsonFiles(requestsDir, { waitMs: 900, pollIntervalMs: 50 })).resolves.toEqual([]);
+    expect(Date.now() - startedAt).toBeLessThan(700);
+    await expect(readFile(sleepLog, "utf8")).rejects.toThrow();
+
+    await expect(client.listJsonFiles(requestsDir, { waitMs: 2_100, pollIntervalMs: 50 })).resolves.toEqual([]);
+    expect((await readFile(sleepLog, "utf8")).trim().split("\n")).toEqual(["1", "1"]);
+  });
+
+  it("asks an idle queue client to wait inside the sandbox instead of polling every interval", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-idle-wait-"));
+    cleanupDirs.push(rootDir);
+    const listCalls: Array<{ waitMs?: number; pollIntervalMs?: number }> = [];
+    const fsClient = createFileSystemSandboxCallbackBridgeQueueClient();
+    const client: SandboxCallbackBridgeQueueClient = {
+      ...fsClient,
+      supportsListWait: true,
+      listJsonFiles: async (remotePath, options = {}) => {
+        listCalls.push(options);
+        if (options.waitMs) await new Promise((resolve) => setTimeout(resolve, options.waitMs));
+        return fsClient.listJsonFiles(remotePath);
+      },
+    };
+    const worker = await startSandboxCallbackBridgeWorker({
+      client,
+      queueDir: path.join(rootDir, "queue"),
+      authorizeRequest: async () => null,
+      handleRequest: async () => ({ status: 200, body: "{}" }),
+    });
+    cleanupFns.push(async () => {
+      await worker.stop();
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(listCalls).toHaveLength(1);
+    expect(listCalls[0]).toEqual({ waitMs: 5_000, pollIntervalMs: 100 });
+
+    const stopStartedAt = Date.now();
+    await worker.stop();
+    expect(Date.now() - stopStartedAt).toBeLessThan(1_000);
+  });
+
+  it("keeps polling every interval when the idle wait is turned off", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-no-wait-"));
+    cleanupDirs.push(rootDir);
+    const listCalls: Array<{ waitMs?: number }> = [];
+    const fsClient = createFileSystemSandboxCallbackBridgeQueueClient();
+    const worker = await startSandboxCallbackBridgeWorker({
+      client: {
+        ...fsClient,
+        supportsListWait: true,
+        listJsonFiles: async (remotePath, options = {}) => {
+          listCalls.push(options);
+          return fsClient.listJsonFiles(remotePath);
+        },
+      },
+      queueDir: path.join(rootDir, "queue"),
+      listWaitMs: 0,
+      pollIntervalMs: 20,
+      authorizeRequest: async () => null,
+      handleRequest: async () => ({ status: 200, body: "{}" }),
+    });
+    cleanupFns.push(async () => {
+      await worker.stop();
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(listCalls.length).toBeGreaterThan(3);
+    expect(listCalls.every((options) => options.waitMs === 0)).toBe(true);
   });
 
   it("rejects non-JSON request bodies and full queues at the bridge server", async () => {
@@ -1602,14 +1782,23 @@ describe("sandbox callback bridge", () => {
     { method: "POST", path: "/api/heartbeat-runs/run-1/cancel" },
     { method: "POST", path: "/api/heartbeat-runs/run-1/retry" },
     { method: "POST", path: "/api/heartbeat-runs/run-1/watchdog-decisions" },
-    { method: "POST", path: "/api/issues/issue-1/recovery-actions/resolve" },
     { method: "POST", path: "/api/issues/issue-1/recovery-actions/retry-workspace-export" },
+    { method: "POST", path: "/api/issues/issue-1/recovery-actions/confirm-run-stopped" },
+    { method: "POST", path: "/api/issues/issue-1/recovery-actions/resolve/extra" },
+    { method: "PUT", path: "/api/issues/issue-1/recovery-actions/resolve" },
     { method: "GET", path: "/api/heartbeat-runs/run-1/provider-trace" },
     { method: "GET", path: "/api/companies/co-1/provider-traces" },
     { method: "GET", path: "/api/companies/co-1/execution-workspaces" },
   ])("keeps execution control and unrelated reads denied: $method $path", (request) => {
     expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request))
       .toBe(`Route not allowed: ${request.method} ${request.path}`);
+  });
+
+  it("admits settling a recovery action on both transports; the server decides who may", () => {
+    const request = { method: "POST", path: "/api/issues/issue-1/recovery-actions/resolve" };
+    for (const routes of [undefined, HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request, routes)).toBeNull();
+    }
   });
 
   it("permits the documented heartbeat surface and denies unrelated routes", () => {
@@ -1623,6 +1812,9 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/agents/agent-1/skills" },
       { method: "POST", path: "/api/agents/agent-1/skills/sync" },
       { method: "PATCH", path: "/api/agents/agent-1/instructions-path" },
+      { method: "GET", path: "/api/agents/agent-1/instructions-bundle" },
+      { method: "GET", path: "/api/agents/agent-1/instructions-bundle/file" },
+      { method: "PUT", path: "/api/agents/agent-1/instructions-bundle/file" },
       { method: "GET", path: "/api/companies/co-1" },
       { method: "GET", path: "/api/companies/co-1/dashboard" },
       { method: "GET", path: "/api/companies/co-1/agents" },
@@ -1655,6 +1847,7 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/issues/issue-1/activity" },
       { method: "GET", path: "/api/issues/issue-1/comments" },
       { method: "GET", path: "/api/issues/issue-1/comments/c-1" },
+      { method: "GET", path: "/api/issues/issue-1/comments/by-client-request/req-1" },
       { method: "POST", path: "/api/issues/issue-1/comments" },
       { method: "GET", path: "/api/issues/issue-1/documents" },
       { method: "GET", path: "/api/issues/issue-1/documents/plan" },
@@ -1662,6 +1855,7 @@ describe("sandbox callback bridge", () => {
       { method: "PUT", path: "/api/issues/issue-1/documents/plan" },
       { method: "POST", path: "/api/issues/issue-1/checkout" },
       { method: "POST", path: "/api/issues/issue-1/release" },
+      { method: "POST", path: "/api/issues/issue-1/coordination-run" },
       { method: "PATCH", path: "/api/issues/issue-1" },
       { method: "GET", path: "/api/issues/issue-1/approvals" },
       { method: "GET", path: "/api/issues/issue-1/work-products" },
@@ -1676,6 +1870,7 @@ describe("sandbox callback bridge", () => {
       { method: "POST", path: "/api/issues/issue-1/interactions/inter-1/verdicts" },
       { method: "POST", path: "/api/issues/issue-1/interactions/inter-1/withdraw" },
       { method: "POST", path: "/api/companies/co-1/issues" },
+      { method: "GET", path: "/api/companies/co-1/labels" },
       { method: "GET", path: "/api/approvals/ap-1" },
       { method: "GET", path: "/api/approvals/ap-1/issues" },
       { method: "GET", path: "/api/approvals/ap-1/comments" },
@@ -1712,6 +1907,8 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/companies/co-1/summary-slots-extra/project/header" },
       { method: "POST", path: "/api/issues/issue-1/activity" },
       { method: "GET", path: "/api/issues/issue-1/activity/extra" },
+      { method: "POST", path: "/api/issues/issue-1/comments/by-client-request/req-1" },
+      { method: "GET", path: "/api/issues/issue-1/comments/by-client-request/req-1/extra" },
       { method: "GET", path: "/api/companies/co-1/activity" },
       { method: "GET", path: "/api/companies/co-1/audit/agent-actions" },
       { method: "GET", path: "/api/companies/co-1/agent-commentary" },
@@ -1749,6 +1946,13 @@ describe("sandbox callback bridge", () => {
       { method: "POST", path: "/api/companies/co-1/logo" },
       { method: "GET", path: "/api/companies/co-1/secrets" },
       { method: "PATCH", path: "/api/secrets/secret-1" },
+      // The instructions bundle opens its read and its one-file write only: the rest stays denied.
+      { method: "PATCH", path: "/api/agents/agent-1/instructions-bundle" },
+      { method: "DELETE", path: "/api/agents/agent-1/instructions-bundle/file" },
+      { method: "POST", path: "/api/agents/agent-1/instructions-bundle/restore" },
+      { method: "GET", path: "/api/agents/agent-1/instructions-bundle/history" },
+      { method: "POST", path: "/api/agents/agent-1/instructions-bundle/candidates/run-1/resolve" },
+      { method: "PUT", path: "/api/agents/agent-1/instructions-bundle/file/extra" },
     ];
     for (const request of denied) {
       expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request)).toBe(
@@ -2112,32 +2316,36 @@ describe("sandbox callback bridge", () => {
     await worker.stop({ drainTimeoutMs: 10 });
   });
 
-  it("does not abandon an in-flight handler, so a started mutation is not applied twice", async () => {
-    // Prove the completion fence for a request whose handler already started. The
-    // per-iteration timeout rejects the wrapper but does not stop the handler, so
-    // the host operation (a mutation) is still in flight. The recovery path must
-    // not write a 503 there; a 503 makes the caller retry while the original
-    // mutation still completes, applying it twice. The test proves no 503 lands
-    // and the handler's real response is delivered exactly once.
+  it("keeps a slow handler past the channel timeout and the watchdog window, delivers its real response once, and serves the next queued request", async () => {
+    // The host API can be far slower than one channel round trip while the
+    // channel itself is healthy. The handler has its own budget, so a handler
+    // that outlives the per-call channel timeout and the watchdog window but
+    // stays inside its budget must deliver its real response, exactly once.
+    // No 504, no 503 for the other queued requests, no watchdog trip, no
+    // run-level error: a slow host is not a dead channel.
     const waitFor = createWorkerWaiter();
 
     const queueDir = "/virtual-bridge/queue";
     const directories = sandboxCallbackBridgeDirectories(queueDir);
-    const requestFile = "req-late.json";
-    const requestPath = path.posix.join(directories.requestsDir, requestFile);
-    const responsePath = path.posix.join(directories.responsesDir, requestFile);
+    const slowFile = "req-late.json";
+    const nextFile = "req-next.json";
+    const slowRequestPath = path.posix.join(directories.requestsDir, slowFile);
+    const nextRequestPath = path.posix.join(directories.requestsDir, nextFile);
+    const slowResponsePath = path.posix.join(directories.responsesDir, slowFile);
+    const nextResponsePath = path.posix.join(directories.responsesDir, nextFile);
 
     // An in-memory queue client with no file-existence guards. A response write
-    // always lands here, so only the completion fence controls the outcome. The
-    // real filesystem and command clients add their own existence guards; this
-    // client removes them, so the test isolates the fence.
+    // always lands here, so only the worker decides the outcome.
     const requestBodies = new Map<string, string>();
-    requestBodies.set(requestPath, bridgeRequestJson("req-late"));
+    requestBodies.set(slowRequestPath, bridgeRequestJson("req-late"));
+    requestBodies.set(nextRequestPath, bridgeRequestJson("req-next"));
     const responseWrites: Array<{ path: string; status: number }> = [];
     const requestRemovals: string[] = [];
 
     const handlerControl: { release: (() => void) | null } = { release: null };
     let handlerCompleted = false;
+    let handlerAborted = false;
+    const handled: string[] = [];
 
     const client: SandboxCallbackBridgeQueueClient = {
       ...virtualQueueReadClient(directories, requestBodies),
@@ -2158,52 +2366,211 @@ describe("sandbox callback bridge", () => {
       client,
       queueDir,
       iterationTimeoutMs: 50,
+      watchdogTimeoutMs: 150,
+      handlerTimeoutMs: 5_000,
+      runtimeSpan,
+      authorizeRequest: async () => null,
+      // The first request (sorted first) stays pending until the test releases
+      // it, well after the channel timeout and the watchdog window. The next
+      // request answers at once.
+      handleRequest: (request, options) => {
+        handled.push(request.id);
+        options?.signal.addEventListener("abort", () => {
+          handlerAborted = true;
+        });
+        if (request.id === "req-next") {
+          return Promise.resolve({ status: 200, body: "req-next" });
+        }
+        return new Promise<{ status: number; body?: string }>((resolve) => {
+          handlerControl.release = () => {
+            handlerCompleted = true;
+            resolve({ status: 201, body: "req-late" });
+          };
+        });
+      },
+    });
+
+    await waitFor(() => handlerControl.release !== null, 3_000);
+    // Stay inside the handler for several channel timeouts and two watchdog
+    // windows.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(handlerAborted).toBe(false);
+    expect(responseWrites).toEqual([]);
+    expect(workerErrors).toEqual([]);
+
+    handlerControl.release?.();
+    await waitFor(() => responseWrites.some((write) => write.path === nextResponsePath), 3_000);
+
+    expect(handlerCompleted).toBe(true);
+    expect(handlerAborted).toBe(false);
+    // The slow handler committed exactly one response: its real 201.
+    expect(responseWrites.filter((write) => write.path === slowResponsePath)).toEqual([
+      { path: slowResponsePath, status: 201 },
+    ]);
+    // The next queued request got its normal answer after the slow one.
+    expect(responseWrites.filter((write) => write.path === nextResponsePath)).toEqual([
+      { path: nextResponsePath, status: 200 },
+    ]);
+    expect(handled).toEqual(["req-late", "req-next"]);
+    expect(responseWrites.some((write) => write.status === 503 || write.status === 504)).toBe(false);
+    expect(requestRemovals.filter((entry) => entry === slowRequestPath)).toEqual([slowRequestPath]);
+    // No watchdog trip and no recovery pass.
+    expect(workerErrors).toEqual([]);
+
+    await worker.stop({ drainTimeoutMs: 10 });
+  });
+
+  it("answers an over-budget handler with the 504 indeterminate backstop and then serves the next queued request normally", async () => {
+    // A handler that outlives its budget and ignores the abort gets the
+    // non-retryable 504 indeterminate through the backstop. Only that request
+    // is answered so: no recovery pass runs, so the next queued request is not
+    // 503'd and gets its real response.
+    const waitFor = createWorkerWaiter();
+
+    const queueDir = "/virtual-bridge/queue";
+    const directories = sandboxCallbackBridgeDirectories(queueDir);
+    const stuckFile = "req-a-stuck.json";
+    const nextFile = "req-b-next.json";
+    const stuckRequestPath = path.posix.join(directories.requestsDir, stuckFile);
+    const nextRequestPath = path.posix.join(directories.requestsDir, nextFile);
+    const stuckResponsePath = path.posix.join(directories.responsesDir, stuckFile);
+    const nextResponsePath = path.posix.join(directories.responsesDir, nextFile);
+
+    const requestBodies = new Map<string, string>();
+    requestBodies.set(stuckRequestPath, bridgeRequestJson("req-a-stuck"));
+    requestBodies.set(nextRequestPath, bridgeRequestJson("req-b-next"));
+    const responseWrites: Array<{ path: string; status: number; body: string }> = [];
+
+    const client: SandboxCallbackBridgeQueueClient = {
+      ...virtualQueueReadClient(directories, requestBodies),
+      writeResponseFile: async (remotePath, body) => {
+        responseWrites.push({ path: remotePath, status: JSON.parse(body.trim()).status, body });
+        return { wrote: true };
+      },
+      rename: async () => {},
+      remove: async (remotePath) => {
+        requestBodies.delete(remotePath);
+      },
+    };
+
+    const { runtimeSpan, workerErrors } = createWorkerErrorCapture();
+
+    const worker = await startSandboxCallbackBridgeWorker({
+      client,
+      queueDir,
+      iterationTimeoutMs: 50,
+      watchdogTimeoutMs: 10_000,
+      handlerTimeoutMs: 80,
+      abortedHandlerGraceMs: 30,
+      runtimeSpan,
+      authorizeRequest: async () => null,
+      // The first request ignores the abort and never settles; the next one
+      // answers at once.
+      handleRequest: (request) =>
+        request.id === "req-b-next"
+          ? Promise.resolve({ status: 200, body: "req-b-next" })
+          : new Promise<{ status: number; body?: string }>(() => {}),
+    });
+
+    await waitFor(() => responseWrites.some((write) => write.path === nextResponsePath), 3_000);
+
+    const stuckResponses = responseWrites.filter((write) => write.path === stuckResponsePath);
+    expect(stuckResponses).toHaveLength(1);
+    expect(stuckResponses[0]?.status).toBe(504);
+    const parsed = JSON.parse(stuckResponses[0]!.body.trim());
+    const responseBody = JSON.parse(parsed.body);
+    expect(responseBody.outcome).toBe("indeterminate");
+    expect(responseBody.retryable).toBe(false);
+    expect(responseBody.error).toContain("exceeded its 80ms budget");
+    expect(parsed.headers?.["x-paperclip-bridge-outcome"]).toBe("indeterminate");
+    // The next queued request was served normally, after the 504.
+    expect(responseWrites.filter((write) => write.path === nextResponsePath).map((write) => write.status)).toEqual([200]);
+    expect(responseWrites.findIndex((write) => write.path === stuckResponsePath))
+      .toBeLessThan(responseWrites.findIndex((write) => write.path === nextResponsePath));
+    expect(responseWrites.some((write) => write.status === 503)).toBe(false);
+    // The handler timeout ran no recovery pass and surfaced no run-level error.
+    expect(workerErrors).toEqual([]);
+
+    await worker.stop({ drainTimeoutMs: 10 });
+  });
+
+  it("answers a mutating request whose host forward hit its own deadline with the 504 indeterminate, not a retryable 502", async () => {
+    // The host forward's fetch timeout rejects with a TimeoutError. The host
+    // may have received and applied the request before that deadline, so for
+    // an unsafe method the outcome is indeterminate and must not be retried.
+    const waitFor = createWorkerWaiter();
+
+    const queueDir = "/virtual-bridge/queue";
+    const directories = sandboxCallbackBridgeDirectories(queueDir);
+    const postFile = "req-post.json";
+    const getFile = "req-get.json";
+    const postResponsePath = path.posix.join(directories.responsesDir, postFile);
+    const getResponsePath = path.posix.join(directories.responsesDir, getFile);
+
+    const requestBodies = new Map<string, string>();
+    requestBodies.set(
+      path.posix.join(directories.requestsDir, postFile),
+      `${JSON.stringify({
+        id: "req-post",
+        method: "POST",
+        path: "/api/issues/1/comments",
+        query: "",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ body: "hello" }),
+        createdAt: new Date().toISOString(),
+      })}\n`,
+    );
+    requestBodies.set(path.posix.join(directories.requestsDir, getFile), bridgeRequestJson("req-get"));
+    const responseWrites: Array<{ path: string; status: number; body: string }> = [];
+
+    const client: SandboxCallbackBridgeQueueClient = {
+      ...virtualQueueReadClient(directories, requestBodies),
+      writeResponseFile: async (remotePath, body) => {
+        responseWrites.push({ path: remotePath, status: JSON.parse(body.trim()).status, body });
+        return { wrote: true };
+      },
+      rename: async () => {},
+      remove: async (remotePath) => {
+        requestBodies.delete(remotePath);
+      },
+    };
+
+    const { runtimeSpan, workerErrors } = createWorkerErrorCapture();
+
+    const worker = await startSandboxCallbackBridgeWorker({
+      client,
+      queueDir,
+      iterationTimeoutMs: 500,
       watchdogTimeoutMs: 10_000,
       runtimeSpan,
       authorizeRequest: async () => null,
-      // The handler stays pending until the test releases it, well after the
-      // per-iteration timeout fires. It records that it finished, so the test
-      // proves the in-flight handler truly ran.
-      handleRequest: () =>
-        new Promise<{ status: number; body?: string }>((resolve) => {
-          handlerControl.release = () => {
-            handlerCompleted = true;
-            resolve({ status: 200, body: "req-late" });
-          };
-        }),
+      handleRequest: async () => {
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      },
     });
 
-    // Wait until the per-iteration timeout surfaced a run error and the handler
-    // is pending. The recovery path ran, so it already skipped the in-flight
-    // request.
     await waitFor(
-      () => workerErrors.some((message) => message.includes("timed out")) && handlerControl.release !== null,
+      () =>
+        responseWrites.some((write) => write.path === postResponsePath) &&
+        responseWrites.some((write) => write.path === getResponsePath),
       3_000,
     );
-    // The recovery path wrote no 503 for the in-flight request.
-    expect(responseWrites.some((write) => write.status === 503)).toBe(false);
 
-    // Release the handler after the timeout. It delivers the real response.
-    handlerControl.release?.();
-    await waitFor(() => handlerCompleted, 3_000);
-    // Give the finalize write and remove time to land.
-    await new Promise((resolve) => setTimeout(resolve, 50));
-
-    expect(handlerCompleted).toBe(true);
-    // The handler committed exactly one response for the request: the real 200.
-    expect(responseWrites.filter((write) => write.path === responsePath)).toEqual([
-      { path: responsePath, status: 200 },
-    ]);
-    expect(responseWrites.some((write) => write.status === 503)).toBe(false);
-    // The handler removed the request file exactly once, after it finalized.
-    expect(requestRemovals).toEqual([requestPath]);
+    const postResponse = responseWrites.find((write) => write.path === postResponsePath)!;
+    expect(postResponse.status).toBe(504);
+    const parsed = JSON.parse(postResponse.body.trim());
+    expect(JSON.parse(parsed.body).outcome).toBe("indeterminate");
+    expect(parsed.headers?.["x-paperclip-bridge-outcome"]).toBe("indeterminate");
+    // A safe method keeps the retryable 502.
+    expect(responseWrites.find((write) => write.path === getResponsePath)?.status).toBe(502);
+    expect(workerErrors).toEqual([]);
 
     await worker.stop({ drainTimeoutMs: 10 });
   });
 
   it("aborts an in-flight handler on timeout, so a cooperating handler finalizes instead of stranding the request", async () => {
-    // A handler that threads the worker signal into its work must stop when the
-    // per-iteration timeout fires. It then finalizes with its own error
+    // A handler that threads the worker signal into its work must stop when its
+    // handler budget runs out. It then finalizes with its own error
     // response, so the request does not strand with no response. The recovery
     // path still writes no 503 for the handler-owned request, so a started
     // mutation is not applied twice. The abort reaches the handler after the host
@@ -2243,6 +2610,8 @@ describe("sandbox callback bridge", () => {
       client,
       queueDir,
       iterationTimeoutMs: 50,
+      // The handler budget, not the channel timeout, ends the handler.
+      handlerTimeoutMs: 50,
       watchdogTimeoutMs: 10_000,
       runtimeSpan,
       authorizeRequest: async () => null,
@@ -2262,7 +2631,9 @@ describe("sandbox callback bridge", () => {
     await waitFor(() => responseWrites.some((write) => write.path === responsePath), 3_000);
 
     expect(handlerAborted).toBe(true);
-    expect(workerErrors.some((message) => message.includes("timed out"))).toBe(true);
+    // The handler budget answered this request alone: no recovery pass ran and
+    // no run-level error surfaced.
+    expect(workerErrors).toEqual([]);
     // Exactly one response landed: the handler's non-retryable 504. The recovery
     // path wrote no competing 503, and the aborted handler wrote no retryable 502.
     expect(responseWrites.filter((write) => write.path === responsePath)).toEqual([
@@ -2280,7 +2651,7 @@ describe("sandbox callback bridge", () => {
 
   it("finalizes an aborted handler that ignores the signal and never settles with a non-retryable 504 backstop", async () => {
     // A handler that does not thread the worker signal into its work and never
-    // settles must not strand the request. The recovery path aborts the handler,
+    // settles must not strand the request. The handler budget aborts the handler,
     // waits the grace, then writes a non-retryable 504 backstop, so the request
     // gets a terminal response even when the handler ignores the abort. The 504
     // is non-retryable, so the caller does not retry a mutation that may have
@@ -2318,6 +2689,8 @@ describe("sandbox callback bridge", () => {
       client,
       queueDir,
       iterationTimeoutMs: 50,
+      // The handler budget, not the channel timeout, ends the handler.
+      handlerTimeoutMs: 50,
       watchdogTimeoutMs: 10_000,
       // A short grace, so the backstop fires quickly after the abort.
       abortedHandlerGraceMs: 30,
@@ -2335,7 +2708,9 @@ describe("sandbox callback bridge", () => {
     await waitFor(() => responseWrites.some((write) => write.path === responsePath), 3_000);
 
     expect(handlerStarted).toBe(true);
-    expect(workerErrors.some((message) => message.includes("timed out"))).toBe(true);
+    // The handler budget answered this request alone: no recovery pass ran and
+    // no run-level error surfaced.
+    expect(workerErrors).toEqual([]);
     // Exactly one response landed: the non-retryable 504 backstop. The recovery
     // path wrote no retryable 503 or 502 for the handler-owned request.
     const requestResponses = responseWrites.filter((write) => write.path === responsePath);
@@ -2356,7 +2731,7 @@ describe("sandbox callback bridge", () => {
 
   it("finalizes a late worker-aborted handler with a non-retryable 504, so the caller does not retry a committed mutation", async () => {
     // Prove the completion status for a mutating request that the worker aborts.
-    // The per-iteration timeout aborts a handler that already started its host
+    // The handler budget aborts a handler that already started its host
     // operation, so the mutation may have committed. The bridge cannot cancel a
     // host operation that is in flight. The handler completes late, after the
     // abort. Its response must be a non-retryable 504, never a retryable 502 or
@@ -2394,6 +2769,8 @@ describe("sandbox callback bridge", () => {
       client,
       queueDir,
       iterationTimeoutMs: 50,
+      // The handler budget, not the channel timeout, ends the handler.
+      handlerTimeoutMs: 50,
       watchdogTimeoutMs: 10_000,
       runtimeSpan,
       authorizeRequest: async () => null,
@@ -2412,7 +2789,9 @@ describe("sandbox callback bridge", () => {
     await waitFor(() => responseWrites.some((write) => write.path === responsePath), 3_000);
 
     expect(handlerCompletedLate).toBe(true);
-    expect(workerErrors.some((message) => message.includes("timed out"))).toBe(true);
+    // The handler budget answered this request alone: no recovery pass ran and
+    // no run-level error surfaced.
+    expect(workerErrors).toEqual([]);
 
     // Exactly one response landed for the request: the non-retryable 504.
     const requestResponses = responseWrites.filter((write) => write.path === responsePath);
@@ -2482,6 +2861,8 @@ describe("sandbox callback bridge", () => {
       client,
       queueDir,
       iterationTimeoutMs: 50,
+      // The handler budget, not the channel timeout, ends the handler.
+      handlerTimeoutMs: 50,
       watchdogTimeoutMs: 10_000,
       // A short grace, so the backstop fires quickly after the abort.
       abortedHandlerGraceMs: 30,
@@ -3283,6 +3664,54 @@ describe("sandbox callback bridge", () => {
     expect(exitCode).not.toBe(0);
     expect(stderr).toContain("Unsupported PAPERCLIP_API_BRIDGE_MODE: totally_unknown_mode");
   }, 15_000);
+
+  // STUDIO-0047, production (a laptop worker, PID 1463, run 44d28dd6, 13 Nov 2026): after
+  // a cut link the relay's stdin ended, but it kept listening on the run's port
+  // for ever. A closed host session never comes back, so the relay must exit.
+  it("exits and frees its port once the host session on its stdin closes", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-http2-exit-"));
+    cleanupDirs.push(rootDir);
+    const entrypoint = path.join(rootDir, "paperclip-bridge-server.mjs");
+    await writeFile(entrypoint, getSandboxCallbackBridgeServerSource(), "utf8");
+    const probe = createServer();
+    const assignedPort = await new Promise<number>((resolve, reject) => {
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => {
+        const address = probe.address();
+        if (!address || typeof address === "string") { reject(new Error("no port")); return; }
+        probe.close(() => resolve(address.port));
+      });
+    });
+    const child = spawn(process.execPath, [entrypoint], {
+      env: { ...process.env, PAPERCLIP_API_BRIDGE_MODE: "http2_v1", PAPERCLIP_BRIDGE_TOKEN: "test-token",
+        PAPERCLIP_BRIDGE_PORT: String(assignedPort), PAPERCLIP_BRIDGE_NONCE: "test-nonce-exit" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    cleanupFns.push(async () => { child.kill(); });
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("no READY line. stderr: " + stderr)), 5000);
+      child.stdout.on("data", (chunk: Buffer) => {
+        if (chunk.includes(0x0a)) { clearTimeout(timer); resolve(); }
+      });
+      child.once("exit", (code) => { clearTimeout(timer); reject(new Error("exited early " + String(code))); });
+    });
+    // The ssh session drops: the relay's stdin ends.
+    child.stdin.end();
+    const code = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("the relay kept running after its stdin closed. stderr: " + stderr)), 5000);
+      child.once("exit", (exitCode) => { clearTimeout(timer); resolve(exitCode); });
+    });
+    expect(code).toBe(0);
+    expect(stderr).toContain("host session closed; the gateway stops");
+    // The run's port is free again on the worker.
+    const rebind = createServer();
+    await new Promise<void>((resolve, reject) => {
+      rebind.once("error", reject);
+      rebind.listen(assignedPort, "127.0.0.1", () => rebind.close(() => resolve()));
+    });
+  });
 
   it("test_http2_gateway_writes_no_frame_between_ready_and_the_preface", async () => {
     // Spawn the real generated gateway in http2_v1 mode and read its raw

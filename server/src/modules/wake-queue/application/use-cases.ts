@@ -1,4 +1,4 @@
-import { readWakeChatConversationId } from "../../run-dispatch/index.js";
+import { carriesPluginBlockedWake, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
 import { enrichPromotedWakeContext, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
@@ -35,6 +35,21 @@ import type {
 } from "./ports.js";
 import type { PostCommitEffect, ReleaseOutcome } from "./types.js";
 import { WakeQueueApplicationError } from "./types.js";
+
+/**
+ * STUDIO-0131: the server's attention wakes (recovery/owner-attention.ts, recovery/blocker-attention-wakes.ts) start a
+ * role on a task it is not assigned to as a comment wake on the server's notice. They are not a former owner's task
+ * messages: the drain below must not retire them when the assignee's run releases the task. Bench of studio.39, 2 Dec
+ * 2026: the CEO's owner-attention wake, deferred behind the assignee's live run, was cancelled at that run's release
+ * ("Deferred task messages now belong to the current assignee"), and the CEO was woken only ten minutes later by the
+ * piece's retry. A deferred row carries `issue_execution_deferred` as its reason; the piece is read from the payload's
+ * `mutation`, which both pieces write, and the system as requester.
+ */
+const SYSTEM_ATTENTION_WAKE_REASONS = new Set(["owner_attention", "blocker_attention"]);
+function isSystemAttentionWake(candidate: DeferredWakeCandidate) {
+  return candidate.requestedByActorType === "system"
+    && [candidate.reason, candidate.payload.mutation].some(value => typeof value === "string" && SYSTEM_ATTENTION_WAKE_REASONS.has(value));
+}
 
 const ISSUE_DISPOSITION_REPAIR_RETRY_REASON = "issue_disposition_repair";
 const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASONS = new Set([
@@ -170,7 +185,38 @@ async function runReleaseDrain(
     }
     processedWakeIds.add(candidate.id);
 
+    // STUDIO-0066: a hand-over wake kept behind the previous run's process or lease (heartbeat/queue.ts) is for
+    // the assignee it was written for. If the task was handed to someone else before the owner let go, the sweep
+    // never re-admits that row (it follows the current assignee), and it carries no comment and no card that
+    // another drain rule would retire. Promoting it here would start a former assignee on a task that is no
+    // longer its own: retire it.
+    if (candidate.payload.ownershipHandoverWake === true && candidate.agentId !== issue.assigneeAgentId) {
+      await ports.transaction.cancelDeferredWake({
+        companyId: run.companyId,
+        wakeId: candidate.id,
+        agentId: candidate.agentId,
+        reason: "The task was handed to another assignee after this hand-over wake was kept",
+        now: input.now,
+      });
+      continue;
+    }
+
     if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
+      preservedWakeIds.push(candidate.id);
+      continue;
+    }
+
+    if (locked.decisionHeldAgentId === candidate.agentId) {
+      preservedWakeIds.push(candidate.id);
+      continue;
+    }
+
+    // STUDIO-0006: comments saved from a question run that the start gate cancelled (its card was answered, or the
+    // task changed hands) are not promoted by that cancelled run's own release: beside an assignee's run that is
+    // already queued they would become a second run. The deferred-receipt sweep (heartbeat/queue.ts) redelivers
+    // them to the assignee of that moment, without the deleted ones, into its queued run when there is one.
+    if (run.status === "cancelled" && run.errorCode === "issue_assignee_changed" &&
+        readNonEmptyString(candidate.deferredContextSeed.requeuedFromRunId)) {
       preservedWakeIds.push(candidate.id);
       continue;
     }
@@ -178,6 +224,26 @@ async function runReleaseDrain(
     // An earlier reply in this conversation already reported this wake's
     // outcome. Settle it here so a duplicate report never becomes a run.
     if (await ports.transaction.skipAlreadyReportedChatWake({ companyId: run.companyId, issueId: issue.id, wake: candidate, now: input.now })) {
+      continue;
+    }
+
+    // STUDIO-0066: a hand-over wake kept only because the previous run's process or lease still held the task
+    // (heartbeat/queue.ts) carries no comment and no card: nothing a run must read. The run that releases the task
+    // here is the same agent's, on this task, and it succeeded: it started after the hold was gone and served the
+    // hand-over. Retire the kept copy instead of promoting it into a second run.
+    if (
+      candidate.payload.ownershipHandoverWake === true &&
+      run.status === "succeeded" &&
+      run.agentId === candidate.agentId &&
+      run.contextSnapshot?.issueId === issue.id
+    ) {
+      await ports.transaction.cancelDeferredWake({
+        companyId: run.companyId,
+        wakeId: candidate.id,
+        agentId: candidate.agentId,
+        reason: `Served by run ${run.id}: the assignee ran on the task after this hand-over wake was kept`,
+        now: input.now,
+      });
       continue;
     }
 
@@ -210,7 +276,9 @@ async function runReleaseDrain(
       continue;
     }
 
+    // STUDIO-0131: a system attention wake is kept and goes through the ordinary promotion below.
     const ordinaryTaskComment = !candidate.authorizedFailedChatRetry && candidate.payload.mutation !== "interaction" &&
+      !isSystemAttentionWake(candidate) &&
       !candidate.preservesIndependentContinuation && candidate.queuedCommentIds.length > 0 &&
       ["issue_commented", "issue_reopened_via_comment"].includes(candidate.wakeReason ?? candidate.reason ?? "");
     if (ordinaryTaskComment && candidate.agentId !== issue.assigneeAgentId) {
@@ -230,6 +298,34 @@ async function runReleaseDrain(
           now: input.now,
         });
       }
+      continue;
+    }
+
+    // A question card's wake for a responder who does not own the task is
+    // cancelled at claim once the card has left `pending` (answered,
+    // superseded, withdrawn). Promoting it would spend this drain's single
+    // promotion on a run that cannot start and leave the responder's current
+    // card parked behind it with no later release to promote it. Retire it
+    // here instead; a wake carrying adopted comments keeps the claim path,
+    // which redelivers those comments to the assignee.
+    if (
+      candidate.agentId !== issue.assigneeAgentId &&
+      candidate.queuedCommentIds.length === 0 &&
+      candidate.deferredCommentIds.length === 0 &&
+      await ports.transaction.isStaleAddresseeInteractionWake({
+        companyId: run.companyId,
+        issueId: issue.id,
+        agentId: candidate.agentId,
+        contextSnapshot: candidate.deferredContextSeed,
+      })
+    ) {
+      await ports.transaction.cancelDeferredWake({
+        companyId: run.companyId,
+        wakeId: candidate.id,
+        agentId: candidate.agentId,
+        reason: "Deferred question is no longer pending for this responder",
+        now: input.now,
+      });
       continue;
     }
 
@@ -693,6 +789,7 @@ async function runReleaseRecoveryTail(
       ),
       automaticRecoveryRetryableBeforeProviderWork: run.retryableBeforeProviderWork === true,
       sourceRequiresExplicitRecovery,
+      isAdapterDeclaredWaitRun: run.status === "failed" && run.adapterDeclaredWait === true,
     },
     shared: {
       hasExistingExecutionPath,
@@ -701,6 +798,14 @@ async function runReleaseRecoveryTail(
       isStrandedRecoveryOrigin,
       recoveryAgentPresent: recoveryAgent !== null,
       recoveryAgentInvokable: recoveryAgent?.invokable ?? false,
+      // STUDIO-0059: the adapter reads the refusal in the run's code; the
+      // outcome then depends on whether the issue still has work to do.
+      routerRefusal:
+        run.status === "failed" && run.routerRefusal
+          ? issue.status === "todo" || issue.status === "in_progress"
+            ? run.routerRefusal.whileWorking
+            : run.routerRefusal.otherwise
+          : null,
     },
   });
 
@@ -965,8 +1070,10 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       if (run) return { kind: "coalesced", run };
     }
 
+    // STUDIO-0093: a plugin's wake on a blocked issue waits as its own request, and no other wake joins it there.
+    const pluginBlockedWake = carriesPluginBlockedWake(input.contextSnapshot);
     const existingDeferred =
-      (interactionReceipt || input.allowRunCoalescing === false)
+      (interactionReceipt || pluginBlockedWake || input.allowRunCoalescing === false)
         ? null
         : await deps.reader.findExistingDeferredWake({
             companyId: input.companyId,

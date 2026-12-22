@@ -156,6 +156,7 @@ import {
   mergePendingIssueQueuedComments,
   normalizeIssueQueuedCommentQueue,
   startingQueuedCommentIds,
+  steerQueueIdForEntry,
 } from "../lib/issue-queued-comment-queue";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import {
@@ -2421,7 +2422,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
 
   const steerQueuedComment = useCallback(
     async (commentId: string, revision: string) => {
-      const queueId = effectiveQueuedCommentQueue?.queueId;
+      // STUDIO-0021: an entry the server already holds can be steered even
+      // while another, locally shown entry awaits server acknowledgement.
+      const queueId = steerQueueIdForEntry(effectiveQueuedCommentQueue, commentId);
       const targetRunId = effectiveQueuedCommentQueue?.targetRunId;
       if (!queueId || !targetRunId)
         throw new Error(
@@ -7856,7 +7859,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         <div
           className={cn(
             "flex min-w-0 items-start gap-2 md:items-center md:pr-8",
-            !(isMobile && isFromInbox) ? "pr-16" : "pr-8",
+            // STUDIO-0129: on the phone layout the title leaves room for the 40 px "…" button (and the
+            // Properties button beside it) above its end.
+            isMobile ? (isFromInbox ? "pr-11" : "pr-[4.25rem]") : "pr-16",
           )}
         >
           {!proposedTaskHeader ? (
@@ -8146,7 +8151,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           className={cn(
             "flex shrink-0 items-center gap-0.5",
             streamlinedTaskDetailEnabled
-              ? "absolute right-0 top-0 h-7"
+              ? cn("absolute right-0 top-0", isMobile ? "h-10" : "h-7")
               : isMobile && isFromInbox
                 ? "ml-auto md:ml-0"
                 : undefined,
@@ -8177,7 +8182,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                 <Button
                   variant="ghost"
                   size="icon-xs"
-                  className="shrink-0"
+                  // STUDIO-0129: a 40 px touch target on the phone layout.
+                  className={cn("shrink-0", isMobile && "size-10")}
                   aria-label="More task actions"
                   title="More task actions"
                   onKeyDown={(event) => {

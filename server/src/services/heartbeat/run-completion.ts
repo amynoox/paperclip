@@ -1,4 +1,5 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
+import { readStopBeforeProviderStart } from "../provider-start-guard.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
@@ -39,6 +40,7 @@ import { escalateRemoteWorkspaceRestoreFailure } from "../remote-workspace-resto
 import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
+import { isSshEnvironmentProviderFailure } from "../environment-provider-wait.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
@@ -55,6 +57,7 @@ import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } fr
 import { isOwnedAiConnectionSelectionRejection } from "../ai-connection-configuration-failure.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
 import { reportRunFailure } from "../run-failure-report.js";
+import { findWorkspaceRestoreLockBusy, WORKSPACE_RESTORE_LOCK_BUSY_CODE, WORKSPACE_RESTORE_LOCK_BUSY_EVENT } from "../workspace-restore-lock-busy.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun } from "../tool-access/connections/run-session-reset.js";
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
@@ -62,15 +65,17 @@ import { isConversation, settleConversationTurn } from "../agent-conversations.j
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { KEEP_SESSION_AFTER_PERSON_STOP, isPersonStop } from "../cut-run-session.js";
+import { agentTaskSessions, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
-import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
+import { boundHeartbeatRunStoredOutput, CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
 import { normalizeMaxTurnStopReason } from "../heartbeat-stop-metadata.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import { logActivity } from "../activity-log.js";
+import { recordPaidCreditsRun } from "../ai-fallback-chain.js";
 import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagnostic, type UnresolvedWorkspaceBaseRefError } from "../workspace-runtime.js";
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
@@ -78,6 +83,7 @@ import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitrat
 import { conversationTurnPresentsAnswer } from "../native-runtime/native-governance.js";
 import { readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
 import { SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON } from "../recovery/stranded-notice.js";
+import { isAdapterDeclaredWaitErrorCode, isServerTransientRetryCode, suppressesTransientRetry } from "../recovery/adapter-declared-wait.js";
 import { MAX_TURN_CONTINUATION_RETRY_REASON, allowsIssueInteractionWake, isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
 import { redactCurrentUserText } from "../../log-redaction.js";
@@ -626,6 +632,64 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
     }
 
+    /**
+     * STUDIO-0075: the session of a result that arrives after the run was already settled by another path (a pause
+     * or a stop cancelled it, recovery declared it lost). Such a result is not finalized, and its session used to be
+     * dropped with it: the task kept the PREVIOUS session and the next run opened a new conversation although the
+     * engine of this run had opened one (the worker router returns it in its failure result). The session the result
+     * names becomes the task's session, with the configuration fingerprint a finished run gets, and the run names it
+     * (`session_id_after`); a result that asks to forget the session is obeyed. Nothing is written when the result
+     * names no session, nor over the session of a later run of the same agent on the same task.
+     */
+    async function persistLateSessionState() {
+      if (!taskKey) return;
+      const namesSession = adapterResult.sessionParams !== undefined || adapterResult.sessionId !== undefined
+        || adapterResult.sessionDisplayId !== undefined;
+      const keeps = namesSession && Boolean(nextSessionState.params || nextSessionState.displayId);
+      if (!adapterResult.clearSession && !keeps) return;
+      if (nativeTaskSessionPublicationHandled(run.runnerProfileJson, {
+        runId: run.id, companyId: run.companyId, agentId: agent.id, taskKey, adapterType: agent.adapterType,
+      })) return;
+      // Not over the session of a run created at the same time or later: checked under the task's lock, with the
+      // write (run-state.ts). `left`: the task's session stays as it was (a later run wrote it, the task is a
+      // conversation that takes no session from a cancelled run, or there was nothing to forget).
+      const lateResultOfRun = { id: run.id, createdAt: run.createdAt };
+      // A run a person stopped leaves its session to the task only when the owner's switch says so
+      // (cut-run-session.ts). A pause, a lost link and a failure do not depend on it.
+      const [settled] = await db.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      const leftByPersonStop = Boolean(settled && isPersonStop(settled) && !KEEP_SESSION_AFTER_PERSON_STOP);
+      const session: "kept" | "cleared" | "left" = leftByPersonStop ? "left" : adapterResult.clearSession
+        ? (await clearTaskSessions(agent.companyId, agent.id, { taskKey, adapterType: agent.adapterType, lateResultOfRun })) > 0
+          ? "cleared" : "left"
+        : (await upsertTaskSession({
+            companyId: agent.companyId, agentId: agent.id, adapterType: agent.adapterType, taskKey,
+            sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(nextSessionState.params, configuredModel, sessionConfigMetadata),
+            sessionDisplayId: nextSessionState.displayId, lastRunId: run.id, lastError: runErrorMessage, lateResultOfRun,
+          })) ? "kept" : "left";
+      // The run says what its late result was and what became of its session: a session kept from a run whose stop
+      // was not proven (router_provider_stop_unverified) must be readable on the run, not only in the task's session.
+      // Whether the session this result names is the one the task now holds: `left` with `false` is a real loss.
+      const lateSessionId = nextSessionState.displayId ?? nextSessionState.legacySessionId ?? null;
+      const [held] = await db.select({ sessionDisplayId: agentTaskSessions.sessionDisplayId }).from(agentTaskSessions).where(and(
+        eq(agentTaskSessions.companyId, agent.companyId), eq(agentTaskSessions.agentId, agent.id),
+        eq(agentTaskSessions.adapterType, agent.adapterType), eq(agentTaskSessions.taskKey, taskKey))).limit(1);
+      const sameSessionAsTask = Boolean(namesSession && lateSessionId && held?.sessionDisplayId === lateSessionId);
+      const lateResult = { errorCode: adapterResult.errorCode ?? null, errorMessage: runErrorMessage ?? null, session, sameSessionAsTask };
+      await db.update(heartbeatRuns).set({
+        // Named on the run only when it is the session really kept for the task.
+        ...(session === "kept" ? { sessionIdAfter: nextSessionState.displayId ?? nextSessionState.legacySessionId } : {}),
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ lateResult })}::jsonb`,
+      }).where(eq(heartbeatRuns.id, run.id));
+      await appendRunEvent(run, {
+        eventType: "run.late_result", stream: "system", level: "info",
+        message: session === "kept" ? "The result came after the run was settled; its session is kept for the task."
+          : session === "cleared" ? "The result came after the run was settled and asked to forget the session; the task's session is cleared."
+          : "The result came after the run was settled; the task's session is left as it was.",
+        payload: lateResult,
+      });
+    }
+
     let logSummary: {
       bytes: number | null;
       sha256?: string | null;
@@ -759,7 +823,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       exitCode: adapterResult.exitCode,
       signal: adapterResult.signal,
       usageJson: { ...usageJson, ledgerScope },
-      resultJson: persistedResultJson,
+      // STUDIO-0153: the row keeps a bounded output; classification below reads the full text in memory.
+      resultJson: boundHeartbeatRunStoredOutput(persistedResultJson),
       sessionIdAfter:
         nextSessionState.displayId ?? nextSessionState.legacySessionId,
       stdoutExcerpt: output.stdoutExcerpt,
@@ -825,6 +890,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           },
           "skipping late run finalization because the run already left running state",
         );
+        // STUDIO-0075: the run is settled, but the session its result names is still the one to resume.
+        await persistLateSessionState().catch(async (err) => {
+          logger.error({ err, runId: run.id }, "the session of a late run result could not be kept for its task");
+          // Not only a line in the server's log: the run itself says its late session was not kept.
+          await appendRunEvent(run, {
+            eventType: "run.late_result", stream: "system", level: "error",
+            message: "The result came after the run was settled; its session could not be kept for the task.",
+            payload: { errorCode: adapterResult.errorCode ?? null, session: "failed", error: err instanceof Error ? err.message : String(err) },
+          }).catch(() => {});
+        });
         return;
       }
     }
@@ -838,6 +913,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           persistedRun!,
           persistedResultJson,
         ))) ?? persistedRun;
+      // STUDIO-0144: a run that consumed paid credits is reported at once; never holds the run's completion.
+      void recordPaidCreditsRun(db, agent, persistedRun, new Date()).catch((err: unknown) => {
+        logger.warn({ err, runId: run.id }, "failed to record a run on paid credits");
+      });
     }
 
     await setWakeupStatus(
@@ -856,7 +935,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ((finalizedRun
           ? readHeartbeatRunErrorFamily(finalizedRun) === "provider_quota"
           : runErrorCode === "provider_quota") ||
-          isWorkspaceSyncConflictFailure(adapterResult.errorMessage)),
+          isWorkspaceSyncConflictFailure(adapterResult.errorMessage) ||
+          // STUDIO-0155: a run that ends on a wait its adapter declared (the worker router holds the
+          // request and wakes the assignee) is not a failure of the role; the role stays idle.
+          isAdapterDeclaredWaitErrorCode(runErrorCode)),
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
     });
     if (finalizedRun) {
@@ -946,6 +1028,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
           existingComment: existingRunComment,
           finalAgentMessage,
+          adapterDeclaredWait: outcome === "failed" && isAdapterDeclaredWaitErrorCode(runErrorCode),
           preferFinalResponseOverExistingComment:
             externalChatPresentationContext,
           externalChatReviewResponseSummaryAuthorized:
@@ -1071,9 +1154,23 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         }
       } else if (
         outcome === "failed" &&
-        readTransientRecoveryContractFromRun(livenessRun)
+        // STUDIO-0046: router_provider_stop_unverified is retried on the code alone.
+        (readTransientRecoveryContractFromRun(livenessRun) || isServerTransientRetryCode(livenessRun.errorCode)) &&
+        // An adapter-declared resource wait is woken by the resource's owner on
+        // release; a transient retry would only repeat the same request (not
+        // for router_provider_stop_unverified, see adapter-declared-wait.ts).
+        !suppressesTransientRetry(livenessRun.errorCode)
       ) {
-        await scheduleBoundedRetryForRun(livenessRun, agent);
+        const transientRetry = await scheduleBoundedRetryForRun(livenessRun, agent);
+        // STUDIO-0046: once its bounded retries are spent, a cut run keeps the
+        // path it had before (interaction-continuation retry or its escalation).
+        if (
+          isServerTransientRetryCode(livenessRun.errorCode) &&
+          transientRetry?.outcome !== "scheduled" &&
+          !(await legacyExecutionNeedsReconciliationWithEvidence(db, livenessRun))
+        ) {
+          await scheduleInteractionContinuationInfrastructureRetryIfEligible(livenessRun, agent);
+        }
       } else if (
         outcome === "failed" &&
         !(await legacyExecutionNeedsReconciliationWithEvidence(db, livenessRun))
@@ -1393,6 +1490,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const remoteWorkspacePreparationTimeout = !legacyAdapterEntered && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && err instanceof RemoteWorkspacePreparationTimeoutError
       ? err : null;
+    // STUDIO-0190: the end-of-run copy-back could not take the shared merge lock.
+    // Retiring the previous warm session can meet the same busy lock before any
+    // provider work: that run copied nothing back, so its prepared fallback
+    // (uncharged retry on a fresh sandbox) settles it instead of this lane.
+    const restoreLockBusy = predecessorRetirementFallback ? null : findWorkspaceRestoreLockBusy(err);
     const failureErrorCode =
       workspaceValidationFailure?.code ??
       configurationIncompleteFailure?.code ??
@@ -1401,6 +1503,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       nativeTerminalFailureCode ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       remoteWorkspacePreparationTimeout?.code ??
+      (restoreLockBusy ? WORKSPACE_RESTORE_LOCK_BUSY_CODE : null) ??
       "adapter_failed";
     // Only a `storage_unavailable` run gets a storage wait. Under any other code
     // (for example a native recovery hold that keeps the files without
@@ -1414,7 +1517,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       : !storageUnavailable ? thrownMessage
         : failureErrorCode === STORAGE_UNAVAILABLE_CODE ? storageUnavailableMessage(err) : storageUnavailableHeldMessage(err);
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(failureErrorCode) ? thrownFailureCause : null;
-    logger.error({ err: identityRedactor.redact({ message: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined }), runId,
+    // STUDIO-0162: a refused provider start is the expected end of a run stopped while it prepared.
+    const stoppedBeforeProvider = await readStopBeforeProviderStart(db, { companyId: run.companyId, runId, error: err, signal }).catch(() => null);
+    if (stoppedBeforeProvider) logger.info({ runId, runStatus: stoppedBeforeProvider.runStatus }, "heartbeat execution stopped before provider startup");
+    else logger.error({ err: identityRedactor.redact({ message: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined }), runId,
       errorCode: failureErrorCode, failureCause: thrownFailureCause }, "heartbeat execution failed");
 
     let logSummary: {
@@ -1513,7 +1619,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         Boolean(nonRetryablePreflightFailureCode(err)) ||
-        isWorkspaceSyncConflictFailure(thrownMessage),
+        isWorkspaceSyncConflictFailure(thrownMessage) ||
+        // STUDIO-0126: see failRunSetup; the same rule when the task's checkout is refused before the engine starts.
+        (workspaceValidationFailure !== null && !legacyAdapterEntered && run.runtimeMode !== "native"),
     });
     await setWakeupStatus(run.wakeupRequestId, "failed", {
       finishedAt: new Date(),
@@ -1527,6 +1635,19 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         level: "error",
         message,
       });
+      if (restoreLockBusy) {
+        // Keep the holder evidence in the run's events and in the server log,
+        // not only in error reporting. Closed labels and durations only.
+        logger.warn({ runId: failedRun.id, agentId: agent.id, issueId, restoreLock: restoreLockBusy },
+          "workspace restore lock busy at the end of the run");
+        await appendRunEvent(failedRun, {
+          eventType: WORKSPACE_RESTORE_LOCK_BUSY_EVENT,
+          stream: "system",
+          level: "warn",
+          message: "The run's file copy-back waited for the shared workspace lock and gave up; the run will be retried.",
+          payload: { restoreLock: { ...restoreLockBusy } },
+        }).catch((eventError) => logger.warn({ err: eventError, runId: failedRun.id }, "failed to record the workspace restore lock holder"));
+      }
       const livenessRun =
         (await measureRunPhase("completion.liveness", () => classifyAndPersistRunLiveness(failedRun))) ?? failedRun;
       try {
@@ -1562,7 +1683,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           return null;
         })
         : null;
-      const nativePreDispatchRetry = storageWait !== null ? null
+      // STUDIO-0190: a busy restore lock gets a bounded retry of the run. Once
+      // that is spent (or refused), generic issue recovery still treats the code
+      // as transient infrastructure, so the issue always gets a next run.
+      const lockBusyRetry = livenessRun.errorCode === WORKSPACE_RESTORE_LOCK_BUSY_CODE && nativeTerminalFailureCode === null
+        ? await scheduleBoundedRetryForRun(livenessRun, agent).catch((retryError) => {
+          logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a retry after a busy workspace restore lock");
+          return null;
+        })
+        : null;
+      const nativePreDispatchRetry = storageWait !== null || lockBusyRetry?.outcome === "scheduled" ? null
         : !stoppedDuringFailure && predecessorRetirementFallback
           ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback)
           : await scheduleNativePreDispatchRetry(livenessRun, agent);
@@ -1570,7 +1700,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       preserveFailedWorkspace = nativePreDispatchRetry?.outcome === "workspace_preservation_required";
       let fallbackRetry: { outcome: string } | null | undefined = nativePreDispatchRetry;
       // The predecessor fallback already asked the interaction continuation retry once.
-      if (storageWait?.outcome !== "scheduled" && storageWait?.outcome !== "retry_exhausted" && nativePreDispatchRetry === null
+      if (storageWait?.outcome !== "scheduled" && storageWait?.outcome !== "retry_exhausted" && lockBusyRetry?.outcome !== "scheduled" && nativePreDispatchRetry === null
         && !(predecessorRetirementFallback && !stoppedDuringFailure)) {
         fallbackRetry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
           livenessRun,
@@ -1585,7 +1715,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // terminal failure, generic issue recovery must not create a
         // replacement retryOfRunId chain for the same provider work.
         suppressImmediateRecovery: nativeTerminalFailureCode !== null || storageWait?.outcome === "scheduled"
-          || storageWait?.outcome === "retry_exhausted" || nativePreDispatchRetry?.outcome === "scheduled",
+          || storageWait?.outcome === "retry_exhausted" || lockBusyRetry?.outcome === "scheduled" || nativePreDispatchRetry?.outcome === "scheduled",
       });
       await handleIssueReviewPathDisposition(livenessRun);
 
@@ -1974,7 +2104,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // An accepted interaction keeps its own continuation retry, which
           // carries the interaction and escalates on exhaustion.
           const interactionOwnsRetry = isInteractionOwnedTransientSetupCode(livenessRun.errorCode)
-            && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot);
+            && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot)
+            // Studio (STUDIO-0079): an ssh outage is waited out in the provider wait lane, for 12 h; the interaction
+            // lane would give up after its two attempts. That lane carries the interaction too.
+            && !(livenessRun.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE && isSshEnvironmentProviderFailure(livenessRun));
           const retry = await (isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
             ? livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
               ? scheduleBoundedRetryForRun(livenessRun, failedAgent, RUNNER_REVISION_MISMATCH_RETRY)
@@ -2045,7 +2178,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost,
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost ||
+          // STUDIO-0126: a task's workspace refused before any engine started (`workspace_validation_failed`) is a
+          // fact of that task, not of the role: the run fails with its code, the role is not put in `error`.
+          // Production, 30 Nov 2026: the CEO's run e3f1aa87 on TR-3487 (another role's isolated_workspace task whose
+          // base workspace is not a git checkout) failed so, and the CEO went to `error`.
+          (workspaceValidationSetupFailure !== null && !providerDispatchStarted),
       }).catch(() => undefined);
     }
   }

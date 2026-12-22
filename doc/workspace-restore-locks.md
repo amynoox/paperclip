@@ -9,7 +9,10 @@ locking. Network filesystems that do not provide that locking are not supported.
 Each target has a permanent `<hash>.lock.sqlite` file. An open SQLite
 `BEGIN IMMEDIATE` transaction holds its reserved file lock for the entire write
 operation. Contenders retry without blocking the Node event loop, up to the
-existing 30-second limit. Closing the connection releases the lock; the operating
+existing 30-second limit. The two end-of-run writers, the copy-back of a remote
+run's workspace and the collection of an agent's files after its run, wait up to
+ten minutes instead: their run is already finished, and failing them discards its
+work. Closing the connection releases the lock; the operating
 system also releases it when the process exits or crashes. Independent targets
 use different files and can proceed concurrently.
 
@@ -17,14 +20,14 @@ This uses the same built-in `node:sqlite` dependency as workspace manifests.
 See [SQLite file locking](https://www.sqlite.org/lockingv3.html) for the reserved
 lock contract. No application database or schema migration is involved.
 
-The adjacent `<hash>.lock.owner.json` records a PID and creation time only for
-bounded timeout diagnostics. Missing, stale, or incorrect metadata cannot grant
+The adjacent `<hash>.lock.owner.json` records a PID, creation time and, when the
+holder named one, its closed operation label only for bounded timeout diagnostics. Missing, stale, or incorrect metadata cannot grant
 or retain ownership. PID reuse, PID namespaces, and wall-clock changes do not
 decide whether a writer owns the lock.
 
 A timeout error (`ERR_WORKSPACE_RESTORE_LOCK_TIMEOUT`) carries that holder
 evidence. `directoryMergeLockTimeoutDiagnosticsFor` reduces it to the closed
-agent-directory operation label, the owner state (`alive`, `dead`, `unknown`,
+operation label of the contender (`holderOperation` for the holder's), the owner state (`alive`, `dead`, `unknown`,
 `missing`, or `invalid`), whether this process knows of a local holder, whether
 the owner is this process or predates it, the owner's age, and the contender's
 wait in milliseconds (each capped at seven days). Unknown labels and invalid
@@ -36,6 +39,20 @@ event-local `directory_merge_lock` context and an
 the lock file, and default grouping are unchanged. An owner much older than the
 contender's wait points to a stuck holder; a recent owner points to contention.
 Reporting does not change acquisition, timeouts, or retries.
+
+When an end-of-run writer still times out, the run fails with
+`workspace_restore_lock_busy` instead of `adapter_failed`. The server logs the
+holder record and stores it on the run as a `workspace_restore_lock_busy` event,
+so it can be read without Sentry. The run then gets the bounded transient retry,
+only while its issue still admits a successor. If that retry is spent or
+refused, issue recovery treats the code as transient infrastructure, so the issue
+gets a next run rather than staying blocked.
+
+Retiring the previous warm session on a reused sandbox can meet the same busy
+lock before the new run starts any provider work. That run copied nothing back.
+When its fresh-sandbox fallback was prepared, the fallback settles it: the run
+keeps `adapter_failed` with the retirement as its cause, records no lock event,
+and gets the uncharged retry instead of the bounded one.
 
 An unchanged returned snapshot still acquires the target writer lock and runs
 both authorization/publication hooks. If every returned path, type, file hash,

@@ -588,8 +588,47 @@ describe("agent test-environment route", () => {
       expect(response.body.code).toBe("ssh_ai_connection_required");
       expect(testEnvironmentSpy).not.toHaveBeenCalled();
     } else {
+      // STUDIO-0178: an environment saved without the setting does not refuse an agent without an account.
       expect(response.status, JSON.stringify(response.body)).toBe(200);
       expect(testEnvironmentSpy).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: target }));
+    }
+  });
+
+  // STUDIO-0178: the Test agrees with runs. A saved agent's own account is probed on
+  // an SSH environment saved without the setting, as on an explicit false.
+  it.each([undefined, true, false])("tests a saved agent's own AI account unless the SSH environment uses remote authentication (%s)", async useHostAuth => {
+    const agentId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const environmentId = "11111111-1111-4111-8111-111111111111";
+    const binding = { provider: "anthropic", method: "api_key", mode: "responsible_user" };
+    mockAgentService.getById.mockResolvedValue({ id: agentId, companyId: "company-1", adapterType: "external_test",
+      adapterConfig: { cwd: "/" }, runtimeConfig: { aiConnection: binding }, defaultEnvironmentId: environmentId });
+    mockEnvironmentService.getById.mockResolvedValue({ id: environmentId, name: "SSH", driver: "ssh",
+      config: { ...(useHostAuth !== undefined ? { useHostAuth } : {}), host: "fixture.invalid", username: "fixture", remoteWorkspacePath: "/workspace" } });
+    const target = { kind: "remote", transport: "ssh", remoteCwd: "/workspace", spec: { host: "fixture.invalid", port: 22, username: "fixture", remoteCwd: "/workspace", remoteWorkspacePath: "/workspace", useHostAuth: useHostAuth === true } };
+    mockResolveEnvironmentExecutionTarget.mockResolvedValue(target);
+    mockManagedRuntime("api_key");
+    // The managed probe first reads the project's authentication settings on the
+    // machine over SSH. The fixture host does not exist, so that one command is answered here.
+    const executionTargets = await import("@paperclipai/adapter-utils/execution-target");
+    const remoteProcess = vi.spyOn(executionTargets, "runAdapterExecutionTargetProcess").mockResolvedValue(
+      { exitCode: 0, stdout: "", stderr: "", signal: null, timedOut: false } as Awaited<ReturnType<typeof executionTargets.runAdapterExecutionTargetProcess>>);
+    let response: request.Response;
+    let checkedTargets: unknown[];
+    try {
+      response = await request(await createApp()).post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ agentId, adapterConfig: { cwd: "/" }, environmentId });
+      checkedTargets = remoteProcess.mock.calls.map(call => call[1]);
+    } finally { remoteProcess.mockRestore(); }
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(checkedTargets).toEqual(useHostAuth === true ? [] : [target]);
+    expect(testEnvironmentSpy).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: target }));
+    if (useHostAuth === true) {
+      expect(mockPrepareManagedAiRuntime).not.toHaveBeenCalled();
+      expect(testEnvironmentSpy.mock.calls[0]![0].config).not.toHaveProperty("managedAiConnection");
+    } else {
+      expect(mockPrepareManagedAiRuntime).toHaveBeenCalledOnce();
+      expect(mockPrepareManagedAiRuntime.mock.calls[0]![1]).toMatchObject({ binding });
+      expect(response.body.checks.map((check: { code: string }) => check.code)).toContain("ai_connection_tested");
     }
   });
 

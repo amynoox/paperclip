@@ -699,7 +699,10 @@ export async function resolveEnvironmentExecutionTarget(input: {
     leaseId: input.leaseId ?? null,
     remoteCwd,
     spec: {
-      useHostAuth: parsed.config.useHostAuth !== false,
+      // STUDIO-0178: only an explicit true hands the harness the remote user's own login.
+      // STUDIO-0179: a setting never saved stays absent. The Codex home then stays beside the work, and the sessions
+      // saved without the key still match (remote-managed-runtime.ts compares it exactly).
+      ...(parsed.config.useHostAuth === undefined ? {} : { useHostAuth: parsed.config.useHostAuth === true }),
       host: parsed.config.host,
       port: parsed.config.port,
       username: parsed.config.username,

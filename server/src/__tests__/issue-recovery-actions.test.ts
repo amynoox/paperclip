@@ -14,6 +14,7 @@ import {
   agents,
   agentRuntimeState,
   authUsers,
+  agentTaskSessions,
   agentWakeupRequests,
   activityLog,
   caseHandoffs,
@@ -43,11 +44,12 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { buildPaperclipWakePayload, heartbeatService } from "../services/heartbeat.js";
-import { deliverReconciledExecutions, markExecutionReconciliation } from "../services/execution-recovery-resolution.js";
+import { deliverReconciledExecutions, markExecutionReconciliation, nextAwaitingReconciliationCheckAt, resumeWithdrawnAwaitingReconciliations } from "../services/execution-recovery-resolution.js";
 import { workspaceOperationService, isNativeWorkspaceFinalizationOperationActive } from "../services/workspace-operations.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { issueService } from "../services/issues.js";
+import { executionProjectionForRun } from "../services/execution-projection.js";
 import { caseHandoffService } from "../services/case-handoffs.js";
 import { environmentService } from "../services/environments.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -57,6 +59,7 @@ import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { CONVERSATION_CONTINUATION_POLICY } from "../services/conversation-continuation.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import * as claudeCliCapabilities from "../../../packages/adapters/claude-local/src/server/cli-capabilities.js";
+import { listExecutionHolds } from "../services/execution-hold.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_RECOVERY_ACTION_TEST_DATABASE_URL");
 const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -182,6 +185,14 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
+// STUDIO-0083: a block with a Board action now wakes the direct manager of the role, on a notice written for it. The
+// cases below state what else such a block does not wake and does not write; that wake and that notice are set aside.
+const wakesOtherThanTheManagerNotice = (wake: { mock: { calls: unknown[][] } }) =>
+  wake.mock.calls.filter((call) =>
+    (call[1] as { contextSnapshot?: Record<string, unknown> } | undefined)?.contextSnapshot?.boardRecoveryManagerWake !== true);
+const isNotTheManagerNotice = (row: { presentation?: unknown }) =>
+  (row.presentation as { title?: string } | null | undefined)?.title !== "Blocked for the Board: the manager is woken";
+
 describeEmbeddedPostgres("issue recovery actions", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let db: ReturnType<typeof createDb>;
@@ -208,6 +219,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(environmentLeases);
     await db.delete(activityLog);
     await db.delete(costEvents);
+    await db.delete(agentTaskSessions);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(environments);
@@ -689,7 +701,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       .where(and(eq(issues.companyId, companyId), eq(issues.originKind, "stranded_issue_recovery")));
     expect(recoveryIssues).toHaveLength(0);
     expect(updatedIssue?.assigneeAgentId).toBe(coderId);
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect(wakesOtherThanTheManagerNotice(enqueueWakeup)).toEqual([]);
   });
 
   it.each(["done", "cancelled", "reassigned", "returned_to_todo"] as const)(
@@ -769,10 +781,59 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     },
   );
 
-  it("escalates an unchanged paused-assignee snapshot and publishes its committed notice", async () => {
+  // STUDIO-0062: production 15 Nov 2026, TR-1168. The assignee's run 05e3ab6a was cut at 14:29:13 (active legacy
+  // hold bbb8ce70), the assignee paused, and stranded-work recovery blocked the task at 14:29:43 under that same
+  // hold; its settlement at 14:29:46 found the task already blocked and wrote no receipt, so the Board's
+  // reconciliation tool could not tell this block from one the role set itself.
+  it("records the legacy cancellation receipt when stranded recovery blocks a task under the hold of its cut run", async () => {
+    const { companyId, coderId, sourceIssue } = await seedCompany();
+    const observed = (await issueService(db).update(sourceIssue.id, { status: "in_progress" }))!;
+    const cutRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: cutRunId, companyId, agentId: coderId, invocationSource: "assignment",
+      status: "cancelled", runtimeMode: "legacy", errorCode: "cancelled", startedAt: new Date(Date.now() - 120_000),
+      finishedAt: new Date(Date.now() - 60_000), contextSnapshot: { issueId: observed.id } });
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: observed.id, kind: "active_run_watchdog",
+      status: "active", ownerType: "board", returnOwnerAgentId: coderId, previousOwnerAgentId: coderId,
+      cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${cutRunId}`,
+      nextAction: "Reconcile the cut run.", evidence: { runId: cutRunId },
+    }).returning();
+    // STUDIO-0076: a pause no longer blocks a task of the role, so the block of TR-1168 can no longer come from a
+    // paused assignee. The receipt is kept for the block of an assignee that cannot be invoked for another reason.
+    await db.update(agents).set({ status: "pending_approval" }).where(eq(agents.id, coderId));
+    const enqueueWakeup = vi.fn(async () => null);
+    const result = await recoveryService(db, { enqueueWakeup }).reconcileStrandedAssignedIssues();
+    expect(result).toMatchObject({ escalated: 1, issueIds: [observed.id] });
+    const [blocked] = await db.select().from(issues).where(eq(issues.id, observed.id));
+    expect(blocked).toMatchObject({ status: "blocked", assigneeAgentId: coderId });
+    const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, observed.id));
+    expect(actions.map((action) => action.id)).toEqual([hold!.id]);
+    expect(actions[0]!.evidence).toMatchObject({
+      runId: cutRunId,
+      legacyCancellationBlock: { runId: cutRunId, statusVersion: blocked!.statusVersion, previousStatus: "in_progress" },
+    });
+
+    // No receipt for a hold whose run is not a cancelled legacy run of the assignee.
+    const other = await seedCompany();
+    const otherIssue = (await issueService(db).update(other.sourceIssue.id, { status: "in_progress" }))!;
+    const failedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: failedRunId, companyId: other.companyId, agentId: other.coderId, invocationSource: "assignment",
+      status: "failed", runtimeMode: "legacy", errorCode: "adapter_failed", startedAt: new Date(Date.now() - 120_000),
+      finishedAt: new Date(Date.now() - 60_000), contextSnapshot: { issueId: otherIssue.id } });
+    await db.insert(issueRecoveryActions).values({ companyId: other.companyId, sourceIssueId: otherIssue.id, kind: "active_run_watchdog",
+      status: "active", ownerType: "board", returnOwnerAgentId: other.coderId, previousOwnerAgentId: other.coderId,
+      cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${failedRunId}`,
+      nextAction: "Reconcile the run.", evidence: { runId: failedRunId } });
+    await db.update(agents).set({ status: "pending_approval" }).where(eq(agents.id, other.coderId));
+    await recoveryService(db, { enqueueWakeup }).reconcileStrandedAssignedIssues();
+    const [otherAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, otherIssue.id));
+    expect(otherAction!.evidence).not.toHaveProperty("legacyCancellationBlock");
+  });
+
+  // STUDIO-0076: a paused assignee is no longer escalated; the snapshot is now that of an assignee pending approval.
+  it("escalates an unchanged snapshot of an assignee that cannot be invoked and publishes its committed notice", async () => {
     const { companyId, coderId, sourceIssue } = await seedCompany();
     const observed = (await issueService(db).update(sourceIssue.id, { status: "todo" }))!;
-    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, coderId));
+    await db.update(agents).set({ status: "pending_approval" }).where(eq(agents.id, coderId));
     const enqueueWakeup = vi.fn(async () => null);
     const result = await recoveryService(db, { enqueueWakeup }).reconcileStrandedAssignedIssues();
     expect(result).toMatchObject({ escalated: 1, issueIds: [observed.id] });
@@ -781,14 +842,14 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(await db.select().from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.sourceIssueId, observed.id)))
       .toMatchObject([{ status: "active", previousOwnerAgentId: coderId }]);
-    expect(await db.select().from(issueComments)
-      .where(eq(issueComments.issueId, observed.id))).toHaveLength(1);
+    expect((await db.select().from(issueComments)
+      .where(eq(issueComments.issueId, observed.id))).filter(isNotTheManagerNotice)).toHaveLength(1);
     expect(await db.select().from(activityLog)
       .where(eq(activityLog.entityId, observed.id)))
       .toMatchObject([{ details: expect.objectContaining({ status: "blocked" }) }]);
     expect(await db.select().from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, companyId))).toEqual([]);
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect(wakesOtherThanTheManagerNotice(enqueueWakeup)).toEqual([]);
   });
 
   it.each(["awaiting_release", "pending_dispatch"] as const)("preserves an accepted %s agent transfer at both recovery boundaries", async state => {
@@ -865,7 +926,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         }),
       ]);
       expect(result).toMatchObject({ id: observed!.id, status: "blocked" });
-      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, observed!.id))).toHaveLength(1);
+      expect((await db.select().from(issueComments).where(eq(issueComments.issueId, observed!.id))).filter(isNotTheManagerNotice)).toHaveLength(1);
       expect(await db.select().from(activityLog).where(eq(activityLog.entityId, observed!.id))).toHaveLength(1);
     } finally {
       clearTimeout(timer);
@@ -980,15 +1041,15 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       issue: (await issueService(db).getById(sourceIssue.id))!, previousStatus: "in_progress", latestRun: secondRun,
       recoveryCause: "configuration_incomplete",
     });
-    const notices = await db
-      .select({ metadata: issueComments.metadata })
+    const notices = (await db
+      .select({ metadata: issueComments.metadata, presentation: issueComments.presentation })
       .from(issueComments)
       .where(
         and(
           eq(issueComments.issueId, sourceIssue.id),
           eq(issueComments.authorType, "system"),
         ),
-      );
+      )).filter(isNotTheManagerNotice);
     expect(
       notices.filter((row) =>
         noticeMetadataReferencesRecoveryAction(row.metadata, actions[0]!.id),
@@ -1108,7 +1169,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
           preservesSourceAssignee: true,
         }),
       });
-      expect(enqueueWakeup).not.toHaveBeenCalled();
+      expect(wakesOtherThanTheManagerNotice(enqueueWakeup)).toEqual([]);
     },
   );
 
@@ -1132,11 +1193,12 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       const recovery = recoveryService(db, { enqueueWakeup });
       expect(await recovery.reconcileStrandedAssignedIssues({ issueId: sourceIssueId }))
         .toMatchObject({ escalated: 1, issueIds: [sourceIssueId] });
-      expect(enqueueWakeup).not.toHaveBeenCalled();
+      expect(wakesOtherThanTheManagerNotice(enqueueWakeup)).toEqual([]);
       const getTask = async () => (await issueService(db).getById(sourceIssueId))!;
       const task = await getTask();
       expect(task).toMatchObject({ status: "blocked", monitorNextCheckAt: null });
-      const [notice] = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId));
+      const [notice] = (await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId)))
+        .filter(isNotTheManagerNotice);
       expect(notice?.presentation?.title).toBe("Claude Code version is incompatible");
       for (const detail of ["2.1.257", "2.1.284", "CLAUDE_CODE_EXECUTABLE", "engine: cli"]) {
         expect(notice?.body).toContain(detail);
@@ -1154,7 +1216,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         .send({ comment: "continue", resume: true }).expect(200);
       expect((await getTask()).status).toBe("blocked");
       expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, coderId))).toHaveLength(0);
-      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId))).toHaveLength(3);
+      expect((await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId)))
+        .filter(isNotTheManagerNotice)).toHaveLength(3);
 
       await db.update(agents).set({ adapterConfig: { engine: "cli", model: "claude-sonnet-5-5" } })
         .where(eq(agents.id, coderId));
@@ -1815,7 +1878,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       cause: "configuration_incomplete",
       recoveryIssueId: null,
     });
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect(wakesOtherThanTheManagerNotice(enqueueWakeup)).toEqual([]);
   });
 
   it("does not classify stale configuration failures from a non-assignee run", async () => {
@@ -1897,7 +1960,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       attemptCount: 2,
     });
     expect(actionRows[0]?.evidence).toMatchObject({ latestRunId: secondLatestRun.id });
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect(wakesOtherThanTheManagerNotice(enqueueWakeup)).toEqual([]);
   });
 
   it("deduplicates workspace-incoherence recovery actions by the typed workspace fingerprint", async () => {
@@ -2008,7 +2071,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       tone: "danger",
       title: "Workspace validation failed",
     });
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect(wakesOtherThanTheManagerNotice(enqueueWakeup)).toEqual([]);
   });
 
   it("keeps the source issue blocked when source-scoped wakeup is claimed synchronously", async () => {
@@ -2355,6 +2418,537 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       })]));
     }, { timeout: 5_000 });
   });
+
+  // STUDIO-0048: production 14 Nov 2026 (TR-724, TR-723, TR-698). A follow-up
+  // blocked by an open child had its assignee run cancelled by the Board; the
+  // legacy hold then turned every system wake into a skipped
+  // `execution_reconciliation_required` row, and the hold could only be
+  // reconciled once the ticket left `blocked`.
+  async function seedDependencyBlockedLegacyHold(childStatus: "in_progress" | "done" | "cancelled",
+    cause = "legacy_execution_requires_reconciliation") {
+    const fixture = await seedCompany();
+    const { companyId, coderId, sourceIssueId, prefix } = fixture;
+    const childIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: childIssueId, companyId, title: "Open child", status: childStatus, priority: "medium",
+      assigneeAgentId: coderId, parentId: sourceIssueId, issueNumber: 2, identifier: `${prefix}-2`,
+    });
+    await db.insert(issueRelations).values({ companyId, issueId: childIssueId, relatedIssueId: sourceIssueId, type: "blocks" });
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, sourceIssueId));
+    const cutRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: cutRunId, companyId, agentId: coderId, invocationSource: "assignment", status: "cancelled",
+      runtimeMode: "legacy", errorCode: "cancelled", startedAt: new Date(Date.now() - 120_000),
+      finishedAt: new Date(Date.now() - 60_000), contextSnapshot: { issueId: sourceIssueId },
+    });
+    const responsibleUserId = randomUUID();
+    await db.insert(authUsers).values({ id: responsibleUserId, name: "Recovery operator",
+      email: `${responsibleUserId}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.update(companies).set({ defaultResponsibleUserId: responsibleUserId }).where(eq(companies.id, companyId));
+    // Keep the agent's only slot busy on another task so admitted wakes stay queued.
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, coderId));
+    await seedHeartbeatRun({ companyId, agentId: coderId, runId: randomUUID(), status: "running" });
+    const [action] = await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId, kind: "active_run_watchdog", status: "resolved", outcome: "blocked",
+      ownerType: "board", returnOwnerAgentId: coderId, cause,
+      fingerprint: `legacy-execution:${cutRunId}`, nextAction: "Automatic recovery stopped.",
+      evidence: { runId: cutRunId, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } },
+    }).returning();
+    const body = {
+      actionId: action!.id, outcome: "restored", sourceIssueStatus: "blocked",
+      executionReconciliation: { runId: cutRunId, providerStopped: true, actionOutcome: "not_performed",
+        outcomeEvidence: "The Board cancelled the run before any provider action; the stopped process has no remaining effects." },
+    } as const;
+    const wakeBlockersResolved = (key: string) => heartbeatService(db, { runtimeEnv: {} }).wakeup(coderId, {
+      source: "automation", triggerDetail: "system", reason: "issue_blockers_resolved",
+      payload: { issueId: sourceIssueId, resolvedBlockerIssueId: childIssueId, blockerIssueIds: [childIssueId] },
+      idempotencyKey: key,
+      contextSnapshot: { issueId: sourceIssueId, taskId: sourceIssueId, wakeReason: "issue_blockers_resolved",
+        resolvedBlockerIssueId: childIssueId, blockerIssueIds: [childIssueId] },
+    });
+    // The session the cut run resumed and left mid-turn.
+    await db.insert(agentTaskSessions).values({ companyId, agentId: coderId, adapterType: "codex_local", taskKey: sourceIssueId,
+      sessionParamsJson: { sessionId: "cut-thread" }, sessionDisplayId: "cut-thread", lastRunId: cutRunId });
+    return { ...fixture, childIssueId, cutRunId, action: action!, body, wakeBlockersResolved };
+  }
+
+  it("reconciles a legacy hold while the follow-up stays blocked by an open child, then admits its dependency wake", async () => {
+    const { companyId, sourceIssueId, childIssueId, cutRunId, action, body, wakeBlockersResolved } =
+      await seedDependencyBlockedLegacyHold("in_progress");
+    const wakesOf = async () => db.select().from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.reason, "execution_reconciliation_required")));
+
+    // Before the fix's gesture: the system wake is recorded skipped by the hold.
+    await wakeBlockersResolved(`dependency-wake:${sourceIssueId}:held`);
+    const held = await wakesOf();
+    expect(held).toHaveLength(1);
+    expect(held[0]).toMatchObject({ status: "skipped", reason: "execution_reconciliation_required" });
+
+    // The reconciliation keeps the task blocked by its open child.
+    const app = createApp();
+    const resolved = await request(app).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    expect(resolved.body.issue.status).toBe("blocked");
+    const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(recorded).toMatchObject({ status: "resolved", outcome: "restored", evidence: {
+      executionReconciliation: { runId: cutRunId, actionOutcome: "not_performed" },
+      continuationDelivery: "not_requested", dependencyBlockedReconciliation: true,
+    } });
+    expect(recorded!.evidence).not.toHaveProperty("automaticRecovery");
+    expect((await db.select().from(issues).where(eq(issues.id, sourceIssueId)))[0]!.status).toBe("blocked");
+    // The next run starts fresh, as the todo path's continuation does.
+    expect(await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, sourceIssueId))).toEqual([]);
+    // No continuation is delivered now, and a repeated request changes nothing.
+    await deliverReconciledExecutions(db, heartbeatService(db, { runtimeEnv: {} }).wakeup);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, cutRunId))).toEqual([]);
+    await request(app).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id)))[0]).toEqual(recorded);
+
+    // The child ends: the dependency wake is admitted, not skipped.
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, childIssueId));
+    await wakeBlockersResolved(`dependency-wake:${sourceIssueId}:ready`);
+    expect(await wakesOf()).toHaveLength(1);
+    const admitted = await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.reason, "issue_blockers_resolved")));
+    expect(admitted).toHaveLength(1);
+    expect(admitted[0]!.status).not.toBe("skipped");
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    expect(runs.filter((run) => (run.contextSnapshot as Record<string, unknown> | null)?.wakeReason === "issue_blockers_resolved"
+      && (run.contextSnapshot as Record<string, unknown>).issueId === sourceIssueId)).toHaveLength(1);
+  });
+
+  it.each([["done", "legacy_execution_requires_reconciliation"], ["in_progress", "uncertain_external_action"]] as const)(
+    "keeps the hold when a blocked reconciliation has no unresolved blocker or another cause (child %s, %s)", async (childStatus, cause) => {
+    const { sourceIssueId, action, body } = await seedDependencyBlockedLegacyHold(childStatus, cause);
+    await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(409);
+    const [unchanged] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(unchanged).toMatchObject({ status: "resolved", outcome: "blocked",
+      evidence: { automaticRecovery: { replay: "blocked" } } });
+    expect(unchanged!.evidence).not.toHaveProperty("executionReconciliation");
+    expect(await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, sourceIssueId))).toHaveLength(1);
+  });
+
+  it("accepts a blocked reconciliation behind a cancelled child but does not promise a dependency wake", async () => {
+    const { sourceIssueId, action, body, cutRunId, wakeBlockersResolved, companyId } = await seedDependencyBlockedLegacyHold("cancelled");
+    const resolved = await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    expect(resolved.body.issue.status).toBe("blocked");
+    const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(recorded!.evidence).toMatchObject({ continuationDelivery: "not_requested", dependencyBlockedReconciliation: true });
+    // A cancelled blocker stays unresolved: the task is not dependency-ready.
+    expect((await issueService(db).getDependencyReadiness(sourceIssueId)).unresolvedBlockerCount).toBe(1);
+    const projection = await executionProjectionForRun(db, companyId, cutRunId);
+    expect(projection).toMatchObject({ phase: "completed", label: "Reconciled" });
+    expect(projection!.nextAction).toContain("a cancelled blocker must be removed or replaced first");
+    void wakeBlockersResolved;
+  });
+
+  // STUDIO-0051: a legacy hold on a task that waits on a person's answer is
+  // reconciled without a continuation; the answer then wakes the assignee.
+  async function seedAwaitingResponseHold(wait: "person question" | "agent question" | "approval" | "none") {
+    const fixture = await seedCompany();
+    const { companyId, coderId, managerId, sourceIssueId } = fixture;
+    const responsibleUserId = randomUUID();
+    await db.insert(authUsers).values({ id: responsibleUserId, name: "Board", email: `${responsibleUserId}@example.test`,
+      emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.update(companies).set({ defaultResponsibleUserId: responsibleUserId }).where(eq(companies.id, companyId));
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, coderId));
+    await seedHeartbeatRun({ companyId, agentId: coderId, runId: randomUUID(), status: "running" });
+    // Blocked by the role itself (no legacyCancellationBlock receipt): the path keeps the status.
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, sourceIssueId));
+    const cutRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: cutRunId, companyId, agentId: coderId, invocationSource: "assignment",
+      status: "cancelled", runtimeMode: "legacy", errorCode: "cancelled", startedAt: new Date(Date.now() - 120_000),
+      finishedAt: new Date(Date.now() - 60_000), contextSnapshot: { issueId: sourceIssueId } });
+    const [action] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId, kind: "active_run_watchdog",
+      status: "resolved", outcome: "blocked", ownerType: "board", returnOwnerAgentId: coderId,
+      cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${cutRunId}`,
+      nextAction: "Automatic recovery stopped.",
+      evidence: { runId: cutRunId, automaticRecovery: { policy: "preserve_without_replay_v1", runId: cutRunId, replay: "blocked", actionOutcome: "unknown" } },
+    }).returning();
+    await db.insert(agentTaskSessions).values({ companyId, agentId: coderId, adapterType: "codex_local", taskKey: sourceIssueId,
+      sessionParamsJson: { sessionId: "cut-thread" }, sessionDisplayId: "cut-thread", lastRunId: cutRunId });
+    let interactionId: string | null = null;
+    if (wait === "person question" || wait === "agent question") {
+      const [interaction] = await db.insert(issueThreadInteractions).values({ companyId, issueId: sourceIssueId,
+        kind: "request_confirmation", status: "pending", continuationPolicy: wait === "person question" ? "wake_assignee" : "none",
+        ...(wait === "person question" ? { addresseeUserId: responsibleUserId } : { addresseeAgentId: managerId }),
+        createdByAgentId: coderId, payload: { version: 1, prompt: "Extend the wait by one hour?" } } as never).returning();
+      interactionId = interaction!.id;
+    }
+    let approvalId: string | null = null;
+    if (wait === "approval") {
+      approvalId = randomUUID();
+      await db.execute(sql`insert into approvals (id, company_id, type, status, payload, requested_by_agent_id)
+        values (${approvalId}, ${companyId}, 'hire_agent', 'pending', '{}'::jsonb, ${coderId})`);
+      await db.execute(sql`insert into issue_approvals (company_id, issue_id, approval_id) values (${companyId}, ${sourceIssueId}, ${approvalId})`);
+    }
+    const body = { actionId: action!.id, outcome: "restored", sourceIssueStatus: "blocked",
+      executionReconciliation: { runId: cutRunId, providerStopped: true, actionOutcome: "mixed",
+        outcomeEvidence: "The Board cancelled the run for the update window; the operator checked the machine." } } as const;
+    return { ...fixture, cutRunId, action: action!, body, interactionId, approvalId, responsibleUserId };
+  }
+
+  const coderWakes = (companyId: string, coderId: string) => db.select().from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, coderId)));
+  async function dropApproval(approvalId: string | null) {
+    if (!approvalId) return;
+    await db.execute(sql`delete from issue_approvals where approval_id = ${approvalId}`);
+    await db.execute(sql`delete from approvals where id = ${approvalId}`);
+  }
+
+  it("reconciles a hold on a task waiting on a person's question without a continuation; the answer wakes the role once", async () => {
+    const { companyId, coderId, sourceIssueId, cutRunId, action, body, interactionId, responsibleUserId } = await seedAwaitingResponseHold("person question");
+    const app = createApp({ type: "board", source: "local_implicit", userId: responsibleUserId });
+    const resolved = await request(app).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    // Bench, lot 20: an answer's wake only starts on a task in progress; the task goes back to in_progress.
+    expect(resolved.body.issue.status).toBe("in_progress");
+    const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(recorded).toMatchObject({ status: "resolved", outcome: "restored",
+      evidence: { continuationDelivery: "not_requested", awaitingResponseReconciliation: true } });
+    expect(recorded!.evidence).not.toHaveProperty("dependencyBlockedReconciliation");
+    expect(await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, sourceIssueId))).toEqual([]);
+    await deliverReconciledExecutions(db, heartbeatService(db, { runtimeEnv: {} }).wakeup);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, cutRunId))).toEqual([]);
+    const before = (await coderWakes(companyId, coderId)).length;
+    await request(app).post(`/api/issues/${sourceIssueId}/interactions/${interactionId}/accept`).send({}).expect(200);
+    const wakes = (await coderWakes(companyId, coderId)).slice(before);
+    expect(wakes.filter(row => row.status !== "skipped")).toHaveLength(1);
+    expect(wakes.filter(row => row.status === "deferred_issue_execution")).toHaveLength(0);
+    // The run starts in a fresh session (the cut session was dropped) and its wake
+    // names the answered question, so the role reads the question and its answer.
+    const [answerRun] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, coderId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${sourceIssueId}`, sql`${heartbeatRuns.id} <> ${cutRunId}`));
+    expect(answerRun!.contextSnapshot).toMatchObject({ interactionId });
+    // Not started yet (the agent's only slot is busy): the wait is not closed by a queued run.
+    expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(0);
+    const [stillOpen] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(stillOpen!.evidence).toMatchObject({ continuationDelivery: "not_requested" });
+    // Through the real dispatcher (bench, lot 20, Q1): the answer's run starts; it is not cancelled
+    // issue_not_in_progress as it was on a task left blocked.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(and(eq(heartbeatRuns.agentId, coderId), eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.id} <> ${answerRun!.id}`));
+    await heartbeatService(db, { runtimeEnv: {} }).resumeQueuedRuns();
+    await vi.waitFor(async () => {
+      const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, answerRun!.id));
+      expect(current!.status).not.toBe("queued");
+    }, { timeout: 15_000 });
+    const [dispatched] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, answerRun!.id));
+    expect(dispatched!.errorCode).not.toBe("issue_not_in_progress");
+    expect(dispatched!.status).not.toBe("cancelled");
+    expect(dispatched!.startedAt).not.toBeNull();
+    expect(dispatched!.resultJson ?? {}).not.toHaveProperty("preDispatchCancellation");
+    // Answered and started: the withdrawn-wait hand-off never fires, and the wait is closed
+    // as satisfied by the answer's run (no more checks, no continuation promised).
+    expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(0);
+    const [satisfied] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(satisfied!.evidence).toMatchObject({ continuationDelivery: "satisfied", awaitingResponseSatisfiedByRunId: answerRun!.id });
+    expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(0);
+    expect((await coderWakes(companyId, coderId)).filter(row => row.idempotencyKey === `execution-reconciliation:${action.id}`)).toHaveLength(0);
+    // The answer's run executes on this version and writes rows (skills,
+    // workspace, run events) that the shared cleanup does not list.
+    await heartbeatService(db).drainActiveRunExecutions();
+    await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
+  });
+
+  it.each(["answered, its wake still queued", "answered, no wake recorded yet", "closed by the person's comment"] as const)(
+    "never delivers a continuation when the awaited question was %s", async (kind) => {
+      const { companyId, coderId, sourceIssueId, action, body, interactionId, responsibleUserId } = await seedAwaitingResponseHold("person question");
+      await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+      await db.update(issueThreadInteractions).set((kind === "closed by the person's comment"
+        ? { status: "expired", result: { version: 1, outcome: "superseded_by_comment" } }
+        : { status: "answered", resolvedByUserId: responsibleUserId }) as never)
+        .where(eq(issueThreadInteractions.id, interactionId!));
+      await db.update(issueThreadInteractions).set({ resolvedAt: new Date(), updatedAt: new Date() } as never)
+        .where(eq(issueThreadInteractions.id, interactionId!));
+      if (kind === "answered, its wake still queued") await db.insert(agentWakeupRequests).values({ companyId, agentId: coderId,
+        source: "automation", triggerDetail: "system", reason: "issue_interaction_answered", status: "queued",
+        payload: { issueId: sourceIssueId, interactionId } } as never);
+      expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(0);
+      const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+      expect(recorded!.evidence).toMatchObject({ continuationDelivery: "not_requested", awaitingResponseReconciliation: true });
+      await deliverReconciledExecutions(db, heartbeatService(db, { runtimeEnv: {} }).wakeup);
+      expect((await coderWakes(companyId, coderId)).filter(row => row.idempotencyKey === `execution-reconciliation:${action.id}`)).toHaveLength(0);
+    });
+
+  it.each(["cancelled", "replaced by an agent card"] as const)(
+    "delivers the spared continuation once when the awaited question is %s after the reconciliation", async (kind) => {
+      const { companyId, coderId, managerId, sourceIssueId, action, body, interactionId } = await seedAwaitingResponseHold("person question");
+      await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+      expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(0);
+      await db.update(issueThreadInteractions).set({ status: "cancelled", resolvedAt: new Date(), updatedAt: new Date() } as never)
+        .where(eq(issueThreadInteractions.id, interactionId!));
+      if (kind === "replaced by an agent card") await db.insert(issueThreadInteractions).values({ companyId, issueId: sourceIssueId,
+        kind: "request_confirmation", status: "pending", continuationPolicy: "none", addresseeAgentId: managerId,
+        createdByAgentId: coderId, payload: { version: 1, prompt: "Executor interrupted." } } as never);
+      expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(1);
+      expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(0);
+      const heartbeat = heartbeatService(db, { runtimeEnv: {} });
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      const delivered = (await coderWakes(companyId, coderId)).filter(row => row.idempotencyKey === `execution-reconciliation:${action.id}`);
+      expect(delivered).toHaveLength(1);
+      const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+      expect(recorded!.evidence).toMatchObject({ awaitingResponseReconciliation: true });
+      expect(recorded!.evidence).toHaveProperty("awaitingResponseWithdrawnAt");
+    });
+
+  it("delivers one continuation when an answer came but no run followed it within fifteen minutes (lost wake)", async () => {
+    const { companyId, coderId, sourceIssueId, action, body, interactionId, responsibleUserId } = await seedAwaitingResponseHold("person question");
+    await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    // Reconciled thirty minutes ago; answered twenty minutes ago; its wake was lost (no row, no run).
+    await db.execute(sql`update issue_recovery_actions set evidence = jsonb_set(evidence, '{executionReconciliation,recordedAt}',
+      to_jsonb((now() - interval '30 minutes')::text)) where id = ${action.id}`);
+    const answeredAt = new Date(Date.now() - 20 * 60_000);
+    await db.update(issueThreadInteractions).set({ status: "answered", resolvedByUserId: responsibleUserId, resolvedAt: answeredAt, updatedAt: answeredAt } as never)
+      .where(eq(issueThreadInteractions.id, interactionId!));
+    expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(1);
+    expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(0);
+    const heartbeat = heartbeatService(db, { runtimeEnv: {} });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    expect((await coderWakes(companyId, coderId)).filter(row => row.idempotencyKey === `execution-reconciliation:${action.id}`)).toHaveLength(1);
+  });
+
+  it("keeps an answer held behind the reconciled hold while a blocker added afterwards is open", async () => {
+    const { companyId, coderId, sourceIssueId, prefix, body, interactionId, responsibleUserId } = await seedAwaitingResponseHold("person question");
+    const app = createApp({ type: "board", source: "local_implicit", userId: responsibleUserId });
+    await request(app).post(`/api/issues/${sourceIssueId}/interactions/${interactionId}/accept`).send({}).expect(200);
+    const held = (await coderWakes(companyId, coderId)).filter(row => row.status === "deferred_issue_execution");
+    expect(held).toHaveLength(1);
+    await request(app).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    const blockerId = randomUUID();
+    await db.insert(issues).values({ id: blockerId, companyId, title: "Blocker added later", status: "in_progress", priority: "medium",
+      assigneeAgentId: coderId, issueNumber: 9, identifier: `${prefix}-9` });
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: sourceIssueId, type: "blocks" });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(and(eq(heartbeatRuns.agentId, coderId), eq(heartbeatRuns.status, "running")));
+    await heartbeatService(db, { runtimeEnv: {} }).resumeQueuedRuns();
+    const [still] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, held[0]!.id));
+    expect(still!.status).toBe("deferred_issue_execution");
+  });
+
+  it("never takes a run cancelled before it started for the answer's run (bench, lot 20, Q1)", async () => {
+    const { companyId, coderId, sourceIssueId, action, body, interactionId, responsibleUserId } = await seedAwaitingResponseHold("person question");
+    await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    await db.execute(sql`update issue_recovery_actions set evidence = jsonb_set(evidence, '{executionReconciliation,recordedAt}',
+      to_jsonb((now() - interval '30 minutes')::text)) where id = ${action.id}`);
+    // The answer's run was cancelled before it started (the task was not in progress then).
+    await db.insert(heartbeatRuns).values({ companyId, agentId: coderId, invocationSource: "automation", triggerDetail: "system",
+      status: "cancelled", errorCode: "issue_not_in_progress", startedAt: null, finishedAt: new Date(Date.now() - 19 * 60_000),
+      createdAt: new Date(Date.now() - 20 * 60_000), contextSnapshot: { issueId: sourceIssueId } } as never);
+    const answeredAt = new Date(Date.now() - 20 * 60_000);
+    await db.update(issueThreadInteractions).set({ status: "answered", resolvedByUserId: responsibleUserId, resolvedAt: answeredAt, updatedAt: answeredAt } as never)
+      .where(eq(issueThreadInteractions.id, interactionId!));
+    // Not satisfied by that run; the lost-answer hand-off delivers one continuation.
+    expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(1);
+    const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(recorded!.evidence).toMatchObject({ continuationDelivery: "pending" });
+    expect(recorded!.evidence).not.toHaveProperty("awaitingResponseSatisfiedByRunId");
+  });
+
+  it.each(["cancelled at the dispatcher's second gate", "failed while preparing, retry scheduled"] as const)(
+    "never closes the wait with a run that did no provider work (%s)", async (kind) => {
+      const { companyId, coderId, sourceIssueId, action, body, interactionId, responsibleUserId } = await seedAwaitingResponseHold("person question");
+      await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+      await db.update(issueThreadInteractions).set({ status: "answered", resolvedByUserId: responsibleUserId, resolvedAt: new Date(), updatedAt: new Date() } as never)
+        .where(eq(issueThreadInteractions.id, interactionId!));
+      const at = new Date(Date.now() + 1000);
+      if (kind === "cancelled at the dispatcher's second gate") {
+        await db.insert(heartbeatRuns).values({ companyId, agentId: coderId, invocationSource: "automation", triggerDetail: "system",
+          status: "cancelled", errorCode: "issue_waiting_for_response", startedAt: at, finishedAt: at, createdAt: at,
+          resultJson: { preDispatchCancellation: { version: 1, providerWorkStarted: false, source: "stale_queued_run_gate" } },
+          contextSnapshot: { issueId: sourceIssueId } } as never);
+      } else {
+        await db.insert(heartbeatRuns).values({ companyId, agentId: coderId, invocationSource: "automation", triggerDetail: "system",
+          status: "failed", errorCode: "environment_provider_unavailable", startedAt: at, finishedAt: at, createdAt: at,
+          resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+          contextSnapshot: { issueId: sourceIssueId } } as never);
+        await db.insert(heartbeatRuns).values({ companyId, agentId: coderId, invocationSource: "automation", triggerDetail: "system",
+          status: "scheduled_retry", createdAt: at, contextSnapshot: { issueId: sourceIssueId } } as never);
+      }
+      expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(0);
+      const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+      expect(recorded!.evidence).toMatchObject({ continuationDelivery: "not_requested" });
+    });
+
+  // Third review of lot 21: a person's comment posted while the assignee's run was working on the task is not an
+  // answer to wait for; that run closes the wait.
+  it("does not count a person's comment posted during the assignee's run as an answer", async () => {
+    const { companyId, coderId, sourceIssueId, action, body, interactionId, responsibleUserId } = await seedAwaitingResponseHold("person question");
+    await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    await db.update(issueThreadInteractions).set({ status: "cancelled", resolvedAt: new Date(), updatedAt: new Date() } as never)
+      .where(eq(issueThreadInteractions.id, interactionId!));
+    const started = new Date(Date.now() + 1000), during = new Date(Date.now() + 2000), finished = new Date(Date.now() + 3000);
+    const [reading] = await db.insert(heartbeatRuns).values({ companyId, agentId: coderId, invocationSource: "automation", triggerDetail: "system",
+      status: "succeeded", startedAt: started, finishedAt: finished, createdAt: started, contextSnapshot: { issueId: sourceIssueId } } as never).returning();
+    await db.insert(issueComments).values({ companyId, issueId: sourceIssueId, authorUserId: responsibleUserId, body: "Also check the import step.",
+      createdAt: during } as never);
+    expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(0);
+    const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(recorded!.evidence).toMatchObject({ continuationDelivery: "satisfied", awaitingResponseSatisfiedByRunId: reading!.id });
+  });
+
+  it("stops the five-minute checks once the task of an open wait is closed", async () => {
+    const { sourceIssueId, body } = await seedAwaitingResponseHold("person question");
+    await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    expect(await nextAwaitingReconciliationCheckAt(db)).not.toBeNull();
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, sourceIssueId));
+    expect(await nextAwaitingReconciliationCheckAt(db)).toBeNull();
+  });
+
+  it("does not close the wait with a run that started before the answer", async () => {
+    const { companyId, coderId, sourceIssueId, action, body, interactionId, responsibleUserId } = await seedAwaitingResponseHold("person question");
+    await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    const before = new Date(Date.now() + 500);
+    await db.insert(heartbeatRuns).values({ companyId, agentId: coderId, invocationSource: "automation", triggerDetail: "system",
+      status: "succeeded", startedAt: before, finishedAt: before, createdAt: before, contextSnapshot: { issueId: sourceIssueId } } as never);
+    const answeredAt = new Date(Date.now() + 2000);
+    await db.update(issueThreadInteractions).set({ status: "answered", resolvedByUserId: responsibleUserId, resolvedAt: answeredAt, updatedAt: answeredAt } as never)
+      .where(eq(issueThreadInteractions.id, interactionId!));
+    expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(0);
+    const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(recorded!.evidence).toMatchObject({ continuationDelivery: "not_requested" });
+  });
+
+  it("moves the task in progress when an approval is pending and an answer is held behind the hold", async () => {
+    const { companyId, coderId, sourceIssueId, action, body, approvalId } = await seedAwaitingResponseHold("approval");
+    try {
+      await db.insert(agentWakeupRequests).values({ companyId, agentId: coderId, source: "on_demand", triggerDetail: "manual",
+        reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "board-user",
+        payload: { issueId: sourceIssueId, executionWait: { recoveryActionId: action.id, reason: "execution_recovery", message: "saved" } } } as never);
+      const resolved = await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+      expect(resolved.body.issue.status).toBe("in_progress");
+    } finally {
+      await db.delete(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, coderId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      await dropApproval(approvalId);
+    }
+  });
+
+  it("keeps a task waiting on a person's question in progress while its assignee is not invokable", async () => {
+    const { coderId, sourceIssueId, body } = await seedAwaitingResponseHold("person question");
+    await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(and(eq(heartbeatRuns.agentId, coderId), eq(heartbeatRuns.status, "running")));
+    await db.update(agents).set({ status: "error" }).where(eq(agents.id, coderId));
+    try {
+      await heartbeatService(db, { runtimeEnv: {} }).reconcileStrandedAssignedIssues();
+      const [task] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+      expect(task!.status).toBe("in_progress");
+    } finally {
+      await db.update(agents).set({ status: "idle" }).where(eq(agents.id, coderId));
+    }
+  });
+
+  it("re-checks a pending continuation at delivery and withdraws it when a question is pending again", async () => {
+    const { companyId, coderId, managerId, sourceIssueId, action, body, interactionId, responsibleUserId } = await seedAwaitingResponseHold("person question");
+    void managerId;
+    await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    await db.update(issueThreadInteractions).set({ status: "cancelled", resolvedAt: new Date(), updatedAt: new Date() } as never)
+      .where(eq(issueThreadInteractions.id, interactionId!));
+    await db.delete(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, coderId), sql`${agentWakeupRequests.payload}->>'issueId' = ${sourceIssueId}`));
+    expect(await resumeWithdrawnAwaitingReconciliations(db)).toBe(1);
+    // Before delivery, the role asks the person again.
+    await db.insert(issueThreadInteractions).values({ companyId, issueId: sourceIssueId, kind: "request_confirmation", status: "pending",
+      continuationPolicy: "wake_assignee", addresseeUserId: responsibleUserId, createdByAgentId: coderId,
+      payload: { version: 1, prompt: "Still extend the wait?" } } as never);
+    await deliverReconciledExecutions(db, heartbeatService(db, { runtimeEnv: {} }).wakeup);
+    expect((await coderWakes(companyId, coderId)).filter(row => row.idempotencyKey === `execution-reconciliation:${action.id}`)).toHaveLength(0);
+    const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(recorded!.evidence).toMatchObject({ continuationDelivery: "not_requested" });
+    expect(recorded!.evidence).toHaveProperty("awaitingResponseRedeliveryWithdrawnAt");
+  });
+
+  it("never merges an answer held behind the hold into a claimed wake", async () => {
+    const { companyId, coderId, sourceIssueId, body, interactionId, responsibleUserId } = await seedAwaitingResponseHold("person question");
+    const app = createApp({ type: "board", source: "local_implicit", userId: responsibleUserId });
+    await request(app).post(`/api/issues/${sourceIssueId}/interactions/${interactionId}/accept`).send({}).expect(200);
+    const held = (await coderWakes(companyId, coderId)).filter(row => row.status === "deferred_issue_execution");
+    await request(app).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    await db.insert(agentWakeupRequests).values({ companyId, agentId: coderId, source: "automation", triggerDetail: "system",
+      reason: "issue_blockers_resolved", status: "claimed", payload: { issueId: sourceIssueId } } as never);
+    await heartbeatService(db, { runtimeEnv: {} }).resumeQueuedRuns();
+    const [kept] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, held[0]!.id));
+    expect(kept!.status).not.toBe("coalesced");
+  });
+
+  it("merges an answer held behind the hold into a wake of the same task already queued (bench, lot 20, Q6)", async () => {
+    const { companyId, coderId, sourceIssueId, body, interactionId, responsibleUserId } = await seedAwaitingResponseHold("person question");
+    const app = createApp({ type: "board", source: "local_implicit", userId: responsibleUserId });
+    await request(app).post(`/api/issues/${sourceIssueId}/interactions/${interactionId}/accept`).send({}).expect(200);
+    const held = (await coderWakes(companyId, coderId)).filter(row => row.status === "deferred_issue_execution");
+    expect(held).toHaveLength(1);
+    await request(app).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    // A wake of the same role on the same task is already queued (the dependency wake, for example).
+    const [queued] = await db.insert(agentWakeupRequests).values({ companyId, agentId: coderId, source: "automation", triggerDetail: "system",
+      reason: "issue_blockers_resolved", status: "queued", payload: { issueId: sourceIssueId } } as never).returning();
+    await heartbeatService(db, { runtimeEnv: {} }).resumeQueuedRuns();
+    const [merged] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, held[0]!.id));
+    expect(merged!.status).toBe("coalesced");
+    expect(merged!.error).toContain(queued!.id);
+  });
+
+  it("does not release a message held behind a dependency-blocked reconciliation while the blocker is open", async () => {
+    const { companyId, coderId, sourceIssueId, action, body, wakeBlockersResolved } = await seedDependencyBlockedLegacyHold("in_progress");
+    void wakeBlockersResolved;
+    // A user's message saved behind the hold.
+    const [held] = await db.insert(agentWakeupRequests).values({ companyId, agentId: coderId, source: "on_demand", triggerDetail: "manual",
+      reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "board-user",
+      payload: { issueId: sourceIssueId, executionWait: { recoveryActionId: action.id, reason: "execution_recovery", message: "saved" } } } as never).returning();
+    await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    await heartbeatService(db, { runtimeEnv: {} }).resumeQueuedRuns();
+    const [still] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, held!.id));
+    expect(still!.status).toBe("deferred_issue_execution");
+  });
+
+
+  it("releases an answer set aside during the hold once, without a continuation on top", async () => {
+    const { companyId, coderId, sourceIssueId, cutRunId, action, body, interactionId, responsibleUserId } = await seedAwaitingResponseHold("person question");
+    const app = createApp({ type: "board", source: "local_implicit", userId: responsibleUserId });
+    await request(app).post(`/api/issues/${sourceIssueId}/interactions/${interactionId}/accept`).send({}).expect(200);
+    const held = (await coderWakes(companyId, coderId)).filter(row => row.status === "deferred_issue_execution");
+    expect(held).toHaveLength(1);
+    await request(app).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(recorded!.evidence).toMatchObject({ continuationDelivery: "not_requested", awaitingResponseReconciliation: true });
+    await deliverReconciledExecutions(db, heartbeatService(db, { runtimeEnv: {} }).wakeup);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, cutRunId))).toEqual([]);
+    // Free the agent's only slot (held by another task in this fixture), then release.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(and(eq(heartbeatRuns.agentId, coderId), eq(heartbeatRuns.status, "running")));
+    await heartbeatService(db, { runtimeEnv: {} }).resumeQueuedRuns();
+    const [released] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, held[0]!.id));
+    expect(released!.status).not.toBe("deferred_issue_execution");
+    const issueRuns = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, coderId)));
+    expect(issueRuns.filter(run => run.id !== cutRunId && (run.contextSnapshot as Record<string, unknown> | null)?.issueId === sourceIssueId)).toHaveLength(1);
+    // The released run executes on this version and writes rows (skills,
+    // workspace, run events) that the shared cleanup does not list.
+    await heartbeatService(db).drainActiveRunExecutions();
+    await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
+  });
+
+  it("reconciles without a continuation while an approval requested by the assignee is pending", async () => {
+    const { sourceIssueId, action, body, approvalId } = await seedAwaitingResponseHold("approval");
+    try {
+      await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+      const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+      expect(recorded!.evidence).toMatchObject({ continuationDelivery: "not_requested", awaitingResponseReconciliation: true });
+    } finally {
+      await dropApproval(approvalId);
+    }
+  });
+
+  it.each(["agent question", "cancelled question", "replaced by an agent question"] as const)(
+    "keeps the hold when the task does not wait on a person (%s)", async (kind) => {
+      const seeded = await seedAwaitingResponseHold(kind === "agent question" ? "agent question" : "person question");
+      const { companyId, coderId, managerId, sourceIssueId, action, body, interactionId } = seeded;
+      if (kind !== "agent question") await db.update(issueThreadInteractions).set({ status: "cancelled" } as never)
+        .where(eq(issueThreadInteractions.id, interactionId!));
+      if (kind === "replaced by an agent question") await db.insert(issueThreadInteractions).values({ companyId, issueId: sourceIssueId,
+        kind: "request_confirmation", status: "pending", continuationPolicy: "none", addresseeAgentId: managerId,
+        createdByAgentId: coderId, payload: { version: 1, prompt: "Executor interrupted." } } as never);
+      await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(409);
+      const [unchanged] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+      expect(unchanged).toMatchObject({ status: "resolved", outcome: "blocked", evidence: { automaticRecovery: { replay: "blocked" } } });
+    });
 
   async function seedReconciledDelivery() {
     const fixture = await seedCompany();
@@ -3874,5 +4468,215 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       .from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.id, action.id));
     expect(actionRow?.status).toBe("active");
+  });
+
+  // STUDIO-0071: production, 19 Nov 2026. Two runs cut by a pause each left a hold that was settled `resolved` with
+  // replay blocked: it kept every run of the task from starting, yet `activeRecoveryAction` was null, the task lists
+  // showed nothing and the task stayed `todo`.
+  async function seedSettledHoldOfCutRun() {
+    const seeded = await seedCompany();
+    const runId = randomUUID();
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, seeded.sourceIssueId));
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: seeded.companyId, agentId: seeded.coderId,
+      invocationSource: "manual", status: "cancelled", errorCode: "agent_paused", runtimeMode: "legacy", executionStage: "settled",
+      startedAt: new Date(Date.now() - 600_000), finishedAt: new Date(Date.now() - 300_000),
+      contextSnapshot: { issueId: seeded.sourceIssueId },
+      runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } },
+      resultJson: { cancellation: { initiator: { type: "system" }, expected: true, reason: "Cancelled due to agent pause" },
+        pauseStop: { holds: ["manual"], companyPauseReason: null } } });
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId: seeded.companyId, sourceIssueId: seeded.sourceIssueId,
+      kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${runId}`,
+      status: "resolved", outcome: "blocked", ownerType: "board", nextAction: "Reconcile the cut run before any continuation.",
+      evidence: { runId, automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked", actionOutcome: "unknown" } },
+    }).returning();
+    // A second task of the same company that nothing holds.
+    const freeIssueId = randomUUID();
+    await db.insert(issues).values({ id: freeIssueId, companyId: seeded.companyId, title: "Free task", status: "todo",
+      priority: "medium", assigneeAgentId: seeded.coderId, issueNumber: 2, identifier: `${seeded.prefix}-2` });
+    return { ...seeded, runId, hold, freeIssueId };
+  }
+  const listRows = async (app: ReturnType<typeof createApp>, companyId: string, query: string) => {
+    const response = await request(app).get(`/api/companies/${companyId}/issues${query}`).expect(200);
+    const rows: Array<Record<string, any>> = Array.isArray(response.body) ? response.body : response.body.issues ?? response.body.items ?? response.body.data;
+    return new Map(rows.map(row => [row.id as string, row]));
+  };
+
+  it("lists in the task's detail the settled hold that still blocks its execution", async () => {
+    const { sourceIssueId, hold, runId } = await seedSettledHoldOfCutRun();
+    const detail = await request(createApp()).get(`/api/issues/${sourceIssueId}`).expect(200);
+    // Nothing else says the task is held.
+    expect(detail.body.status).toBe("todo");
+    expect(detail.body.activeRecoveryAction).toBeNull();
+    expect(detail.body.executionHold).toMatchObject({ recoveryActionId: hold.id, runId,
+      cause: "legacy_execution_requires_reconciliation", listedAsActiveAction: false });
+    expect(typeof detail.body.executionHold.nextAction).toBe("string");
+    expect(detail.body.executionHold.nextAction.length).toBeGreaterThan(0);
+    // The same hold admission reports.
+    expect(detail.body.executionBlocker).toMatchObject({ recoveryActionId: hold.id });
+  });
+
+  it("lists the same hold in the task lists, and nothing on a task that is not held", async () => {
+    const { companyId, sourceIssueId, freeIssueId, hold, runId } = await seedSettledHoldOfCutRun();
+    const app = createApp();
+    for (const query of ["", "?view=compact", `?view=rows&ids=${sourceIssueId},${freeIssueId}`]) {
+      const rows = await listRows(app, companyId, query);
+      expect(rows.get(sourceIssueId)?.executionHold, query).toMatchObject({ recoveryActionId: hold.id, runId,
+        cause: "legacy_execution_requires_reconciliation", listedAsActiveAction: false });
+      expect(rows.get(sourceIssueId)?.activeRecoveryAction ?? null, query).toBeNull();
+      expect(rows.get(freeIssueId), query).toBeDefined();
+      expect(rows.get(freeIssueId)?.executionHold, query).toBeNull();
+    }
+  });
+
+  it("stops listing the hold once it no longer blocks execution", async () => {
+    const { companyId, sourceIssueId, hold } = await seedSettledHoldOfCutRun();
+    // What a reconciliation writes on the hold: its replay is no longer blocked.
+    await db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{automaticRecovery,replay}', '"allowed"'::jsonb)` })
+      .where(eq(issueRecoveryActions.id, hold.id));
+    const app = createApp();
+    const detail = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(detail.body.executionBlocker).toBeNull();
+    expect(detail.body.executionHold).toBeNull();
+    expect((await listRows(app, companyId, "?view=compact")).get(sourceIssueId)?.executionHold).toBeNull();
+  });
+
+  it("says when the hold is also the task's active recovery action", async () => {
+    const { companyId, sourceIssueId, hold } = await seedSettledHoldOfCutRun();
+    await db.update(issueRecoveryActions).set({ status: "active", outcome: null, resolvedAt: null }).where(eq(issueRecoveryActions.id, hold.id));
+    const app = createApp();
+    const detail = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(detail.body.activeRecoveryAction).toMatchObject({ id: hold.id });
+    expect(detail.body.executionHold).toMatchObject({ recoveryActionId: hold.id, listedAsActiveAction: true });
+    expect((await listRows(app, companyId, "?view=compact")).get(sourceIssueId)?.executionHold)
+      .toMatchObject({ recoveryActionId: hold.id, listedAsActiveAction: true });
+  });
+
+  it("still returns the task list, without the field, when the holds cannot be read", async () => {
+    const { companyId, sourceIssueId, hold } = await seedSettledHoldOfCutRun();
+    // A database whose grouped read of the holds fails, as a stub that does not know it. Only that read fails: the
+    // official list reads (the interruption presentation) also use selectDistinct.
+    const failing = new Proxy(db, { get(target, property, receiver) {
+      if (property === "selectDistinct") return (fields?: Record<string, unknown>) => {
+        if (fields?.issueId === issueRecoveryActions.sourceIssueId) throw new Error("holds unavailable");
+        return target.selectDistinct(fields as any);
+      };
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { (req as any).actor = { type: "board", source: "local_implicit" }; next(); });
+    app.use("/api", issueRoutes(failing as typeof db, {} as any, {}));
+    app.use(errorHandler);
+    for (const query of ["", "?view=compact", `?view=rows&ids=${sourceIssueId}`]) {
+      const rows = await listRows(app, companyId, query);
+      expect(rows.get(sourceIssueId), query).toBeDefined();
+      // Absent, not null: the field was not read. Null would say that nothing holds the task.
+      expect(Object.hasOwn(rows.get(sourceIssueId)!, "executionHold"), query).toBe(false);
+    }
+    // The detail does not use the grouped read.
+    const detail = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(detail.body.executionHold).toMatchObject({ recoveryActionId: hold.id, listedAsActiveAction: false });
+  });
+
+  /** `count` more tasks of the same company, each held like the first: a run cut by a pause, its hold settled. */
+  async function seedMoreHeldTasks(seeded: { companyId: string; coderId: string; prefix: string }, count: number) {
+    const holdByIssue = new Map<string, string>();
+    for (let index = 0; index < count; index += 1) {
+      const issueId = randomUUID();
+      const runId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId: seeded.companyId, title: `Held task ${index}`, status: "todo",
+        priority: "medium", assigneeAgentId: seeded.coderId, issueNumber: 10 + index, identifier: `${seeded.prefix}-${10 + index}` });
+      await db.insert(heartbeatRuns).values({ id: runId, companyId: seeded.companyId, agentId: seeded.coderId,
+        invocationSource: "manual", status: "cancelled", errorCode: "agent_paused", runtimeMode: "legacy", executionStage: "settled",
+        startedAt: new Date(Date.now() - 600_000), finishedAt: new Date(Date.now() - 300_000),
+        contextSnapshot: { issueId },
+        runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } },
+        resultJson: { cancellation: { initiator: { type: "system" }, expected: true, reason: "Cancelled due to agent pause" },
+          pauseStop: { holds: ["manual"], companyPauseReason: null } } });
+      const [hold] = await db.insert(issueRecoveryActions).values({ companyId: seeded.companyId, sourceIssueId: issueId,
+        kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${runId}`,
+        status: "resolved", outcome: "blocked", ownerType: "board", nextAction: "Reconcile the cut run before any continuation.",
+        evidence: { runId, automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked", actionOutcome: "unknown" } },
+      }).returning();
+      holdByIssue.set(issueId, hold!.id);
+    }
+    return holdByIssue;
+  }
+  /**
+   * The database seen through a wrapper that calls `onQuery` each time a query starts and counts the queries that
+   * are waiting for their answer at the same moment.
+   */
+  function observedDb(onQuery: (name: string, args: unknown[]) => void = () => {}) {
+    const seen = { inFlight: 0, most: 0 };
+    const wrap = (value: any): any => {
+      if (value === null || (typeof value !== "object" && typeof value !== "function")) return value;
+      return new Proxy(value, { get(target, property) {
+        const member = Reflect.get(target, property, target);
+        if (typeof member !== "function" || typeof property === "symbol" || property === "constructor") return member;
+        if (property === "then") return (resolve: (rows: unknown) => unknown, reject: (error: unknown) => unknown) => {
+          seen.inFlight += 1;
+          seen.most = Math.max(seen.most, seen.inFlight);
+          return (target as PromiseLike<unknown>).then(
+            rows => { seen.inFlight -= 1; return rows; },
+            error => { seen.inFlight -= 1; throw error; },
+          ).then(resolve, reject);
+        };
+        return (...args: unknown[]) => {
+          if (target === db) onQuery(property, args);
+          return wrap(member.apply(target, args));
+        };
+      } });
+    };
+    return { db: wrap(db) as typeof db, seen };
+  }
+
+  it("confirms the holds of a list together, with no more queries for twelve tasks than for two, each task keeping its own hold", async () => {
+    const seeded = await seedSettledHoldOfCutRun();
+    const holdByIssue = new Map([[seeded.sourceIssueId, seeded.hold.id], ...await seedMoreHeldTasks(seeded, 11)]);
+    const issueIds = [...holdByIssue.keys(), seeded.freeIssueId];
+    let twoTaskQueries = 0;
+    let listQueries = 0;
+    // Two held tasks already take the batched path (one task takes single-task shortcuts).
+    await listExecutionHolds(observedDb(() => { twoTaskQueries += 1; }).db, seeded.companyId, [...holdByIssue.keys()].slice(0, 2), () => null);
+    const observed = observedDb(() => { listQueries += 1; });
+    const holds = await listExecutionHolds(observed.db, seeded.companyId, issueIds, () => null);
+    // One batched confirmation (listExecutionBlockersForIssues): the read does not grow with the list, so a list
+    // never takes the database pool from the rest of the server.
+    expect(listQueries).toBe(twoTaskQueries);
+    expect(observed.seen.inFlight).toBe(0);
+    expect(holds.size).toBe(12);
+    for (const [issueId, holdId] of holdByIssue) expect(holds.get(issueId)?.recoveryActionId, issueId).toBe(holdId);
+    // The same through the list route.
+    const rows = await listRows(createApp(), seeded.companyId, `?view=rows&ids=${issueIds.join(",")}`);
+    for (const [issueId, holdId] of holdByIssue) expect(rows.get(issueId)?.executionHold?.recoveryActionId, issueId).toBe(holdId);
+    expect(rows.get(seeded.freeIssueId)?.executionHold).toBeNull();
+  });
+
+  it("fails the whole read of the holds when one confirmation fails, and the list then carries no field", async () => {
+    const seeded = await seedSettledHoldOfCutRun();
+    const holdByIssue = new Map([[seeded.sourceIssueId, seeded.hold.id], ...await seedMoreHeldTasks(seeded, 11)]);
+    const issueIds = [...holdByIssue.keys(), seeded.freeIssueId];
+    // The grouped read of the holds answers; a query of the batched confirmation that follows it fails. Other reads
+    // of the list (the interruption presentation) also use selectDistinct, so the arming names the holds' read.
+    let confirmationQueries: number | null = null;
+    const failing = observedDb((name, args) => {
+      const fields = args[0] as Record<string, unknown> | undefined;
+      if (name === "selectDistinct" && fields?.issueId === issueRecoveryActions.sourceIssueId) confirmationQueries = 0;
+      else if (name === "select" && confirmationQueries !== null && (confirmationQueries += 1) === 1) {
+        throw new Error("confirmation unavailable");
+      }
+    });
+    await expect(listExecutionHolds(failing.db, seeded.companyId, issueIds, () => null)).rejects.toThrow("confirmation unavailable");
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { (req as any).actor = { type: "board", source: "local_implicit" }; next(); });
+    app.use("/api", issueRoutes(failing.db, {} as any, {}));
+    app.use(errorHandler);
+    confirmationQueries = null;
+    const rows = await listRows(app, seeded.companyId, `?view=rows&ids=${issueIds.join(",")}`);
+    expect(rows.size).toBe(issueIds.length);
+    // No task says "nothing holds" (null) because its confirmation did not run.
+    for (const issueId of issueIds) expect(Object.hasOwn(rows.get(issueId)!, "executionHold"), issueId).toBe(false);
   });
 });

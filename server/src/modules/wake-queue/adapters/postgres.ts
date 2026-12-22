@@ -26,7 +26,8 @@ import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
-import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
+import { freshContinuationIsolatesRun, pendingTaskDecision } from "../../../services/fresh-continuation-fallback.js";
+import { undeliveredContinuation } from "../../../services/fresh-continuation-retry-fold.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
@@ -45,6 +46,7 @@ import {
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
+import { isSuppressedScheduledRetryVerified } from "../../../services/suppressed-scheduled-retry.js";
 import {
   authorizeFailedChatRunRetryWake,
   FailedChatRunRetryAuthorizationError,
@@ -59,6 +61,7 @@ import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } fr
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
+import { isAdapterDeclaredWaitErrorCode, routerRefusalOutcome } from "../../../services/recovery/adapter-declared-wait.js";
 import { issueService } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
@@ -71,7 +74,7 @@ import {
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
-import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
+import { addresseeWakePassesRecoveryHold, CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, PLUGIN_BLOCKED_WAKE_KEY, readWakeChatConversationId, verifyAddresseeInteractionWake } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
@@ -125,6 +128,14 @@ function toRequestedByActorType(value: string | null): "user" | "agent" | "syste
   return value === "user" || value === "agent" || value === "system" ? value : null;
 }
 
+// STUDIO-0059: a worker router refusal's outcome for an issue with work still
+// to do and for any other status (the release tail picks one by the issue).
+function routerRefusalSnapshot(errorCode: string | null): RunSnapshot["routerRefusal"] {
+  const whileWorking = routerRefusalOutcome(errorCode, "todo");
+  const otherwise = routerRefusalOutcome(errorCode, "in_review");
+  return whileWorking && otherwise ? { whileWorking, otherwise } : null;
+}
+
 function toRunSnapshot(row: ReleaseRun): RunSnapshot {
   const configurationIncompletePayload = parseObject(parseObject(row.resultJson).configurationIncomplete);
   return {
@@ -140,6 +151,8 @@ function toRunSnapshot(row: ReleaseRun): RunSnapshot {
     configurationIncompletePayload: Object.keys(configurationIncompletePayload).length > 0 ? configurationIncompletePayload : null,
     operatorStopped: isOperatorStoppedRunRow(row),
     retryableBeforeProviderWork: isRetryableBeforeProviderWorkRunRow(row),
+    adapterDeclaredWait: isAdapterDeclaredWaitErrorCode(row.errorCode),
+    routerRefusal: routerRefusalSnapshot(row.errorCode),
     executionRetryAccounting: carriedRetryAccounting(row),
   };
 }
@@ -289,6 +302,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             and(
               eq(agentWakeupRequests.companyId, companyId),
               eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+              sql`${agentWakeupRequests.payload}->'adapterInteractionWait' is null`,
               excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
@@ -529,6 +543,14 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         (comment.authorType === "agent" || comment.authorType === null) &&
         comment.authorUserId === null && comment.authorAgentId !== null &&
         watchers.has(comment.authorAgentId) && comment.createdAt.getTime() >= startedAt);
+    },
+
+    async isStaleAddresseeInteractionWake({ companyId, issueId, agentId, contextSnapshot }) {
+      if (readNonEmptyString(contextSnapshot.wakeReason) !== "interaction_pending" ||
+          !readNonEmptyString(contextSnapshot.interactionId)) return false;
+      // The claim's own stored-state check. A card that left `pending` never
+      // returns to it, so a stale verdict here needs no row lock.
+      return !(await verifyAddresseeInteractionWake(tx, { companyId, issueId, agentId, contextSnapshot }));
     },
 
     async isCompletedDelegationMention({ companyId, issueId, finishingRunId, wakeAgentId, commentIds }) {
@@ -1065,6 +1087,8 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             // wake instead of starting another one behind the receipt.
             sql`${agentWakeupRequests.payload} ->> 'interactionId' is null`,
             sql`${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> 'interactionId' is null`,
+            // STUDIO-0093: nor does a plugin's waiting wake on a blocked issue; a later wake joins an ordinary one.
+            sql`${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text -> ${PLUGIN_BLOCKED_WAKE_KEY}::text ->> 'pluginId' is null`,
             ...(chatConversationId
               ? [
                   sql`coalesce(${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> ${CHAT_CONVERSATION_ID_KEY}::text, ${chatConversationId}) = ${chatConversationId}`,
@@ -1385,7 +1409,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           lockedIssue,
           lockIssue,
           recovery: {
-            async readBlocker({ commentId, requestedByActorType, requestedByActorId }) {
+            async readBlocker({ commentId, requestedByActorType, requestedByActorId, addresseeWake }) {
               const issue = lockedIssue;
               const userComment = requestedByActorType === "user" ? commentId : null;
               const [resetComment] = isConversation(issue) && userComment && requestedByActorId
@@ -1410,6 +1434,12 @@ export function createPostgresIssueWakeAdmission(db: Db) {
                 conversationResetCommentId: verifiedReset ? userComment : null,
                 lockedIssue: preserveWorkspace ? undefined : issue ?? undefined,
               });
+              // STUDIO-0040: a verified non-assignee responder answers its card
+              // and does not execute the task; the recovery hold keeps holding
+              // the assignee and every other wake, not that answer.
+              if (blocker && addresseeWake && await addresseeWakePassesRecoveryHold(tx as unknown as Db, blocker, {
+                companyId, issueId, agentId: addresseeWake.agentId, contextSnapshot: addresseeWake.contextSnapshot,
+              })) return { blocker: null, verifiedReset };
               return { blocker, verifiedReset };
             },
             admitExplicit(input, dryRun, onBlocked) {
@@ -1559,7 +1589,10 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           issueStatus: issueRow?.status ?? "",
           hasAssigneeUser: Boolean(issueRow?.assigneeUserId),
           assigneeAgentMatchesRunAgent: issueRow?.assigneeAgentId === run.agentId,
+          // STUDIO-0095: a scheduled retry its gate cancelled before any dispatch did nothing that needs
+          // reconciliation; what waited behind it is promoted like behind any run that ended.
           legacyExecutionNeedsReconciliation: evidence.kind === "complete" && !agentRunSupersededByFreshContinuation(run) &&
+            !(await isSuppressedScheduledRetryVerified(tx as unknown as Db, evidence.run)) &&
             await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, evidence.run),
           // An operator stop never promotes old queued work by itself. The
           // next explicit wake adopts those messages atomically when it
@@ -1674,8 +1707,15 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
+        // STUDIO-0075 (F26): a held run with an open card waits for the card, also once its hold became a recorded
+        // continuation (the same check as admission, heartbeat/queue.ts).
+        const decisionHeldAgentId = issueRow.assigneeAgentId &&
+          await undeliveredContinuation(tx, { companyId: issueRow.companyId, issueId: issueRow.id }) &&
+          await pendingTaskDecision(tx, issueRow.companyId, issueRow.id) ? issueRow.assigneeAgentId : undefined;
+
         const locked: LockedIssueExecution = { primaryIssue: toIssueSnapshot(issueRow), run: runSnapshot,
-          recoveryOnly: recoveryOnly && !handoffAssigneeAgentId, ...(handoffAssigneeAgentId ? { handoffAssigneeAgentId } : {}) };
+          recoveryOnly: recoveryOnly && !handoffAssigneeAgentId, ...(handoffAssigneeAgentId ? { handoffAssigneeAgentId } : {}),
+          ...(decisionHeldAgentId ? { decisionHeldAgentId } : {}) };
         const result = await fn(locked, { host: buildHost(tx, deps), transaction: buildTransaction(tx, deps, db, run) });
         // Explicit retry admission requires the exact source's task claim.
         // Preserve it only when the existing queue-first recovery policy
@@ -1714,7 +1754,7 @@ export function createFreshIssueRunStore(
         eq(agentWakeupRequests.id, input.wakeId),
         eq(agentWakeupRequests.companyId, companyId),
         eq(agentWakeupRequests.agentId, input.agentId),
-        eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        eq(agentWakeupRequests.status, input.savedStatus ?? "deferred_issue_execution"),
         isNull(agentWakeupRequests.runId),
       )).returning();
       return receipt;

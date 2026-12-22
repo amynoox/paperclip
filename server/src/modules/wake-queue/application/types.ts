@@ -30,6 +30,15 @@ export type RunSnapshot = {
    */
   operatorStopped?: boolean;
   retryableBeforeProviderWork?: boolean;
+  /** True when `errorCode` is in the closed list of adapter-declared resource waits (services/recovery/adapter-declared-wait.ts). */
+  adapterDeclaredWait?: boolean;
+  /**
+   * STUDIO-0059: set when `errorCode` is a refusal the worker router returns before any reservation
+   * (services/recovery/adapter-declared-wait.ts routerRefusalOutcome): the outcome while the issue still
+   * has work to do (`todo`, `in_progress`) and otherwise. "block": only a person's gesture lifts it;
+   * "note": this participant's part is finished.
+   */
+  routerRefusal?: { whileWorking: "block" | "note"; otherwise: "block" | "note" } | null;
   executionRetryAccounting?: Record<string, unknown> | null;
 };
 

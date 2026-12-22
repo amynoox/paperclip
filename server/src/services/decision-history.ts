@@ -513,7 +513,10 @@ export function decisionHistoryService(db: Db) {
         const decisionKey = sql<string>`'decision:' || ${decisions.id}`;
         const approvalKey = sql<string>`'approval:' || ${approvals.id}`;
         // Same fallback as the card title (`approvalTitle`), so search finds what the person sees.
-        const approvalTitleSql = sql<string>`coalesce(nullif(btrim(${approvals.payload}->>'title'), ''), nullif(btrim(${approvals.payload}->>'summary'), ''), replace(${approvals.type}, '_', ' '))`;
+        // STUDIO-0192: a hire is "Hire agent · <name>", or its job title without a name.
+        const approvalTitleSql = sql<string>`case when ${approvals.type} = 'hire_agent'
+          then 'Hire agent' || coalesce(' · ' || coalesce(nullif(btrim(${approvals.payload}->>'name'), ''), nullif(btrim(${approvals.payload}->>'title'), '')), '')
+          else coalesce(nullif(btrim(${approvals.payload}->>'title'), ''), nullif(btrim(${approvals.payload}->>'summary'), ''), replace(${approvals.type}, '_', ' ')) end`;
         const completedItemReview = and(eq(issueThreadInteractions.kind, "request_item_verdicts"),
           eq(issueThreadInteractions.status, "answered"), sql`${issueThreadInteractions.result}->>'outcome' = 'resolved'`);
         // Item reviews retain their canonical answered status, but outcome filters

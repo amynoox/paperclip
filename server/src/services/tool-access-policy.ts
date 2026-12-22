@@ -80,6 +80,8 @@ export type ToolAccessContext = {
   agentId: string | null;
   heartbeatRunId: string | null;
   issueId: string | null;
+  /** STUDIO-0012: the task's work mode; plugin tools serve only tasks in standard work mode. */
+  issueWorkMode?: string | null;
   projectId: string | null;
   routineId: string | null;
   gatewayId: string | null;
@@ -282,6 +284,13 @@ function argumentFiltersMatch(filters: ToolTrustRuleArgumentFilters | null | und
   }
   if (filters.fieldExists?.some((path) => readPath(ctx.arguments, path) === undefined)) return false;
   if (filters.fieldAbsent?.some((path) => readPath(ctx.arguments, path) !== undefined)) return false;
+  if (filters.onlyFields?.length) {
+    // Studio: STUDIO-0170. Every top-level argument field must be named; a field outside the list fails.
+    const allowed = new Set(filters.onlyFields);
+    const args = ctx.arguments;
+    if (args !== undefined && args !== null && !isRecord(args)) return false;
+    if (isRecord(args) && Object.keys(args).some((key) => !allowed.has(key))) return false;
+  }
   return Boolean(
     filters.exactHash
     || filters.allowedHashes?.length
@@ -290,7 +299,8 @@ function argumentFiltersMatch(filters: ToolTrustRuleArgumentFilters | null | und
     || filters.fieldIn
     || filters.fieldMatches
     || filters.fieldExists?.length
-    || filters.fieldAbsent?.length,
+    || filters.fieldAbsent?.length
+    || filters.onlyFields?.length,
   );
 }
 
@@ -478,6 +488,7 @@ function argumentConditionMatches(condition: Record<string, unknown>, ctx: ToolA
     fieldMatches: conditionRecord(condition.fieldMatches) as Record<string, string> | undefined,
     fieldExists: listValues(condition.fieldExists),
     fieldAbsent: listValues(condition.fieldAbsent),
+    onlyFields: listValues(condition.onlyFields),
   };
   return argumentFiltersMatch(filters, ctx);
 }
@@ -1084,6 +1095,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     let agentId = input.actor.agentId ?? (input.actor.actorType === "agent" ? input.actor.actorId : null);
     let heartbeatRunId = input.runContext?.heartbeatRunId ?? null;
     let issueId = input.runContext?.issueId ?? null;
+    let issueWorkMode: string | null = null;
     let projectId = input.runContext?.projectId ?? null;
     let routineId = input.runContext?.routineId ?? null;
     const gatewayId = input.runContext?.gatewayId ?? null;
@@ -1135,7 +1147,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (issueId) {
       const contextIssueId = issueId;
       const [issue] = await cachedRead(cache, `issue:${contextIssueId}`, async () =>
-        db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, contextIssueId)));
+        db.select({ companyId: issues.companyId, projectId: issues.projectId, workMode: issues.workMode }).from(issues).where(eq(issues.id, contextIssueId)));
       if (!issue || issue.companyId !== input.companyId) {
         return { ok: false, redaction, decision: decision("deny", "deny_company_boundary", "Issue context is outside the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
@@ -1143,6 +1155,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Project context does not match the issue context.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
       projectId = projectId ?? issue.projectId;
+      issueWorkMode = issue.workMode;
     }
     if (projectId) {
       const contextProjectId = projectId;
@@ -1270,6 +1283,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         agentId,
         heartbeatRunId,
         issueId,
+        issueWorkMode,
         projectId,
         routineId,
         gatewayId,
@@ -1626,6 +1640,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const loaded = await loadContext(input, cache);
     if (!loaded.ok) return loaded.decision;
     const { ctx, redaction } = loaded;
+    // STUDIO-0012: plugin tools serve only tasks in standard work mode (planning, ask and skill tests withhold them).
+    if (ctx.providerType === "paperclip_plugin" && (ctx.issueWorkMode ?? "standard") !== "standard") {
+      return decision("deny", "deny_policy_block", "Plugin tools require standard work mode.", [], [], { redactionPlan: redaction.redactionPlan });
+    }
     // A final handoff rechecks current permissions for work already admitted by
     // the gateway. Its own last consumed slot cannot reject that same work.
     // Only durable consumption of an unchanged rule retains that slot; new or
@@ -2227,6 +2245,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       || filters.fieldMatches
       || filters.fieldExists?.length
       || filters.fieldAbsent?.length
+      || filters.onlyFields?.length
     ) {
       throw unprocessable("Trust rule promotion only supports the exact reviewed argument hash.");
     }

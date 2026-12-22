@@ -1,7 +1,11 @@
 import { asStringArray } from "@paperclipai/adapter-utils/server-utils";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareCodexObservabilityProfile, selectedCodexProfile, replaceCodexProfileArgs, disableCodexObservabilityArgs } from "@paperclipai/adapter-utils/codex-observability-profile";
-import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
+import {
+  createProviderStoppedBoundary,
+  deferOrphanedBridgeStop,
+  ORPHANED_BRIDGE_STOP_MAX_DELAY_MS,
+} from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
@@ -582,6 +586,10 @@ export async function ensureCodexSkillsInjected(
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
+  // A transport return is not proof that a remote interactive provider stopped.
+  let interactiveInvocationPending = false;
+  // Late provider-stop receipt for a bridge kept past this call (see finally).
+  let releaseOrphanedBridge: (() => void) | null = null;
   const engineSelection = await resolveCodexExecutionEngineForRun(ctx);
   if (engineSelection.unavailableReason) {
     return {
@@ -872,6 +880,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       : adapterExecutionTargetRemoteCwd(executionTarget, cwd);
     const preparedExecutionTargetRuntime = executionTargetIsRemote
       ? await (async () => {
+          // STUDIO-0162: a run stopped before its remote preparation never starts it.
+          ctx.signal?.throwIfAborted();
           await onLog(
             "stdout",
             `[paperclip] Syncing ${targetWorkspaceRealization?.mode === "in_place" ? "CODEX_HOME" : "workspace and CODEX_HOME"} to ${describeAdapterExecutionTarget(executionTarget)}.\n`,
@@ -886,10 +896,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           // 4-name denylist missed and that a sandbox run never needs.
           if (!useSshHostAuth) stagedCodexHomeDir = await stageCodexHomeForSync(effectiveCodexHome, { runId, additionalFiles: observabilityProfile ? [observabilityProfile.filename] : [] });
           const prepared = await prepareAdapterExecutionTargetRuntime({
-            privateRuntime: useSshHostAuth || Boolean(config.managedAiConnection),
+            // STUDIO-0179: an SSH target that says nothing of useHostAuth keeps its Codex home beside the work.
+            privateRuntime: useSshHostAuth || (Boolean(config.managedAiConnection)
+              && !(executionTarget?.kind === "remote" && executionTarget.transport === "ssh" && executionTarget.spec.useHostAuth === undefined)),
             runId,
             target: executionTarget,
             adapterKey: "codex",
+            signal: ctx.signal,
             timeoutSec,
             workspaceLocalDir: cwd,
             workspaceRemoteDir:
@@ -1418,7 +1431,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         const resolvedMonitorTimeoutMs = monitorResolution.mode === "disabled" ? null : monitorResolution.timeoutMs;
 
         const monitor =
-          monitorResolution.mode === "disabled"
+          monitorResolution.mode === "disabled" || ctx.codexPreparedProcess
             ? null
             : createCodexOutputInactivityMonitor({
                 timeoutMs: monitorResolution.timeoutMs,
@@ -1482,8 +1495,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           return { usage: parsed.usageReported ? parsed.usage : undefined, costStatus: parsed.usageComplete ? undefined : "unpriced", usageBasis: "per_run", provider: "openai", biller, billingType, model, pricingContext, costUsd: null, complete: parsed.usageComplete };
         });
         try {
-          const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
-            onProcessStopped: providerStop.beginInvocation(),
+          const processStopped = providerStop.beginInvocation();
+          const processOptions = {
+            // STUDIO-0097: what a prepared interactive process hands with the stop, and the announcement of its engine,
+            // go on to the host as they are.
+            onProcessStopped: (proof?: unknown) => { processStopped(); interactiveInvocationPending = false; releaseOrphanedBridge?.();
+              return proof === undefined ? undefined : ctx.onProviderStopProof?.(proof); },
+            onProviderStarted: (identity: unknown) => ctx.onProviderIdentity?.(identity),
             cwd,
             env,
             stdin: prompt,
@@ -1491,7 +1509,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             graceSec,
             onSpawn: wrappedOnSpawn,
             onRuntimeProgress: ctx.onRuntimeProgress,
-            onLog: async (stream, chunk) => {
+            onLog: async (stream: "stdout" | "stderr", chunk: string) => {
               monitor?.noteOutputChunk(stream, chunk);
               if (stream === "stdout") {
                 await accountingLog(stream, chunk);
@@ -1504,7 +1522,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             runLogTail: paperclipBridge?.runLogTail,
             settleRunDisposition: paperclipBridge?.settleRunDisposition,
             localProcessSandbox,
-          });
+          };
+          if (ctx.codexPreparedProcess && (ctx.config.experimentalLiveSteering !== true || !ctx.registerInteractiveControl)) {
+            throw new Error("Prepared interactive process requires host opt-in and live control ownership");
+          }
+          if (ctx.codexPreparedProcess) interactiveInvocationPending = true;
+          const proc = ctx.codexPreparedProcess
+            ? await ctx.codexPreparedProcess({ runId, target: runtimeExecutionTarget, command, args,
+                options: processOptions, resumeSessionId: resumeSessionId ?? null, model: model ?? null })
+            : await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, processOptions);
           await accountingLog.flush();
           const cleanedStderr = stripCodexRolloutNoise(proc.stderr);
           return {
@@ -1551,8 +1577,28 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         clearSessionOnMissingSession = false,
         isRetry = false,
       ): AdapterExecutionResult => {
+        // STUDIO-0080: the parameters kept with a session of this run, the same whether the run succeeded or
+        // reached its timeout after Codex announced its session.
+        const sessionParamsFor = (id: string): Record<string, unknown> => ({
+          sessionId: id,
+          cwd: effectiveExecutionCwd,
+          ...(sshSessionState ? { sshCodexConversationId: sshSessionState.conversationId, sshCodexAccountScope: sshSessionState.scope } : {}),
+          ...(executionTargetIsRemote
+            ? {
+                remoteExecution: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
+              }
+            : {}),
+          ...(workspaceId ? { workspaceId } : {}),
+          ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
+          ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
+        });
         if (attempt.monitor?.fired) {
           const errorMessage = formatOutputInactivityMonitorErrorMessage(attempt.monitor.elapsedMsSinceLastEvent);
+          // STUDIO-0080 (the owner, 20 Nov 2026): a role under Codex keeps its conversation when its run is stopped
+          // after thirty minutes without output. The session Codex announced is returned with the failure, as on a
+          // timeout. If that session is the one that no longer answers, the relaunch guard (STUDIO-0078) settles it
+          // at the next runs.
+          const monitoredSessionId = attempt.parsed.sessionId;
           return {
             exitCode: null,
             signal: attempt.monitor.terminationSignal ?? attempt.proc.signal,
@@ -1564,9 +1610,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             errorFamily: null,
             usage: attempt.parsed.usageReported ? attempt.parsed.usage : undefined,
             usageBasis: attempt.parsed.usageBasis,
-            sessionId: null,
-            sessionParams: null,
-            sessionDisplayId: null,
+            sessionId: monitoredSessionId,
+            sessionParams: monitoredSessionId ? sessionParamsFor(monitoredSessionId) : null,
+            sessionDisplayId: monitoredSessionId,
             provider: "openai",
             biller,
             model,
@@ -1584,10 +1630,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               },
             },
             summary: attempt.parsed.summary,
-            clearSession: clearSessionOnMissingSession,
+            clearSession: clearSessionOnMissingSession && !monitoredSessionId,
           };
         }
         if (attempt.proc.timedOut) {
+          // STUDIO-0080: a run that reached its timeout returned no session, so the conversation Codex had opened
+          // (`thread.started`) was lost and the next run started from nothing. It is returned with the failure,
+          // as it already is when the engine is killed or its link is lost, and as the output-inactivity monitor
+          // above returns it.
+          const announcedSessionId = attempt.parsed.sessionId;
           return {
             exitCode: attempt.proc.exitCode,
             signal: attempt.proc.signal,
@@ -1603,7 +1654,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             costUsd: null,
             pricingContext: attempt.pricingContext,
             errorMessage: `Timed out after ${timeoutSec}s`,
-            clearSession: clearSessionOnMissingSession,
+            // What the engine last said before the timeout, as the monitor's result above and a success return it.
+            // Codex reports its tokens at the end of a turn only, so on a timeout this text is the one sign the
+            // host gets that the engine was at work (STUDIO-0078 reads it); it stays empty when Codex said nothing.
+            summary: attempt.parsed.summary,
+            ...(announcedSessionId
+              ? { sessionId: announcedSessionId, sessionParams: sessionParamsFor(announcedSessionId), sessionDisplayId: announcedSessionId }
+              : {}),
+            clearSession: clearSessionOnMissingSession && !announcedSessionId,
           };
         }
 
@@ -1611,21 +1669,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         const resolvedSessionId =
           attempt.parsed.sessionId ??
           (canFallbackToRuntimeSession ? (runtimeSessionId ?? runtime.sessionId ?? null) : null);
-        const resolvedSessionParams = resolvedSessionId
-          ? ({
-            sessionId: resolvedSessionId,
-            cwd: effectiveExecutionCwd,
-            ...(sshSessionState ? { sshCodexConversationId: sshSessionState.conversationId, sshCodexAccountScope: sshSessionState.scope } : {}),
-            ...(executionTargetIsRemote
-              ? {
-                  remoteExecution: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
-                }
-              : {}),
-            ...(workspaceId ? { workspaceId } : {}),
-            ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
-            ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
-          } as Record<string, unknown>)
-          : null;
+        const resolvedSessionParams = resolvedSessionId ? sessionParamsFor(resolvedSessionId) : null;
         const parsedError = typeof attempt.parsed.errorMessage === "string" ? attempt.parsed.errorMessage.trim() : "";
         const stderrLine = firstMeaningfulStderrLine(attempt.proc.stderr);
         const fallbackErrorMessage =
@@ -1640,22 +1684,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
                 errorMessage: fallbackErrorMessage,
               })
             : null;
+        // STUDIO-0065: a usage limit outranks a login failure. Both read the run's own error surface (parse.ts), so a
+        // transcript that quotes one cannot hide the other.
+        const providerQuota =
+          (attempt.proc.exitCode ?? 0) !== 0 &&
+          isCodexProviderQuotaError({
+            stdout: attempt.proc.stdout,
+            stderr: attempt.proc.stderr,
+            errorMessage: fallbackErrorMessage,
+          });
         const authRefreshFailure =
-          (attempt.proc.exitCode ?? 0) !== 0
+          (attempt.proc.exitCode ?? 0) !== 0 && !providerQuota
             ? classifyCodexAuthRefreshFailure({
                 stdout: attempt.proc.stdout,
                 stderr: attempt.proc.stderr,
                 errorMessage: fallbackErrorMessage,
               })
             : null;
-        const providerQuota =
-          (attempt.proc.exitCode ?? 0) !== 0 &&
-          !authRefreshFailure &&
-          isCodexProviderQuotaError({
-            stdout: attempt.proc.stdout,
-            stderr: attempt.proc.stderr,
-            errorMessage: fallbackErrorMessage,
-          });
         const transientUpstream =
           (attempt.proc.exitCode ?? 0) !== 0 &&
           !authRefreshFailure &&
@@ -1722,6 +1767,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             ...(sshSessionState && runtimeSessionId && !sshSessionState.canResume
               ? { sessionReset: { code: "codex_ssh_session_state_unavailable" } } : {}),
             ...(errorFamily ? { errorFamily } : {}),
+            // STUDIO-0065: a structured mark of the limit, which the run-end auth repair guard reads (it reads no text).
+            ...(providerQuota ? { providerLimitObserved: true } : {}),
             ...(transientRetryNotBefore ? { retryNotBefore: transientRetryNotBefore.toISOString() } : {}),
             ...(transientRetryNotBefore ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
             ...(providerQuota && transientRetryNotBefore ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
@@ -1733,7 +1780,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
       const initial = await runAttempt(sessionId);
       if (
-        sessionId &&
+        !ctx.codexPreparedProcess && sessionId &&
         !initial.proc.timedOut &&
         !initial.proc.signal &&
         // A started session can emit stale-rollout warnings for other threads.
@@ -1767,11 +1814,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         await providerStop.collectBeforeRestore();
       } finally {
         try {
-          if (paperclipBridge) {
+          if (paperclipBridge && !interactiveInvocationPending) {
             await paperclipBridge.stop();
+          } else if (paperclipBridge) {
+            // The provider may still use the bridge until its stop is proven, but the
+            // bridge must not outlive the run: hand it to a bounded deferred stop.
+            await Promise.resolve(onLog(
+              "stdout",
+              `[paperclip] Provider stop not proven; keeping the callback bridge until stop proof, run cancellation or ${ORPHANED_BRIDGE_STOP_MAX_DELAY_MS / 60_000} min.\n`,
+            )).catch(() => undefined);
+            releaseOrphanedBridge = deferOrphanedBridgeStop({ bridge: paperclipBridge, signal: ctx.signal });
           }
         } finally {
-          if (restoreRemoteWorkspace) {
+          if (restoreRemoteWorkspace && !interactiveInvocationPending) {
             try {
               await onLog(
                 "stdout",
@@ -1797,10 +1852,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
     }
   } finally {
-    // Remove the staged CODEX_HOME allowlist temp dir on every exit path
-    // (teardown AND error), never only the happy path. Cleanup failure is
-    // logged, not fatal — a leaked temp dir must not crash the run.
-    if (stagedCodexHomeDir) {
+    // Remove the staged CODEX_HOME on verified exit paths, including failures.
+    // An interactive provider with uncertain termination may still use this
+    // context: preserve it until its owner can prove shutdown. Cleanup failure
+    // is logged, not fatal - a leaked temp dir must not crash the run.
+    if (stagedCodexHomeDir && !interactiveInvocationPending) {
       await fs.rm(stagedCodexHomeDir, { recursive: true, force: true }).catch(async (error) => {
         await onLog(
           "stderr",
@@ -1818,7 +1874,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     // If the process dies before reaching this, the next
     // prepareCodexRuntimeConfig restores the original from the pre-run backup
     // written at prepare time.
-    await observabilityProfile?.cleanup();
-    await preparedRuntimeConfig.cleanup();
+    if (!interactiveInvocationPending) {
+      await observabilityProfile?.cleanup();
+      await preparedRuntimeConfig.cleanup();
+    }
   }
 }

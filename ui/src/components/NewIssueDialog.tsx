@@ -1527,6 +1527,26 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         }}
       >
         <DialogTitle className="sr-only">{isSubIssueMode ? "New sub-task" : "New task"}</DialogTitle>
+        {/* STUDIO-0129: the window had no close control at all (bench of studio.37, 30 Nov 2026: only Escape
+            or a tap outside closed it). On a phone, closed or open (narrow screen, touch screen or section
+            rail, see index.css), a "× Close" button sits at the top right of the window, inside its box, so
+            it stays clear of the rail, the clock and the camera; 40 px high, with a word. */}
+        <div data-slot="new-task-close-row" className="new-task-close-row shrink-0 justify-end pb-2">
+          {/* The same path as Escape or a tap outside: no close while the task is being created, nor while a
+              recovered create is being sent again (submittingRecoveredCreate, which Escape and a tap outside obey). */}
+          <Button
+            type="button"
+            variant="outline"
+            disabled={createIssue.isPending || submittingRecoveredCreate}
+            onClick={() => {
+              if (!createIssue.isPending && !submittingRecoveredCreate) closeNewIssue();
+            }}
+            className="h-10 min-w-10 gap-1.5 rounded-full bg-background px-4 shadow-sm"
+          >
+            <X aria-hidden className="size-4" />
+            Close
+          </Button>
+        </div>
         <div
           ref={dialogBodyRef}
           className="min-h-0 overflow-y-auto overscroll-contain"

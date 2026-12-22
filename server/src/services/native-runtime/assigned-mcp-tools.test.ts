@@ -684,6 +684,21 @@ describe("assigned MCP runner tools", () => {
     expect(f.executeTool).toHaveBeenCalledOnce();
   });
 
+  // STUDIO-0012: plugin tools serve only tasks in standard work mode, even when their name reads as a read tool.
+  it.each(["planning", "ask", "skill_test"] as const)("withholds plugin tools with a name-inferred read risk in %s mode", async workMode => {
+    const plugin: ToolGatewayDescriptor = { ...descriptor("wiki:wiki_append_log"), providerType: "paperclip_plugin" };
+    const f = fixture([descriptor("read"), plugin]);
+    const standard = await createAssignedMcpTools(f);
+    const restricted = await createAssignedMcpTools({ ...f, workMode });
+    expect(restricted.definitions()).toEqual([standard.definitions()[0]]);
+    const call = { tool: standard.definitions()[1]!.name as string, arguments: {} };
+    await expect(restricted.execute(call)).rejects.toThrow("paperclip_runner_tool_mode_denied");
+    await expect(standard.execute(call, workMode)).rejects.toThrow("paperclip_runner_tool_mode_denied");
+    expect(f.executeTool).not.toHaveBeenCalled();
+    await standard.execute(call);
+    expect(f.executeTool).toHaveBeenCalledOnce();
+  });
+
   it("uses the gateway for write and destructive tools under standard mode without approval overrides", async () => {
     const f = fixture([descriptor("remember", "write"), descriptor("forget", "destructive")]);
     const assigned = await createAssignedMcpTools(f);
@@ -808,6 +823,35 @@ describe("assigned MCP runner tools", () => {
     const error = new Error("gateway_token_revoked");
     f.listToolsForNamedGateway.mockRejectedValue(error);
     await expect(createAssignedMcpTools(f)).rejects.toBe(error);
+  });
+
+  describe.each(["completed", "replayed"])("plugin tool results with %s status", (status) => {
+    it.each([false, true])("returns data without content through the call wrapper: %s", async (wrapped) => {
+      const f = fixture([descriptor("demo-plugin:structured")]);
+      f.executeTool.mockResolvedValue({ status, result: { data: { ok: true } } });
+      const assigned = await createAssignedMcpTools(f);
+      const name = assigned.definitions()[0]!.name as string;
+      const call = wrapped
+        ? { tool: callName, arguments: { name, arguments: {} } }
+        : { tool: name, arguments: {} };
+      await expect(assigned.execute(call)).resolves.toEqual({ data: { ok: true } });
+    });
+
+    it.each([
+      { error: "plugin refused the call", message: "plugin refused the call" },
+      { error: "", message: "The assigned tool returned an error." },
+    ])("rejects plugin errors through direct and wrapped calls: %j", async ({ error, message }) => {
+      const f = fixture([descriptor("demo-plugin:failing")]);
+      f.executeTool.mockResolvedValue({ status, result: { error } });
+      const assigned = await createAssignedMcpTools(f);
+      const name = assigned.definitions()[0]!.name as string;
+      for (const call of [
+        { tool: name, arguments: {} },
+        { tool: callName, arguments: { name, arguments: {} } },
+      ]) {
+        await expect(assigned.execute(call)).rejects.toMatchObject({ reasonCode: "tool_error", status: 502, message });
+      }
+    });
   });
 
   it("rejects error payloads and incomplete outcomes, and accepts successful replay", async () => {

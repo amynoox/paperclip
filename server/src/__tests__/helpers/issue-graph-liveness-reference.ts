@@ -184,7 +184,7 @@ export function referenceClassifyIssueReviewPaths(
 
   const appendWaitingPaths = (
     entries: IssueLivenessWaitingPathInput[],
-    kind: "interaction" | "approval" | "recovery" | "external_response",
+    kind: "interaction" | "approval" | "recovery" | "external_response" | "blocker",
   ) => {
     for (const entry of entries) {
       if (entry.companyId !== issue.companyId || entry.issueId !== issue.id) continue;
@@ -201,6 +201,8 @@ export function referenceClassifyIssueReviewPaths(
   appendWaitingPaths(input.pendingApprovals ?? [], "approval");
   appendWaitingPaths(input.externalResponseWaits ?? [], "external_response");
   appendWaitingPaths(input.openRecoveryIssues ?? [], "recovery");
+  // STUDIO-0166: an open blocker of a review is a maintained path.
+  appendWaitingPaths(input.openBlockers ?? [], "blocker");
 
   return paths;
 }

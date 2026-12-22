@@ -22,7 +22,7 @@ export function createWakeRecoveryDeferral<Publication>(
   store: WakeRecoveryDeferralStore<Publication>,
 ) {
   return async function defer({
-    request, existingRequestId, commentId, contextSnapshot, condition, nextAction, coalesce, publications,
+    request, existingRequestId, commentId, contextSnapshot, condition, nextAction, coalesce, publications, keepWake,
   }: {
     request: ReceiptSeed;
     existingRequestId?: string;
@@ -32,6 +32,11 @@ export function createWakeRecoveryDeferral<Publication>(
     nextAction: string;
     coalesce: boolean;
     publications: Publication[];
+    /**
+     * STUDIO-0066, STUDIO-0117: tried instead of the skipped diagnostic when the wake carries no saved work (no receipt,
+     * comment, card or status intent). It returns true when it kept the wake itself, as a deferred wake a sweep re-admits.
+     */
+    keepWake?: (condition: DeferralCondition) => Promise<boolean>;
   }): Promise<{ kind: "deferred"; admitted?: true }> {
     if (existingRequestId) {
       const saved = await store.updateWait({ requestId: existingRequestId, agentId: request.agentId, condition, publications });
@@ -48,7 +53,7 @@ export function createWakeRecoveryDeferral<Publication>(
           executionWait: condition,
         }, commentIds),
       });
-    } else {
+    } else if (!(await keepWake?.(condition))) {
       await store.recordWait({ request, condition, nextAction, coalesce });
     }
     return { kind: "deferred", admitted: true };

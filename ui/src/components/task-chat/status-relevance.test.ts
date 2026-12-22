@@ -42,6 +42,7 @@ describe("task chat status relevance", () => {
     for (const later of [
       { ...nextRun, agentId: "other-agent" },
       { ...nextRun, status: "cancelled", startedAt: null, errorCode: "execution_reconciliation_required" },
+      { ...nextRun, status: "cancelled", startedAt: null, errorCode: "issue_dependencies_blocked" },
     ]) {
       expect(taskChatStatusRelevance("blocked", [oldRun, later]).isHistoricalRun("old")).toBe(false);
     }

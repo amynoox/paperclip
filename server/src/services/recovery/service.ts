@@ -3,6 +3,7 @@ import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
+import { MAX_ISSUES_PER_COMPANY_PASS, wakeRolesForBlockerAttention, type BlockerAttentionWakeup } from "./blocker-attention-wakes.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
@@ -20,13 +21,31 @@ import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAI
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { isSshEnvironmentProviderFailure } from "../environment-provider-wait.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
+import { isGovernancePauseStop } from "../governance-pause-stop.js";
+import { isPreDispatchCancellation } from "../pre-dispatch-cancellation.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
+import {
+  adapterDeclaredWaitMaxMs,
+  adapterDeclaredWaitSeriesCodes,
+  isAdapterDeclaredWaitErrorCode,
+  adapterDeclaredWaitFixedNoteBodies,
+  adapterDeclaredWaitNoteBodyForRun,
+  DECLARED_WAIT_PAUSE_LIFTED_WAKE_REASON,
+  ROUTER_WAIT_NOTE_PREFIX,
+  routerRefusalHandoverNote,
+  routerRefusalNoteBody,
+  routerRefusalOutcome,
+  routerRefusalText,
+} from "./adapter-declared-wait.js";
+import { handIssueToManager, readLatestManagerHandoverAt, wakeManagerOfBlockedIssue } from "./manager-handover.js";
+import { decideManagerWakeAtBlock, wakeManagerAfterFailedContinuation, wakeManagersOfHoldsNoLongerContinued } from "./board-hold-manager-wake.js";
 import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
 import {
   CLAUDE_CODE_VERSION_FAILURE,
@@ -67,6 +86,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  like,
   not,
   notExists,
   notInArray,
@@ -96,6 +116,7 @@ import {
   activityLog,
   chatConversations,
   caseHandoffs,
+  connectionIntentDeliveries,
   companies,
   budgetPolicies,
   heartbeatRunWatchdogDecisions,
@@ -115,7 +136,7 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
-import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import { canContinueRecoveryRunAutomatically, continuationCauseIsSystemOwned, isRecoveryRun } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
@@ -146,10 +167,12 @@ import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js"
 import { isProviderQuotaActionRequired, parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../native-runtime/native-workspace-finalization-recovery-state.js";
 import {
+  isSuppressedLegacyDispositionDispatch,
   legacyExecutionNeedsReconciliationWithEvidence,
   legacyReconciliationRunFields,
   terminalizeLegacyExecution,
 } from "../legacy-execution-recovery.js";
+import { suppressedScheduledRetryPredicate } from "../suppressed-scheduled-retry.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
 import {
@@ -172,6 +195,7 @@ import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   buildIssueBlockersResolvedWakeStateKey,
   findExistingIssueBlockersResolvedWakeForReadyState,
+  logIssueBlockersResolvedWakeOutcome,
 } from "../issue-dependency-wakeups.js";
 import { evaluateAgentInvokabilityFromDb, type AgentOrgRow } from "../agent-invokability.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
@@ -194,6 +218,7 @@ import {
   buildConfigurationIncompleteRecoveryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
+  buildRouterRefusalRecoveryNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
@@ -207,10 +232,12 @@ import {
 import { withRecoveryContext } from "./status-only-context.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
+import { keyValueRow, runLinkRow, systemNoticePresentation } from "./notice-format.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import { rehomeStrandedLegacyWorkspaceTasks } from "./legacy-workspace-rehome.js";
 import { continueTasksAfterWorkspaceWriterReleased } from "./released-writer-escalation.js";
+import { WORKSPACE_RESTORE_LOCK_BUSY_CODE } from "../workspace-restore-lock-busy.js";
 import {
   collectDispositionRepairSourceState,
   readDispositionRepairDurableWaitingState,
@@ -507,9 +534,14 @@ function isProviderQuotaRecovery(latestRun: LatestIssueRun) {
  * Lease acquisition failed before any provider work, and its bounded retry
  * budget is spent. Nothing needs inspection or repair by the board: the task
  * rests on a system-owned action and the normal Retry, never on a board one.
+ *
+ * Studio (STUDIO-0079): except the machine of an `ssh` environment. It is ours, nobody else brings it back, and its
+ * wait lasted 12 hours: the task takes the block of stranded work, with its Board action (which also wakes the
+ * role's direct manager, STUDIO-0083) and the same Retry.
  */
 function isPreDispatchEnvironmentProviderFailure(latestRun: LatestIssueRun) {
   if (latestRun?.errorCode !== ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) return false;
+  if (isSshEnvironmentProviderFailure({ resultJson: parseObject(latestRun.resultJson) })) return false;
   const recovery = parseObject(parseObject(latestRun.resultJson).executionRecovery);
   return recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }
@@ -632,6 +664,8 @@ const TRANSIENT_INFRA_CONTINUATION_ERROR_CODES = new Set<string>([
   "timeout",
   // The host lost run ownership before dispatch; no provider work began.
   CONTROLLER_LEASE_LOST_FAILURE_CODE,
+  // STUDIO-0190: another run held the shared workspace merge lock at the end of this one.
+  WORKSPACE_RESTORE_LOCK_BUSY_CODE,
 ]);
 
 const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
@@ -818,6 +852,32 @@ export async function hasPendingWakeInteraction(db: Db, companyId: string, issue
     )
     .limit(1)
     .then((rows) => Boolean(rows[0]));
+}
+
+// STUDIO-0090: a connection card that was just answered, or retired because its account works again, is no longer
+// pending, yet its wake is still owed: a delivery row, written with the card's outcome, sends it a moment later.
+// Blocking the task in between loses that wake, because the delivery never wakes a task another cause blocked.
+// Bounded, so that a delivery that cannot leave does not hide a stranded task.
+const CONNECTION_WAKE_GRACE_MS = 5 * 60_000;
+
+/** Until when a resolved connection card of this task still owes its wake; null when none does. */
+export async function owedConnectionWakeDeadline(db: Db, companyId: string, issueId: string, now = new Date()) {
+  const [owed] = await db
+    .select({ createdAt: connectionIntentDeliveries.createdAt })
+    .from(connectionIntentDeliveries)
+    .innerJoin(issueThreadInteractions, eq(issueThreadInteractions.id, connectionIntentDeliveries.interactionId))
+    .where(
+      and(
+        eq(connectionIntentDeliveries.companyId, companyId),
+        isNull(connectionIntentDeliveries.deliveredAt),
+        gt(connectionIntentDeliveries.createdAt, new Date(now.getTime() - CONNECTION_WAKE_GRACE_MS)),
+        eq(issueThreadInteractions.companyId, companyId),
+        eq(issueThreadInteractions.issueId, issueId),
+      ),
+    )
+    .orderBy(desc(connectionIntentDeliveries.createdAt))
+    .limit(1);
+  return owed ? owed.createdAt.getTime() + CONNECTION_WAKE_GRACE_MS : null;
 }
 
 export function classifyContinuationFailure(
@@ -1099,6 +1159,9 @@ export function recoveryService(
   const treeControlSvc = issueTreeControlService(db);
   const budgets = budgetService(db);
   let resolvedDependencyWakeBackstopCandidateCursor: string | null = null;
+  /** STUDIO-0121: a blocked task's blocker attention is evaluated at most this often (every recovery notice of the
+   * company starts a review). */
+  const blockerAttentionPacing = { lastEvaluatedAt: new Map<string, number>(), recheckMs: 5 * 60_000 };
 
   async function getAgent(agentId: string, database: DbOrTransaction = db) {
     return database
@@ -1165,11 +1228,135 @@ export function recoveryService(
         and(
           eq(heartbeatRuns.companyId, companyId),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          // STUDIO-0110: a scheduled retry its gate cancelled before any dispatch is not the task's run; the run
+          // before it stays the latest, as if the retry had never been scheduled.
+          sql`not coalesce((${suppressedScheduledRetryPredicate()}), false)`,
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
       .limit(1)
       .then((rows) => rows[0] ?? null);
+  }
+
+  // The agent's latest STARTED run on the issue (STUDIO-0046: a retry
+  // cancelled before it started is not the agent's latest run for this
+  // purpose), with the fields recovery needs to escalate from it (STUDIO-0059).
+  async function getLatestStartedIssueRunForAgent(
+    companyId: string,
+    issueId: string,
+    agentId: string,
+  ): Promise<LatestIssueRun> {
+    return db
+      .select({
+        id: heartbeatRuns.id,
+        agentId: heartbeatRuns.agentId,
+        status: heartbeatRuns.status,
+        error: heartbeatRuns.error,
+        errorCode: heartbeatRuns.errorCode,
+        contextSnapshot: recoveryRunContextColumn,
+        rowVersion: recoveryRunVersionColumn,
+        livenessState: heartbeatRuns.livenessState,
+        resultJson: recoveryRunResultColumn,
+        startedAt: heartbeatRuns.startedAt,
+        createdAt: heartbeatRuns.createdAt,
+      })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.agentId, agentId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          isNotNull(heartbeatRuns.startedAt),
+        ),
+      )
+      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+  }
+
+  // STUDIO-0059: one note per series, for a finished participant's refusal
+  // (one code a series) and for a declared wait (one kind a series); nothing
+  // is requeued. The issue row is locked so two sweeps cannot both post it. A
+  // system comment wakes nobody.
+  async function ensureRouterNote(
+    issue: RecoveryIssue,
+    run: NonNullable<LatestIssueRun>,
+    agentId: string,
+    kind: "refusal" | "wait",
+  ): Promise<boolean> {
+    const code = run.errorCode;
+    if (!code) return false;
+    const seriesCodes = kind === "wait" ? [...adapterDeclaredWaitSeriesCodes(code)] : [code];
+    const seriesStart = await readAdapterDeclaredWaitStart(issue.companyId, issue.id, agentId, seriesCodes);
+    // STUDIO-0150: a declared wait's note carries the router's own sentence
+    // when the run's `resultJson.routerWait` gives a valid one (only that
+    // field is read, straight from the run row: the recovery reads keep only
+    // a few result keys), otherwise the fixed note of its code. Production,
+    // 8 Dec 2026 (TR-5592): "no worker machine is free" was posted while the
+    // assignee's machine was lent to a maintenance, with machines free.
+    let body: string;
+    let seriesBodies: string[];
+    if (kind === "wait") {
+      const [stored] = await db
+        .select({ routerWait: sql<unknown>`${heartbeatRuns.resultJson} -> 'routerWait'` })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, run.id)))
+        .limit(1);
+      body = adapterDeclaredWaitNoteBodyForRun(code, stored?.routerWait ?? null);
+      // Still one note per series: any fixed body the series' codes have had
+      // (before and after this change), or within the series any note that
+      // carries a router sentence (the sentence differs from run to run).
+      seriesBodies = seriesCodes.flatMap(adapterDeclaredWaitFixedNoteBodies);
+    } else {
+      body = routerRefusalNoteBody(code);
+      seriesBodies = seriesCodes.map(routerRefusalNoteBody);
+    }
+    const sameSeriesNote = kind === "wait" && seriesStart
+      ? or(inArray(issueComments.body, seriesBodies), like(issueComments.body, `${ROUTER_WAIT_NOTE_PREFIX}%`))
+      : inArray(issueComments.body, seriesBodies);
+    return db.transaction(async (tx) => {
+      const [current] = await tx
+        .select({ id: issues.id, hiddenAt: issues.hiddenAt })
+        .from(issues)
+        .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)))
+        .for("update")
+        .limit(1);
+      if (!current || current.hiddenAt) return false;
+      const [existing] = await tx
+        .select({ id: issueComments.id })
+        .from(issueComments)
+        .where(and(
+          eq(issueComments.companyId, issue.companyId),
+          eq(issueComments.issueId, issue.id),
+          eq(issueComments.authorType, "system"),
+          sameSeriesNote,
+          seriesStart ? gte(issueComments.createdAt, seriesStart) : undefined,
+        ))
+        .limit(1);
+      if (existing) return false;
+      await issueService(tx as unknown as Db).addComment(
+        issue.id,
+        body,
+        {},
+        {
+          authorType: "system",
+          presentation: systemNoticePresentation({
+            tone: "info",
+            title: kind === "wait" ? "Worker router: waiting" : routerRefusalText(code).title,
+          }),
+          metadata: {
+            version: 1,
+            sourceRunId: run.id,
+            sections: [{
+              title: "Worker router",
+              rows: [runLinkRow(kind === "wait" ? "Held run" : "Refused run", run), keyValueRow("Router code", code)],
+            }],
+          },
+        },
+        tx,
+      );
+      return true;
+    });
   }
 
   async function getLatestIssueRunForAgent(
@@ -1263,6 +1450,69 @@ export function recoveryService(
     return { consecutive, latestFinishedAt };
   }
 
+  /**
+   * Studio (STUDIO-0083): whether a failed run may be left to the assigned-work sweep without a word. The sweep starts
+   * the ticket again for as long as its cause is not a person's, so a role that fails every time would keep its ticket
+   * at work with no Board action, and its manager would never be told. From the third failure in a row the ticket is
+   * blocked with its Board action, as it was before that sweep existed. The sweep still continues that hold by itself
+   * (stranded-hold-continuation.ts), and the manager is woken once if this does not succeed (board-hold-manager-wake.ts).
+   */
+  async function sweepContinuesFailedRunSilently(
+    issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "assigneeUserId">,
+    latestRun: LatestIssueRun,
+    agentId: string,
+  ) {
+    if (assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)) {
+      return !(await failedInARow(issue.companyId, issue.id, agentId, latestRun));
+    }
+    return pauseStopBeforeLaunchLeftToSweep(issue, latestRun, agentId);
+  }
+
+  /**
+   * Studio (STUDIO-0158): the pause of a role cut its run before the engine started. Nothing failed and nothing was done:
+   * once the role is resumed the ticket goes on, it is not blocked for the Board. The caller has checked that the role can
+   * start again. The assigned-work sweep starts the ticket, one time; here it only stays as it is. The read of the latest
+   * run is bounded and leaves the record of the stop out, so the run is read again.
+   */
+  async function pauseStopBeforeLaunchLeftToSweep(
+    issue: Pick<typeof issues.$inferSelect, "companyId" | "status" | "assigneeAgentId" | "assigneeUserId">,
+    latestRun: LatestIssueRun,
+    agentId: string,
+  ) {
+    if (!latestRun || latestRun.status !== "cancelled" || latestRun.agentId !== agentId || issue.assigneeAgentId !== agentId
+      || issue.assigneeUserId || (issue.status !== "todo" && issue.status !== "in_progress")
+      || Date.now() - (latestRun.finishedAt ?? latestRun.createdAt).getTime() > STRANDED_CONTINUATION_MAX_AGE_MS) return false;
+    const [run] = await db.select({
+      status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, processPid: heartbeatRuns.processPid,
+      processGroupId: heartbeatRuns.processGroupId, resultJson: heartbeatRuns.resultJson,
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latestRun.id)));
+    return Boolean(run && isGovernancePauseStop(run) && isPreDispatchCancellation(run));
+  }
+
+  /** The series starts at the last run that was not an automatic one, or after the last run that did not fail by a cause
+   * of the system. A cancelled run did not fail: it neither counts nor ends the series. */
+  async function failedInARow(companyId: string, issueId: string, agentId: string, latestRun: LatestIssueRun) {
+    if (!latestRun || latestRun.status === "cancelled") return false;
+    const rows = await db.select({
+      status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
+      retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+      contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
+    }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+    )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(20);
+    let failures = 0;
+    for (const row of rows) {
+      if (row.status !== "cancelled") {
+        if (!continuationCauseIsSystemOwned(row)) return false;
+        failures += 1;
+        if (failures >= CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS) return true;
+      }
+      if (!isRecoveryRun(row)) return false;
+    }
+    return false;
+  }
+
   /** When a terminal legacy run's executor is still finishing it, the time to
    * look again; null when nothing settles it any more. In this process that is
    * a live execution; another process proves it with its unexpired controller
@@ -1286,6 +1536,229 @@ export function recoveryService(
     const [run] = await db.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
     return Boolean(run && deps.ownsPreparationRetry(run));
+  }
+
+  function isAdapterDeclaredWaitRun(
+    run: { status: string; errorCode: string | null } | null | undefined,
+  ) {
+    return Boolean(
+      run &&
+        run.status === "failed" &&
+        isAdapterDeclaredWaitErrorCode(run.errorCode),
+    );
+  }
+
+  // Start of an adapter-declared wait's bound: the later of the oldest run in
+  // the latest consecutive series of this agent's waiting runs on the issue,
+  // and the Board's latest return of the issue (a `restored` recovery-action
+  // resolution, or a user's status change to `todo`). Null without such runs.
+  /**
+   * The deadline of an adapter-declared wait that is still within its bound: the assignee's latest started run on
+   * the issue ended in such a wait, and the bound, counted from the first run of the series, has not passed. Null
+   * otherwise. One reading for the sweep's two uses (an invokable assignee, and a paused one: STUDIO-0076).
+   */
+  async function liveAdapterDeclaredWaitDeadline(
+    issue: { companyId: string; id: string },
+    agentId: string,
+    run: { status: string; errorCode: string | null } | null | undefined,
+    now: Date,
+  ): Promise<number | null> {
+    if (!isAdapterDeclaredWaitRun(run)) return null;
+    const waitStart = await readAdapterDeclaredWaitBoundStart(issue.companyId, issue.id, agentId, run!.errorCode);
+    const waitDeadline = waitStart ? waitStart.getTime() + adapterDeclaredWaitMaxMs(run!.errorCode) : null;
+    return waitDeadline !== null && now.getTime() < waitDeadline ? waitDeadline : null;
+  }
+
+  /**
+   * STUDIO-0101: the same reading for another pass (the hand-over backstop of STUDIO-0063): a wait the adapter
+   * declared on the agent's latest started run on the issue, while it is within its bound (its deadline and the code
+   * of that run); null otherwise.
+   */
+  async function declaredWaitDeadlineForIssue(input: { companyId: string; issueId: string; agentId: string; now?: Date }):
+    Promise<{ deadline: number; errorCode: string } | null> {
+    const run = await getLatestStartedIssueRunForAgent(input.companyId, input.issueId, input.agentId);
+    const deadline = await liveAdapterDeclaredWaitDeadline({ companyId: input.companyId, id: input.issueId }, input.agentId, run,
+      input.now ?? new Date());
+    return deadline !== null && run?.errorCode ? { deadline, errorCode: run.errorCode } : null;
+  }
+
+  /**
+   * STUDIO-0076: when a pause lifts, start once each task of the agent that waits on a declared wait still within
+   * its bound. The owner of the wait wakes the assignee itself, but that wake can be lost to the pause: a plugin's
+   * wake is refused before the queue, and written nowhere, while the agent's budget is reached or its company or
+   * project is paused (plugin-host-services `issues.requestWakeup`); only a wake refused for the agent's own pause
+   * is kept and replayed (STUDIO-0028). Called after that replay: no start when a wake or a run of the agent is
+   * already live for the task. A run that waits again extends the same series, so the bound does not start over.
+   */
+  async function wakeDeclaredWaitsAfterPause(input: { companyId: string; agentId: string; now?: Date }) {
+    const waiting = await db.select({ id: issues.id, companyId: issues.companyId }).from(issues).where(and(
+      eq(issues.companyId, input.companyId),
+      eq(issues.assigneeAgentId, input.agentId),
+      isNull(issues.assigneeUserId),
+      inArray(issues.status, ["todo", "in_progress"]),
+      isNull(issues.hiddenAt),
+    ));
+    let woken = 0;
+    for (const issue of waiting) {
+      const run = await getLatestStartedIssueRunForAgent(issue.companyId, issue.id, input.agentId);
+      if (!run || await liveAdapterDeclaredWaitDeadline(issue, input.agentId, run, input.now ?? new Date()) === null) continue;
+      const [liveWake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, input.companyId),
+        eq(agentWakeupRequests.agentId, input.agentId),
+        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
+        sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issue.id}`,
+      )).limit(1);
+      if (liveWake) continue;
+      const [liveRun] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.agentId, input.agentId),
+        inArray(heartbeatRuns.status, ["queued", "running"]),
+        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+      )).limit(1);
+      if (liveRun) continue;
+      try {
+        const queued = await deps.enqueueWakeup(input.agentId, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: DECLARED_WAIT_PAUSE_LIFTED_WAKE_REASON,
+          payload: { issueId: issue.id, mutation: "pause_lifted", declaredWaitRunId: run.id },
+          idempotencyKey: `pause-declared-wait:${input.agentId}:${issue.id}:${run.id}`,
+          requestedByActorType: "system",
+          requestedByActorId: "pause-declared-waits",
+          contextSnapshot: {
+            issueId: issue.id,
+            taskId: issue.id,
+            wakeReason: DECLARED_WAIT_PAUSE_LIFTED_WAKE_REASON,
+            source: "agent.pause_lifted",
+            declaredWaitRunId: run.id,
+          },
+        });
+        if (queued) woken += 1;
+        // Not queued, without an error (the company is not active, wakes on demand are off): the same outcome.
+        else logger.warn({ companyId: input.companyId, agentId: input.agentId, issueId: issue.id, declaredWaitRunId: run.id },
+          "A task that waits on a declared wait was not started when its assignee's pause lifted: the wake was not queued");
+      } catch (error) {
+        // A start refused now (a new pause, a budget still reached) loses nothing: the task is still a wait within
+        // its bound, the next resume starts it, and past the bound the normal path applies. The refusal is logged
+        // with the task and its reason, so that a start refused at the resume can be seen.
+        logger.warn({ err: error, companyId: input.companyId, agentId: input.agentId, issueId: issue.id, declaredWaitRunId: run.id },
+          "A task that waits on a declared wait was not started when its assignee's pause lifted: the wake was refused");
+      }
+    }
+    return { issues: waiting.length, woken };
+  }
+
+  async function readAdapterDeclaredWaitBoundStart(
+    companyId: string,
+    issueId: string,
+    agentId: string,
+    latestCode: string | null,
+  ): Promise<Date | null> {
+    const seriesStart = await readAdapterDeclaredWaitStart(
+      companyId,
+      issueId,
+      agentId,
+      adapterDeclaredWaitSeriesCodes(latestCode),
+    );
+    if (!seriesStart) return null;
+    const returnedAt = await readBoardReturnAt(companyId, issueId);
+    return returnedAt && returnedAt > seriesStart ? returnedAt : seriesStart;
+  }
+
+  // The Board's latest return of the issue: a `restored` recovery-action
+  // resolution, or a user's status change to `todo` or `in_progress` (STUDIO-0059:
+  // `in_progress` too, the other status a person returns blocked work to).
+  async function readBoardReturnAt(companyId: string, issueId: string): Promise<Date | null> {
+    const [restored] = await db
+      .select({ at: issueRecoveryActions.resolvedAt })
+      .from(issueRecoveryActions)
+      .where(and(
+        eq(issueRecoveryActions.companyId, companyId),
+        eq(issueRecoveryActions.sourceIssueId, issueId),
+        eq(issueRecoveryActions.outcome, "restored"),
+        isNotNull(issueRecoveryActions.resolvedAt),
+      ))
+      .orderBy(desc(issueRecoveryActions.resolvedAt))
+      .limit(1);
+    const [returned] = await db
+      .select({ at: activityLog.createdAt })
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, issueId),
+        eq(activityLog.actorType, "user"),
+        eq(activityLog.action, "issue.updated"),
+        sql`${activityLog.details} ->> 'status' in ('todo', 'in_progress')`,
+        sql`coalesce(${activityLog.details} -> '_previous' ->> 'status', ${activityLog.details} -> 'changes' -> 'status' ->> 'from') is distinct from ${activityLog.details} ->> 'status'`,
+      ))
+      .orderBy(desc(activityLog.createdAt))
+      .limit(1);
+    // STUDIO-0083: a ticket handed to the role's manager and given back is in the same case: the refusal that
+    // caused the hand-over is older than it and is not read again.
+    const handedAt = await readLatestManagerHandoverAt(db, { companyId, issueId });
+    const dates = [restored?.at ?? null, returned?.at ?? null, handedAt].filter((at): at is Date => at instanceof Date);
+    return dates.length ? dates.reduce((latest, at) => (at > latest ? at : latest)) : null;
+  }
+
+  // STUDIO-0042: the end of the bound of the adapter-declared wait the
+  // assignee's latest run on the issue ended in, or null. Same bound as the
+  // stranded-work gate; the assigned-work sweep reads it as a pending intent.
+  // STUDIO-0046: as in that gate, a retry cancelled before it started is not
+  // the assignee's latest run.
+  async function readAdapterDeclaredWaitUntil(scope: { companyId: string; issueId: string; agentId: string }): Promise<Date | null> {
+    const latest = await getLatestStartedIssueRunForAgent(scope.companyId, scope.issueId, scope.agentId);
+    if (!latest || !isAdapterDeclaredWaitRun(latest)) return null;
+    // STUDIO-0059: the bound is counted on the series of the latest run's kind of wait.
+    const waitStart = await readAdapterDeclaredWaitBoundStart(scope.companyId, scope.issueId, scope.agentId, latest.errorCode);
+    return waitStart ? new Date(waitStart.getTime() + adapterDeclaredWaitMaxMs(latest.errorCode)) : null;
+  }
+
+  // End time (creation time if unfinished) of the oldest run in the latest
+  // consecutive series of this agent's runs on the issue that all failed under
+  // one of `codes`; null when the agent's latest run is not such a run.
+  // STUDIO-0059: `codes` are those of ONE kind of wait (or one refusal code),
+  // so a run under another kind ends the series.
+  async function readAdapterDeclaredWaitStart(
+    companyId: string,
+    issueId: string,
+    agentId: string,
+    codes: readonly string[],
+  ): Promise<Date | null> {
+    if (codes.length === 0) return null;
+    // STUDIO-0046: a run that never started (a retry cancelled by a gate
+    // before dispatch) neither breaks nor ends the series.
+    const agentIssueRuns = and(
+      eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+      isNotNull(heartbeatRuns.startedAt),
+    );
+    const waitRun = and(
+      eq(heartbeatRuns.status, "failed"),
+      inArray(heartbeatRuns.errorCode, [...codes]),
+    );
+    const [lastOther] = await db
+      .select({ createdAt: heartbeatRuns.createdAt })
+      .from(heartbeatRuns)
+      .where(and(agentIssueRuns, sql`not coalesce(${waitRun}, false)`))
+      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+      .limit(1);
+    const [first] = await db
+      .select({ createdAt: heartbeatRuns.createdAt, finishedAt: heartbeatRuns.finishedAt })
+      .from(heartbeatRuns)
+      .where(and(
+        agentIssueRuns,
+        waitRun,
+        lastOther ? gt(heartbeatRuns.createdAt, lastOther.createdAt) : undefined,
+      ))
+      .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
+      .limit(1);
+    // STUDIO-0045: the wait begins when the first waiting run ENDED. Counted
+    // from its creation, a long run cut late kept little of its bound
+    // (production TR-834, 14 Nov 2026: created 12:03:16, cut 12:40:24, the
+    // 1 h bound of an unproven stop ran out at 13:03:16).
+    return first ? (first.finishedAt ?? first.createdAt) : null;
   }
 
   async function hasActiveExecutionPath(
@@ -2267,6 +2740,7 @@ export function recoveryService(
           });
           return null;
         }
+        if (isSuppressedLegacyDispositionDispatch(predecessor)) return null;
         if (deps.scheduleRecoveryRetry) {
           const scheduling: StrandedRecoveryOutcome = {};
           const retry = await deps.scheduleRecoveryRetry(predecessor.id, scheduling);
@@ -2807,6 +3281,35 @@ export function recoveryService(
         input.successfulRunHandoffEvidence?.maxHandoffAttempts ?? null,
       ...(workspaceValidation ? { workspaceValidation } : {}),
     };
+  }
+
+  // STUDIO-0062: when stranded-work recovery blocks a task under the active hold of a cut legacy run, the block is
+  // this hold's own, as when the hold's settlement blocks it (execution-recovery-resolution.ts). Record the same
+  // receipt, so that the Board's reconciliation can return the task to its previous status. Without it the later
+  // settlement finds the task already blocked and writes none. Production 15 Nov 2026, TR-1168: run 05e3ab6a cut
+  // at 14:29:13, task blocked by this path at 14:29:43 under action bbb8ce70, settled at 14:29:46 without a receipt.
+  async function recordStrandedLegacyCancellationBlock(
+    database: DbOrTransaction,
+    action: { id: string; cause: string | null; evidence: unknown },
+    issue: RecoveryIssue,
+    previousStatus: StrandedPreviousStatus,
+  ) {
+    const evidence = parseObject(action.evidence);
+    const runId = readNonEmptyString(evidence.runId);
+    if (action.cause !== "legacy_execution_requires_reconciliation" || !runId || evidence.legacyCancellationBlock) return;
+    if (!["todo", "in_progress", "in_review"].includes(previousStatus)) return;
+    const [run] = await database.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, runId)));
+    if (!run || run.runtimeMode !== "legacy" || run.status !== "cancelled" || run.agentId !== issue.assigneeAgentId) return;
+    const [current] = await database.select({ status: issues.status, statusVersion: issues.statusVersion })
+      .from(issues).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+    if (current?.status !== "blocked") return;
+    await database.update(issueRecoveryActions).set({
+      evidence: sql`coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb) || jsonb_build_object('legacyCancellationBlock',
+        jsonb_build_object('runId', ${runId}::text, 'statusVersion', ${current.statusVersion}::bigint, 'previousStatus', ${previousStatus}::text))`,
+      updatedAt: new Date(),
+    }).where(and(eq(issueRecoveryActions.id, action.id),
+      sql`not (coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb) ? 'legacyCancellationBlock')`));
   }
 
   async function ensureSourceScopedStrandedRecoveryAction(input: {
@@ -3956,9 +4459,12 @@ export function recoveryService(
     }
     // A child or blocker stalled on a board-owned action: tell whoever waits on it, once per stall.
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
+    // STUDIO-0083: a hold the server was to continue and no longer does is the Board's: its manager's wake is due.
+    const uncontinued = await wakeManagersOfHoldsNoLongerContinued(db, { enqueueWakeup: deps.enqueueWakeup }, { companyId: opts?.companyId })
+      .catch(error => { logger.warn({ err: error }, "Manager wakes of uncontinued holds deferred to the next sweep"); return null; });
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
-    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
+    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt, uncontinued?.retryAt].filter((at): at is number => typeof at === "number");
     return { ...result, blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed,
       blockerStallRetryAt: retryAts.length ? Math.min(...retryAts) : null };
   }
@@ -4345,8 +4851,16 @@ export function recoveryService(
     recoveryCause?: StrandedRecoveryCause;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
   }) {
+    // STUDIO-0083: a run the worker router refused on a ticket at work goes to the role's direct manager, with a
+    // notice and without a Board action. Both callers of the refusal path pass here (the release of the refused run
+    // and the sweep) and say so by their notice; any other escalation of a ticket whose latest run happens to be a
+    // refusal (an assignee that is no longer invokable, for one) keeps the block below.
+    const handed = await handRouterRefusalToManager(input);
+    if (handed === "skip") return null;
+    if (handed) return handed;
     const publications: ActivityPublication[] = [];
     const postCommitActions: IssuePostCommitAction[] = [];
+    const boardAction: { created?: { id: string; cause: string; afterContinuation: boolean } } = {};
     const updated = await db.transaction(async (tx) => {
       // Recovery observes candidates before asynchronous policy checks. Serialize
       // its effects with operator decisions; a stale observation grants no new
@@ -4393,13 +4907,56 @@ export function recoveryService(
       )).limit(1).then((rows) => rows[0] ?? null);
       if (pendingHandoff) return null;
 
-      return applyStrandedAssignedIssueEscalation(input, tx, publications, postCommitActions);
+      return applyStrandedAssignedIssueEscalation(input, tx, publications, postCommitActions, boardAction);
     });
     if (updated) {
       for (const publication of publications) publishActivity(publication);
       await executeIssuePostCommitActions(db, postCommitActions);
+      // STUDIO-0083 (L16): a block with an action only the Board can settle woke nobody. The direct manager of the
+      // role is woken once per action, unless the server continues the hold by itself (board-hold-manager-wake.ts).
+      // A failure here never undoes the block.
+      if (boardAction.created) {
+        await wakeManagerOfBlockedIssue(db, { enqueueWakeup: deps.enqueueWakeup }, {
+          issue: input.issue,
+          recoveryActionId: boardAction.created.id,
+          cause: boardAction.created.cause,
+          sourceRun: input.latestRun,
+          afterContinuation: boardAction.created.afterContinuation,
+        }).catch((error: unknown) => {
+          logger.warn({ err: error, issueId: input.issue.id, recoveryActionId: boardAction.created?.id },
+            "could not wake the manager of a role whose issue was blocked for the Board");
+        });
+      }
     }
     return updated;
+  }
+
+  // The refused run's role is the assignee, the ticket is at work and this is the plain stranded path (no other
+  // recovery cause). "skip": the same run already caused a hand-over (the manager gave the ticket back and the
+  // role has not run since): neither handed again nor blocked. null: today's path.
+  async function handRouterRefusalToManager(
+    input: Parameters<typeof escalateStrandedAssignedIssue>[0],
+  ): Promise<typeof issues.$inferSelect | "skip" | null> {
+    const run = input.latestRun;
+    if (input.recoveryCause || !run || run.status !== "failed" || !run.errorCode) return null;
+    // Only when the refusal path asks: the "skip" below protects a ticket the manager has just given back, and must
+    // never swallow the block another path asked for.
+    if (input.notice?.routerRefusalCode !== run.errorCode) return null;
+    if (routerRefusalOutcome(run.errorCode, input.issue.status) !== "block") return null;
+    if (!input.issue.assigneeAgentId || run.agentId !== input.issue.assigneeAgentId) return null;
+    if (isStrandedIssueRecoveryIssue(input.issue)) return null;
+    const note = routerRefusalHandoverNote(run.errorCode, run.error ? redactSensitiveText(run.error) : null);
+    if (!note) return null;
+    const result = await handIssueToManager(db, { enqueueWakeup: deps.enqueueWakeup }, {
+      issue: input.issue,
+      fromAgentId: input.issue.assigneeAgentId,
+      cause: "router_refusal",
+      code: run.errorCode,
+      sourceRun: { id: run.id, status: run.status, agentId: run.agentId },
+      note,
+    });
+    if (result.handed) return result.issue;
+    return result.reason === "run_already_handed" ? "skip" : null;
   }
 
   async function applyStrandedAssignedIssueEscalation(
@@ -4407,6 +4964,7 @@ export function recoveryService(
     tx: DbTransaction,
     publications: ActivityPublication[],
     postCommitActions: IssuePostCommitAction[],
+    boardAction?: { created?: { id: string; cause: string; afterContinuation: boolean } },
   ) {
     // Bind implicit settings and policy reads to the held connection as well.
     const transactionIssuesSvc = issueService(tx as unknown as Db);
@@ -4460,6 +5018,10 @@ export function recoveryService(
     }, tx, publications, postCommitActions);
     if (!updated) return null;
     if (isProviderQuotaWait) return updated;
+    const managerWake = boardAction
+      ? await decideManagerWakeAtBlock(tx, { hold: recoveryAction, assigneeAgentId: input.issue.assigneeAgentId }) : null;
+    if (boardAction && managerWake) boardAction.created = { id: recoveryAction.id, cause: recoveryCause, ...managerWake };
+    await recordStrandedLegacyCancellationBlock(tx, recoveryAction, input.issue, input.previousStatus);
     const sourceAssigneePreserved =
       updated.assigneeAgentId === input.issue.assigneeAgentId &&
       updated.assigneeUserId === input.issue.assigneeUserId;
@@ -4534,6 +5096,7 @@ export function recoveryService(
           contextSnapshot: (input.latestRun?.contextSnapshot ?? null) as Record<string, unknown> | null,
           runnerProfileJson: input.latestRun?.runnerProfileJson,
           executionRecovery: (parseObject(input.latestRun?.resultJson).executionRecovery ?? null) as StrandedHoldRun["executionRecovery"],
+          providerFailureProvider: readNonEmptyString(parseObject(parseObject(input.latestRun?.resultJson).providerFailure).provider),
         }),
       recoveryOwner:
         recoveryAction.ownerAgentId && recoveryOwner
@@ -4548,6 +5111,9 @@ export function recoveryService(
             errorSummary: input.latestRun.error
               ? redactSensitiveText(input.latestRun.error)
               : null,
+            providerFailureProvider: readNonEmptyString(
+              parseObject(parseObject(input.latestRun.resultJson).providerFailure).provider,
+            ),
           }
         : null,
     });
@@ -5140,6 +5706,8 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
+      // STUDIO-0076: paused, whatever the hold. A pause never blocks a task of the role (see below).
+      const agentPaused = agent?.status === "paused" && agent.companyId === issue.companyId;
       if (
         agent?.status === "paused" &&
         agent.companyId === issue.companyId &&
@@ -5168,6 +5736,41 @@ export function recoveryService(
         (issue.status === "todo" || issue.status === "in_progress") &&
         !latestRun
       ) {
+        result.skipped += 1;
+        continue;
+      }
+      // STUDIO-0076: a pause is a decision (a person's, the company's, a budget's), not a lost assignee. While the
+      // assignee has status `paused`, whatever the hold, none of its tasks at work is blocked as an assignee that
+      // "can't run right now", whatever its last run: the task keeps its status, and the normal path takes it
+      // again once the pause lifts. Production, 20 Nov 2026: TR-2030, TR-2031 (last run router_waiting_for_resources)
+      // and TR-2072, TR-2073 were blocked within seconds of a pause for an install; 18 Nov: TR-1802, TR-1826 (last
+      // run cancelled by the lifecycle's own stop). After the resume nothing started them again: the router never
+      // serves a blocked task. A declared wait still within its bound also gets the note of its series, as for an
+      // invokable assignee (the gate further down). A terminated agent or one pending approval is not paused and
+      // keeps today's block.
+      if (agentPaused && issue.status !== "in_review") {
+        const pausedOwnRun = latestRun?.agentId === agentId && latestRun.startedAt
+          ? latestRun
+          : await getLatestStartedIssueRunForAgent(issue.companyId, issue.id, agentId);
+        const pausedWaitDeadline = await liveAdapterDeclaredWaitDeadline(issue, agentId, pausedOwnRun, new Date());
+        if (pausedWaitDeadline !== null) {
+          await ensureRouterNote(issue, pausedOwnRun!, agentId, "wait");
+          opts?.onDeferredDeadline?.(pausedWaitDeadline);
+        }
+        result.skipped += 1;
+        continue;
+      }
+      // STUDIO-0051: a task waiting on a person's question keeps its status while its assignee is not invokable
+      // (an agent in error, for example): the answer wakes the assignee once it is back, and that wake only starts
+      // on a task in progress, so escalating to blocked here would lose it.
+      if (issue.status !== "in_review" && !agentInvokable && await hasPendingWakeInteraction(db, issue.companyId, issue.id)) {
+        result.skipped += 1;
+        continue;
+      }
+      // STUDIO-0090: the wake of a connection card resolved a moment ago is on its way.
+      const owedConnectionWake = await owedConnectionWakeDeadline(db, issue.companyId, issue.id);
+      if (owedConnectionWake !== null) {
+        opts?.onDeferredDeadline?.(owedConnectionWake);
         result.skipped += 1;
         continue;
       }
@@ -5241,6 +5844,14 @@ export function recoveryService(
       }
 
       if (await hasPendingWakeInteraction(db, issue.companyId, issue.id)) {
+        result.skipped += 1;
+        continue;
+      }
+      // STUDIO-0090: read again once the pending cards are read: a card leaves "pending" in the transaction that
+      // writes its delivery, so a card resolved since the first read above is seen here.
+      const owedSincePendingCards = await owedConnectionWakeDeadline(db, issue.companyId, issue.id);
+      if (owedSincePendingCards !== null) {
+        opts?.onDeferredDeadline?.(owedSincePendingCards);
         result.skipped += 1;
         continue;
       }
@@ -5329,6 +5940,10 @@ export function recoveryService(
           });
           result.escalated += 1;
           result.issueIds.push(issue.id);
+          continue;
+        }
+        if (source && isSuppressedLegacyDispositionDispatch(source)) {
+          result.skipped += 1;
           continue;
         }
       }
@@ -5429,6 +6044,76 @@ export function recoveryService(
       ) {
         result.skipped += 1;
         continue;
+      }
+      // The assignee's latest run ended because its adapter declared a wait
+      // for a resource it will hand out later, and wakes the assignee itself
+      // on release. That is a live wait, not a lost path: within the bound,
+      // neither requeue nor block (a blocked issue is no longer served by
+      // the router). Past the bound, normal recovery applies.
+      // The issue's latest run can be another agent's (the responsible
+      // coordinating on its executor's issue during the wait): read the
+      // assignee's own latest run on the issue then (in review, the review
+      // participant's: STUDIO-0059 below).
+      // STUDIO-0046: a retry cancelled before it started (response, approval
+      // or dependency gate) is not the assignee's latest run for this purpose.
+      // STUDIO-0059: the gate of the worker router's codes reads the latest
+      // started run of the agent this pass serves: the assignee, or in
+      // review the review participant (the same gate on both paths).
+      const ownLatestRun =
+        latestRun?.agentId === agentId && latestRun.startedAt
+          ? latestRun
+          : await getLatestStartedIssueRunForAgent(issue.companyId, issue.id, agentId);
+      // A run the worker router refused before any reservation is never
+      // requeued (asking again cannot pass). A code only a person's gesture
+      // lifts blocks the issue now, with a notice naming the code, its
+      // meaning and the gesture; a finished participant's refusal in review
+      // leaves the issue as it is, with one note per series. Only a refusal
+      // newer than the Board's latest return counts: after a return the issue
+      // follows the normal path, and a new refusal blocks it again.
+      const boardReturnedAt =
+        ownLatestRun?.status === "failed" && routerRefusalOutcome(ownLatestRun.errorCode, issue.status)
+          ? await readBoardReturnAt(issue.companyId, issue.id)
+          : null;
+      const refusalRun = ownLatestRun;
+      const refusal =
+        refusalRun?.status === "failed" &&
+        !(boardReturnedAt && refusalRun.createdAt <= boardReturnedAt)
+          ? routerRefusalOutcome(refusalRun.errorCode, issue.status)
+          : null;
+      if (refusal && refusalRun) {
+        if (refusal === "note") {
+          await ensureRouterNote(issue, refusalRun, agentId, "refusal");
+          result.skipped += 1;
+          continue;
+        }
+        const updated = await escalateStrandedAssignedIssue({
+          issue,
+          previousStatus: issue.status as StrandedPreviousStatus,
+          latestRun: refusalRun,
+          notice: buildRouterRefusalRecoveryNoticeSeed(refusalRun.errorCode!),
+        });
+        if (updated) {
+          result.escalated += 1;
+          result.issueIds.push(issue.id);
+        } else {
+          result.skipped += 1;
+        }
+        continue;
+      }
+      // A declared wait, in review as in work (STUDIO-0059: the review
+      // participant's waiting run is no longer requeued as a review recovery):
+      // within its bound neither requeue nor block, with one note per series;
+      // past the bound, the normal path.
+      // An `in_review` issue with no pending review participant is left to
+      // the review path's own skip, as before (no signal there, by design).
+      if (issue.status !== "in_review" || participantAgentId) {
+        const waitDeadline = await liveAdapterDeclaredWaitDeadline(issue, agentId, ownLatestRun, recoveryNow);
+        if (waitDeadline !== null) {
+          await ensureRouterNote(issue, ownLatestRun!, agentId, "wait");
+          opts?.onDeferredDeadline?.(waitDeadline);
+          result.skipped += 1;
+          continue;
+        }
       }
       if (
         isStrandedIssueRecoveryIssue(issue) &&
@@ -5669,7 +6354,7 @@ export function recoveryService(
           !participantLatestRun ||
           !isTerminalIssueRun(participantLatestRun)
         ) {
-          if (!agentInvokable) {
+          if (!agentInvokable && !agentPaused) {
             const updated = await escalateStrandedAssignedIssue({
               issue,
               previousStatus: "in_review",
@@ -5745,6 +6430,11 @@ export function recoveryService(
           continue;
         }
 
+        // STUDIO-0076: a paused review participant is left until its pause lifts.
+        if (agentPaused) {
+          result.skipped += 1;
+          continue;
+        }
         if (!agentInvokable) {
           const updated = await escalateStrandedAssignedIssue({
             issue,
@@ -5894,7 +6584,7 @@ export function recoveryService(
         }
 
         if (didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
-          if (assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)) {
+          if (await sweepContinuesFailedRunSilently(issue, latestRun, agentId)) {
             result.skipped += 1;
             continue;
           }
@@ -5936,7 +6626,7 @@ export function recoveryService(
           result.issueIds.push(issue.id);
         } else if (
           dispatchOutcome.retryExhausted &&
-          !assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId) &&
+          !(await sweepContinuesFailedRunSilently(issue, latestRun, agentId)) &&
           !(await hasActiveExecutionPath(issue.companyId, issue.id, null))
         ) {
           // Same exhaustion as the in_progress lane: the lost dispatch's
@@ -6150,7 +6840,7 @@ export function recoveryService(
         // escalates it as before.
         preparationRetry = latestRun!.agentId === agentId
           && await failedRunOwnsPreparationRetry(issue.companyId, latestRun!.id);
-        const sweepOwnsFailure = !preparationRetry && assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)
+        const sweepOwnsFailure = !preparationRetry && await sweepContinuesFailedRunSilently(issue, latestRun, agentId)
           && !(await failedRunWorkspaceHoldRefusesStart(db, { ...latestRun!, companyId: issue.companyId }));
         if (classification.kind === "non_retryable" && sweepOwnsFailure) {
           result.skipped += 1;
@@ -6238,7 +6928,7 @@ export function recoveryService(
         result.issueIds.push(issue.id);
       } else if (
         (recoveryOutcome.retryExhausted || recoveryOutcome.continuationRefused || preparationRetry) &&
-        !assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId) &&
+        !(await sweepContinuesFailedRunSilently(issue, latestRun, agentId)) &&
         !(await hasActiveExecutionPath(issue.companyId, issue.id, null))
       ) {
         // The failed run's bounded transient retries are all spent, so no
@@ -6544,6 +7234,21 @@ export function recoveryService(
             // such as disabled wake-on-demand or concurrency gating. That is
             // not an enqueue error, but the backstop still did not heal now.
             result.deferredOrFailed += 1;
+            // STUDIO-0117: say what the wake waits for, once per ready state.
+            await logIssueBlockersResolvedWakeOutcome(db, logActivity, {
+              companyId,
+              actorId: "issue_graph_liveness_backstop",
+              agentId,
+              runId: opts?.runId ?? null,
+              dependentIssueId: candidate.id,
+              source,
+              wakeupRunId: null,
+              idempotencyKey,
+              resolvedBlockerIssueId,
+              blockerIssueIds: readiness.blockerIssueIds,
+              once: true,
+            }).catch(err => logger.warn({ err, issueId: candidate.id, agentId, idempotencyKey },
+              "failed to log a deferred dependency wake from issue graph liveness backstop"));
             continue;
           }
 
@@ -6620,6 +7325,25 @@ export function recoveryService(
       }
     }
     return result;
+  }
+
+  /** STUDIO-0121: a blocked task whose blocker needs attention wakes one role per blocking state
+   * (blocker-attention-wakes.ts): the stuck blocker's assignee, else the blocked assignee's manager, else the CEO. Run
+   * per company by the blocked-task review: the dependency pass above sees only the tasks whose blockers are all done.
+   * Gives back the next time worth a pass; never fails the review. */
+  async function wakeRolesForBlockedTasks(scope: { companyId: string }): Promise<number | null> {
+    const attention = await wakeRolesForBlockerAttention(db, {
+      enqueueWakeup: deps.enqueueWakeup as BlockerAttentionWakeup,
+      isSuppressed: (companyId, issueId) => isAutomaticRecoverySuppressedByPauseHold(db, companyId, issueId, treeControlSvc),
+    }, { companyId: scope.companyId, maxIssues: MAX_ISSUES_PER_COMPANY_PASS, pacing: blockerAttentionPacing })
+      .catch((err: unknown) => {
+        logger.warn({ err, companyId: scope.companyId }, "blocker attention role wake pass failed");
+        return null;
+      });
+    // A failed pass, or a wake that could not be enqueued, is evaluated again after the interval.
+    const again = attention === null || attention.failed > 0 ? Date.now() + blockerAttentionPacing.recheckMs : null;
+    const retryAt = attention?.retryAt ?? null;
+    return again === null ? retryAt : Math.min(again, retryAt ?? again);
   }
 
   function readRecoveryTimerIntervalMs(raw: unknown, fallback: number) {
@@ -7204,6 +7928,9 @@ export function recoveryService(
     settleLostRunProcess: deps.settleLostRunProcess,
     startSavedWorkRecovery: deps.startSavedWorkRecovery,
     cancelStalledQueuedRun: deps.cancelStalledQueuedRun,
+    adapterDeclaredWaitUntil: readAdapterDeclaredWaitUntil,
+    blockedTaskNotContinued: scope => wakeManagerAfterFailedContinuation(db, { enqueueWakeup: deps.enqueueWakeup }, scope)
+      .catch(error => { logger.warn({ err: error, issueId: scope.issueId }, "Manager wake of an uncontinued task was not decided"); }),
   });
 
   return {
@@ -7216,12 +7943,15 @@ export function recoveryService(
     scanSilentActiveRuns,
     registerActiveRunSilenceWork: watchdog.registerSilenceWork,
     reconcileStrandedAssignedIssues,
+    wakeDeclaredWaitsAfterPause,
+    declaredWaitDeadlineForIssue,
     reconcileUnassignedBlockingIssues,
     reconcileActiveRecoveryActions,
     reconcileLegacyContinuation,
     legacyRepairDispatchBlock,
     sweepStaleIssueLocks,
     reconcileResolvedDependencyWakeBackstop,
+    wakeRolesForBlockedTasks,
     readRecoveryTimerIntervalMs,
   };
 }

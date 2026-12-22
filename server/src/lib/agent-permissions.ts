@@ -1,12 +1,15 @@
 import { LOW_TRUST_REVIEW_PRESET, type PermissionKey } from "@paperclipai/shared";
 
-/** Direct grants for newly activated standard agents. Existing agents are not backfilled. */
+/**
+ * Direct grants for newly activated standard agents. Existing agents are not backfilled.
+ *
+ * STUDIO-0084: a new agent no longer receives the rights over other agents (`agents:configure`,
+ * `agents:suggest-changes`), over the company's skills (`skills:create`, `skills:suggest-changes`) and over another
+ * agent's checked-out work (`tasks:manage_active_checkouts`). The Board gives them case by case. What an agent does
+ * to itself, and what a manager does for its reports, does not come from these grants and stays.
+ */
 export const NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS = [
   "agents:read",
-  "agents:configure",
-  "agents:suggest-changes",
-  "skills:create",
-  "skills:suggest-changes",
   "tools:manage_connections",
   "tools:manage_profiles",
   "tools:view_audit",
@@ -16,7 +19,6 @@ export const NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS = [
   "inbox:manage",
   "tasks:assign",
   "tasks:assign_scope",
-  "tasks:manage_active_checkouts",
 ] as const satisfies readonly PermissionKey[];
 
 export function newStandardAgentGrantScope(
@@ -60,10 +62,10 @@ export function permissionsImplyLowTrust(permissions: unknown): boolean {
 
 /**
  * "create" is the context for permissions arriving on a new-agent write: the
- * hire/create default applies and the resolved value is persisted. "stored"
- * is the context for rows read back from the database: a row without an
- * explicit value stays fail-closed, so the default is never granted
- * retroactively to legacy or malformed records at read or enforcement time.
+ * resolved value is persisted. "stored" is the context for rows read back from
+ * the database: a row without an explicit value stays fail-closed, so nothing
+ * is granted retroactively to legacy or malformed records at read or
+ * enforcement time.
  */
 export type AgentPermissionsContext = "create" | "stored";
 
@@ -71,9 +73,11 @@ export function defaultAgentPermissions(
   options?: { lowTrust?: boolean; context?: AgentPermissionsContext; role?: string | null },
 ): NormalizedAgentPermissions {
   return {
-    // A CEO row without a recorded hiring restriction keeps its legacy hiring
-    // authority, so reads report what enforcement allows.
-    canCreateAgents: (options?.context === "create" || options?.role === "ceo") && options?.lowTrust !== true,
+    // STUDIO-0106: a new agent is born without hiring authority, in every
+    // context; only an explicit canCreateAgents: true in the creation request
+    // gives it. A CEO row without a recorded hiring restriction keeps its
+    // legacy hiring authority, so reads report what enforcement allows.
+    canCreateAgents: options?.role === "ceo" && options?.lowTrust !== true,
     canCreateSkills: true,
   };
 }

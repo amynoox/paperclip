@@ -580,6 +580,25 @@ describe("codex remote environment diagnostics", () => {
     },
   );
 
+  // STUDIO-0179: the environment test and a real run use the same place on the machine.
+  it.each([
+    { useHostAuth: undefined, privateRuntime: false },
+    { useHostAuth: false, privateRuntime: true },
+  ])("tests an AI account over SSH with useHostAuth $useHostAuth and a private runtime $privateRuntime", async ({ useHostAuth, privateRuntime }) => {
+    const selectedHome = await makeScratchDir("paperclip-test-selected-codex-");
+    await fs.writeFile(path.join(selectedHome, "auth.json"), subscriptionAuth("acct-selected", "original", "2020-01-01T00:00:00Z"));
+    const result = await testEnvironment({ companyId: "company-1", adapterType: "codex_local",
+      config: { engine: "cli", command: "codex", managedAiConnection: { identity: "selected-account" }, env: { CODEX_HOME: selectedHome } },
+      executionTarget: { kind: "remote", transport: "ssh", remoteCwd: "/remote/workspace",
+        spec: { host: "ssh.example.test", port: 22, username: "agent", privateKey: null, knownHosts: null,
+          strictHostKeyChecking: true, remoteCwd: "/remote/workspace", remoteWorkspacePath: "/remote/workspace",
+          ...(useHostAuth === undefined ? {} : { useHostAuth }) } },
+    });
+    expect(result.status).toBe("pass");
+    expect(prepareAdapterExecutionTargetRuntime).toHaveBeenCalledOnce();
+    expect(prepareAdapterExecutionTargetRuntime.mock.calls[0]![0]).toMatchObject({ privateRuntime, workspaceRemoteDir: "/remote/workspace" });
+  });
+
   function sandboxTarget(): AdapterExecutionTarget {
     return {
       kind: "remote",

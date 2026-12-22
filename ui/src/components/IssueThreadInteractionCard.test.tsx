@@ -11,6 +11,7 @@ import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
 import { ThemeProvider } from "../context/ThemeContext";
 import { TooltipProvider } from "./ui/tooltip";
 import {
+  answeredAskUserQuestionsInteraction,
   pendingAskUserQuestionsInteraction,
   pendingAskUserQuestionsWithFreeTextOption,
   commentExpiredAskUserQuestionsInteraction,
@@ -2042,5 +2043,174 @@ describe("IssueThreadInteractionCard resolver audience", () => {
     expect(
       footer?.querySelector('[data-testid="interaction-resolved-by-agent-chip"]'),
     ).not.toBeNull();
+  });
+});
+
+// STUDIO-0054: production, 15 Nov 2026 (TR-723). A question's text lost the role's line breaks, its bullet points
+// ran into the sentence and Markdown links stayed raw: the text was plain text in a block.
+describe("question text keeps its formatting", () => {
+  const prompt = "**Décision** sur la PR\n\n- premier point\n- second point\n\n[Rapport complet](https://example.com/rapport)";
+  const withPrompt = <T extends typeof pendingAskUserQuestionsInteraction>(base: T): T => ({
+    ...base,
+    payload: { ...base.payload, questions: base.payload.questions.map((question, index) =>
+      index === 0 ? { ...question, prompt, helpText: "voir *aussi* la note" } : question) },
+  });
+  function expectFormatted(node: HTMLElement, helpText = true) {
+    expect([...node.querySelectorAll("strong")].some((element) => element.textContent === "Décision")).toBe(true);
+    expect([...node.querySelectorAll("li")].map((element) => element.textContent?.trim())).toEqual(
+      expect.arrayContaining(["premier point", "second point"]));
+    expect([...node.querySelectorAll("a")].some((element) => element.textContent?.includes("Rapport complet")
+      && element.getAttribute("href") === "https://example.com/rapport")).toBe(true);
+    if (helpText) expect([...node.querySelectorAll("em")].some((element) => element.textContent === "aussi")).toBe(true);
+    expect(node.textContent).not.toContain("**Décision**");
+    expect(node.textContent).not.toContain("](https://example.com/rapport)");
+  }
+
+  it("on a pending card without a question set", () => {
+    expectFormatted(renderCard({ interaction: withPrompt(pendingAskUserQuestionsInteraction) }));
+  });
+
+  it("on a pending card rendered by the question form", () => {
+    const base = withPrompt(pendingAskUserQuestionsInteraction);
+    const questionSet = {
+      schema: "paperclip.question_set.v1" as const,
+      description: "**Contexte** de la décision",
+      questions: base.payload.questions.map((question) => ({
+        id: question.id, prompt: question.prompt, ...(question.helpText ? { helpText: question.helpText } : {}),
+        required: question.required ?? false, answerMode: question.selectionMode === "multi" ? "multi_select" as const : "single_select" as const,
+        options: question.options.map((option) => ({ id: option.id, label: option.label })),
+      })),
+    };
+    const node = renderCard({ interaction: { ...base, payload: { ...base.payload, questionSet } } as never, onSubmitInteractionAnswers: vi.fn() });
+    expectFormatted(node);
+    expect([...node.querySelectorAll("strong")].some((element) => element.textContent === "Contexte")).toBe(true);
+  });
+
+  it("on an answered card", () => {
+    expectFormatted(renderCard({ interaction: withPrompt(answeredAskUserQuestionsInteraction as never) }), false);
+  });
+});
+
+// STUDIO-0054, review of the first head: details and safety of the rendered question text.
+describe("question text details and safety", () => {
+  const cardWith = (prompt: string, helpText?: string) => renderCard({ interaction: {
+    ...pendingAskUserQuestionsInteraction,
+    payload: { ...pendingAskUserQuestionsInteraction.payload, questionSet: undefined, questions: pendingAskUserQuestionsInteraction.payload.questions.map(
+      (question, index) => index === 0 ? { ...question, prompt, helpText: helpText ?? null } : question) },
+  } as never });
+  const promptBlock = (node: HTMLElement) => node.querySelector<HTMLElement>('[id$="-prompt"]')!;
+
+  it("keeps file names with underscores and inline code literal", () => {
+    const node = cardWith("Voir Vehicle_PassangersManager.cs:309 et __x3200_y1200, puis `run_all.sh`");
+    const block = promptBlock(node);
+    expect(block.textContent).toContain("Vehicle_PassangersManager.cs:309");
+    expect(block.textContent).toContain("__x3200_y1200");
+    expect(block.querySelector("em, strong")).toBeNull();
+    expect(block.querySelector("code")?.textContent).toBe("run_all.sh");
+  });
+
+  it("never renders a javascript: link nor raw HTML", () => {
+    const node = cardWith("[clic](javascript:alert(1)) <b>gras</b> <img src=x onerror=alert(1)>");
+    const block = promptBlock(node);
+    expect([...block.querySelectorAll("a")].some((element) => (element.getAttribute("href") ?? "").startsWith("javascript:"))).toBe(false);
+    expect(block.querySelector("b, img, script")).toBeNull();
+    expect(block.textContent).toContain("clic");
+  });
+
+  // The Inbox card states its only question as its heading, several in its panel; the thread card always in place.
+  it.each([
+    ["thread card", "default", 2, '[id$="-prompt"]'],
+    ["Inbox card with several questions", "coordinator-decision", 2, '[id$="-prompt"]'],
+    ["Inbox card with one question", "coordinator-decision", 1, "[data-decision-prompt]"],
+  ] as const)("keeps the look of its place and the status of an external link in a pending question (%s)", (_name, presentationVariant, count, place) => {
+    const href = "https://tracker.example.com/items/42";
+    const base = pendingAskUserQuestionsInteraction;
+    const [first] = base.payload.questions;
+    const node = renderCard({
+      presentationVariant,
+      interaction: { ...base, title: null, payload: { ...base.payload, title: undefined, questionSet: undefined,
+        questions: Array.from({ length: count }, (_, index) => ({ ...first!, id: `question-${index}`, prompt: `Close [the report](${href}) ${index}?`, helpText: null })) } } as never,
+      externalReferences: { [href]: { providerKey: "tracker", objectType: "item", displayKey: "ITEM-42", statusCategory: "open", statusLabel: "Open", liveness: "fresh" } },
+    });
+    const text = node.querySelector<HTMLElement>(`${place} .paperclip-markdown`)!;
+    expect(text.classList.contains("paperclip-markdown-inherit")).toBe(true);
+    expect(text.classList.contains("paperclip-markdown-on-accent")).toBe(false);
+    const link = text.querySelector<HTMLAnchorElement>(`a[href="${href}"]`)!;
+    expect(link.dataset.externalStatus).toBe("open");
+    expect(link.querySelector("svg")).not.toBeNull();
+  });
+
+  // Untitled, a compact confirmation states the prompt as its heading; titled, a compact card has it under the title or in its panel.
+  it.each([
+    ["confirmation, thread card", pendingRequestConfirmationInteraction, "default", null],
+    ["confirmation, untitled Inbox card", pendingRequestConfirmationInteraction, "coordinator-decision", null],
+    ["confirmation, titled Inbox card", pendingRequestConfirmationInteraction, "coordinator-decision", "Close it?"],
+    ["checkbox confirmation, thread card", pendingRequestCheckboxConfirmationInteraction, "default", null],
+    ["checkbox confirmation, titled Inbox card", pendingRequestCheckboxConfirmationInteraction, "coordinator-decision", "Close it?"],
+  ] as const)("keeps the status of an external link in a pending confirmation prompt (%s)", (_name, base, presentationVariant, title) => {
+    const href = "https://tracker.example.com/items/42";
+    const node = renderCard({
+      presentationVariant,
+      interaction: { ...base, title, summary: null, payload: { ...base.payload, prompt: `Close [the report](${href})?`, detailsMarkdown: null } } as never,
+      externalReferences: { [href]: { providerKey: "tracker", objectType: "item", displayKey: "ITEM-42", statusCategory: "open", statusLabel: "Open", liveness: "fresh" } },
+    });
+    const links = node.querySelectorAll<HTMLAnchorElement>(`a[href="${href}"]`);
+    expect(links).toHaveLength(1);
+    expect(links[0]!.dataset.externalStatus).toBe("open");
+    expect(links[0]!.querySelector("svg")).not.toBeNull();
+  });
+
+  it("renders a one-line prompt as a single paragraph", () => {
+    const block = promptBlock(cardWith("Que fait-on de la PR ?"));
+    expect(block.querySelectorAll("p")).toHaveLength(1);
+    expect(block.textContent?.trim()).toBe("Que fait-on de la PR ?");
+  });
+
+  it("keeps a relative ticket link as a link in the question form", () => {
+    const base = pendingAskUserQuestionsInteraction;
+    const prompt = "Lire [le rapport](/TR/issues/TR-723) avant de répondre";
+    const questions = base.payload.questions.map((question, index) => index === 0 ? { ...question, prompt } : question);
+    const questionSet = { schema: "paperclip.question_set.v1" as const, questions: questions.map((question) => ({ id: question.id, prompt: question.prompt,
+      required: question.required ?? false, answerMode: question.selectionMode === "multi" ? "multi_select" as const : "single_select" as const,
+      options: question.options.map((option) => ({ id: option.id, label: option.label })) })) };
+    const node = renderCard({ interaction: { ...base, payload: { ...base.payload, questions, questionSet } } as never, onSubmitInteractionAnswers: vi.fn() });
+    expect([...node.querySelectorAll("a")].some((element) => (element.getAttribute("href") ?? "").includes("TR-723"))).toBe(true);
+  });
+  it.each(["default", "coordinator-decision"] as const)("keeps the line breaks of a choice description on the Inbox card (%s, STUDIO-0134)", (presentationVariant) => {
+    const base = pendingAskUserQuestionsInteraction;
+    const [first, ...rest] = base.payload.questions;
+    const interaction = {
+      ...base,
+      payload: {
+        ...base.payload,
+        questionSet: undefined,
+        questions: [{
+          ...first!,
+          options: first!.options.map((option, index) => index === 0
+            ? { ...option, description: "Put the surveys you have in your comment.\nI check the other machines." }
+            : option),
+        }, ...rest],
+      },
+    };
+    const node = renderCard({ interaction: interaction as never, presentationVariant, onSubmitInteractionAnswers: vi.fn() });
+    const description = [...node.querySelectorAll("div")]
+      .find((element) => !element.querySelector("div") && element.textContent === "Put the surveys you have in your comment.\nI check the other machines.");
+    expect(description).toBeTruthy();
+    expect(description!.className).toContain("whitespace-pre-line");
+  });
+  it.each(["default", "coordinator-decision"] as const)("keeps the line breaks of a checkbox choice description (%s, STUDIO-0134)", (presentationVariant) => {
+    const base = pendingRequestCheckboxConfirmationInteraction;
+    const text = "Ship the Windows build first.\nThe Mac build follows tomorrow.";
+    const interaction = {
+      ...base,
+      payload: {
+        ...base.payload,
+        options: base.payload.options.map((option, index) => index === 0 ? { ...option, description: text } : option),
+      },
+    };
+    const node = renderCard({ interaction: interaction as never, presentationVariant, onAcceptInteraction: vi.fn(), onRejectInteraction: vi.fn() });
+    const description = [...node.querySelectorAll("span, p")].find((element) => element.childElementCount === 0 && element.textContent === text);
+    expect(description).toBeTruthy();
+    expect(description!.className).toContain("whitespace-pre-line");
   });
 });

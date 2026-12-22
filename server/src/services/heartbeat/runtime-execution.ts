@@ -10,6 +10,7 @@ import { describeFailedAttachment } from "../native-runtime/remote-warm-session-
 
 import { usesNativeUsageDelivery } from "../native-runtime/native-usage-accounting.js";
 import { INTERACTION_DELIVERY_DENIED, preparedRunInteractionDeliveryDenied } from "../agent-interaction-delivery.js";
+import { readAdapterTaskWait, deferAdapterRun, checkedAdapterInteractionWait } from "../adapter-task-admission.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
 import { environmentService } from "../environments.js";
@@ -55,7 +56,12 @@ import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isConversation } from "../agent-conversations.js";
 import { withAdapterExecutionPhase } from "@paperclipai/adapter-utils/execution-phase";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
-import { registerAdapterExecutionControl } from "../adapter-execution-control.js";
+import { recordLiveProviderStopProof, recordProviderIdentityAnnouncement } from "../provider-stop-proof.js";
+import { adapterExecutionControls, registerAdapterExecutionControl } from "../adapter-execution-control.js";
+import { guardProviderStartAnnouncement } from "../provider-start-guard.js";
+import { runningProcesses } from "../../adapters/index.js";
+import { withAdapterInteractiveControl, selectsAdapterInteractiveControl, ADAPTER_STEERING_EVENT } from "../adapter-interactive-control.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { resolveManagedOpenAiBilling } from "@paperclipai/adapter-utils";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
@@ -291,6 +297,14 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         errorCode: INTERACTION_DELIVERY_DENIED, suppressImmediateRecovery: true,
       });
       return { dispatched: false };
+    }
+    if (run.runtimeMode !== "native" && issueId) {
+      const wait = await readAdapterTaskWait(db, { companyId: run.companyId, agentId: run.agentId,
+        issueId, context: parseObject(run.contextSnapshot) });
+      if (wait) {
+        if (!await deferAdapterRun(db, run, wait, true)) throw new Error("adapter_task_wait_unverified");
+        return { dispatched: false };
+      }
     }
     const providerDispatch = AsyncLocalStorage.bind(dispatch);
     return measureRunPhase("execution.dispatch_admission", () => dispatchResolvedInteractionContinuationWithAtomicGate(providerDispatch));
@@ -925,7 +939,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         await dispatchWithTiming(
           (markDispatchStarted) => {
             input.effects.onLegacyAdapterEntered();
-            return withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => adapter.execute({
+            return withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => withAdapterInteractiveControl({
+              taskAdmissionWaitVersion: 1,
               getFreshSessionHandoff,
               agentIdentity,
               observability,
@@ -933,6 +948,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               agent,
               runtime: runtimeForAdapter,
               config: runtimeConfig,
+              ...(runtimeConfig.experimentalLiveSteering === true && !selectsAdapterInteractiveControl(run, runtimeConfig)
+                ? { config: { ...runtimeConfig, experimentalLiveSteering: false } } : {}),
               context: adapterContext,
               executionContinuation: executionContinuation ?? null,
               runtimeCommandSpec:
@@ -949,7 +966,14 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runtimeMcp,
               runtimeTools,
               onLog,
-              onMeta: onAdapterMeta,
+              // STUDIO-0162: a run cancelled while its adapter prepared never starts its provider.
+              onMeta: guardProviderStartAnnouncement({
+                runId: run.id,
+                controller: executionControl.controller,
+                onMeta: onAdapterMeta,
+                readRunStatus: async () => (await getRun(run.id))?.status ?? null,
+                providerOwned: () => runningProcesses.has(run.id) || adapterExecutionControls.has(run.id),
+              }),
               onEvent: onAdapterEvent,
               onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,
               onExecutionPhase: executionControl.phases.enter,
@@ -962,6 +986,14 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 );
               },
               onProviderStopped: collectStoppedInstructions,
+              // STUDIO-0097: what a prepared interactive process says of its engine is kept on this run: its
+              // announcement when it started, and its stop as the adapter saw it (a trace, never the proof).
+              onProviderStopProof: async proof => {
+                await recordLiveProviderStopProof(db, { companyId: agent.companyId, runId: run.id, agentId: agent.id }, proof);
+              },
+              onProviderIdentity: async identity => {
+                await recordProviderIdentityAnnouncement(db, { companyId: agent.companyId, runId: run.id, agentId: agent.id }, identity);
+              },
               onDispatch: markDispatchStarted,
               signal: executionControl.controller.signal,
               ...(executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" ? {
@@ -1006,11 +1038,30 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 });
               },
               authToken: authToken ?? undefined,
+            }, execution => adapter.execute(execution), async receipt => {
+              const payload = { protocol: "adapter_interactive_v1", correlationId: receipt.correlationId, turnId: receipt.turnId };
+              const saved = await appendHeartbeatRunEvent(db, {
+                companyId: agent.companyId, runId: run.id, agentId: agent.id,
+                eventType: receipt.phase === "attempt" ? "adapter.steering.attempted" : ADAPTER_STEERING_EVENT,
+                stream: "system", level: "info", payload,
+                nativeSource: { sourceInstanceId: receipt.sourceInstanceId,
+                  sourceEventId: `${receipt.phase === "attempt" ? "adapter-steer-attempt" : "adapter-steer"}:${receipt.correlationId}`, sourceSeq: receipt.sourceSeq,
+                  protocolSchemaVersion: 1, canonicalPayload: payload },
+              });
+              if (receipt.phase === "attempt" && saved.disposition === "duplicate")
+                throw new Error("A durable steering attempt already exists; automatic replay is prohibited");
             }));
           },
         );
       if (!guardedDispatch.dispatched) return { dispatched: false };
       adapterResult = await guardedDispatch.resultPromise;
+    }
+    if (adapterResult.taskAdmissionWait) {
+      const claim = adapterResult.taskAdmissionWait;
+      const wait = checkedAdapterInteractionWait(claim);
+      if (!adapter.getTaskAdmission || !wait || claim.providerWorkStarted !== false || claim.transportSettled !== true ||
+          !await deferAdapterRun(db, run, wait, true)) throw new Error("adapter_task_wait_unverified");
+      return { dispatched: false };
     }
     adapterResult = identityRedactor.redact(adapterResult);
     if (run.runtimeMode === "legacy" && hasWorkspaceRestoreFailure(adapterResult.resultJson)

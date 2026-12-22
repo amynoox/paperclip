@@ -498,10 +498,25 @@ const ATTENTION_PROBLEM_SOURCE_KINDS: ReadonlySet<AttentionSourceKind> = new Set
   "recovery_action",
 ]);
 
-export function attentionCardKind(item: Pick<AttentionItem, "sourceKind" | "subject">): AttentionCardKind {
+/** STUDIO-0136: why a pending card cannot be answered from the Inbox (see `AttentionItem.notAnswerableReason`). */
+export type AttentionNotAnswerableReason = "unreadable";
+
+export function attentionCardKind(
+  item: Pick<AttentionItem, "sourceKind" | "subject" | "resolverAudience" | "notAnswerableReason">,
+): AttentionCardKind {
   if (ATTENTION_PROBLEM_SOURCE_KINDS.has(item.sourceKind)) return "problem";
-  // A review with no reviewer and no way forward is a stuck task.
-  if (item.sourceKind === "review" && item.subject.metadata?.reviewAttentionState === "stalled") return "problem";
+  // STUDIO-0140: a card addressed to an agent waits for that agent. It reaches a
+  // person's feed only while the agent cannot run (paused, terminated, broken
+  // chain): it stays listed there, under Problems, but no badge counts it and no
+  // phone rings for it.
+  if (item.resolverAudience?.addresseeAgentId) return "problem";
+  // STUDIO-0136: a card its task's card list cannot serve is no decision for the
+  // reader: the badge does not count it and the Inbox lists it under Problems.
+  if (item.notAnswerableReason) return "problem";
+  // STUDIO-0136: a review with no one left to carry it (stalled) is a decision:
+  // its card asks the reader to choose how the task continues and is answered in
+  // the row, so the badge counts it and the Inbox lists it under Decisions. It
+  // keeps the design of a stuck task (`attentionCardType`).
   return "decision";
 }
 
@@ -675,6 +690,14 @@ export interface AttentionItem {
    */
   resolverAudience?: AttentionResolverAudience | null;
   /**
+   * STUDIO-0136: set on a pending `issue_thread_interaction` card of an open
+   * task whose card list the task cannot serve: a stored card of that task no
+   * longer reads with the current card schemas, so the task's list fails and
+   * the Inbox card reads "This decision is no longer available". It asks no
+   * gesture of the reader, so it is not a decision (`attentionCardKind`).
+   */
+  notAnswerableReason?: AttentionNotAnswerableReason | null;
+  /**
    * Optional hydrated interaction record attached by task-question projections
    * so inline cards can render immediately without per-task interaction fetches.
    */
@@ -695,6 +718,13 @@ export interface AttentionFeed {
    * count until a person answers it. Unassigned and Company are never in it.
    */
   deskBadgeCount: number;
+  /**
+   * STUDIO-0136: the Inbox badge. The reader's current "For you" cards that
+   * are decisions (`attentionCardKind`, the cards the Inbox page lists under
+   * Decisions), each obligation once, before pagination. The server always
+   * sets it; a snapshot without it reads `deskBadgeCount`.
+   */
+  decisionCount?: number;
   /**
    * Per-view counts for the three-view switch and the Unassigned banner. Each
    * obligation counts once, so a lead and its evidence are one (Rule 11).

@@ -19,7 +19,7 @@ import {
   aiConnectionSourceSlug,
   isAgentUsingCloudTrialInference,
 } from "@paperclipai/shared";
-import { aiBindingForAuthRecovery, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
+import { aiBindingForAuthRecovery, isAiAuthenticationRepairable, runResultReportsProviderLimit } from "./ai-auth-failure.js";
 import {
   detectUnconfiguredGitHubAuthFailureInEvents,
   isGitHubWorkspaceCloneAuthFailure,
@@ -33,6 +33,7 @@ import {
   companies,
   toolConnections,
   connectionGrants,
+  connectionGrantDelegations,
   toolCatalogEntries,
   toolProfiles,
   toolProfileEntries,
@@ -376,6 +377,33 @@ export function connectionIntentService(db: Db) {
     return binding && aiBindingMatchesService(binding.provider, serviceSlug) ? { agent, binding, adapterConfig: agent.adapterConfig, requiresAdoption: !saved } : null;
   }
 
+  // Studio (STUDIO-0015): per_user connections whose active personal grant its
+  // owner delegated to this agent, with the number of such delegations. Same
+  // rule as the gateway: such a grant serves a run whose responsible user has
+  // no personal grant of their own.
+  async function delegatedPersonalGrantCounts(companyId: string, agentId: string, connectionIds: string[]) {
+    const counts = new Map<string, number>();
+    if (connectionIds.length === 0) return counts;
+    const rows = await db
+      .select({ connectionId: connectionGrants.connectionId })
+      .from(connectionGrantDelegations)
+      .innerJoin(connectionGrants, and(
+        eq(connectionGrants.id, connectionGrantDelegations.grantId),
+        eq(connectionGrants.companyId, connectionGrantDelegations.companyId),
+      ))
+      .innerJoin(toolConnections, eq(toolConnections.id, connectionGrants.connectionId))
+      .where(and(
+        eq(connectionGrantDelegations.companyId, companyId),
+        eq(connectionGrantDelegations.agentId, agentId),
+        inArray(connectionGrants.connectionId, connectionIds),
+        eq(connectionGrants.kind, "user"),
+        eq(connectionGrants.status, "active"),
+        eq(toolConnections.credentialPolicy, "per_user"),
+      ));
+    for (const row of rows) counts.set(row.connectionId, (counts.get(row.connectionId) ?? 0) + 1);
+    return counts;
+  }
+
   async function usableConnectionForAgent(input: {
     companyId: string;
     agentId: string;
@@ -453,6 +481,12 @@ export function connectionIntentService(db: Db) {
       return active.length === 1 ? usable(active[0]!.connection) : null;
     }
 
+    const delegatedCounts = await delegatedPersonalGrantCounts(input.companyId, input.agentId, installed.map((connection) => connection.id));
+    const delegated = installed.filter((connection) => delegatedCounts.has(connection.id));
+    if (delegated.length > 0) {
+      return delegated.length === 1 && delegatedCounts.get(delegated[0]!.id) === 1 ? usable(delegated[0]!) : null;
+    }
+
     const organization = grantsByConnection.flatMap(({ connection, grants }) => grants
       .filter((grant) => grant.kind === "organization")
       .map((grant) => ({ connection, grant })));
@@ -509,7 +543,13 @@ export function connectionIntentService(db: Db) {
       else grantsByConnection.set(grant.connectionId, [grant]);
     }
 
-    const authorizedIds = [...new Set(grants.filter(grant => grant.status === "active").map(grant => grant.connectionId))];
+    // Studio (STUDIO-0015): a per_user connection whose active personal grant
+    // its owner delegated to this agent is authorized for discovery too.
+    const delegated = await delegatedPersonalGrantCounts(companyId, agentId, connectionIds);
+    const authorizedIds = [...new Set([
+      ...grants.filter(grant => grant.status === "active").map(grant => grant.connectionId),
+      ...delegated.keys(),
+    ])];
     if (authorizedIds.length > 0) {
       const entries = await db.select({
         connectionId: toolCatalogEntries.connectionId,
@@ -1641,6 +1681,10 @@ export function connectionIntentService(db: Db) {
     requestForRunAuthFailure: async (runId: string) => {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       if (!run || run.status !== "failed" || !isAiAuthenticationRepairable(run) || !run.responsibleUserId) return null;
+      // STUDIO-0064: a run whose own result reports a provider limit is no proof of a refused sign-in.
+      // STUDIO-0065: the Codex adapter's limit mark counts for a codex_local run only.
+      const [runAgent] = await db.select({ adapterType: agents.adapterType }).from(agents).where(eq(agents.id, run.agentId));
+      if (runResultReportsProviderLimit(run.resultJson, runAgent?.adapterType ?? null)) return null;
       const context = await loadRunContext({ sub: run.agentId, company_id: run.companyId, run_id: run.id, responsible_user_id: run.responsibleUserId }, "failed_auth");
       const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, run.companyId),
