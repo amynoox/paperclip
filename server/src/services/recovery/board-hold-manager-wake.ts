@@ -1,17 +1,21 @@
 // STUDIO-0083: when the direct manager of a role is woken on a ticket blocked with a Board action.
 //
-// A hold only the Board can settle wakes the manager at once. A hold whose cause is temporary is continued by the
-// server itself (stranded-hold-continuation.ts, assigned-work-sweep.ts): the Board is not needed, so nobody is woken
+// A hold only the Board can settle wakes the manager at once. So does a hold the assigned-work sweep cannot take
+// whatever its cause: the assignee is terminated, awaits approval or has a broken reporting chain, or the company's
+// budget is stopped. A hold whose cause is temporary is otherwise continued by the server itself
+// (stranded-hold-continuation.ts, assigned-work-sweep.ts): the Board is not needed, so nobody is woken
 // and no notice is written. That wake is then owed, and the hold says so (`evidence.managerWake`). It is given once,
 // at the moment the automatic continuation did not succeed and the ticket is still blocked:
 // - the relaunch ran, failed, and the ticket is blocked again (decideManagerWakeAtBlock);
 // - the relaunch could not start, or the ticket's allowance of automatic continuations is used up
 //   (wakeManagerAfterFailedContinuation, asked by the assigned-work sweep);
-// - the server no longer continues the hold: its run is too old, or the ticket changed assignee
+// - the server no longer continues the hold: its run is too old, the ticket changed assignee, or the assignee or the
+//   company's budget no longer lets the sweep take it
 //   (wakeManagersOfHoldsNoLongerContinued, in the pass over the active holds).
 import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { agents, companies, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
+import { evaluateAgentAddressabilityFromDb } from "../agent-invokability.js";
 import { wakeManagerOfBlockedIssue, type ManagerHandoverWakeup } from "./manager-handover.js";
 import { STRANDED_KIND, strandedHoldAgesOutAt, strandedHoldContinuesAutomatically, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 
@@ -46,10 +50,25 @@ async function readHoldRun(db: Pick<Db, "select">, companyId: string, evidence: 
 }
 
 /**
+ * Whether the server continues the ticket of `hold` by itself: the hold allows it, and the assigned-work sweep can take
+ * the ticket. The sweep passes over an assignee that cannot run and a company stopped by its budget. A paused assignee
+ * is only a wait: its ticket is continued once it resumes, so it is judged as it will be then.
+ */
+async function serverContinuesHold(db: Pick<Db, "select" | "execute">, hold: { companyId: string; kind: string; ownerType: string },
+  run: StrandedHoldRun | null, assigneeAgentId: string | null, now: Date): Promise<boolean> {
+  if (!assigneeAgentId || !strandedHoldContinuesAutomatically(hold, run, assigneeAgentId, now)) return false;
+  const [company] = await db.select({ pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, hold.companyId));
+  if (company?.pauseReason === "budget" || company?.pauseReason === "budget_exceeded") return false;
+  const [assignee] = await db.select({ id: agents.id, companyId: agents.companyId, name: agents.name, reportsTo: agents.reportsTo,
+    status: agents.status }).from(agents).where(and(eq(agents.companyId, hold.companyId), eq(agents.id, assigneeAgentId)));
+  return (await evaluateAgentAddressabilityFromDb(db as Db, assignee)).invokable;
+}
+
+/**
  * The ticket has just been blocked under `hold`, in the caller's transaction. Returns the wake to give after the
  * commit, or null: nothing is owed, or the server continues the ticket by itself.
  */
-export async function decideManagerWakeAtBlock(tx: Pick<Db, "select" | "update">, input: {
+export async function decideManagerWakeAtBlock(tx: Pick<Db, "select" | "update" | "execute">, input: {
   hold: { id: string; companyId: string; sourceIssueId: string; kind: string; ownerType: string; attemptCount: number; evidence: Record<string, unknown> };
   assigneeAgentId: string | null;
   now?: Date;
@@ -58,7 +77,7 @@ export async function decideManagerWakeAtBlock(tx: Pick<Db, "select" | "update">
   const owed = hold.evidence[MANAGER_WAKE_KEY] === "owed";
   if (hold.ownerType !== "board" || (hold.attemptCount !== 1 && !owed)) return null;
   const run = await readHoldRun(tx, hold.companyId, hold.evidence);
-  if (!strandedHoldContinuesAutomatically(hold, run, input.assigneeAgentId, input.now ?? new Date())) {
+  if (!await serverContinuesHold(tx, hold, run, input.assigneeAgentId, input.now ?? new Date())) {
     if (owed) await writeManagerWake(tx, hold.id, "given");
     return { afterContinuation: false };
   }
@@ -133,7 +152,7 @@ export async function wakeManagersOfHoldsNoLongerContinued(db: Db, deps: { enque
   let retryAt: number | null = null;
   for (const row of rows) {
     const run = await readHoldRun(db, row.companyId, row.evidence);
-    if (run && strandedHoldContinuesAutomatically(row, run, row.assigneeAgentId, now)) {
+    if (run && await serverContinuesHold(db, row, run, row.assigneeAgentId, now)) {
       const agesOutAt = strandedHoldAgesOutAt(run)!.getTime() + 1_000;
       retryAt = retryAt === null ? agesOutAt : Math.min(retryAt, agesOutAt);
     } else if (await wakeManagerAfterFailedContinuation(db, deps, { companyId: row.companyId, issueId: row.issueId })) {
