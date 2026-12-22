@@ -221,14 +221,15 @@ describe("codex prepared interactive process", () => {
     expect(await hostState()).toEqual(CLEANED);
   });
 
-  it.each([
-    ["the hook fails with an unknown provider state", async (): Promise<RunProcessResult> => {
+  it.each<[string, () => Promise<RunProcessResult>, number | string]>([
+    ["the hook fails with an unknown provider state", async () => {
       throw new Error("SSH lost; provider status unknown");
-    }],
-    ["a success-looking result carries no provider stop proof", async () => processResult()],
-  ])("keeps the bridge, the remote workspace and every prepared file when %s", async (_label, hook) => {
+    }, "SSH lost; provider status unknown"],
+    ["a success-looking result carries no provider stop proof", async () => processResult(), 0],
+  ])("keeps the bridge, the remote workspace and every prepared file when %s", async (_label, hook, expected) => {
     const outcome = await execute(context({ hook })).then((result) => result.exitCode, (error: Error) => error.message);
-    expect([0, "SSH lost; provider status unknown"]).toContain(outcome);
+    // The lost connection reaches the caller; it never becomes a successful run.
+    expect(outcome).toBe(expected);
     // No stop is inferred: nothing is collected, stopped, restored or removed.
     expect(effects).toEqual([]);
     expect(bridgeStop).not.toHaveBeenCalled();
