@@ -1,4 +1,5 @@
 import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { BLOCKER_ATTENTION_WAKE_GRACE_MS } from "../services/recovery/blocker-attention-wakes.js";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { spawn } from "node:child_process";
@@ -131,6 +132,19 @@ describe("residual recovery production matrix", () => {
     try { if (!vi.isFakeTimers()) vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] }); await vi.advanceTimersByTimeAsync(20 * 60_000); await immediate(); expect(queries).toEqual([]); }
     finally { db.$client.options.debug = prior; }
   }
+  /** STUDIO-0121: a task just blocked is looked at once more, at the end of its grace period, for the role to wake.
+   * Nobody takes wakes here, so that look is the last one: `quiet` right after it proves that nothing polls the task. */
+  async function blockedTaskLookedAtOnce() {
+    const looks = () => timeline.filter(event => Array.isArray(event) && event[0] === "pass" && event[1] === "blocked-task-review").length;
+    // The notices still pending, whose looks are 30 s apart at most.
+    await advance(31_000);
+    const due = deadlines.get("blocked-task-review")!();
+    expect(due).toBeGreaterThan(Date.now());
+    expect(due).toBeLessThanOrEqual(Date.now() + BLOCKER_ATTENTION_WAKE_GRACE_MS);
+    const before = looks();
+    await advance(due! - Date.now() + 1_000);
+    expect(looks()).toBe(before + 1);
+  }
   async function getRun(id: string) { return (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]; }
   async function getLease(id: string) { return (await db.select().from(environmentLeases).where(eq(environmentLeases.id, id)))[0]; }
   it("leaves configured idle and completed native history without a timer or SQL", async () => {
@@ -156,7 +170,7 @@ describe("residual recovery production matrix", () => {
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issue.id)))
       .toEqual([expect.objectContaining({ ownerType: "board", status: "active" })]);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
-    await quiet();
+    await blockedTaskLookedAtOnce(); await quiet();
   });
   it.each(["scoped remote retry", "startup"] as const)("reconstructs only the retry deadlines owed by %s", async mode => {
     const selected = await fixture(), other = await fixture();
@@ -1100,7 +1114,7 @@ describe("residual recovery production matrix", () => {
     if (gate === "agent") expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0].status).toBe("blocked");
     expect((await getRun(run.id)).errorCode).toBe("saved_native_failure");
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
-    await quiet();
+    await blockedTaskLookedAtOnce(); await quiet();
   });
   it("discovers an active lease from the ordinary terminal run commit before any lease write", async () => {
     const f = await fixture(), old = new Date(Date.now() - 6 * 60_000);
