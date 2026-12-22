@@ -124,7 +124,8 @@ export async function loadLatestInterruptionRuns(
 
   const selectedRunId = sql<string>`coalesce(${ownerRun.id}, ${legacyCandidate.id}, ${firstClassCandidate.id}, ${nativeCandidate.id})`;
 
-  const needsResultJson = sql`(${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} = 'blocked')`;
+  // Never null: `null and jsonb_typeof(...)` would read the whole stored result of every successful run without a liveness state.
+  const needsResultJson = sql`(${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} is not distinct from 'blocked')`;
   const rjTable = sql`jsonb_to_record(case when ${needsResultJson} and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else null end) as rj(
     "cancellation" jsonb,
     "executionCancellation" jsonb,

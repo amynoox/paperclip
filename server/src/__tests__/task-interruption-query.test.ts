@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -577,6 +577,27 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       companyId: f.companyId, taskId: issue.id, runId: presentations.get(issue.id)!.observedRunId,
       runStatus: "failed", agentAdapter: "process",
     }));
+  });
+
+  it("does not read the stored result of a successful run that has no liveness state", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Large results", issuePrefix: `L${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Agent", adapterType: "process" });
+    const [task] = await db.insert(issues).values({ companyId, title: "Finished with a long log", status: "done",
+      assigneeAgentId: agentId }).returning();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: task.id, scopeKind: "issue",
+      runtimeMode: "native", status: "succeeded", finishedAt: new Date(),
+      resultJson: { stdout: randomBytes(3_000_000).toString("base64") } });
+    const query = await captureInterruptionQuery(db, taskInterruptionPresentations, companyId, [task]);
+    const blocks = async () => {
+      const [explain] = await db.$client.unsafe(`explain (analyze, buffers, format json) ${query.sql}`, query.params as never[]);
+      const plan = explain["QUERY PLAN"][0].Plan;
+      return Number(plan["Shared Hit Blocks"]) + Number(plan["Shared Read Blocks"]);
+    };
+    expect(await blocks()).toBeLessThan(200);
+    // The same row read as a failure needs its result: this shows what one read of it costs.
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, runId));
+    expect(await blocks()).toBeGreaterThan(400);
   });
 
   it("preserves native, first-class and text legacy precedence, ties, and tenant scope", async () => {
