@@ -61,6 +61,16 @@ const PAUSE_STOP_ERRORS = [AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON,
 const LIVE_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"];
 const UUID = /^[0-9a-f-]{36}$/i;
 
+/** STUDIO-0169: when a wake was lost: a skipped row is dated by its latest refusal, folded refusals included. */
+export const lostWakeAt = sql<Date>`greatest(${agentWakeupRequests.finishedAt}, case when ${agentWakeupRequests.status} = 'skipped' then ${agentWakeupRequests.updatedAt} end)`;
+
+/** A wake a pause lost before it ever started a run: refused during the pause, or cancelled by the pause stop. */
+export const wakeLostToPauseBeforeRun = () => or(
+  and(eq(agentWakeupRequests.status, "skipped"), inArray(agentWakeupRequests.reason, NOT_INVOKABLE_REASONS)),
+  and(eq(agentWakeupRequests.status, "cancelled"), inArray(agentWakeupRequests.error, PAUSE_STOP_ERRORS),
+    isNull(agentWakeupRequests.runId)),
+);
+
 type Wakeup = (agentId: string, opts: {
   source: "automation";
   triggerDetail: "system";
@@ -97,8 +107,6 @@ export async function replayWakesMissedDuringPause(db: Db, input: {
   now?: Date;
 }): Promise<{ issues: number; woken: number }> {
   const since = new Date((input.now ?? new Date()).getTime() - LOOKBACK_MS);
-  // STUDIO-0169: a skipped row is dated by its latest refusal, folded refusals included.
-  const lostAt = sql<Date>`greatest(${agentWakeupRequests.finishedAt}, case when ${agentWakeupRequests.status} = 'skipped' then ${agentWakeupRequests.updatedAt} end)`;
   const lost = await db.select({
     id: agentWakeupRequests.id,
     issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
@@ -111,17 +119,14 @@ export async function replayWakesMissedDuringPause(db: Db, input: {
     eq(agentWakeupRequests.companyId, input.companyId),
     eq(agentWakeupRequests.agentId, input.agentId),
     or(
-      and(eq(agentWakeupRequests.status, "skipped"), inArray(agentWakeupRequests.reason, NOT_INVOKABLE_REASONS)),
-      // Cancelled by a pause stop before it ever started a run.
-      and(eq(agentWakeupRequests.status, "cancelled"), inArray(agentWakeupRequests.error, PAUSE_STOP_ERRORS),
-        isNull(agentWakeupRequests.runId)),
+      wakeLostToPauseBeforeRun(),
       // STUDIO-0105: a card wake whose run the pause stop cancelled.
       and(eq(agentWakeupRequests.status, "cancelled"), inArray(agentWakeupRequests.error, PAUSE_STOP_ERRORS),
         isNotNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'interactionId' is not null`),
     ),
     isNotNull(agentWakeupRequests.finishedAt),
-    sql`${lostAt} > ${since.toISOString()}::timestamptz`,
-  )).orderBy(desc(lostAt));
+    sql`${lostWakeAt} > ${since.toISOString()}::timestamptz`,
+  )).orderBy(desc(lostWakeAt));
 
   // Per task: the latest lost wake, and the latest one that was for a card.
   const latest = new Map<string, Missed>();
