@@ -676,7 +676,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           `[paperclip] Syncing ${targetWorkspaceRealization?.mode === "in_place" ? "Claude runtime assets" : "workspace and Claude runtime assets"} to ${describeAdapterExecutionTarget(executionTarget)}.\n`,
         );
         return await prepareAdapterExecutionTargetRuntime({
-          privateRuntime: Boolean(config.managedAiConnection),
+          // STUDIO-0179: an SSH target that says nothing of useHostAuth keeps its runtime files beside the work.
+          privateRuntime: Boolean(config.managedAiConnection)
+            && !(executionTarget?.kind === "remote" && executionTarget.transport === "ssh" && executionTarget.spec.useHostAuth === undefined),
           runId,
           target: executionTarget,
           adapterKey: "claude",

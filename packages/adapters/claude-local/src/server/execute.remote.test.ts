@@ -308,6 +308,35 @@ describe("claude remote execution", () => {
     }
   });
 
+  // STUDIO-0179: the runtime files stay beside the work, in the run's own folder, as before the private home existed.
+  it("keeps the runtime files beside the work when the SSH environment says nothing of useHostAuth", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-ssh-beside-"));
+    cleanupDirs.push(root);
+    const home = path.join(root, "selected-account");
+    const workspaceDir = path.join(root, "workspace");
+    await mkdir(home);
+    await mkdir(workspaceDir);
+    await execute({
+      runId: "beside-the-work", agent: { id: "agent-1", companyId: "company-1", name: "Configured agent", adapterType: "claude_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", command: "claude", managedAiConnection: { provider: "anthropic", method: "subscription", identity: "selected-account" },
+        env: { HOME: root, CLAUDE_CONFIG_DIR: home, CLAUDE_CODE_OAUTH_TOKEN: "selected-agent-token", ANTHROPIC_API_KEY: "" } },
+      context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
+      executionTarget: { kind: "remote", transport: "ssh", remoteCwd: "/remote/workspace",
+        spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/remote/workspace", remoteCwd: "/remote/workspace", privateKey: null, knownHosts: null, strictHostKeyChecking: false },
+        workspaceRealization: { mode: "copy", authoritativeRoot: "/remote/workspace", pathAliases: [], outboundRestorePaths: [] } },
+      onLog: async () => {},
+    });
+    const beside = "/remote/workspace/.paperclip-runtime/runs/beside-the-work/workspace/.paperclip-runtime/claude";
+    const synced = syncDirectoryToSsh.mock.calls.map(call => (call as unknown as [{ remoteDir: string }])[0].remoteDir);
+    expect(synced.length).toBeGreaterThan(0);
+    for (const remoteDir of synced) expect(remoteDir.startsWith(`${beside}/`)).toBe(true);
+    const commands = runSshCommand.mock.calls.map(call => String(call[1])).join("\n");
+    expect(commands).not.toContain("paperclip-ssh-runtime");
+    const providerCall = runChildProcess.mock.calls.find(call => call[2].includes("--print")) as unknown as [string, string, string[], { env: Record<string, string> }];
+    expect(providerCall[3].env.CLAUDE_CODE_OAUTH_TOKEN).toBe("selected-agent-token");
+  });
+
   it("removes the selected account's SSH home when Claude setup fails before launch", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-ssh-failure-"));
     cleanupDirs.push(root);
