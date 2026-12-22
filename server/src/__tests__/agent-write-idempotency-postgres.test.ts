@@ -263,6 +263,29 @@ describeEmbeddedPostgres("agent write idempotency (routes + postgres)", () => {
     expect(second.body).toMatchObject({ id: f.ownIssue.id, changes: {} });
   }, 30_000);
 
+  // The PATCH that hands the task over takes its author's right to change it: the re-send is answered before any
+  // check that the first write itself made fail.
+  it("replays a re-sent agent PATCH that handed the task to another agent, with no second effect", async () => {
+    const f = await seed();
+    const body = { status: "todo", assigneeAgentId: f.assignee.id, comment: "Your turn", commentClientRequestId: randomUUID() };
+
+    const first = await request(writerApp(f)).patch(`/api/issues/${f.ownIssue.id}`).send(body);
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect(first.headers[IDEMPOTENT_REPLAY_HEADER]).toBeUndefined();
+    expect(first.body).toMatchObject({ assigneeAgentId: f.assignee.id });
+    await settle();
+    const afterFirst = await counts(f, f.ownIssue.id);
+    expect(afterFirst.comments).toBe(1);
+
+    const second = await request(writerApp(f)).patch(`/api/issues/${f.ownIssue.id}`).send(body);
+    expect(second.status, JSON.stringify(second.body)).toBe(200);
+    expect(second.headers[IDEMPOTENT_REPLAY_HEADER]).toBe("true");
+    expect(second.body).toMatchObject({ id: f.ownIssue.id, assigneeAgentId: f.assignee.id, changes: {} });
+    expect(second.body.comment).toMatchObject({ id: first.body.comment.id });
+    await settle();
+    expect(await counts(f, f.ownIssue.id)).toEqual(afterFirst);
+  }, 30_000);
+
   it("reads back the caller's own comment by clientRequestId only", async () => {
     const f = await seed();
     const clientRequestId = randomUUID();
