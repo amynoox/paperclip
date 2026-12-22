@@ -781,9 +781,10 @@ const support = await getEmbeddedPostgresTestSupport();
     await automaticWake(f).catch(() => undefined);
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     expect(executions.get(f.companyId)!.length).toBe(before);
-    const refused = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
-      .filter(wake => wake.payload?.issueId === f.issueId && wake.status === "skipped");
-    expect(refused.map(wake => wake.reason)).toContain("execution_reconciliation_required");
+    // The wake says a blocker is settled: it is kept behind the hold, without a run, rather than lost.
+    const kept = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+      .filter(wake => wake.payload?.issueId === f.issueId && wake.reason === "issue_blockers_resolved");
+    expect(kept.map(wake => ({ status: wake.status, runId: wake.runId }))).toEqual([{ status: "deferred_issue_execution", runId: null }]);
     // The person then writes: the run that starts is the continuation of the stopped run.
     const next = await nextExecution(f, () => personMessage(f));
     expect(next.run.contextSnapshot).toMatchObject({ previousRunId: stopped.id });
