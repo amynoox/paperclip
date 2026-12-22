@@ -4099,9 +4099,11 @@ async function readIssueBlockerAttentionBatch(
     }
   }
   const deferredRootIds = new Set<string>(roots.slice(BLOCKER_ATTENTION_MAX_NODES).map(root => root.id));
+  // STUDIO-0185: every stalled review behind a stalled root, at any depth. `terminalBlockerIssueId` names one of them only.
+  const stalledReviewIdsByRootId = new Map<string, string[]>();
   let edgeCount = 0, fetchedRows = 0;
-  const result = () => ({ attention: attentionMap, deferredRootIds, nodeCount: nodesById.size, edgeCount, fetchedRows });
-  if (roots.length === 0) return { attention: attentionMap, deferredRootIds, nodeCount: 0, edgeCount, fetchedRows };
+  const result = () => ({ attention: attentionMap, stalledReviewIdsByRootId, deferredRootIds, nodeCount: nodesById.size, edgeCount, fetchedRows });
+  if (roots.length === 0) return { attention: attentionMap, stalledReviewIdsByRootId, deferredRootIds, nodeCount: 0, edgeCount, fetchedRows };
 
   const nodesById = new Map<string, IssueBlockerAttentionNode>();
   const edgesByIssueId = new Map<string, IssueBlockerAttentionEdge[]>();
@@ -4600,7 +4602,10 @@ async function readIssueBlockerAttentionBatch(
     sampleBlockerIdentifier: string | null;
     sampleStalledBlockerIdentifier: string | null;
     terminalBlockerIssueId?: string | null;
+    stalledReviewIds?: string[];
   };
+  const stalledReviewIdsOf = (paths: PathClassification[]) =>
+    [...new Set(paths.flatMap((path) => path.stalledReviewIds ?? []))];
   const classifyPath = (
     nodeId: string,
     seen: Set<string>,
@@ -4669,6 +4674,7 @@ async function readIssueBlockerAttentionBatch(
         sampleBlockerIdentifier: nodeSample,
         sampleStalledBlockerIdentifier: nodeSample,
         terminalBlockerIssueId: node.id,
+        stalledReviewIds: [node.id],
       };
     }
     if (activeIssueIds.has(node.id)) {
@@ -4738,6 +4744,7 @@ async function readIssueBlockerAttentionBatch(
           sampleBlockerIdentifier: stalledEntry.sampleBlockerIdentifier,
           sampleStalledBlockerIdentifier: sampleStalled,
           terminalBlockerIssueId: stalledEntry.terminalBlockerIssueId ?? null,
+          stalledReviewIds: stalledReviewIdsOf(classified),
         };
       }
       return {
@@ -4894,6 +4901,7 @@ async function readIssueBlockerAttentionBatch(
     } else if (stalledBlockerCount > 0) {
       state = "stalled";
       reason = "stalled_review";
+      stalledReviewIdsByRootId.set(root.id, stalledReviewIdsOf(classified.map((entry) => entry.result)));
     } else {
       state = "covered";
       reason = topLevelEdges.every(
