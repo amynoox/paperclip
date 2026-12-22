@@ -7998,6 +7998,21 @@ export function issueRoutes(
     return runToInterrupt?.status === "running" ? runToInterrupt : null;
   }
 
+  // STUDIO-0066: the run that makes a request closing itself (its task handed to
+  // another agent, or cancelled) is closed now, but its process must live to
+  // read the answer and end its turn.
+  function isOwnLegacyTurn(
+    req: Request,
+    run: { id: string; agentId: string; companyId: string; runtimeMode: string } | null | undefined,
+  ) {
+    return req.actor.type === "agent" &&
+      req.actor.source === "agent_jwt" &&
+      run?.runtimeMode === "legacy" &&
+      run.id === req.actor.runId &&
+      run.agentId === req.actor.agentId &&
+      run.companyId === req.actor.companyId;
+  }
+
   async function resolveQueuedOutgoingAssigneeRun(issue: {
     id: string;
     companyId: string;
@@ -16768,6 +16783,7 @@ export function issueRoutes(
               {
                 errorCode: "issue_reassigned",
                 suppressImmediateRecovery: true,
+                ...(isOwnLegacyTurn(req, runToStopForReassignment) ? { requestedByOwnTurn: true } : {}),
                 resultJson: { reassignmentStopConfirmed: true, issueMutationStopId },
                 eventMessage: "run cancelled before issue reassignment",
                 eventPayload: { issueId: existing.id },
@@ -17306,6 +17322,7 @@ export function issueRoutes(
             "Cancelled because the issue was set to cancelled",
             {
               errorCode: "issue_cancelled",
+              ...(isOwnLegacyTurn(req, runToCancelForCancelledStatus) ? { requestedByOwnTurn: true } : {}),
               eventMessage: "run cancelled because the issue was set to cancelled",
               eventPayload: { issueId: existing.id },
             },

@@ -246,6 +246,88 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await notes(f)).toHaveLength(1);
   }, 90_000);
 
+  // The run that hands the task over makes the request itself: its process waits for the answer, then says its last
+  // words. Only a cancel asked by somebody else cuts it.
+  it.each([true, false])("a run closed by its own hand-over ends its turn, any other cancel cuts it (own turn: %s)", async ownTurn => {
+    const ids = await company();
+    await db.insert(issues).values({ id: ids.issueId, companyId: ids.companyId, title: "Handed to review", status: "todo",
+      priority: "medium", assigneeAgentId: ids.dev });
+    let providerProcess: ChildProcess | null = null;
+    let signal: AbortSignal | undefined;
+    let ended: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+    let lastWords = "";
+    mockAdapterExecute.mockImplementation(async (context) => {
+      if (context.agent.id !== ids.dev || providerProcess) return { exitCode: 0, signal: null, timedOut: false,
+        errorMessage: null, summary: "Assignee turn.", provider: "test", model: "test-model" };
+      signal = context.signal;
+      // The provider ends its turn once it has read the answer (a line on its input).
+      const child = spawn(process.execPath, ["-e",
+        "process.stdin.once('data', () => { process.stdout.write('handed over', () => process.exit(0)); })"],
+        { stdio: ["pipe", "pipe", "ignore"] });
+      children.add(child);
+      child.stdout!.on("data", chunk => { lastWords += String(chunk); });
+      const closed = new Promise<void>(resolve => child.once("close", (code, sig) => { ended = { code, signal: sig }; resolve(); }));
+      await vi.waitFor(() => expect(child.pid && pidAlive(child.pid)).toBeTruthy(), { timeout: 5_000, interval: 20 });
+      // As runChildProcess registers it.
+      runningProcesses.set(context.runId, { child, graceSec: 1, processGroupId: null } as never);
+      providerProcess = child;
+      const startedAt = await readProcessStartedAt(child.pid!).catch(() => null);
+      await context.onSpawn?.({ pid: child.pid!, processGroupId: null, startedAt: startedAt ?? new Date().toISOString() });
+      await closed;
+      runningProcesses.delete(context.runId);
+      return { exitCode: ended!.code, signal: ended!.signal, timedOut: false,
+        errorMessage: ended!.code === 0 ? null : "stopped", provider: "test", model: "test-model" };
+    });
+    const devRun = await heartbeat.wakeup(ids.dev, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId: ids.issueId, mutation: "create" }, requestedByActorType: "user", requestedByActorId: "responsible-user",
+      contextSnapshot: { issueId: ids.issueId, source: "issue.create" } });
+    await vi.waitFor(async () => {
+      const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, devRun!.id));
+      expect(row).toMatchObject({ status: "running", processPid: providerProcess?.pid });
+    }, { timeout: 15_000, interval: 50 });
+
+    const cancelled = await heartbeat.cancelRun(devRun!.id, "Cancelled before issue reassignment", {
+      errorCode: "issue_reassigned", suppressImmediateRecovery: true, ...(ownTurn ? { requestedByOwnTurn: true } : {}),
+      resultJson: { reassignmentStopConfirmed: true, issueMutationStopId: randomUUID() },
+      eventMessage: "run cancelled before issue reassignment", eventPayload: { issueId: ids.issueId } });
+    // The run is closed at once in both cases.
+    expect(cancelled).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
+    await db.update(issues).set({ assigneeAgentId: ids.cto, status: "in_review", updatedAt: new Date() })
+      .where(eq(issues.id, ids.issueId));
+    // The issue update route is not driven: like it, after the reassignment, retire the reconciliation action the
+    // cancel left while the task was still the outgoing agent's. The end of the process must not write another one.
+    await db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: new Date() })
+      .where(and(eq(issueRecoveryActions.companyId, ids.companyId), eq(issueRecoveryActions.sourceIssueId, ids.issueId)));
+
+    if (!ownTurn) {
+      await vi.waitFor(() => expect(ended).toMatchObject({ code: null, signal: expect.stringMatching(/^SIG/) }), { timeout: 5_000, interval: 20 });
+      expect(signal?.aborted).toBe(true);
+      expect(lastWords).toBe("");
+      await heartbeat.waitForRunExecutionDrain(devRun!.id, { timeoutMs: 30_000 });
+      return;
+    }
+    expect(ended).toBeNull();
+    expect(pidAlive(providerProcess!.pid!)).toBe(true);
+    expect(signal?.aborted).toBe(false);
+    expect(runningProcesses.has(devRun!.id)).toBe(true);
+    const f = { ...ids, devRunId: devRun!.id, release: async () => {} };
+    const kept = await keptWake(f);
+    await heartbeat.resumeQueuedRuns();
+    expect(await assignmentRuns(f, f.cto)).toHaveLength(0);
+
+    // The answer arrives, the turn ends, and the new assignee starts by itself.
+    providerProcess!.stdin!.write("200\n");
+    await vi.waitFor(() => expect(ended).toEqual({ code: 0, signal: null }), { timeout: 5_000, interval: 20 });
+    expect(lastWords).toBe("handed over");
+    await heartbeat.waitForRunExecutionDrain(devRun!.id, { timeoutMs: 30_000 });
+    expect(await getExecutionBlocker(db, ids.companyId, ids.issueId)).toBeNull();
+    await heartbeat.resumeQueuedRuns();
+    await startsOnce(f, f.cto);
+    expect(await wakeRow(kept.id)).toMatchObject({ status: "skipped", runId: null });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, devRun!.id)))[0])
+      .toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
+  }, 60_000);
+
   it.each(["process", "lease"] as const)("keeps and then starts the wake behind the stopped run's %s", async owner => {
     const f = await seedStoppedOwner(owner);
     const kept = await keptWake(f);

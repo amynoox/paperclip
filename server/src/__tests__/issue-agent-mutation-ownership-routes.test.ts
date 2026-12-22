@@ -3010,6 +3010,8 @@ describe("agent issue mutation checkout ownership", () => {
       assigneeUserId: "board-user",
       status: "in_review",
     };
+    const cancelOptions = () => (mockHeartbeatService.cancelRun.mock.calls as unknown as
+      Array<[string, string, { requestedByOwnTurn?: boolean } & Record<string, unknown>]>)[0]?.[2];
     const handoffApp = (actor: Record<string, unknown>) => createApp(actor,
       createRunContextDb({}, ownerAgentId, ownerRunId, [], true));
 
@@ -3144,9 +3146,46 @@ describe("agent issue mutation checkout ownership", () => {
         expect(res.status, JSON.stringify(res.body)).toBe(500);
         expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(run.id, "Cancelled before issue reassignment",
           expect.objectContaining({ errorCode: "issue_reassigned" }));
+        // Whatever task the run was started for, only its own legacy process may end its turn.
+        expect(cancelOptions()?.requestedByOwnTurn)
+          .toBe(scenario === "other_issue" ? true : undefined);
         expect(mockIssueService.update).not.toHaveBeenCalled();
       },
     );
+
+    // STUDIO-0066: the run that asks for the handoff is the one being closed. Its process must read this answer.
+    it.each([
+      ["its own legacy run", {}, "agent_jwt", true],
+      ["its own native run", { runtimeMode: "native" }, "agent_jwt", false],
+      ["another run of the agent", { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }, "agent_jwt", false],
+      ["an agent key", {}, "agent_key", false],
+    ] as const)("an agent handoff lets the outgoing process end its turn only for its own legacy run: %s", async (_label, change, source, lets) => {
+      const run = { ...runningRun, ...change };
+      mockHeartbeatService.getRun.mockResolvedValue(run);
+      mockHeartbeatService.cancelRun.mockResolvedValue({ ...run, status: "cancelled" });
+      const res = await request(handoffApp({ ...ownerActor(), source }))
+        .patch(`/api/issues/${issueId}`).send({ assigneeAgentId: peerAgentId, assigneeUserId: null, status: "in_review" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledTimes(1);
+      const options = cancelOptions();
+      expect(options).toMatchObject({ errorCode: "issue_reassigned", suppressImmediateRecovery: true });
+      expect(options?.requestedByOwnTurn).toBe(lets ? true : undefined);
+    });
+
+    it.each([["its own run", {}, true], ["another run", { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }, false]] as const)(
+      "an agent that cancels its task ends its turn only for %s", async (_label, change, lets) => {
+        const run = { ...runningRun, ...change };
+        mockIssueService.getById.mockResolvedValue(makeIssue({ executionRunId: run.id }));
+        mockHeartbeatService.getRun.mockResolvedValue(run);
+        mockHeartbeatService.cancelRun.mockResolvedValue({ ...run, status: "cancelled" });
+        const res = await request(handoffApp({ ...ownerActor(), source: "agent_jwt" }))
+          .patch(`/api/issues/${issueId}`).send({ status: "cancelled" });
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(mockHeartbeatService.cancelRun).toHaveBeenCalledTimes(1);
+        const options = cancelOptions();
+        expect(options).toMatchObject({ errorCode: "issue_cancelled" });
+        expect(options?.requestedByOwnTurn).toBe(lets ? true : undefined);
+      });
 
     it.each(["agent", "unassigned"])("still stops the outgoing run before an %s handoff", async target => {
       const res = await request(handoffApp({ ...ownerActor(), source: "agent_jwt" }))
