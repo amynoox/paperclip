@@ -15,6 +15,9 @@
 // apart from the wake request, written before the wake: the wait holds when the admission returns without a row or
 // throws). An issue whose runs never qualify (a router that refuses for hours, a run that succeeds without a
 // recorded process start) is retried at most hourly, forever: late, never silent.
+// With cancelled blockers only, the hand-back is told once: after a run that succeeded with it, the refused wakes the
+// recovery passes repeat by themselves leave a new trace but say nothing new, and no other run is started until an
+// agent's comment or an event (a person's change, a reassignment, a due monitor) is held.
 // Left alone (STUDIO-0101): a READY issue whose assignee's latest started run ended in a wait the adapter declared,
 // still within its bound (the adapter wakes the assignee itself; the pass looks again at the bound's end, and past it
 // wakes as before). Not an issue left with cancelled blockers only, not a `router_ticket_blocked` wait once the issue
@@ -42,7 +45,10 @@ import { ADAPTER_DECLARED_WAITS_WITHOUT_ADAPTER_WAKE } from "./adapter-declared-
 import {
   allUnresolvedBlockersCancelled,
   handBackDependentsLeftWithCancelledBlockers,
+  hasHeldEventSince,
   hasHoldTraceSince,
+  readCommentsToHandOver,
+  runCarriedComment,
   HELD_DEPENDENCY_TRACE_KEY,
   readHandOverBase,
 } from "../heartbeat/held-dependency-comments.js";
@@ -84,7 +90,7 @@ export type HeldCommentHandoverWake = (agentId: string, request: {
 
 export type HeldCommentHandoverOutcome =
   | "not_target" | "agent_not_invocable" | "no_trace" | "not_ready" | "live_path" | "declared_wait" | "recovery_action"
-  | "waiting" | "woken" | "handed_back";
+  | "waiting" | "woken" | "handed_back" | "already_handed_back";
 
 export async function reconcileHeldCommentHandover(db: Db, input: {
   companyId: string;
@@ -195,6 +201,13 @@ export async function reconcileHeldCommentHandover(db: Db, input: {
       companyId: input.companyId, dependentIds: [issue.id], evenIfWoken: true,
     });
     if (handoff) {
+      // Told once: a run that succeeded with it ends the series until something new is held (an agent's comment, or an
+      // event the recovery passes do not repeat by themselves). Another set of blockers makes another hand-back comment.
+      if (await runCarriedComment(db, { companyId: input.companyId, issueId: issue.id, agentId: assigneeAgentId, commentId: handoff.commentId })
+        && !(await hasHeldEventSince(db, { companyId: input.companyId, issueId: issue.id, base }))
+        && (await readCommentsToHandOver(db, { companyId: input.companyId, issueId: issue.id, assigneeAgentId })).ids.length === 0) {
+        return "already_handed_back";
+      }
       await recordAttempt();
       await input.wake(assigneeAgentId, {
         source: "automation", triggerDetail: "system", reason: "issue_commented",

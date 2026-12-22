@@ -8,7 +8,7 @@ import { readOwnIssueInteractionWake, verifyOwnIssueInteractionWake } from "../a
 import { isBoundedCoordinationRunWake, notBoundedCoordinationRun, verifyCoordinationRunWake } from "../coordination-run.js";
 import { agentCommentHeldByDependencies, allUnresolvedBlockersCancelled, HELD_DEPENDENCY_COMMENT_IDS_KEY,
   HELD_DEPENDENCY_HANDOVER_AT_KEY, HELD_DEPENDENCY_OLDER_COUNT_KEY, HELD_DEPENDENCY_REASON_KEY, HELD_DEPENDENCY_TRACE_KEY,
-  isDependencyHandoffWake, readCommentsToHandOver,
+  heldDependencyEventMark, isDependencyHandoffWake, readCommentsToHandOver,
   wakeContextCommentIds } from "./held-dependency-comments.js";
 import { noteHeldAgentComment } from "./held-dependency-notice.js";
 import { EXECUTION_OWNER_STALL_NOTICE_MS, noteStalledExecutionOwner } from "./execution-owner-stall-notice.js";
@@ -5607,12 +5607,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ) {
             if (questionRedeliveryId) return deferQuestionRedelivery(tx as unknown as Db, "issue_dependencies_blocked");
             if (caseRequest) waitForCaseAdmission("issue_dependencies_blocked", "Case handoff is waiting for task dependencies to resolve");
+            const eventMark = heldDependencyEventMark({ payload, agentId,
+              requestedByActorType: opts.requestedByActorType, requestedByActorId: opts.requestedByActorId });
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
               coalesce: coalesceExecutionWait,
               // STUDIO-0063: a hold of this change, the only kind the hand-over counts (a repeated automatic hold
               // marks the earlier row it is merged into).
-              coalescedPayloadPatch: { [HELD_DEPENDENCY_TRACE_KEY]: true },
+              coalescedPayloadPatch: { [HELD_DEPENDENCY_TRACE_KEY]: true, ...eventMark },
               condition: { unresolvedBlockerIssueIds: [...dependencyReadiness.unresolvedBlockerIssueIds].sort() },
               request: {
                 ...durableReceiptFields,
@@ -5627,6 +5629,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   unresolvedBlockerIssueIds:
                     dependencyReadiness.unresolvedBlockerIssueIds,
                   [HELD_DEPENDENCY_TRACE_KEY]: true,
+                  ...eventMark,
                 },
                 status: "skipped",
                 requestedByActorType: opts.requestedByActorType ?? null,

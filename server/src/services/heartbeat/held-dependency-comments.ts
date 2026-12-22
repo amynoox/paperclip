@@ -34,6 +34,28 @@ export const HELD_DEPENDENCY_OLDER_COUNT_KEY = "heldDependencyOlderCount";
 export const HELD_DEPENDENCY_REASON_KEY = "heldDependencyReason";
 export const HELD_DEPENDENCY_HANDOVER_AT_KEY = "heldDependencyHandoverAt";
 export { HELD_DEPENDENCY_TRACE_KEY };
+
+/**
+ * STUDIO-0063: when a hold refused an event, written in the payload of the admission's skipped request. The wakes the
+ * recovery passes repeat by themselves carry no mark: after a hand-back they say nothing new, and each run they follow
+ * would only start another one.
+ */
+export const HELD_DEPENDENCY_EVENT_AT_KEY = "heldDependencyEventAt";
+
+/** The payload mark of a held wake, empty for the assignee's own writes and for the recovery passes' repeated wakes. */
+export function heldDependencyEventMark(input: {
+  payload: Record<string, unknown> | null | undefined;
+  agentId: string;
+  requestedByActorType: string | null | undefined;
+  requestedByActorId: string | null | undefined;
+}): Record<string, string> {
+  const payload = input.payload ?? {};
+  if (input.requestedByActorType === "agent" && input.requestedByActorId === input.agentId) return {};
+  const repeated = payload.reviewPathRecoveryAttempt != null || payload.dispositionRepairAttempt != null
+    || payload.retryOfRunId != null || payload.mutation === "assigned_work_invariant";
+  if (repeated && input.requestedByActorType !== "user") return {};
+  return { [HELD_DEPENDENCY_EVENT_AT_KEY]: new Date().toISOString() };
+}
 /** The context keys of a hand-over, kept as one set when run contexts are merged. */
 export const HELD_DEPENDENCY_CONTEXT_KEYS = [
   HELD_DEPENDENCY_COMMENT_IDS_KEY, HELD_DEPENDENCY_OLDER_COUNT_KEY, HELD_DEPENDENCY_REASON_KEY, HELD_DEPENDENCY_HANDOVER_AT_KEY,
@@ -235,6 +257,57 @@ export async function readHandOverReason(db: Reader, input: {
     floor ? gt(activityLog.createdAt, floor) : undefined,
   )).limit(1);
   return reassigned ? "reassignment" : null;
+}
+
+/**
+ * Whether an event was held on the issue since the assignee's base: a marked refusal of the admission, or a run
+ * cancelled at the claim (the recovery passes' wakes are refused earlier, at the admission).
+ */
+export async function hasHeldEventSince(db: Reader, input: {
+  companyId: string;
+  issueId: string;
+  base: HandOverBase;
+}): Promise<boolean> {
+  const floor = input.base.traceSince;
+  const mark = sql`${agentWakeupRequests.payload}->>${HELD_DEPENDENCY_EVENT_AT_KEY}`;
+  const [refused] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId),
+    eq(agentWakeupRequests.status, "skipped"),
+    eq(agentWakeupRequests.reason, "issue_dependencies_blocked"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+    // The mark is always written by toISOString: compared as text, it sorts as the time it says.
+    floor ? sql`${mark} > ${floor.toISOString()}` : sql`${mark} is not null`,
+  )).limit(1);
+  if (refused) return true;
+  const [cancelledAtClaim] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId),
+    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`,
+    eq(heartbeatRuns.status, "cancelled"),
+    eq(heartbeatRuns.errorCode, "issue_dependencies_blocked"),
+    sql`${heartbeatRuns.resultJson}->>${HELD_DEPENDENCY_TRACE_KEY} = 'true'`,
+    floor ? sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt}) > ${floor.toISOString()}::timestamptz` : undefined,
+  )).limit(1);
+  return Boolean(cancelledAtClaim);
+}
+
+/** Whether a succeeded run of the agent on the issue, its engine started, woke on this comment. */
+export async function runCarriedComment(db: Reader, input: {
+  companyId: string;
+  issueId: string;
+  agentId: string;
+  commentId: string;
+}): Promise<boolean> {
+  const context = heartbeatRuns.contextSnapshot;
+  const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId),
+    sql`${context}->>'issueId' = ${input.issueId}`,
+    eq(heartbeatRuns.status, "succeeded"),
+    isNotNull(heartbeatRuns.processStartedAt),
+    sql`(${context}->>'wakeCommentId' = ${input.commentId} or ${context}->>'commentId' = ${input.commentId}
+      or ${context}->'wakeCommentIds' @> to_jsonb(${input.commentId}::text))`,
+  )).limit(1);
+  return Boolean(run);
 }
 
 /**
