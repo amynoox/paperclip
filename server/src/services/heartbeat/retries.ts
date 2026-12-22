@@ -1003,13 +1003,23 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           await tx.execute(
             sql`select id from heartbeat_runs where company_id = ${run.companyId} and id = ${run.id} for update`,
           );
+          // STUDIO-0184: the assigned-work sweep continues a cut run too, and names it only in its context
+          // (previousRunId). Both inserts hold the issue row, so whichever comes second finds the first here.
           const [existing] = await tx
             .select()
             .from(heartbeatRuns)
             .where(
               and(
                 eq(heartbeatRuns.companyId, run.companyId),
-                eq(heartbeatRuns.retryOfRunId, run.id),
+                or(
+                  eq(heartbeatRuns.retryOfRunId, run.id),
+                  issueId
+                    ? and(
+                        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+                        sql`${heartbeatRuns.contextSnapshot} ->> 'previousRunId' = ${run.id}`,
+                      )
+                    : undefined,
+                ),
               ),
             )
             .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
