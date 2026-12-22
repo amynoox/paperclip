@@ -124,9 +124,10 @@ export async function loadLatestInterruptionRuns(
 
   const selectedRunId = sql<string>`coalesce(${ownerRun.id}, ${legacyCandidate.id}, ${firstClassCandidate.id}, ${nativeCandidate.id})`;
 
-  // Never null: `null and jsonb_typeof(...)` would read the whole stored result of every successful run without a liveness state.
-  const needsResultJson = sql`(${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} is not distinct from 'blocked')`;
-  const rjTable = sql`jsonb_to_record(case when ${needsResultJson} and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else null end) as rj(
+  const needsResultJson = sql`(${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} = 'blocked')`;
+  // STUDIO-0109: a result can hold megabytes of output, so it is read only for a run that shows something of it. The two
+  // conditions are nested, not joined by "and": liveness_state can be null, and "null and x" still evaluates x.
+  const rjTable = sql`jsonb_to_record(case when ${needsResultJson} then case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} end end) as rj(
     "cancellation" jsonb,
     "executionCancellation" jsonb,
     "configurationIncomplete" jsonb,
@@ -149,7 +150,7 @@ export async function loadLatestInterruptionRuns(
 
   const predNeedsProvider = sql`${heartbeatRuns.status} = 'scheduled_retry' and ${rjCol("providerFailure")} is null and ${predecessorRun.id} is not null`;
   const predNeedsSetup = sql`${heartbeatRuns.status} = 'scheduled_retry' and ${rjCol("setupCommandFailure")} is null and ${predecessorRun.id} is not null and ${predecessorRun.errorCode} = 'setup_failed'`;
-  const predRjTable = sql`jsonb_to_record(case when (${predNeedsProvider} or ${predNeedsSetup}) and jsonb_typeof(${predecessorRun.resultJson}) = 'object' then ${predecessorRun.resultJson} else null end) as pred_rj(
+  const predRjTable = sql`jsonb_to_record(case when ${predNeedsProvider} or ${predNeedsSetup} then case when jsonb_typeof(${predecessorRun.resultJson}) = 'object' then ${predecessorRun.resultJson} end end) as pred_rj(
     "providerFailure" jsonb,
     "setupCommandFailure" jsonb
   )`;
