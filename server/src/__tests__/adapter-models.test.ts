@@ -284,6 +284,72 @@ describe("adapter model listing", () => {
     expect(minimumCodexCliVersionForModel("gpt-7-nova")).toBeNull();
   });
 
+  // STUDIO-0168: an external adapter that takes the place of a built-in engine cannot reach the
+  // public lists, which live in this server.
+  const externalAdapter = (type: "claude_local" | "codex_local") => ({
+    type,
+    execute: async () => ({ exitCode: 0, signal: null, timedOut: false }),
+    testEnvironment: async () => ({ adapterType: type, status: "pass" as const, checks: [], testedAt: new Date(0).toISOString() }),
+  });
+
+  it("serves the public Codex list behind an external adapter with a fixed list", async () => {
+    const fixed = [{ id: "gpt-5.5", label: "gpt-5.5" }];
+    registerServerAdapter({ ...externalAdapter("codex_local"), models: fixed });
+    try {
+      const fetchSpy = stubCodexCatalog();
+      await expect(listAdapterModels("codex_local")).resolves.toEqual(fixed);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const refreshed = await refreshAdapterModels("codex_local");
+      expect(refreshed.map((model) => model.id)).toEqual(["gpt-7-nova", "gpt-6.3-astra", "gpt-5.5"]);
+      expect(minimumCodexCliVersionForModel("gpt-7-nova")).toBe("0.190.0");
+
+      vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+      await expect(refreshAdapterModels("codex_local")).resolves.toEqual(refreshed);
+      resetCodexModelsCacheForTests();
+      await expect(listAdapterModels("codex_local")).resolves.toEqual(refreshed);
+    } finally {
+      unregisterServerAdapter("codex_local");
+    }
+  });
+
+  it("serves the public Claude list behind an external adapter whose own refresh finds nothing new", async () => {
+    const own = vi.fn(async () => [...claudeFallbackModels].reverse());
+    registerServerAdapter({ ...externalAdapter("claude_local"), models: claudeFallbackModels, listModels: own, refreshModels: own });
+    try {
+      stubClaudeOverview();
+      const refreshed = await refreshAdapterModels("claude_local");
+      expect(own).toHaveBeenCalled();
+      expect(refreshed).toContainEqual({ id: "claude-mythos-5-2", label: "Claude Mythos 5.2" });
+      await expect(listAdapterModels("claude_local")).resolves.toEqual(refreshed);
+    } finally {
+      unregisterServerAdapter("claude_local");
+    }
+  });
+
+  it("keeps the external adapter's own list when the public source never answered", async () => {
+    const fixed = [{ id: "plugin-model", label: "Plugin Model" }];
+    registerServerAdapter({ ...externalAdapter("claude_local"), models: fixed });
+    try {
+      vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+      await expect(refreshAdapterModels("claude_local")).resolves.toEqual(fixed);
+      await expect(listAdapterModels("claude_local")).resolves.toEqual(fixed);
+    } finally {
+      unregisterServerAdapter("claude_local");
+    }
+  });
+
+  it("never asks the public sources for a type this server has no list for", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    registerServerAdapter({ ...externalAdapter("codex_local"), type: "external_only", models: [{ id: "x", label: "X" }] });
+    try {
+      await expect(refreshAdapterModels("external_only")).resolves.toEqual([{ id: "x", label: "X" }]);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("external_only");
+    }
+  });
+
   it("uses a custom Codex adapter's model and refresh hooks", async () => {
     const builtin = listServerAdapters().find((adapter) => adapter.type === "codex_local")!;
     const customModels = [{ id: "plugin-codex", label: "Plugin Codex" }];
