@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { eq, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it } from "vitest";
-import { agents, heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
+import { agents, heartbeatRunEvents, heartbeatRuns, issueComments } from "@paperclipai/db";
 import type { AdapterExecutionContext, AdapterInteractiveControl } from "@paperclipai/adapter-utils";
 import { withAdapterInteractiveControl } from "../services/adapter-interactive-control.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
@@ -253,6 +253,77 @@ describeEmbeddedPostgres("host-owned interactive adapter steering routes", () =>
       expect(calls).toBe(0);
       expect(await f.adapterEvents()).toHaveLength(0);
       expect((await f.queue()).body.entries).toHaveLength(2);
+    });
+  });
+
+  // The first queued message was written by another agent under a person's name:
+  // the run identity accepts it, so only the audience checks can stop it.
+  async function seedAgentMessage() {
+    const f = await seedInteractiveRun();
+    const senderId = randomUUID();
+    await db.insert(agents).values({
+      id: senderId, companyId: f.seeded.companyId, name: "Sender", role: "engineer", adapterType: "process",
+    });
+    await db.update(issueComments).set({ derivedAuthorAgentId: senderId })
+      .where(eq(issueComments.id, f.seeded.commentIds[0]!));
+    const setMayComment = (allowed: boolean) => db.update(agents)
+      .set({ permissions: { interactions: { canCommentOnOtherTasks: allowed } } }).where(eq(agents.id, senderId));
+    const entryIds = async () => ((await f.queue()).body.entries as { comment: { id: string } }[]).map((entry) => entry.comment.id);
+    return { ...f, senderId, setMayComment, entryIds };
+  }
+
+  it("never steers a message from an agent that may no longer comment on other tasks", async () => {
+    const f = await seedAgentMessage();
+    let calls = 0;
+    await f.withOwner({
+      snapshot: () => ({ activeTurnId: "audience-turn", steering: true }),
+      steer: async (): Promise<never> => { calls++; throw new Error("Must never reach provider"); },
+    }, async () => {
+      const queue = await f.queue();
+      const body = { queueId: queue.body.queueId, revision: queue.body.revision, targetRunId: queue.body.targetRunId };
+      expect(await f.entryIds()).toEqual(f.seeded.commentIds);
+      await f.setMayComment(false);
+      const refused = await f.steer(body);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+      expect(refused.body.details).toMatchObject({
+        deliveryCode: "agent_interaction_delivery_denied", permission: "canCommentOnOtherTasks", actorAgentId: f.senderId,
+      });
+      // The refusal is final: the message leaves the queue, the other one stays.
+      expect(await f.entryIds()).toEqual([f.seeded.commentIds[1]]);
+      await f.setMayComment(true);
+      expect((await f.steer(body)).status).toBe(403);
+      expect(calls).toBe(0);
+      expect(await f.adapterEvents()).toHaveLength(0);
+    });
+  });
+
+  it("checks the sender again under the queue lock when the permission is withdrawn after the first check", async () => {
+    const f = await seedAgentMessage();
+    let calls = 0;
+    await f.withOwner({
+      snapshot: () => ({ activeTurnId: "audience-turn", steering: true }),
+      steer: async (): Promise<never> => { calls++; throw new Error("Must never reach provider"); },
+    }, async () => {
+      const queue = await f.queue();
+      const body = { queueId: queue.body.queueId, revision: queue.body.revision, targetRunId: queue.body.targetRunId };
+      // A local fixture: the identity reservation sits between the two checks.
+      await db.execute(sql.raw(`CREATE FUNCTION adapter_steer_withdraw() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+        UPDATE agents SET permissions = '{"interactions":{"canCommentOnOtherTasks":false}}'::jsonb WHERE id = '${f.senderId}';
+        RETURN NEW; END $$`));
+      await db.execute(sql.raw(`CREATE TRIGGER adapter_steer_withdraw AFTER INSERT ON run_identity_contexts FOR EACH ROW EXECUTE FUNCTION adapter_steer_withdraw()`));
+      try {
+        const refused = await f.steer(body);
+        expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+        expect(refused.body.details).toMatchObject({
+          deliveryCode: "agent_interaction_delivery_denied", permission: "canCommentOnOtherTasks", actorAgentId: f.senderId,
+        });
+      } finally {
+        await db.execute(sql.raw("DROP TRIGGER adapter_steer_withdraw ON run_identity_contexts"));
+        await db.execute(sql.raw("DROP FUNCTION adapter_steer_withdraw()"));
+      }
+      expect(calls).toBe(0);
+      expect(await f.adapterEvents()).toHaveLength(0);
+      expect(await f.entryIds()).toEqual(f.seeded.commentIds);
     });
   });
 });

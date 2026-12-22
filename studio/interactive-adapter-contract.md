@@ -126,7 +126,7 @@ longer built. Its cases run with the ordinary vitest suite, on the real modules:
 | `steering.test.mjs` | feature off, ACK after the timeout, cancellation, protocol fixed at dispatch, another company in the registry | `server/src/services/adapter-interactive-control.test.ts` |
 | `steering.test.mjs` | fresh-session answer, viewer refused | official `server/src/__tests__/issue-queued-comments-routes.test.ts` |
 | `steering.test.mjs` | run stopped around the ACK | official `server/src/__tests__/issue-queued-comments-dispatch-routes.test.ts` |
-| `steering.test.mjs` | audience of a question refused | official `server/src/services/agent-interaction-delivery.test.ts` |
+| `steering.test.mjs` | a message whose sender may no longer comment on other tasks, refused before the provider at both checks of the route | `server/src/__tests__/adapter-interactive-steering-routes.test.ts`; the permission rules themselves are in the official `server/src/services/agent-interaction-delivery.test.ts` |
 | `prepared-boundary.test.mjs`, `native-preparation.test.mjs` | all | `packages/adapters/codex-local/src/server/execute.prepared-process.test.ts`, `packages/adapter-utils/src/provider-stopped-boundary.test.ts` |
 | `ui-integration.test.mjs` | all | `ui/src/components/task-chat/TaskChatQueuedMessages.adapter-interactive.test.tsx` |
 | `full-integration.test.mjs` | none: it needs the official Codex executable, a local WSL and the companion plugin | the companion plugin's own tests, described below, run the public adapter with a real Codex executable; the file and its fixtures stay in this folder's Git history (`git log -- studio/steering-tests`) |
