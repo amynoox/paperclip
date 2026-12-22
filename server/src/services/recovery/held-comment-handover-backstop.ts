@@ -29,8 +29,9 @@
 // Cadence: every open assigned issue is looked at on the recovery notices that touch it and at the deadline given back
 // here: by the stranded-assignment queue (todo, in_progress, in_review), and for a blocked issue by the
 // resolved-dependency queue when all its blockers are done, else (no blocker, or cancelled ones left) by the company's
-// blocked-task review (recovery/work.ts, blocked-task-review.ts). A forgotten writer costs at most the next notice of
-// the company, or the queues' own hourly full pass.
+// blocked-task review (recovery/work.ts, blocked-task-review.ts). What a forgotten writer costs differs: the two
+// per-task queues have an hourly full pass of their own, so at most an hour; the blocked-task review has no periodic
+// pass, so its issues wait for the next recovery notice of the company, a deadline already given back, or a restart.
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { issueService } from "../issues.js";
