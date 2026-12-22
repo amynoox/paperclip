@@ -12,6 +12,8 @@ import {
   companies,
   companyMemberships,
   createDb,
+  heartbeatRunEvents,
+  heartbeatRuns,
   inboxDismissals,
   issueApprovals,
   issueThreadInteractions,
@@ -310,6 +312,8 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
 
   it("lists and counts an ownerless approval for every person who can answer it, until it has an owner (STUDIO-0192)", async () => {
     const { companyId, workerId } = await seedCompany("OWN", true);
+    // The seeded agent in error is a company alert (next case); this one is about approvals.
+    await db.update(agents).set({ status: "idle", errorReason: null }).where(eq(agents.companyId, companyId));
     // A hire a role asked for on a task a role created: no human signal, so no owner.
     const task = await insertIssue({ companyId, createdByAgentId: workerId, originKind: "manual" });
     const hire = randomUUID();
@@ -350,6 +354,40 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
     const scott = await read(SCOTT, "mine");
     expect(ids(scott)).toEqual([]);
     expect(scott).toMatchObject({ deskBadgeCount: 0, decisionCount: 0 });
+  });
+
+  it("lists a failed run nobody owns for every person who can act, without counting it as a decision (STUDIO-0136)", async () => {
+    const { companyId, workerId } = await seedCompany("FRN", true);
+    await db.update(agents).set({ status: "idle", errorReason: null }).where(eq(agents.companyId, companyId));
+    const task = await insertIssue({ companyId, createdByAgentId: workerId, originKind: "manual" });
+    const question = await insertConfirmation({ companyId, issueId: task, workerId });
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId: workerId, invocationSource: "automation", status: "failed",
+      error: "engine stopped", errorCode: "adapter_failed", contextSnapshot: { issueId: task }, finishedAt: new Date(),
+    });
+    await db.insert(heartbeatRunEvents).values({
+      companyId, runId, agentId: workerId, seq: 1, eventType: "lifecycle",
+      message: "Bounded retry exhausted after 4 scheduled attempts; no further automatic retry will be queued",
+    });
+    const read = (userId: string, membershipRole = "operator", now?: Date) => attentionService(db, now ? { now: () => now.getTime() } : {}).list(companyId, {
+      userId, view: "mine",
+      actor: { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
+        memberships: [{ companyId, membershipRole, status: "active" }] },
+    });
+
+    for (const userId of [SCOTT, DOTTA]) {
+      const mine = await read(userId);
+      expect(mine.items.map((item) => item.sourceKind)).toEqual(["failed_run"]);
+      expect(mine.items[0]!.audience).toMatchObject({ kind: "company", userId: null });
+      expect(mine).toMatchObject({ viewCounts: { mine: 1 }, decisionCount: 0 });
+    }
+    expect((await read(SCOTT, "viewer")).items).toEqual([]);
+
+    // A question left alone long enough moves to Company but does not come along.
+    const later = await read(SCOTT, "operator", new Date(Date.now() + 9 * 86_400_000));
+    expect(later.items.some((item) => item.subject.id === question)).toBe(false);
+    expect(later.items.some((item) => item.sourceKind === "failed_run")).toBe(true);
   });
 
   it("sends ownerless cards to Unassigned when the default decision owner is no longer an active member", async () => {

@@ -1148,14 +1148,19 @@ export function audienceMatchesView(
   }
 }
 
-/** Whether this reader may answer an approval: a viewer of the company only reads it (routes/authz.ts). */
-function readerAnswersApprovals(companyId: string, options: Pick<AttentionListOptions, "actor" | "userId">): boolean {
+/** Whether this reader may act for the company, an approval included: a viewer of the company only reads it (routes/authz.ts). */
+function readerActsForCompany(companyId: string, options: Pick<AttentionListOptions, "actor" | "userId">): boolean {
   const { actor, userId } = options;
   if (!userId || actor?.type !== "board") return false;
   if (actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
   return actor.memberships?.some((membership) => membership.companyId === companyId
     && (membership.status ?? "active") === "active" && membership.membershipRole !== "viewer") === true;
 }
+
+/** STUDIO-0136: what the company itself reports, to be seen by the people who act for it. */
+const COMPANY_ALERT_SOURCE_KINDS: ReadonlySet<AttentionSourceKind> = new Set([
+  "failed_run", "agent_error_alert", "budget_alert", "blocker_attention", "recovery_action", "join_request",
+]);
 
 /**
  * STUDIO-0192: an approval nobody owns waits for every person who can answer
@@ -1164,15 +1169,23 @@ function readerAnswersApprovals(companyId: string, options: Pick<AttentionListOp
  * created is out of the list the Inbox opens by default, and out of the badge,
  * until the company names a default decision owner. An approval that has an
  * owner stays that person's only.
+ *
+ * STUDIO-0136: a company alert (a failed run, an agent in error, a budget with
+ * no owner, a join request, a recovery handed to the Board) is in the same list
+ * for the same people. Without this, a run that failed is out of the list the
+ * Inbox opens by default and nobody sees it. Problems still never count in the
+ * badge, and a question that only grew old in Company does not come with them.
  */
 function matchesReaderView(
   item: Pick<AttentionItem, "sourceKind" | "audience">,
   view: Exclude<AttentionFeedView, "waiting">,
   userId: string | null | undefined,
-  answersApprovals: boolean,
+  actsForCompany: boolean,
 ): boolean {
   if (audienceMatchesView(item.audience, view, userId)) return true;
-  return view === "mine" && answersApprovals && item.sourceKind === "approval" && !item.audience.userId;
+  if (view !== "mine" || !actsForCompany || item.audience.userId) return false;
+  return item.sourceKind === "approval"
+    || (item.audience.kind === "company" && COMPANY_ALERT_SOURCE_KINDS.has(item.sourceKind));
 }
 
 const DAY_MS = 86_400_000;
@@ -2526,7 +2539,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const waitingForViewer = (item: AttentionItem) => hiddenForViewer(item)
         ? item.dismissal?.kind === "snooze"
         : automatic(item) && (item.audience.kind !== "user" || item.audience.userId === options.userId);
-      const answersApprovals = readerAnswersApprovals(companyId, options);
+      const actsForCompany = readerActsForCompany(companyId, options);
       const visibleItems = enrichedItems.filter((member) => {
         const item = obligationLeadOf(member);
         if (view === "waiting") {
@@ -2534,7 +2547,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         } else if (view === "archived") {
           if (!hiddenForViewer(item)) return false;
         } else {
-          if (view !== "all" && !matchesReaderView(item, view, options.userId, answersApprovals)) return false;
+          if (view !== "all" && !matchesReaderView(item, view, options.userId, actsForCompany)) return false;
           if (!includeDismissed && (hiddenForViewer(item) || automatic(item))) return false;
         }
         if (options.archived === true ? !item.archivedAt : Boolean(item.archivedAt)) return false;
@@ -2576,9 +2589,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         if (automatic(item)) continue;
         for (const countedView of ATTENTION_PERSONAL_VIEWS) {
           if (countedView === "archived") continue;
-          if (matchesReaderView(item, countedView, options.userId, answersApprovals)) viewCounts[countedView] += 1;
+          if (matchesReaderView(item, countedView, options.userId, actsForCompany)) viewCounts[countedView] += 1;
         }
-        if (matchesReaderView(item, "mine", options.userId, answersApprovals) && attentionCardKind(item) === "decision") decisionCount += 1;
+        if (matchesReaderView(item, "mine", options.userId, actsForCompany) && attentionCardKind(item) === "decision") decisionCount += 1;
       }
 
       const waiting = { ...(waitingCount ? { waitingCount } : {}), ...(nextSnoozeAt ? { nextSnoozeAt } : {}) };
