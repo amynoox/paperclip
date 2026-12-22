@@ -4,7 +4,7 @@ This fork is independently maintained. Changes can be developed, reviewed and
 deployed here without acceptance by `paperclipai/paperclip`. Keep the upstream
 MIT license and copyright notices. An upstream contribution is optional.
 
-The initial source baseline is the published nightly recorded in
+The current source baseline is the published release recorded in
 [`upstream.json`](upstream.json), not whatever `master` points to later. Creating
 this branch does not prove deployment or application qualification. Deployment
 receipts, backups, machine details and credentials stay in private operations
