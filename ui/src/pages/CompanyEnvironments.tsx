@@ -170,7 +170,8 @@ function createEmptyEnvironmentForm(): EnvironmentFormState {
     name: "",
     description: "",
     driver: "ssh",
-    sshUseHostAuth: false,
+    // Left unset until the switch is used: the server then keeps the login already on the machine (STUDIO-0179).
+    sshUseHostAuth: undefined,
     sshNetwork: tailscaleSetup ? "tailscale" : "direct",
     tailscaleConnectionId: connectionId,
     tailscaleDeviceId: "",

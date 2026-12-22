@@ -650,7 +650,6 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
     }
     return {
       ...stored,
-      ...(input.operation === "create" ? { useHostAuth: stored.useHostAuth ?? false } : {}),
       ...(stored.tailscaleAuthKeySecretRef ? { tailscaleAuthKey: null } : {}),
       privateKey: null,
       privateKeySecretRef: nextPrivateKeySecretRef,

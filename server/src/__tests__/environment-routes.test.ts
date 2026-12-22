@@ -2111,7 +2111,7 @@ describe("environment routes", () => {
     );
   });
 
-  it.each([undefined, true, false])("defaults new SSH API environments to managed auth while preserving explicit %s", async (useHostAuth) => {
+  it.each([undefined, true, false])("stores the authentication of a new SSH API environment as sent: %s", async (useHostAuth) => {
     const environment = { ...createEnvironment(), driver: "ssh" as const, config: createSshConfig() };
     mockEnvironmentService.create.mockResolvedValue(environment);
     const app = createApp(localBoardActor());
@@ -2119,7 +2119,10 @@ describe("environment routes", () => {
       name: "SSH Fixture", driver: "ssh", config: { ...createSshConfig(), ...(useHostAuth === undefined ? {} : { useHostAuth }) },
     });
     expect(res.status).toBe(201);
-    expect(mockEnvironmentService.create.mock.calls[0]![0].config.useHostAuth).toBe(useHostAuth ?? false);
+    // STUDIO-0179: false and unset differ, so a missing value is not turned into false.
+    const { config } = mockEnvironmentService.create.mock.calls[0]![0];
+    expect(config.useHostAuth).toBe(useHostAuth);
+    if (useHostAuth === undefined) expect(config).not.toHaveProperty("useHostAuth");
   });
 
   it("preserves absent authentication on an existing SSH API environment update", async () => {
