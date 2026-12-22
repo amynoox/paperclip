@@ -18,6 +18,7 @@ import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 const fixture = vi.hoisted(() => ({
   pending: [] as AttentionItem[],
   history: [] as DecisionHistoryItem[],
+  readHistory: vi.fn(),
   agents: [] as Agent[],
   breadcrumbs: vi.fn(), openPanel: vi.fn(), closePanel: vi.fn(), setPanelVisible: vi.fn(),
   navigate: vi.fn(), approve: vi.fn(), reject: vi.fn(), requestRevision: vi.fn(),
@@ -44,7 +45,7 @@ vi.mock("@/api/attention", () => ({ attentionApi: {
   claim: vi.fn(async () => ({})),
   close: vi.fn(async () => ({ until: null })),
   list: async () => ({ items: [...fixture.pending], viewCounts: { mine: fixture.pending.length, unassigned: 0, company: 0, archived: 0, all: 0 }, receipts: [] }),
-  history: async () => ({ items: [...fixture.history], nextCursor: null }),
+  history: fixture.readHistory,
   runHistory: async () => ({ items: [], nextCursor: null }),
 } }));
 vi.mock("motion/react", () => ({
@@ -54,7 +55,8 @@ vi.mock("motion/react", () => ({
 }));
 vi.mock("@/components/PropertiesPanel", () => ({ PROPERTIES_PANE_HEADER_SLOT_ID: "test-sidebar" }));
 vi.mock("@/components/DecisionResolver", () => ({ DecisionResolver: () => null }));
-vi.mock("@/components/AttentionInteractionResolver", () => ({ AttentionInteractionResolver: ({ interactionId }: { interactionId: string }) => <span>{interactionId}</span> }));
+vi.mock("@/components/AttentionInteractionResolver", () => ({ AttentionInteractionResolver: ({ interactionId, onResolved }: { interactionId: string; onResolved: (resolved: { status: string }) => void }) =>
+  <button onClick={() => onResolved({ status: "answered" })}>Answer {interactionId}</button> }));
 
 // Every approval is `inlineResolvable` in the feed, a budget stop included.
 const approval = (type = "hire_agent", id = "approval-1", title = "Hire agent · Designer") => ({
@@ -84,6 +86,7 @@ let client: QueryClient;
 beforeEach(() => {
   fixture.pending = []; fixture.history = []; fixture.agents = [];
   for (const call of [fixture.navigate, fixture.approve, fixture.reject, fixture.requestRevision]) call.mockReset();
+  fixture.readHistory.mockReset().mockImplementation(async () => ({ items: [...fixture.history], nextCursor: null }));
   localStorage.clear();
   container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container);
 });
@@ -143,6 +146,48 @@ describe("pending approvals in the coordinator Inbox (STUDIO-0192)", () => {
     await readAgain();
     await vi.waitFor(() => expect(ids()).toEqual(expect.arrayContaining([asked.id, "1"])));
     expect(button(card(asked.id), "Approve hire").disabled).toBe(false);
+  });
+
+  it("keeps an answered question until its receipt when the first history read is cancelled", async () => {
+    // Long enough for the receipt to stay on screen while the test looks at it.
+    const motion = document.createElement("style");
+    motion.textContent = ".coordinator-decision-motion { --coordinator-task-light-duration: 60s; }";
+    document.head.appendChild(motion);
+    try {
+      fixture.pending = [question("cancelled-read"), question("1")];
+      await visit();
+      await vi.waitFor(() => expect(ids()).toEqual(expect.arrayContaining(["cancelled-read", "1"])));
+      fixture.pending = [question("1")];
+      const reads = fixture.readHistory.mock.calls.length;
+      fixture.readHistory.mockImplementationOnce(() => new Promise(() => {}));
+      await act(async () => button(card("cancelled-read"), "Answer cancelled-read").click()); await flush();
+      expect(fixture.readHistory).toHaveBeenCalledTimes(reads + 1);
+      // The live event for the same answer cancels that read: it ends with the old list and no error.
+      await act(async () => { await client.cancelQueries({ queryKey: queryKeys.attention("company") }); }); await flush();
+      expect(ids()).toEqual(expect.arrayContaining(["cancelled-read", "1"]));
+      // The read that follows carries the receipt: the card turns into it in place.
+      fixture.history = [receipt("issue_thread_interaction", "cancelled-read", "answered", "Answered")];
+      await readAgain();
+      await vi.waitFor(() => expect(container.textContent).toContain("Receipt cancelled-read"));
+      expect(ids()).toEqual(["1"]);
+    } finally { motion.remove(); }
+  });
+
+  it.each([
+    ["ends without its receipt", async () => ({ items: [], nextCursor: null })],
+    ["fails", async () => { throw new Error("history unavailable"); }],
+  ] as const)("lets an answered card leave when the history read after a cancelled one %s", async (_case, read) => {
+    fixture.pending = [question("gone"), question("1")];
+    await visit();
+    await vi.waitFor(() => expect(ids()).toEqual(expect.arrayContaining(["gone", "1"])));
+    fixture.pending = [question("1")];
+    fixture.readHistory.mockImplementationOnce(() => new Promise(() => {}));
+    await act(async () => button(card("gone"), "Answer gone").click()); await flush();
+    await act(async () => { await client.cancelQueries({ queryKey: queryKeys.attention("company") }); }); await flush();
+    expect(ids()).toEqual(expect.arrayContaining(["gone", "1"]));
+    fixture.readHistory.mockImplementation(read);
+    await readAgain();
+    await vi.waitFor(() => expect(ids()).toEqual(["1"]));
   });
 
   it("shows why an answer was refused and keeps the card answerable", async () => {
