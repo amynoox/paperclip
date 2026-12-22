@@ -809,7 +809,7 @@ describePostgres("a ticket the worker router refuses goes to the role's direct m
     // The Board is not needed then: nobody is woken. The manager is woken, once, when that continuation does not succeed
     // and the ticket stays blocked.
     describe("a hold the server continues by itself", () => {
-      const NOT_CONTINUED = "This ticket of Dev Unity was blocked (`stranded_assigned_issue`) and the server was to continue it by itself. "
+      const NOT_CONTINUED = (cause: string) => `This ticket of Dev Unity was blocked (\`${cause}\`) and the server was to continue it by itself. `
         + "That automatic continuation did not succeed and the ticket is still blocked for the Board. "
         + "CTO, its direct manager, is woken once to look at it: settle the recovery action if the way forward is clear, or tell the operator. "
         + "The ticket stays blocked and stays assigned as it is.";
@@ -858,11 +858,11 @@ describePostgres("a ticket the worker router refuses goes to the role's direct m
         expect(await boardWakes(f)).toHaveLength(0);
         expect(await managerNotices(f.issueId)).toHaveLength(0);
       }
-      async function expectWokenOnce(f: Fixture, actionId: string) {
+      async function expectWokenOnce(f: Fixture, actionId: string, cause = "stranded_assigned_issue") {
         const wakes = await boardWakes(f);
         expect(wakes.map((wake) => wake.idempotencyKey)).toEqual([`board-recovery-manager-wake:${actionId}`]);
         const notices = await managerNotices(f.issueId);
-        expect(notices.map((notice) => notice.body)).toEqual([NOT_CONTINUED]);
+        expect(notices.map((notice) => notice.body)).toEqual([NOT_CONTINUED(cause)]);
         expect(wakes[0]!.payload).toMatchObject({ issueId: f.issueId, commentId: notices[0]!.id, recoveryActionId: actionId });
       }
 
@@ -940,6 +940,56 @@ describePostgres("a ticket the worker router refuses goes to the role's direct m
         await expectWokenOnce(f, actionId);
         await pass(); await pass();
         await expectWokenOnce(f, actionId);
+      }, 180_000);
+
+      const terminate = (f: Fixture) => db.update(agents).set({ status: "terminated" }).where(eq(agents.id, f.agentId));
+      const stopBudget = (f: Fixture) => db.update(companies).set({ status: "paused", pauseReason: "budget", pausedAt: new Date() })
+        .where(eq(companies.id, f.companyId));
+      const BOARD_ONLY = "This ticket of Dev Unity was blocked with a recovery action only the Board can settle (`process_lost`). ";
+
+      // The cause is temporary, but the assigned-work sweep never takes the ticket: nobody would look at it for a day.
+      it.each([
+        ["whose assignee is terminated", terminate],
+        ["of a company stopped by its budget", stopBudget],
+      ])("%s is not one: it wakes the manager at once, and not at the next sweeps", async (_name, stop) => {
+        const f = await seed("in_progress", []);
+        await stop(f);
+        const { actionId } = await block(f, { minutesAgo: 10, errorCode: "process_lost", retry: true });
+        const expectImmediate = async () => {
+          expect((await boardWakes(f)).map((wake) => wake.idempotencyKey)).toEqual([`board-recovery-manager-wake:${actionId}`]);
+          expect((await managerNotices(f.issueId)).map((row) => row.body.startsWith(BOARD_ONLY))).toEqual([true]);
+        };
+        await expectImmediate();
+        for (let pass = 0; pass < 2; pass += 1) {
+          expect(await service().reconcileActiveRecoveryActions({ companyId: f.companyId })).toMatchObject({ blockerStallRetryAt: null });
+          await service().reconcileStrandedAssignedIssues({ companyId: f.companyId });
+          expect(await continueTicket(f)).not.toBe("repaired");
+        }
+        expect((await issueOf(f.issueId)).status).toBe("blocked");
+        await expectImmediate();
+      }, 180_000);
+
+      it.each([
+        ["whose assignee is terminated", terminate],
+        ["of a company stopped by its budget", stopBudget],
+      ])("%s after the block wakes the manager once", async (_name, stop) => {
+        const f = await seed("in_progress", []);
+        const { actionId } = await block(f, { minutesAgo: 10, errorCode: "process_lost", retry: true });
+        await expectNobodyWoken(f);
+        await stop(f);
+        const pass = () => service().reconcileActiveRecoveryActions({ companyId: f.companyId });
+        await pass();
+        await expectWokenOnce(f, actionId, "process_lost");
+        await pass();
+        await expectWokenOnce(f, actionId, "process_lost");
+      }, 180_000);
+
+      it("stays one while its assignee is only paused", async () => {
+        const f = await seed("in_progress", []);
+        await db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(agents.id, f.agentId));
+        await block(f, { minutesAgo: 10, errorCode: "process_lost", retry: true });
+        await service().reconcileActiveRecoveryActions({ companyId: f.companyId });
+        await expectNobodyWoken(f);
       }, 180_000);
 
       it("is told apart from a hold only the Board can settle, which wakes the manager at once, also after a continuation", async () => {
