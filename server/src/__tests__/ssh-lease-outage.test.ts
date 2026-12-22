@@ -601,7 +601,7 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(await actionsOf(f)).toEqual([expect.objectContaining({ kind: "stranded_assigned_issue", status: "active", ownerType: "board",
       wakePolicy: expect.objectContaining({ type: "board_escalation" }) })]);
     // The assigned-work sweep, which continues other Board blocks by itself, leaves this one to the person. It looks once
-    // the ended run has settled (90 s).
+    // the ended run has settled (90 s: SETTLING_GRACE_MS, services/recovery/assigned-work-invariant.ts).
     await age(f, 2);
     expect(await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId: f.issueId })).toMatchObject({ outcome: "left_to_hold_owner" });
     expect((await runsOf(f)).filter((run) => run.status !== "failed")).toEqual([]);
