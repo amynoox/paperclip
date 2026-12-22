@@ -1674,6 +1674,7 @@
       "observedOnUpstream": "2026.1110.0",
       "owner": "server heartbeat run state, run list route",
       "paths": [
+        "server/src/__tests__/agent-live-run-routes.test.ts",
         "server/src/__tests__/heartbeat-list.test.ts",
         "server/src/__tests__/heartbeat-run-privacy-routes.test.ts",
         "server/src/routes/agents.ts",
@@ -1700,7 +1701,8 @@
       ],
       "commits": [
         "962a29e0e9777f2cee32b77fd702e946dbe17c7f",
-        "5d87a7acffa3a8a56e1e6918d7c02d7ab3904c40"
+        "5d87a7acffa3a8a56e1e6918d7c02d7ab3904c40",
+        "f3bd6def49900011590b6cbe66421b7bdd1bba85"
       ],
       "firstVersion": "2026.1110.0-studio.14",
       "statusNote": "Part of the source of 2026.1110.0-studio.60 (release reference 29f5eac219); firstVersion is read from the content list of the version that first carried it.",
@@ -2862,6 +2864,7 @@
         "server/src/services/agent-instruction-revisions.ts",
         "server/src/services/agent-instruction-working-copies.ts",
         "server/src/services/authorization.ts",
+        "server/src/services/native-runtime/native-session-executor.test.ts",
         "server/src/services/owner-chat-instruction-authority.ts"
       ],
       "upstreamSearch": {
@@ -2887,7 +2890,8 @@
         "939aceba3f330afaebca807c21c3381a97b2dae7",
         "9ee8b31dbfa65b1029a9806c56d0cf0515b5b1aa",
         "99252a8d44ab8371b3124a0824dfe50ba38b40e2",
-        "8caa92319d5f454d459b925f8ca3b5f1f5e0ea15"
+        "8caa92319d5f454d459b925f8ca3b5f1f5e0ea15",
+        "3a3b2eeac2d9521fbab34d804931327011e1d93c"
       ],
       "origin": "What: an agent never rewrites its own AGENTS.md (refused or set aside), and writes the rest of its own managed folder without agents:* rights. Why: rights hardening of the studio roles (15 Nov 2026). Origin: studio fork only; to re-apply, keep assertNotOwnEntryEdit in agent-instruction-authorization.ts and its calls in agent-instruction-revisions.ts (commit) and agent-file-store.ts (write, setOwnEntryAside, and the entry set-aside in apply with entryEditDiscarded), the setOwnEntryAside calls and the receipt field in agent-directory-working-copies.ts, the texts in agent-conversations.ts, authorization.ts, owner-chat-instruction-authority.ts and agent-instruction-working-copies.ts, and the ownManagedFile / ownManagedDelete exemptions in routes/agents.ts; run agent-instruction-own-entry.test.ts, agent-directory-working-copies.test.ts, owner-chat-instruction-authority.test.ts, heartbeat-instruction-working-copy.test.ts and agent-instruction-working-copies.test.ts (refusal lifted there by vi.mock).",
       "firstVersion": "2026.1110.0-studio.21",
@@ -3743,6 +3747,7 @@
       "observedOnUpstream": "2026.1110.0",
       "owner": "task responses of the issue routes (routes/issues.ts)",
       "paths": [
+        "server/src/__tests__/fixtures/issue-detail-response.json",
         "server/src/__tests__/issue-recovery-actions.test.ts",
         "server/src/routes/issues.ts",
         "server/src/services/execution-hold.ts"
@@ -3769,7 +3774,8 @@
         "fd3000c11d77e829becaea60e215d1aee082ad74",
         "cd3f894fae51344d005045ea69fb985e8a776924",
         "2bb8b116c0cbf32045e9aeb50483366823d5ca18",
-        "5afc1b7797bf1c84fdb56a5b6b3a18237395c800"
+        "5afc1b7797bf1c84fdb56a5b6b3a18237395c800",
+        "c2d48016ff12ae00446f3fa50c4078f1b3535506"
       ],
       "origin": "What. (1) New file services/execution-hold.ts: executionHoldOf turns admission's blocker (getExecutionBlocker) into {recoveryActionId, cause, runId, nextAction, listedAsActiveAction}, null when no recovery action holds; listExecutionHolds finds, in one grouped read with executionBlockerPredicate, the tasks of a list that have a recovery action able to hold execution, and confirms each with getExecutionBlocker. (2) routes/issues.ts: the detail (GET /issues/:id) and the two list bodies (full, and compact/rows) carry executionHold, read after the recovery revalidation. Why: see problem. Not changed: activeRecoveryAction (it also decides who may change the task); executionBlocker; the 'index' list view; the interface; the shared types. Origin: studio change; no upstream source. To re-apply: keep execution-hold.ts and the three additions in routes/issues.ts (search STUDIO-0071); run issue-recovery-actions.test.ts in the server package. Second head: (3) readListExecutionHolds in routes/issues.ts wraps the grouped read of the two list bodies: on failure it logs a warning and the list is returned without the executionHold field. Third head: (4) listExecutionHolds confirms its candidates several at once, five at most (EXECUTION_HOLD_CONFIRMATIONS_AT_ONCE); the first failure fails the whole read.",
       "firstVersion": "2026.1110.0-studio.24",
@@ -4078,7 +4084,8 @@
         "7682c86f0427e64669a41a7e253cb4ea0140d477",
         "bbd56ace348c3a3fd2c59b3e34f0b43b511ab8a9",
         "ef336a715d5166613d473f056c11bb8254e890e0",
-        "e2c87c217be8d7dd73c85fe8fb286e512b920744"
+        "e2c87c217be8d7dd73c85fe8fb286e512b920744",
+        "0524dda5a8aa809f5cfacb8452f9b8c961f02c39"
       ],
       "origin": "What. (1) heartbeat/run-completion.ts, completeRun: persistLateSessionState, called where the late finalization is skipped. When the late result names a session, it becomes the task's session, with the configuration fingerprint (attachPaperclipSessionMetadataToSessionParams), and the run names it (sessionIdAfter); clearSession clears; nothing is written when the result names no session, nor over the session of a later run of the same agent on the same task (the last run that wrote the row is compared by creation time). A failure of that write is logged as an error and changes nothing else. (2) heartbeat/queue.ts, where an admitted explicit continuation is recorded: forceFreshSession is no longer set when the run that is continued is a governance pause stop (isGovernancePauseStop); it is still set for every other interrupted run. (3) run-completion.test.ts: one existing expectation now names the session of the late result. (4) Tests only: the two adapters' execute.remote.test.ts pin the existing resume rule on the router's saved shape. Why: see problem. Agreed with the worker router's owner: it returns the ordinary session fields in its failure result for four codes (router_provider_stop_unverified, router_cancelled, router_interactive_transport_lost, router_interactive_early_stop), and clearSession when the engine refuses to resume. Not changed: the resume rule (same session, folder, machine, configuration); the result path of a run that is still running; the thrown-error path; the adapters' code. Origin: studio change; no upstream source. To re-apply: keep persistLateSessionState and its call (search STUDIO-0075 in run-completion.ts) and the condition in queue.ts; run late-result-session-kept.test.ts, heartbeat/run-completion.test.ts and pause-stopped-continuation.test.ts in the server package. Second head (20 Nov 2026): run-state.ts, upsertTaskSession and clearTaskSessions take lateResultOfRun and read, under the task's row lock, whether a run created at the same time or later last wrote the task's session; run-completion.ts, persistLateSessionState, writes through them, records lateResult on the run with a run.late_result event, and names session_id_after only for a session really kept; queue.ts reads the task's session row and forces a new conversation unless its last_run_id is the run being continued. To re-apply: search STUDIO-0075 in those three files; run late-result-session-kept.test.ts and heartbeat/run-completion.test.ts. Third head (20 Nov 2026): services/cut-run-session.ts holds KEEP_SESSION_AFTER_PERSON_STOP, isPersonStop and cancelledRunKeepsSession; queue.ts, run-completion.ts and run-state.ts read them (search STUDIO-0075); run-state.ts locks the session row for a late write and lets a conversation keep the session of a run a pause cut; describeSessionResetReason names the cut run whose session was not kept. To reverse the owner's decision: set the constant to false; late-result-session-kept.person-stop-off.test.ts proves that value. Fourth head. What: cut-run-session.ts, conversationCancelledRunKeepsSession; heartbeat/run-state.ts, the conversation rule of upsertTaskSession reads it; heartbeat/queue.ts, the continuation keeps the session of any cancelled run on a conversation task. Why: the owner's decision of 20 Nov 2026. To re-apply: keep the function and its two uses (search STUDIO-0075) and run late-result-session-kept.test.ts. Fifth head. What: task-session-removal.ts (new: the mark and its reader); heartbeat/run-state.ts, clearTaskSessions locks the task and leaves the mark, the late write reads it; execution-recovery-resolution.ts, the mark before the removal of STUDIO-0048; the comment of cut-run-session.ts. Why: the independent review of 3c85ffe2. Seventh head. What: heartbeat/queue.ts, in the block that dispatches a task Retry, forceFreshSession is set unless the Retry carries the key of pause-resume-continuation.ts and the task's session row was written by its source run, a run that keeps its session (one import, one read, one condition); fresh-workspace-continuation.ts, readFreshWorkspaceReadiness: before the fresh-workspace choice, the resume's Retry on a run a pause cut keeps the task's workspace and says so once (two imports, one block). Why: production, 22 Nov 2026, TR-2432. To re-apply: keep those two additions (search STUDIO-0075 in both files) and run late-result-session-kept.test.ts. Eighth head (the review of lot 26, defect 10). What: fresh-workspace-continuation.ts, a new function pauseCutSourceLeftItsWorkspace, called before the resume's Retry keeps the task's workspace: the cut run is settled, no repair or recovery generation is due on it, every lease it took is released with no failed or pending cleanup, the task is bound to the workspace the cut run used, no other lease or running operation holds that workspace, and the task's own local directory is still there with a readable Git state; when one of them fails the Retry's own choice stands (the fresh isolated workspace), with the reason in the server's log; the line of activity is looked for and written under the lock of the Retry's request. heartbeat/queue.ts: the session is kept under the same rule as the workspace (a run a PAUSE cut, isGovernancePauseStop), no longer also for a run a person stopped. Why: the review found that the seventh head kept the workspace before every check the product makes to reuse one, that the two halves did not use the same rule, and that the line could be written twice. To re-apply: with the seventh head's two additions (search STUDIO-0075), then run late-result-session-kept.test.ts.",
       "firstVersion": "2026.1110.0-studio.25",
@@ -7010,7 +7017,8 @@
         "dfd67d974739a06320835168a8f17b3073a7919a",
         "f32c406e787391544ef06fc2cab5951546b8b0fc",
         "f0ca362d09aba8f16791a8dd492f3a30aa65dfb0",
-        "dfa0507d308086d2989037dd3c679cfad1b68b1d"
+        "dfa0507d308086d2989037dd3c679cfad1b68b1d",
+        "cfbc99d89a4ccce304c97f0786d369e1c7cbff9a"
       ],
       "origin": "Studio correction approved for this specific question-delivery failure. Implemented on the fork candidate containing the existing unanswered-question relaunch. Prepared by the studio's CTO role (TR-4134, TR-4240) as STUDIO-0116 on be96ae8a; renumbered STUDIO-0123 because studio.37 took STUDIO-0116 (orphaned ssh lease), and applied on studio.37 (15133183).",
       "firstVersion": "2026.1110.0-studio.38",
@@ -7259,6 +7267,7 @@
         "packages/shared/src/validators/company.ts",
         "packages/shared/src/validators/issue.ts",
         "server/src/__tests__/company-review-queues.test.ts",
+        "server/src/__tests__/helpers/paperclip-semantic-conformance.ts",
         "server/src/__tests__/issue-thread-interaction-routes.test.ts",
         "server/src/__tests__/owner-attention.test.ts",
         "server/src/routes/issues.ts",
@@ -7300,7 +7309,8 @@
         "263c545628d08b9d97cc87c15037e072007df03c",
         "655d911f6d629c042f3beb26cf720d04f2455c6e",
         "cbee3a368560cca82b87b51587fb88186918d7ec",
-        "76b9dd93170aeb748fb22fb21b104500d3f428cc"
+        "76b9dd93170aeb748fb22fb21b104500d3f428cc",
+        "704f86fb75516c936b98a183814423b24b1d6f2a"
       ],
       "origin": "Ordered after TR-4174 and TR-4240 (29 Nov - 1 Dec 2026): such blocks must resolve themselves and the owner must only receive decisions. Branch studio/board-card-routing, built on studio.38 + STUDIO-0124.",
       "firstVersion": "2026.1110.0-studio.39",
@@ -7869,8 +7879,10 @@
       "paths": [
         "server/src/__tests__/ai-fallback-chain.test.ts",
         "server/src/modules/agent-lifecycle/__tests__/resource-wait-stop.test.ts",
+        "server/src/modules/run-dispatch/adapters/postgres.ts",
         "server/src/routes/agents.ts",
         "server/src/services/ai-fallback-chain.ts",
+        "server/src/services/explicit-native-continuation.ts",
         "server/src/services/heartbeat/provider-limit-wait.ts",
         "server/src/services/heartbeat/retries.ts",
         "server/src/services/pre-dispatch-execution-evidence.ts",
@@ -7897,7 +7909,8 @@
           "target": "v2026.1214.0",
           "date": "2026-12-21",
           "decision": "adapt",
-          "reason": "The official release waits for the reset of the account a role uses and never looks at another account, so a role would be held while the next account of its chain is free. The chain itself is still needed. Its three connection points moved or changed: the provider wait now needs the credential, a limit without a reported reset is refused before our retry check, and the lift of the legacy hold is no longer needed. Two official changes help us: a limit now belongs to one account, and changing a role's account wakes its other held tasks."
+          "reason": "The official release waits for the reset of the account a role uses and never looks at another account, so a role would be held while the next account of its chain is free. The chain itself is still needed. Its three connection points moved or changed: the provider wait now needs the credential, a limit without a reported reset is refused before our retry check, and the lift of the legacy hold is no longer needed. Two official changes help us: a limit now belongs to one account, and changing a role's account wakes its other held tasks.",
+          "notes": "A run held at dispatch for its account (provider_limit_wait, ai_fallback_move) is recognised by its evidence, so its retry and the next message are admitted. The previous base admitted the retry of a failed run under the reason transient_failure; carrying a person's reply through the hold at dispatch goes further than the previous base."
         }
       ],
       "commits": [
@@ -7906,7 +7919,9 @@
         "626a3f07c018e3f23226152d1ea6e5a9df358010",
         "3ba0f4bf5105a64d81970bd1840c036572c218c5",
         "d12d3650b9cf72fbc7b9d0bc51a461dbf1d7d330",
-        "bd81182c876df11568ff7d28cf23923a38d6ce22"
+        "bd81182c876df11568ff7d28cf23923a38d6ce22",
+        "4b84630f6252b63ad2f5232a45e70bb747491d95",
+        "5498e2b970b66f0b5563ece444e2cc7b3b6d80e7"
       ],
       "origin": "The owner's word of 4 Dec 2026. Branch studio/ai-fallback-chain-42, on studio.41 (d0e054af60).",
       "firstVersion": "2026.1110.0-studio.42",
@@ -8936,7 +8951,9 @@
         "c5284847330547d39dc1c1d9d7de0157e6f315fc",
         "ab927cf8cc2b4f961f5cac7a03a775752648a7b8",
         "cc3c7edeff637b5fe38efbf367cfa2d0787e2485",
-        "d5c32860022a14329d9dd82e9110b65c014fd584"
+        "d5c32860022a14329d9dd82e9110b65c014fd584",
+        "b1614a6661c10de5a3d80294c67651c312faf27c",
+        "0b42df2bef4bec2fc2976ae8e12627bdeaa0b49d"
       ],
       "origin": "Ordered on 8 Dec 2026 after the read-only measures of the server saturation, for writes whose bridge response was lost. Branch studio/agent-write-idempotency, on 2a8904cb72.",
       "firstVersion": "2026.1110.0-studio.52",
@@ -9054,7 +9071,8 @@
           "target": "v2026.1214.0",
           "date": "2026-12-21",
           "decision": "keep",
-          "reason": "TARGET never releases a legacy run whose process cannot be proved from the server, which is always the case for a run in another process space over ssh: it waits for a person's Stop. Our 9-line hunk treats the loss of the ssh client as proof, after which TARGET's own uncharged server-restart lane continues the run."
+          "reason": "TARGET never releases a legacy run whose process cannot be proved from the server, which is always the case for a run in another process space over ssh: it waits for a person's Stop. Our 9-line hunk treats the loss of the ssh client as proof, after which TARGET's own uncharged server-restart lane continues the run.",
+          "notes": "After a server restart the run is relaunched at once by the official server-restart lane, without charge and up to six times an hour. The previous base waited about 30 seconds and counted a retry, twice at most. A run placed on a machine by a plugin adapter follows the same lane. Neither base asks for a stop proof before this relaunch. The official pace is kept."
         }
       ],
       "commits": [
