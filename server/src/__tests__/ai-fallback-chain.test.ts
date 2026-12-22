@@ -573,7 +573,7 @@ describePostgres("AI fallback chain", () => {
   async function connectClaude(companyId: string) {
     const connectionId = randomUUID(), grantId = randomUUID();
     const [application] = await db.insert(toolApplications).values({ companyId, applicationKey: `anthropic-${connectionId}`,
-      name: "Anthropic", type: "app_token" }).returning();
+      name: "Anthropic", type: "rest_api" }).returning();
     await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId: application!.id, name: "Ultra rôles 1", uid: `claude-${connectionId}`,
       connectionPurpose: "ai", transport: "runtime_auth", authKind: "oauth", status: "active", enabled: true });
     await db.insert(connectionGrants).values({ id: grantId, companyId, connectionId, kind: "organization", status: "active" });
