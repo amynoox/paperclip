@@ -151,6 +151,22 @@ describe("the company reviews of the recovery work", () => {
       expect(deadlineOf(DELIVERY_QUEUES.ownerAttention)).toBe(relation.createdAt.getTime() + HOUR);
     });
 
+    // A change of assignee, as above, also writes a company-wide recovery notice. A change of blockers writes only the
+    // notice of its own task (notifyIssueGraphRecovery), which has to wake this review too.
+    it("a person's task put in front of a role's task sets the CEO's deadline by itself, with no change of assignee", async () => {
+      const f = await seed();
+      const held = await f.issue({ status: "todo", assigneeUserId: f.owner, createdAt: new Date(Date.now() - HOUR) });
+      const waiting = await f.issue({ status: "todo", assigneeAgentId: f.dev });
+      const review = ownerReview();
+      await start({ ownerAttention: review.ownerAttention });
+      expect(deadlineOf(DELIVERY_QUEUES.ownerAttention)).toBeNull();
+      await issueService(db).update(waiting.id, { blockedByIssueIds: [held.id] });
+      await advance(1_500);
+      const [relation] = await db.select().from(issueRelations).where(eq(issueRelations.relatedIssueId, waiting.id));
+      expect(deadlineOf(DELIVERY_QUEUES.ownerAttention)).toBe(relation!.createdAt.getTime() + HOUR);
+      expect(review.wake).not.toHaveBeenCalled();
+    });
+
     it("an agent configuration write and an agent status change look at it again", async () => {
       const f = await seed();
       const task = await f.issue({ assigneeAgentId: f.dev });
