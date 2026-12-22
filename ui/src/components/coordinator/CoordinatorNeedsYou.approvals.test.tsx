@@ -4,8 +4,9 @@ import { MemoryRouter } from "react-router-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Agent, AttentionItem } from "@paperclipai/shared";
+import type { Agent, AttentionItem, DecisionHistoryItem } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
+import { queryKeys } from "@/lib/queryKeys";
 import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 
 /**
@@ -16,6 +17,7 @@ import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const fixture = vi.hoisted(() => ({
   pending: [] as AttentionItem[],
+  history: [] as DecisionHistoryItem[],
   agents: [] as Agent[],
   breadcrumbs: vi.fn(), openPanel: vi.fn(), closePanel: vi.fn(), setPanelVisible: vi.fn(),
   navigate: vi.fn(), approve: vi.fn(), reject: vi.fn(), requestRevision: vi.fn(),
@@ -42,7 +44,7 @@ vi.mock("@/api/attention", () => ({ attentionApi: {
   claim: vi.fn(async () => ({})),
   close: vi.fn(async () => ({ until: null })),
   list: async () => ({ items: [...fixture.pending], viewCounts: { mine: fixture.pending.length, unassigned: 0, company: 0, archived: 0, all: 0 }, receipts: [] }),
-  history: async () => ({ items: [], nextCursor: null }),
+  history: async () => ({ items: [...fixture.history], nextCursor: null }),
   runHistory: async () => ({ items: [], nextCursor: null }),
 } }));
 vi.mock("motion/react", () => ({
@@ -63,6 +65,11 @@ const approval = (type = "hire_agent", id = "approval-1", title = "Hire agent ·
   project: null, originAgentName: null, activityAt: new Date().toISOString(),
   audience: { kind: "pool", userId: null, reason: "none" },
 }) as unknown as AttentionItem;
+const receipt = (sourceKind: DecisionHistoryItem["sourceKind"], sourceId: string, outcome: string, label: string) => ({
+  id: `${sourceKind}:${sourceId}`, sourceKind, sourceId, outcome, label, title: `Receipt ${sourceId}`,
+  issueId: null, issueIdentifier: null, issueTitle: null, agentId: null, agentName: null, projectId: null, projectName: null,
+  resolvedAt: new Date().toISOString(), resolvedByUserId: "reviewer", resolvedByAgentId: null, href: "/PAP/history", target: null,
+}) as DecisionHistoryItem;
 const question = (id: string, author?: { id: string; name: string }) => ({
   id, sourceKind: "issue_thread_interaction", inlineResolvable: true,
   subject: { id, kind: "interaction", title: `Card ${id}`, metadata: { issueId: `task-${id}`, ...(author ? { createdByAgentId: author.id } : {}) } },
@@ -75,7 +82,7 @@ let root: Root;
 let container: HTMLDivElement;
 let client: QueryClient;
 beforeEach(() => {
-  fixture.pending = []; fixture.agents = [];
+  fixture.pending = []; fixture.history = []; fixture.agents = [];
   for (const call of [fixture.navigate, fixture.approve, fixture.reject, fixture.requestRevision]) call.mockReset();
   localStorage.clear();
   container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container);
@@ -87,6 +94,8 @@ async function visit() {
   await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/decisions"]}><CoordinatorNeedsYou /></MemoryRouter></QueryClientProvider>));
   await flush(); await flush();
 }
+/** What a live event does: the feed and the history are read again. */
+async function readAgain() { await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.attention("company") }); }); await flush(); }
 const ids = () => [...container.querySelectorAll("[data-attention-card]")].map((node) => node.getAttribute("data-attention-card"));
 const card = (id: string) => container.querySelector<HTMLElement>(`[data-attention-card="${id}"]`)!;
 const buttons = (scope: ParentNode) => [...scope.querySelectorAll("button")].map((entry) => entry.textContent?.trim());
@@ -112,6 +121,28 @@ describe("pending approvals in the coordinator Inbox (STUDIO-0192)", () => {
     await act(async () => button(hire, label).click()); await flush(); await flush();
     expect(fixture[call]).toHaveBeenCalledExactlyOnceWith("approval-1", "Seen with the lead");
     await vi.waitFor(() => expect(ids()).toEqual(["1"]));
+  });
+
+  it("shows an approval sent back for revision again once it is resubmitted unchanged", async () => {
+    const asked = { ...approval(), changeFingerprint: "same.me", updatedAt: "2026-12-01T10:00:00.000Z" };
+    fixture.pending = [asked, question("1")];
+    fixture.requestRevision.mockImplementation(async () => {
+      fixture.pending = [question("1")]; fixture.history = [receipt("approval", "approval-1", "revision_requested", "Revision requested")]; return {};
+    });
+    await visit();
+    await vi.waitFor(() => expect(ids()).toEqual(expect.arrayContaining([asked.id, "1"])));
+    await act(async () => button(card(asked.id), "Request revision").click()); await flush();
+    await vi.waitFor(() => expect(ids()).toEqual(["1"]));
+    // A read that began before the answer still lists the old request: it stays hidden.
+    fixture.pending = [asked, question("1")]; fixture.history = [];
+    await readAgain();
+    await vi.waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(ids()).toEqual(["1"]);
+    // The agent resubmits the same payload: the fingerprint is the same, the time is not.
+    fixture.pending = [{ ...asked, updatedAt: "2026-12-01T10:05:00.000Z" }, question("1")];
+    await readAgain();
+    await vi.waitFor(() => expect(ids()).toEqual(expect.arrayContaining([asked.id, "1"])));
+    expect(button(card(asked.id), "Approve hire").disabled).toBe(false);
   });
 
   it("shows why an answer was refused and keeps the card answerable", async () => {
