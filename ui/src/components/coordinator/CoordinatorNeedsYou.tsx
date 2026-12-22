@@ -1,7 +1,7 @@
 import { InboxLimitCards, InboxProviderLimit } from "./InboxProviderLimit";
 import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { useCallback, useEffect, useMemo, useState, type ComponentPropsWithoutRef, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
@@ -170,6 +170,8 @@ export function CoordinatorNeedsYou() {
   const [reviewPanelOpen, setReviewPanelOpen] = useState(false);
   const [now, setNow] = useState(Date.now);
   const [settling, setSettling] = useState<AttentionItem[]>([]);
+  // STUDIO-0192: how far the history read was when each settling card was answered.
+  const answeredAt = useRef(new Map<string, { read: number; failed: number }>());
   const [savedIds, setSavedIds] = useState<Map<string, { version: number; fingerprint: string; updatedAt: string; closed: boolean }>>(() => new Map());
   // The Stale (N) group starts collapsed in each view; the Archived view's
   // Snoozed group starts open (PAP-749 plan §3).
@@ -224,6 +226,22 @@ export function CoordinatorNeedsYou() {
   const groupBy = toolbar.groupBy;
   const recentItems = useMemo(() => recentDecisionReceipts(recent.data?.items ?? [], now), [recent.data, now]);
   const settlingIds = useMemo(() => new Set(settling.map(item => `${item.sourceKind}:${item.subject.id}`)), [settling]);
+  // STUDIO-0192: a settling card waits for a history read that ended after its answer. One cancelled on the way
+  // (a live event for the same answer) proves nothing: its data is still the old one. Without a receipt in a read
+  // that did end, the answer has nothing to turn into and its card leaves; a failed read lets it leave too.
+  useEffect(() => {
+    const receipts = new Set(recent.data?.items.map(entry => entry.id));
+    setSettling(current => {
+      const waiting = current.filter(item => {
+        const id = `${item.sourceKind}:${item.subject.id}`;
+        const answered = answeredAt.current.get(id);
+        if (!answered) return true;
+        if (recent.errorUpdatedAt !== answered.failed) return false;
+        return receipts.has(id) || recent.dataUpdatedAt === answered.read;
+      });
+      return waiting.length === current.length ? current : waiting;
+    });
+  }, [settling, recent.data, recent.dataUpdatedAt, recent.errorUpdatedAt]);
   // One card for each obligation (PAP-749 Rule 11): evidence folds into its
   // lead before the page hides, splits or groups anything.
   const obligations = useMemo(() => foldAttentionObligations(feed.data?.items ?? []), [feed.data]);
@@ -353,11 +371,9 @@ export function CoordinatorNeedsYou() {
   const onResolved = (item: AttentionItem) => {
     const id = `${item.sourceKind}:${item.subject.id}`;
     hideCard(item, true);
+    answeredAt.current.set(id, { read: recent.dataUpdatedAt, failed: recent.errorUpdatedAt });
     setSettling(current => current.some(entry => entry.id === item.id) ? current : [...current, item]);
-    void recent.refetch().then(result => {
-      // STUDIO-0192: an answer with no receipt in the history has nothing to turn into; its card leaves too.
-      if (result.isError || !result.data?.items.some(entry => entry.id === id)) setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id));
-    });
+    void recent.refetch();
     void feed.refetch();
   };
   const duration = typeof document === "undefined" ? 0 : parseCssTimeMs(getComputedStyle(document.documentElement).getPropertyValue("--motion-duration-base")) / 1_000;
