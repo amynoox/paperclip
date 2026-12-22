@@ -978,7 +978,7 @@ export function isAiFallbackLimitStop(run: Pick<typeof heartbeatRuns.$inferSelec
   return classifyUsageLimit([failure?.message, run.error].filter((v): v is string => typeof v === "string").join("\n")) !== null;
 }
 
-export type AiFallbackRetryDecision = { kind: "move" } | { kind: "full"; resetAt: Date } | null;
+export type AiFallbackRetryDecision = { kind: "move"; from: number } | { kind: "full"; resetAt: Date } | null;
 
 /**
  * How the retry of a run stopped on a usage limit is scheduled for an agent
@@ -988,7 +988,7 @@ export type AiFallbackRetryDecision = { kind: "move" } | { kind: "full"; resetAt
 export async function aiFallbackRetryDecision(db: Db, agent: Agent, input: { runId: string; now: Date }): Promise<AiFallbackRetryDecision> {
   const plan = await planAiFallback(db, agent, input.now, { readUsage: false });
   if (!plan) return null;
-  if (plan.target !== null) return plan.target !== plan.current ? { kind: "move" } : null;
+  if (plan.target !== null) return plan.target !== plan.current ? { kind: "move", from: plan.current } : null;
   const resetAt = earliestChainReset(plan);
   if (!resetAt) return null;
   await recordAiFallbackChainFull(db, agent, plan, { runId: input.runId, resetAt, now: input.now });

@@ -489,6 +489,9 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+/** STUDIO-0138: the chain step a retry was to move away from (its index), kept on the retry's context. */
+const FALLBACK_MOVE_FROM_KEY = "aiFallbackMoveFrom";
+
 /** Retry persistence uses the service database and explicit lifecycle callbacks. */
 export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDependencies) {
   const {
@@ -549,7 +552,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     // account; it is not a failed attempt. It takes the account-wait lane, which
     // spends no failure retry, so moves in a row never exhaust the role's two
     // failure retries (three moves then a full chain still get their retry).
-    if (fallback && opts?.retryReason === undefined) {
+    // A retry that dispatch started without a move (a conversation turn, an SSH
+    // host's own sign-in) and that stops again on the same step is a failed
+    // attempt: it takes the failure lane, whose two retries end the repeat.
+    const moveFromStep = fallback?.kind === "move" ? fallback.from : null;
+    const moveNotMade = moveFromStep !== null && run.contextSnapshot?.[FALLBACK_MOVE_FROM_KEY] === moveFromStep;
+    if (fallback && !moveNotMade && opts?.retryReason === undefined) {
       const at = opts?.now ?? new Date();
       opts = { ...opts, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
         maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
@@ -941,6 +949,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.skillSelectionSnapshot;
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
+    if (moveFromStep !== null) retryContextSnapshot[FALLBACK_MOVE_FROM_KEY] = moveFromStep;
+    // The hold of a move made at dispatch: the step it left no longer counts.
+    else if (run.errorCode === "ai_fallback_move") delete retryContextSnapshot[FALLBACK_MOVE_FROM_KEY];
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,

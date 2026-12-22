@@ -533,6 +533,44 @@ describePostgres("AI fallback chain", () => {
     expect(deps.scheduleBoundedRetryForRun.mock.calls[0]![2].delayMs).toBe(1000);
   }, 60_000);
 
+  // Dispatch leaves a conversation turn, and a run on an SSH host's own sign-in, on the account it has. Their retries
+  // must not repeat for ever in the lane that spends nothing.
+  it.each([
+    { name: "a conversation turn", conversation: true, sshAuthentication: null, connection: { provider: "anthropic", connectionId: C1, grantId: G1 } },
+    { name: "an SSH host's own sign-in", conversation: false, sshAuthentication: "host" as const, connection: null },
+  ])("stops retrying a usage limit when the retries start without a move: $name", async ({ conversation, sshAuthentication, connection }) => {
+    const heartbeat = heartbeatService(db);
+    const f = await seed(defaultSteps);
+    // The first step's account is out of allowance and the second one is free: the chain answers "move" each time.
+    await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit · resets Dec 8 at 6am", 48);
+    const message = "You've hit your weekly limit.";
+    const stopped = (context: Record<string, unknown>) => {
+      const finishedAt = new Date();
+      const { aiConnection: _previous, ...rest } = context;
+      return { status: "failed" as const, errorCode: "provider_quota", error: message, startedAt: new Date(finishedAt.getTime() - 1_000), finishedAt,
+        contextSnapshot: { ...rest, ...(connection ? { aiConnection: connection } : {}) },
+        resultJson: { errorFamily: "provider_quota", conversationContinuation: CONVERSATION_CONTINUATION_POLICY,
+          providerFailure: { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "turn", category: "quota_exhausted",
+            message, retryability: "requires_action" } } };
+    };
+    let failed = (await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation",
+      triggerDetail: "system", ...stopped({}) }).returning())[0]!;
+    const outcomes: string[] = [];
+    const { deferRunForProviderLimit } = createProviderLimitWait(db, dispatchDeps() as never);
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      expect(await planAiFallback(db, await agentOf(f.agentId), new Date())).toMatchObject({ current: 0, target: 1 });
+      const scheduled = await heartbeat.scheduleBoundedRetry(failed.id);
+      outcomes.push(scheduled.outcome);
+      if (scheduled.outcome !== "scheduled") break;
+      const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, failed.id));
+      // The run starts as it is, on the same account, and stops on the same limit.
+      expect(await deferRunForProviderLimit(retry!, await agentOf(f.agentId), { resumingAdmittedRun: false, conversation, sshAuthentication })).toBe(false);
+      failed = (await db.update(heartbeatRuns).set(stopped(retry!.contextSnapshot ?? {})).where(eq(heartbeatRuns.id, retry!.id)).returning())[0]!;
+    }
+    expect(outcomes).toEqual(["scheduled", "scheduled", "scheduled", "retry_exhausted"]);
+    expect((await agentOf(f.agentId)).runtimeConfig.aiConnection).toEqual(claudeBinding(C1, G1));
+  }, 60_000);
+
   // The server's own dispatch and retry scheduler, no stand-in: the hold of a move is a wait before any provider work,
   // so its retry is accepted and the task keeps its lock.
   it("as a running server plays it: a move keeps the task and starts it again one second later, with nothing to reconcile", async () => {
