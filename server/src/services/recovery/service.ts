@@ -26,6 +26,8 @@ import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
+import { isGovernancePauseStop } from "../governance-pause-stop.js";
+import { isPreDispatchCancellation } from "../pre-dispatch-cancellation.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
@@ -1460,8 +1462,31 @@ export function recoveryService(
     latestRun: LatestIssueRun,
     agentId: string,
   ) {
-    return assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)
-      && !(await failedInARow(issue.companyId, issue.id, agentId, latestRun));
+    if (assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)) {
+      return !(await failedInARow(issue.companyId, issue.id, agentId, latestRun));
+    }
+    return pauseStopBeforeLaunchLeftToSweep(issue, latestRun, agentId);
+  }
+
+  /**
+   * Studio (STUDIO-0158): the pause of a role cut its run before the engine started. Nothing failed and nothing was done:
+   * once the role is resumed the ticket goes on, it is not blocked for the Board. The caller has checked that the role can
+   * start again. The assigned-work sweep starts the ticket, one time; here it only stays as it is. The read of the latest
+   * run is bounded and leaves the record of the stop out, so the run is read again.
+   */
+  async function pauseStopBeforeLaunchLeftToSweep(
+    issue: Pick<typeof issues.$inferSelect, "companyId" | "status" | "assigneeAgentId" | "assigneeUserId">,
+    latestRun: LatestIssueRun,
+    agentId: string,
+  ) {
+    if (!latestRun || latestRun.status !== "cancelled" || latestRun.agentId !== agentId || issue.assigneeAgentId !== agentId
+      || issue.assigneeUserId || (issue.status !== "todo" && issue.status !== "in_progress")
+      || Date.now() - (latestRun.finishedAt ?? latestRun.createdAt).getTime() > STRANDED_CONTINUATION_MAX_AGE_MS) return false;
+    const [run] = await db.select({
+      status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, processPid: heartbeatRuns.processPid,
+      processGroupId: heartbeatRuns.processGroupId, resultJson: heartbeatRuns.resultJson,
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latestRun.id)));
+    return Boolean(run && isGovernancePauseStop(run) && isPreDispatchCancellation(run));
   }
 
   /** The series starts at the last run that was not an automatic one, or after the last run that did not fail by a cause

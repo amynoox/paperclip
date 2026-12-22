@@ -40,6 +40,8 @@ import { recoveryService } from "../services/recovery/service.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, STRANDED_TRANSIENT_CONTINUED_OUTCOME } from "../services/recovery/assigned-work-sweep.js";
 import { CONTINUATION_CAP } from "../services/recovery/assigned-work-invariant.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS } from "../services/recovery/stranded-hold-continuation.js";
+import { AGENT_PAUSE_STOP_REASON, AGENT_TERMINATED_STOP_REASON } from "../services/governance-pause-stop.js";
+import { preDispatchCancellationResult } from "../services/pre-dispatch-cancellation.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -980,6 +982,46 @@ describePostgres("a ticket the worker router refuses goes to the role's direct m
         expect(await actionsOf(f.issueId)).toHaveLength(0);
         await expectNobodyWoken(f);
         expect(await continueTicket(f)).toBe("repaired");
+      }, 180_000);
+
+      /** The run a role's pause stopped, its engine not started; the record of the stop proves it. */
+      async function cutByPause(f: Fixture, run: Omit<PriorRun, "errorCode">, reason = AGENT_PAUSE_STOP_REASON) {
+        const runId = await priorRun(f, { ...run, status: "cancelled", errorCode: "agent_not_invokable", error: "Cancelled due to agent pause" });
+        await db.update(heartbeatRuns).set({ runtimeMode: "legacy", resultJson: {
+          cancellation: { reason, source: "control_plane", expected: true, initiator: { type: "system" } },
+          ...preDispatchCancellationResult("stopped_before_process_launch", new Date()),
+        } }).where(eq(heartbeatRuns.id, runId));
+        await db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, f.issueId));
+        return runId;
+      }
+
+      it.each(["in_progress", "todo"] as const)("is not opened for a run the pause of the role stopped before its engine started, ticket %s: the server continues it once", async (status) => {
+        const f = await seed(status, []);
+        await cutByPause(f, { minutesAgo: 5, retry: status === "todo" });
+        for (let pass = 0; pass < 2; pass += 1) {
+          await strandedPass(f);
+          expect(await issueOf(f.issueId)).toMatchObject({ status, assigneeAgentId: f.agentId });
+        }
+        expect(await actionsOf(f.issueId)).toHaveLength(0);
+        expect(await blockNotices(f.issueId)).toHaveLength(0);
+        await expectNobodyWoken(f);
+        const roleWakes = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId))).length;
+        expect(await roleWakes()).toBe(0);
+        expect(await continueTicket(f)).toBe("repaired");
+        expect(await roleWakes()).toBe(1);
+        expect(await issueOf(f.issueId)).toMatchObject({ status, assigneeAgentId: f.agentId });
+      }, 180_000);
+
+      it.each([
+        ["stopped by something else than a pause", 5, AGENT_TERMINATED_STOP_REASON],
+        ["stopped by a pause, too old for the server to continue it", 25 * 60, AGENT_PAUSE_STOP_REASON],
+      ] as Array<[string, number, string]>)("is still opened for a run %s", async (_name, minutesAgo, reason) => {
+        const f = await seed("in_progress", []);
+        await cutByPause(f, { minutesAgo }, reason);
+        await strandedPass(f);
+        expect((await issueOf(f.issueId)).status).toBe("blocked");
+        expect((await actionsOf(f.issueId)).map((action) => [action.kind, action.status, action.ownerType]))
+          .toEqual([["stranded_assigned_issue", "active", "board"]]);
       }, 180_000);
 
       it("that grew too old to be continued wakes the manager once", async () => {
