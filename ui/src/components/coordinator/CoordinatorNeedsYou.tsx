@@ -170,7 +170,7 @@ export function CoordinatorNeedsYou() {
   const [reviewPanelOpen, setReviewPanelOpen] = useState(false);
   const [now, setNow] = useState(Date.now);
   const [settling, setSettling] = useState<AttentionItem[]>([]);
-  const [savedIds, setSavedIds] = useState<Map<string, { version: number; fingerprint: string; closed: boolean }>>(() => new Map());
+  const [savedIds, setSavedIds] = useState<Map<string, { version: number; fingerprint: string; updatedAt: string; closed: boolean }>>(() => new Map());
   // The Stale (N) group starts collapsed in each view; the Archived view's
   // Snoozed group starts open (PAP-749 plan §3).
   const [staleOpen, setStaleOpen] = useState(false);
@@ -199,7 +199,7 @@ export function CoordinatorNeedsYou() {
   // view a new snooze time keeps the card (it only changes group), and a
   // restored card leaves it; elsewhere an Undo brings the card straight back.
   const hideCard = useCallback((item: AttentionItem, closed = false) => {
-    setSavedIds(current => new Map(current).set(`${item.sourceKind}:${item.subject.id}`, { version: feed.dataUpdatedAt, fingerprint: item.changeFingerprint, closed }));
+    setSavedIds(current => new Map(current).set(`${item.sourceKind}:${item.subject.id}`, { version: feed.dataUpdatedAt, fingerprint: item.changeFingerprint, updatedAt: item.updatedAt, closed }));
   }, [feed.dataUpdatedAt]);
   const showCard = useCallback((item: AttentionItem) => {
     setSavedIds(current => { const next = new Map(current); next.delete(`${item.sourceKind}:${item.subject.id}`); return next; });
@@ -233,7 +233,10 @@ export function CoordinatorNeedsYou() {
     for (const item of settling) if (!items.has(`${item.sourceKind}:${item.subject.id}`)) items.set(`${item.sourceKind}:${item.subject.id}`, item);
     return [...items].filter(([key, item]) => {
       const hidden = savedIds.get(key);
-      const locallyHidden = hidden && (hidden.closed ? hidden.fingerprint === item.changeFingerprint : hidden.version === feed.dataUpdatedAt);
+      // STUDIO-0192: an approval sent back for revision can return with the same content, so the same fingerprint;
+      // its `updatedAt` moves only when it (re)enters pending, and then the answered card is asked again.
+      const askedAgain = hidden && item.sourceKind === "approval" && hidden.updatedAt !== item.updatedAt;
+      const locallyHidden = hidden && !askedAgain && (hidden.closed ? hidden.fingerprint === item.changeFingerprint : hidden.version === feed.dataUpdatedAt);
       return settlingIds.has(key) || (!receipts.has(key) && !locallyHidden);
     }).map(([, item]) => item);
   }, [obligations, settling, settlingIds, recentItems, savedIds, feed.dataUpdatedAt]);
