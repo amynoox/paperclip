@@ -106,6 +106,8 @@ export type ScheduledRetryFacts = {
   /** A conversation retry must wait for unresolved questions and approvals. */
   pendingResponse?: "interaction" | "approval" | null;
   continuesNoWorkRunOnBlockedTask?: boolean;
+  /** STUDIO-0191: the replacement of a verified coordination run, while the blockers it was asked for are open. */
+  replacesCoordinationRunOnBlockedTask?: boolean;
 };
 
 export type QueuedRunStalenessErrorCode =
@@ -134,6 +136,8 @@ export type StalenessDecision =
 export type QueuedRunFacts = {
   pendingResponse?: "interaction" | "approval" | null;
   continuesNoWorkRunOnBlockedTask?: boolean;
+  /** STUDIO-0191: the replacement of a verified coordination run, while the blockers it was asked for are open. */
+  replacesCoordinationRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
   dependenciesBlocked?: DependencyBlockFacts | null;
   runId: string;
@@ -381,7 +385,8 @@ export function decideScheduledRetryGate(
     };
   }
 
-  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !facts.continuesNoWorkRunOnBlockedTask) {
+  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !facts.continuesNoWorkRunOnBlockedTask
+    && !facts.replacesCoordinationRunOnBlockedTask) {
     return { allowed: false, issueId: facts.issueId, errorCode: "issue_blocked",
       reason: "Scheduled replacement suppressed because the task was blocked after recovery",
       details: { issueId: facts.issueId } };
@@ -634,7 +639,8 @@ export function decideQueuedRunStaleness(
         unresolvedBlockerCount: facts.dependenciesBlocked.unresolvedBlockerCount } };
   }
 
-  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !facts.continuesNoWorkRunOnBlockedTask) {
+  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !facts.continuesNoWorkRunOnBlockedTask
+    && !facts.replacesCoordinationRunOnBlockedTask) {
     return { stale: true, errorCode: "issue_blocked",
       reason: "Cancelled because the task was blocked before replacement dispatch",
       details: { issueId: facts.issueId } };

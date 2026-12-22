@@ -308,6 +308,45 @@ vi.setConfig({ testTimeout: 120_000 });
     expect(await issueOf(f.followUpId)).toMatchObject({ assigneeAgentId: f.ctoId, checkoutRunId: null });
   });
 
+  // The retries of the native runtime have a second gate at claim, which reads the blockers and the status again.
+  it.each([
+    ["native_resume_refused_continuation", "in_progress", true],
+    ["native_resume_refused_continuation", "blocked", true],
+    ["interrupted_preparation", "blocked", true],
+    // The blockers are gone and the task is still blocked for another reason: no exemption, as for any replacement.
+    ["native_resume_refused_continuation", "blocked", false],
+  ] as const)("the server's retry for %s, on a follow-up in status %s with its blocker open: %s", async (reason, status, blockerOpen) => {
+    const f = await seed({ followUpStatus: status });
+    let lost = true;
+    work.set(f.followUpId, async () => {
+      if (!lost) return;
+      lost = false;
+      return { exitCode: 1, errorCode: "router_provider_stop_unverified", errorMessage: "router provider stop unverified" };
+    });
+    expect((await ask(await agentOnMission(f, f.ctoId), f)).status).toBe(202);
+    await settled(f, 1);
+    const [scheduled] = (await runsOf(f)).filter((run) => run.status === "scheduled_retry");
+    expect(scheduled, JSON.stringify((await runsOf(f)).map((run) => [run.status, run.errorCode]))).toBeDefined();
+    // The row as the native runtime writes it: same context and source run, its own reason (materializeNativeFreshSessionRetry).
+    await db.update(heartbeatRuns).set({ scheduledRetryReason: reason, scheduledRetryAt: new Date(Date.now() - 60_000),
+      contextSnapshot: { ...scheduled!.contextSnapshot as Record<string, unknown>, retryReason: reason, wakeReason: reason, forceFreshSession: true },
+    }).where(eq(heartbeatRuns.id, scheduled!.id));
+    await db.update(issues).set({ status }).where(eq(issues.id, f.followUpId));
+    if (!blockerOpen) await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.missionId));
+    await heartbeat.promoteDueScheduledRetries();
+    await heartbeat.resumeQueuedRuns();
+    if (!blockerOpen) {
+      await drainHeartbeatRunsToQuiescence(db, heartbeat);
+      expect(launches.filter((launch) => launch.runId === scheduled!.id)).toHaveLength(0);
+      expect((await runsOf(f)).find((run) => run.id === scheduled!.id)).toMatchObject({ status: "cancelled", errorCode: "issue_blocked" });
+      return;
+    }
+    const [, retry] = await settled(f, 2);
+    expect(retry).toMatchObject({ runId: scheduled!.id, context: { dependencyBlockedInteraction: true, coordinationRun: { reason: REASON } } });
+    expect(await issueOf(f.followUpId)).toMatchObject({ assigneeAgentId: f.ctoId, checkoutRunId: null });
+    expect(await issueOf(f.missionId)).toMatchObject({ status: "in_progress", assigneeAgentId: f.devId });
+  });
+
   it("while the company's automatic runs are paused, a requested run starts; the server's retry of it waits and is not lost", async () => {
     const f = await seed();
     const now = new Date();
