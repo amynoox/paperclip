@@ -267,6 +267,14 @@ describeEmbeddedPostgres("agent write idempotency (routes + postgres)", () => {
   // check that the first write itself made fail.
   it("replays a re-sent agent PATCH that handed the task to another agent, with no second effect", async () => {
     const f = await seed();
+    // The new assignee's own run may write activity at any moment: only what the author's writes caused is counted.
+    const caused = async () => ({
+      comments: (await counts(f, f.ownIssue.id)).comments,
+      activity: (await db.select({ action: activityLog.action }).from(activityLog)
+        .where(eq(activityLog.actorId, f.writer.id))).map(row => row.action).sort(),
+      wakes: (await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.requestedByActorId, f.writer.id))).map(row => row.agentId),
+    });
     const body = { status: "todo", assigneeAgentId: f.assignee.id, comment: "Your turn", commentClientRequestId: randomUUID() };
 
     const first = await request(writerApp(f)).patch(`/api/issues/${f.ownIssue.id}`).send(body);
@@ -274,8 +282,8 @@ describeEmbeddedPostgres("agent write idempotency (routes + postgres)", () => {
     expect(first.headers[IDEMPOTENT_REPLAY_HEADER]).toBeUndefined();
     expect(first.body).toMatchObject({ assigneeAgentId: f.assignee.id });
     await settle();
-    const afterFirst = await counts(f, f.ownIssue.id);
-    expect(afterFirst.comments).toBe(1);
+    const afterFirst = await caused();
+    expect(afterFirst).toEqual({ comments: 1, activity: ["issue.comment_added", "issue.updated"], wakes: [f.assignee.id] });
 
     const second = await request(writerApp(f)).patch(`/api/issues/${f.ownIssue.id}`).send(body);
     expect(second.status, JSON.stringify(second.body)).toBe(200);
@@ -283,7 +291,7 @@ describeEmbeddedPostgres("agent write idempotency (routes + postgres)", () => {
     expect(second.body).toMatchObject({ id: f.ownIssue.id, assigneeAgentId: f.assignee.id, changes: {} });
     expect(second.body.comment).toMatchObject({ id: first.body.comment.id });
     await settle();
-    expect(await counts(f, f.ownIssue.id)).toEqual(afterFirst);
+    expect(await caused()).toEqual(afterFirst);
   }, 30_000);
 
   it("reads back the caller's own comment by clientRequestId only", async () => {
