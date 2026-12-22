@@ -209,6 +209,70 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(executionsOf(f.responder)).toHaveLength(1);
   });
 
+  // A stop that proves the end of the engine leaves no hold, and the release of that run promotes nothing.
+  async function seedAcknowledgedStop(issueStatus: "in_review" | "in_progress") {
+    const f = await seed();
+    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    await db.update(issues).set({ status: issueStatus }).where(eq(issues.id, f.issueId));
+    await db.update(heartbeatRuns).set({ errorCode: "agent_paused",
+      resultJson: { cancellation: { source: "control_plane", expected: true, reason: "Cancelled due to agent pause" },
+        executionCancellation: { state: "acknowledged", acknowledgedAt: new Date().toISOString() } } })
+      .where(eq(heartbeatRuns.id, f.sourceRunId));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    return f;
+  }
+
+  async function parkCardWake(f: Fixture, agentId: string, cardId: string) {
+    const [parked] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId,
+      source: "automation", triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution",
+      requestedByActorType: "agent", requestedByActorId: f.assignee, idempotencyKey: `interaction-pending:${cardId}`,
+      payload: { issueId: f.issueId, interactionId: cardId, interactionKind: "request_confirmation", mutation: "interaction",
+        sourceRunId: f.sourceRunId,
+        _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId, interactionId: cardId,
+          interactionKind: "request_confirmation", wakeReason: "interaction_pending", mutation: "interaction" } },
+    }).returning();
+    return parked;
+  }
+
+  it.each(["in_review", "in_progress"] as const)(
+    "delivers a question wake parked behind a run whose stop is acknowledged, once (task %s)", async (issueStatus) => {
+      const f = await seedAcknowledgedStop(issueStatus);
+      const cardId = await insertCard(f, f.responder);
+      const parked = await parkCardWake(f, f.responder, cardId);
+      await heartbeat.resumeQueuedRuns();
+      const run = await settledResponderRun(f);
+      expect(run.contextSnapshot).toMatchObject({ issueId: f.issueId, wakeReason: "interaction_pending", interactionId: cardId });
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked.id)))[0])
+        .toMatchObject({ status: "coalesced", runId: run.id });
+      await heartbeat.resumeQueuedRuns();
+      expect(await runsOf(f, f.responder)).toHaveLength(1);
+      expect(executionsOf(f.responder)).toHaveLength(1);
+      // The stopped assignee is not started by the card of someone else.
+      expect(executionsOf(f.assignee)).toHaveLength(0);
+    });
+
+  it("keeps the question wake of a paused responder, and delivers it once it is resumed", async () => {
+    const f = await seedAcknowledgedStop("in_review");
+    const cardId = await insertCard(f, f.responder);
+    const parked = await parkCardWake(f, f.responder, cardId);
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.responder));
+    await heartbeat.resumeQueuedRuns();
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked.id)))[0])
+      .toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(await runsOf(f, f.responder)).toHaveLength(0);
+    await db.update(agents).set({ status: "active" }).where(eq(agents.id, f.responder));
+    await heartbeat.resumeQueuedRuns();
+    await settledResponderRun(f);
+  });
+
+  it("does not deliver a question already answered behind an acknowledged stop", async () => {
+    const f = await seedAcknowledgedStop("in_review");
+    const cardId = await insertCard(f, f.responder, "accepted");
+    await parkCardWake(f, f.responder, cardId);
+    await heartbeat.resumeQueuedRuns();
+    expect(await runsOf(f, f.responder)).toHaveLength(0);
+  });
+
   it("keeps holding the assignee, including the assignee's own card", async () => {
     const f = await seed();
     const cardId = await insertCard(f, f.assignee);

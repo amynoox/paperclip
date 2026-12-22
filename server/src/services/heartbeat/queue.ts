@@ -2518,6 +2518,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return cancelled;
   }
 
+  /** STUDIO-0040: the task's latest run was stopped, its stop is acknowledged, and this responder can start. */
+  async function addresseeWaitsBehindAcknowledgedStop(companyId: string, issueId: string, responderAgentId: string) {
+    const [latest] = await db.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
+      finishedAt: heartbeatRuns.finishedAt, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+    )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+    if (!latest?.finishedAt || latest.status !== "cancelled" || latest.agentId === responderAgentId) return false;
+    if (parseObject(parseObject(latest.resultJson).executionCancellation).state !== "acknowledged") return false;
+    // A responder that is itself paused keeps its card's wake until its own resume.
+    const [responder] = await db.select({ status: agents.status }).from(agents)
+      .where(and(eq(agents.id, responderAgentId), eq(agents.companyId, companyId))).limit(1);
+    return Boolean(responder) && !["paused", "terminated", "pending_approval"].includes(responder.status);
+  }
+
   async function resumeDeferredExecutionReceipts(scope: DeferredReceiptRecoveryOptions = {}) {
     if ((await getSchedulingSuppression()).suppressed) return;
     const redeliveries = await db.select().from(agentWakeupRequests).where(and(
@@ -3013,8 +3028,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const heldIssueId = String(wake.payload?.issueId);
         const context = parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
         const held = await getExecutionBlocker(db, wake.companyId, heldIssueId);
-        if (held && await addresseeWakePassesRecoveryHold(db, held, {
-          companyId: wake.companyId, issueId: heldIssueId, agentId: wake.agentId, contextSnapshot: context })) {
+        // STUDIO-0040: the same card behind a stopped run whose engine is proven to have ended. Such a stop leaves no
+        // hold, and the release of that run never promotes what waited behind it: without this re-admission the
+        // responder never reads its card and the task waits for an answer nobody was asked for.
+        if (held ? await addresseeWakePassesRecoveryHold(db, held, {
+          companyId: wake.companyId, issueId: heldIssueId, agentId: wake.agentId, contextSnapshot: context })
+          : await addresseeWaitsBehindAcknowledgedStop(wake.companyId, heldIssueId, wake.agentId)) {
           const { executionWait: _wait, [DEFERRED_WAKE_CONTEXT_KEY]: _context, ...payload } = parseObject(wake.payload);
           try {
             const run = await enqueueWakeup(wake.agentId, {
@@ -3029,12 +3048,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             await db.update(agentWakeupRequests).set(run
               ? { status: "coalesced", runId: run.id, finishedAt: now, updatedAt: now }
               : { status: "skipped", finishedAt: now, updatedAt: now,
-                  error: "Question re-admitted past the recovery hold; its new admission owns it" })
+                  error: "Question re-admitted past the stopped run; its new admission owns it" })
               .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, wake.companyId),
                 eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
           } catch (err) {
             scope.onError?.(err);
-            logger.warn({ err, requestId: wake.id }, "a question parked behind a recovery hold could not reach its responder");
+            logger.warn({ err, requestId: wake.id }, "a question parked behind a stopped run could not reach its responder");
           }
           continue;
         }
