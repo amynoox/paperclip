@@ -92,8 +92,6 @@ describe("ssh outage on the provider wait lane: an ssh environment waits 12 h", 
 
   it("gives the 12 h ceiling to a failed ssh lease only, and carries it in the saved wait", () => {
     expect(SSH_ENVIRONMENT_PROVIDER_WAIT.ceilingMs).toBe(12 * HOUR);
-    // At five minutes a try, the attempts outlast the ceiling.
-    expect(SSH_ENVIRONMENT_PROVIDER_WAIT.maxAttempts * SSH_ENVIRONMENT_PROVIDER_WAIT.delaysMs.at(-1)!).toBeGreaterThan(12 * HOUR);
     expect(environmentProviderWaitFor(failed("ssh"), now)).toEqual({ environmentId, environmentName: "Infra server",
       waitingSince: now.toISOString(), ceilingMs: 12 * HOUR });
     for (const provider of ["daytona", "e2b", "local", null]) {
@@ -109,12 +107,26 @@ describe("ssh outage on the provider wait lane: an ssh environment waits 12 h", 
 
   it("keeps an ssh wait past 30 minutes and up to 12 h, and ends it at 12 h; other providers keep 30 minutes", () => {
     expect(environmentProviderWaitRetry(waiting("ssh", 8, 31 * MINUTE), now)).toMatchObject({
-      retryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, delayMs: 5 * MINUTE, maxAttempts: SSH_ENVIRONMENT_PROVIDER_WAIT.maxAttempts });
+      retryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, delayMs: 5 * MINUTE, maxAttempts: 9 + 138 });
     expect(environmentProviderWaitRetry(waiting("ssh", 140, 12 * HOUR - MINUTE), now)).toMatchObject({
-      delayMs: MINUTE, maxAttempts: SSH_ENVIRONMENT_PROVIDER_WAIT.maxAttempts });
+      delayMs: MINUTE, maxAttempts: 142 });
     expect(environmentProviderWaitRetry(waiting("ssh", 141, 12 * HOUR), now)).toMatchObject({ maxAttempts: 141 });
     expect(environmentProviderWaitRetry(waiting("daytona", 8, 31 * MINUTE), now)).toMatchObject({ maxAttempts: 8 });
     expect(environmentProviderWaitRetry(waiting(null, 8, 31 * MINUTE), now)).toMatchObject({ maxAttempts: 8 });
+  });
+
+  // A person's "Retry now" spends an attempt without its delay, so the count can run far ahead of the time.
+  it("lets the 12 h end an ssh wait and never the number of attempts; other providers keep their twelve", () => {
+    for (const attempt of [0, 1, 148, 149, 150, 1_000]) {
+      for (const leftMs of [12 * HOUR, HOUR, MINUTE, 1]) {
+        const retry = environmentProviderWaitRetry(waiting("ssh", attempt, 12 * HOUR - leftMs), now)!;
+        // What is left at the longest delay still fits after this attempt.
+        expect((retry.maxAttempts - attempt - 1) * 5 * MINUTE).toBeGreaterThanOrEqual(leftMs);
+        expect(retry.delayMs).toBeLessThanOrEqual(leftMs);
+      }
+      expect(environmentProviderWaitRetry(waiting("ssh", attempt, 12 * HOUR), now)).toMatchObject({ maxAttempts: attempt });
+    }
+    expect(environmentProviderWaitRetry(waiting("daytona", 12, 20 * MINUTE), now)).toMatchObject({ maxAttempts: 12 });
   });
 
   it("says 12 hours on the run and on the notice of an ssh environment, 30 minutes for the others", () => {
@@ -733,6 +745,32 @@ describePostgres("ssh lease outage on the real run path (TR-2093)", () => {
     expect(last.status).toBe("failed");
     expect((await scheduledOf(f))[0]).toMatchObject({ retryOfRunId: last.id, scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
       scheduledRetryAttempt: 2 });
+  }, 180_000);
+
+  it("a person who pressed Retry now many times during the cut does not end the wait before 12 h", async () => {
+    const f = await seed();
+    probe.failure = killedByLocalTimeout;
+    await start(f);
+    const wait = await expectWaitStarted(f);
+    // Eleven hours in, one hour left; the attempts a person asked for came on top of those that were due.
+    await age(f, 11 * 60);
+    await db.update(heartbeatRuns).set({ scheduledRetryAttempt: 149, scheduledRetryAt: new Date(Date.now() + 5 * MINUTE) })
+      .where(eq(heartbeatRuns.id, wait.id));
+    for (const attempt of [149, 150]) {
+      const [retry] = await scheduledOf(f);
+      expect(retry).toMatchObject({ scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, scheduledRetryAttempt: attempt });
+      expect(await heartbeat.retryScheduledRetryNow({ issueId: f.issueId, actor: { actorType: "user", actorId: "responsible-user" } }))
+        .toMatchObject({ outcome: "promoted" });
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      expect(await heartbeat.getRun(retry!.id)).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
+    }
+    expect((await issueOf(f)).status).toBe("in_progress");
+    expect(await actionsOf(f)).toHaveLength(0);
+    // The link returns in the last hour: the role starts again by itself.
+    probe.failure = null;
+    expect(await promote(f)).toMatchObject({ status: "succeeded", scheduledRetryAttempt: 151 });
+    expect((await issueOf(f)).status).toBe("done");
   }, 180_000);
 
   // One waiter per environment probes; the others are parked behind it until its ceiling. For an ssh environment
