@@ -18,6 +18,23 @@ const LIFECYCLE_PENDING_MAX_MS = 60_000;
 export function lifecyclePendingRetryDelayMs(passes: number) {
   return Math.min(LIFECYCLE_PENDING_MAX_MS, LIFECYCLE_PENDING_BASE_MS * 2 ** Math.max(0, passes - 1));
 }
+
+/**
+ * STUDIO-0195: an agent being deleted waits for the proof that its work on a remote machine has stopped. When nothing
+ * can bring that proof any more (the machine left the fleet), the wait has no end, and each pass reads the agent's
+ * whole run history again. After this many passes that ended on this reason, the next ones come once an hour.
+ */
+export const UNCONFIRMED_STOP_FAST_PASSES = 20;
+const UNCONFIRMED_STOP_SLOW_MS = 60 * 60_000;
+
+/** STUDIO-0195: counted apart from `pendingPasses`, which the other reasons to wait share. */
+type UnconfirmedStopOperation = { unconfirmedStopPasses?: unknown };
+
+function unconfirmedStopPasses(agent: Pick<LifecycleRow, "lifecycleState" | "lifecycleOperation">, pendingReason?: string) {
+  if (agent.lifecycleState !== "terminating" || pendingReason !== "remote_stop_unconfirmed") return undefined;
+  const previous = (agent.lifecycleOperation as UnconfirmedStopOperation | null)?.unconfirmedStopPasses;
+  return (typeof previous === "number" ? previous : 0) + 1;
+}
 /** STUDIO-0074: the person who asks to resume an agent: the user and how that user was signed in. */
 export type ResumeRequester = { userId: string; source: string };
 /**
@@ -343,10 +360,14 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       }
       const previousPasses = (agent.lifecycleOperation as { pendingPasses?: unknown } | null)?.pendingPasses;
       const pendingPasses = options?.pendingReason ? (typeof previousPasses === "number" ? previousPasses : 0) + 1 : undefined;
+      const stopPasses = unconfirmedStopPasses(agent, options?.pendingReason);
+      const pendingDelayMs = stopPasses !== undefined && stopPasses > UNCONFIRMED_STOP_FAST_PASSES ? UNCONFIRMED_STOP_SLOW_MS
+        : pendingPasses ? lifecyclePendingRetryDelayMs(pendingPasses) : 2_000;
       const retry: Partial<AgentLifecycleOperation> = options?.retryRequired && ["verifying", "resuming"].includes(agent.lifecycleState)
         ? { retryRequired: true }
-        : { retryAt: new Date(now.getTime() + (error ? 60_000 : pendingPasses ? lifecyclePendingRetryDelayMs(pendingPasses) : 2_000)).toISOString() };
+        : { retryAt: new Date(now.getTime() + (error ? 60_000 : pendingDelayMs)).toISOString() };
       if (options?.pendingReason && pendingPasses) Object.assign(retry, { pendingReason: options.pendingReason, pendingPasses });
+      if (stopPasses !== undefined) Object.assign(retry, { unconfirmedStopPasses: stopPasses });
       if (options?.verificationFailures !== undefined && agent.lifecycleState === "verifying") {
         retry.verificationFailures = options.verificationFailures;
       }
