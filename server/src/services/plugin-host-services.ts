@@ -21,7 +21,7 @@ import {
   principalPermissionGrants,
   projects as projectsTable,
 } from "@paperclipai/db";
-import { eq, and, like, desc, inArray, sql, isNull, isNotNull, gt, lte } from "drizzle-orm";
+import { eq, and, asc, like, desc, inArray, sql, isNull, isNotNull, gt, lte } from "drizzle-orm";
 import type {
   HostServices,
   Company,
@@ -1275,6 +1275,23 @@ export function buildHostServices(
       entityId: input.entityId,
       details: pluginActivityDetails(input.details, input.actor),
     });
+  };
+
+  /** STUDIO-0196: the plugin whose call created the card: the first creation trace, as a repeated call leaves one too. */
+  const interactionCreatorPluginId = async (companyId: string, issueId: string, interactionId: string) => {
+    const [created] = await db
+      .select({ actorType: activityLog.actorType, actorId: activityLog.actorId })
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, issueId),
+        eq(activityLog.action, "issue.thread_interaction_created"),
+        sql`${activityLog.details} ->> 'interactionId' = ${interactionId}`,
+      ))
+      .orderBy(asc(activityLog.createdAt))
+      .limit(1);
+    return created?.actorType === "plugin" ? created.actorId : null;
   };
 
   const collectIssueSubtreeIds = async (companyId: string, rootIssueId: string) => {
@@ -2857,6 +2874,37 @@ export function buildHostServices(
             );
         }
         return interaction as any;
+      },
+      // STUDIO-0196: a plugin takes back its own question, never a card of a role, a person, the server or another
+      // plugin. The card does not name its plugin; the trace written at its creation does.
+      async withdrawInteraction(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
+        const current = await interactions.getById(params.interactionId);
+        const own = current && current.issueId === issue.id && current.companyId === companyId &&
+          current.kind === "ask_user_questions" && !current.createdByAgentId && !current.createdByUserId &&
+          Boolean(params.idempotencyKey) && current.idempotencyKey === params.idempotencyKey &&
+          (await interactionCreatorPluginId(companyId, issue.id, current.id)) === pluginId;
+        if (!own) throw new Error(`Interaction "${params.interactionId}" is not a question of this plugin on this issue`);
+        if (current.status === "cancelled") return current as any;
+        const withdrawn = await interactions.withdrawInteraction(issue, current.id, { reason: params.reason }, {
+          agentId: null,
+          userId: null,
+        }, { allowClosedIssueForOwnPlugin: true });
+        await logPluginActivity({
+          companyId,
+          action: "issue.thread_interaction_withdrawn",
+          entityType: "issue",
+          entityId: issue.id,
+          details: {
+            identifier: issue.identifier,
+            interactionId: withdrawn.id,
+            interactionKind: withdrawn.kind,
+            interactionStatus: withdrawn.status,
+          },
+        });
+        return withdrawn as any;
       },
       async listInteractions(params) {
         const companyId = ensureCompanyId(params.companyId);

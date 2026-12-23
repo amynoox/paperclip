@@ -7166,12 +7166,18 @@ export function issueThreadInteractionService(
          * plan §2, Rule 10). This is cleanup only: a closed task is never woken.
          */
         allowClosedIssueForHuman?: boolean;
+        /**
+         * STUDIO-0196: the same cleanup for a plugin that takes back its own question. A pending card only looks
+         * expired on a closed task and would come back with it. The caller has checked that the card is the plugin's.
+         */
+        allowClosedIssueForOwnPlugin?: boolean;
       } = {},
     ) => {
       const humanActor = Boolean(actor.userId) && !actor.agentId && !actor.runId && !actor.systemId;
-      if (!(mutationOptions.allowClosedIssueForHuman && humanActor)) {
-        assertIssueOpenForInteractionResolution(issue);
-      }
+      const pluginActor = !actor.userId && !actor.agentId && !actor.runId && !actor.systemId;
+      const closedIssueAllowed = Boolean(mutationOptions.allowClosedIssueForHuman && humanActor) ||
+        Boolean(mutationOptions.allowClosedIssueForOwnPlugin && pluginActor);
+      if (!closedIssueAllowed) assertIssueOpenForInteractionResolution(issue);
       const data = withdrawIssueThreadInteractionSchema.parse(input);
       const current = await db
         .select()
@@ -7204,7 +7210,7 @@ export function issueThreadInteractionService(
           reviewPolicy: issues.reviewPolicy, createdByAgentId: issues.createdByAgentId, createdByUserId: issues.createdByUserId,
         }).from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
         if (!lockedIssue) throw notFound("Issue not found");
-        if (!(mutationOptions.allowClosedIssueForHuman && humanActor)) assertIssueOpenForInteractionResolution(lockedIssue);
+        if (!closedIssueAllowed) assertIssueOpenForInteractionResolution(lockedIssue);
         if (lockedIssue.status === "in_review" && isRequestConfirmationLikeKind(current.kind)
           && await isIssueReviewVerdictInteraction(tx as unknown as Db, { issue: lockedIssue, interaction: current })) {
           const verdictActor = actor.agentId ? { type: "agent" as const, id: actor.agentId }
