@@ -92,6 +92,10 @@ const ADAPTER = "pause_cut_counting";
   const makeDue = async () => {
     await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 120_000));
     await heartbeat.resumeQueuedRuns();
+    // A loaded machine can take longer than the settling time to reach the first engine.
+    const deadline = Date.now() + 30_000;
+    while (engines.length === 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+    // Time for a second engine to start, if there is one.
     await new Promise(resolve => setTimeout(resolve, 2_000));
   };
 

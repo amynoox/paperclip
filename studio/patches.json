@@ -10563,9 +10563,10 @@
         "server/src/services/heartbeat/retries.ts"
       ],
       "commits": [
-        "d7cf00c6c304b0f8161a800fb53a9306d624e10e"
+        "d7cf00c6c304b0f8161a800fb53a9306d624e10e",
+        "15d2753e3735b4afdb4bdd92ad6c18fae0b6c81f"
       ],
-      "validation": "22 Dec 2026, Linux, vitest on v2026.1214.0 plus this branch: pause-cut-single-successor.test.ts, 6 passed; with the search by previousRunId removed, the two cases where the sweep's wake comes first fail. 16 files with its neighbours: 749 passed, 0 failed; server type check without error.",
+      "validation": "22 Dec 2026, Linux, vitest on v2026.1214.0 plus this branch: pause-cut-single-successor.test.ts, 6 passed; with the search by previousRunId removed, the two cases where the sweep's wake comes first fail. 16 files with its neighbours: 749 passed, 0 failed; server type check without error. Later the same day the test waited for the first engine to start before it counted runs, because it failed under load: 3 passes of 6 passed; with the fix removed, 2 fail and 4 pass.",
       "migration": "None.",
       "rollback": "Revert the commits of this record and rebuild the files listed in paths.",
       "retireWhen": "An official release gives a cut run one successor whichever pass continues it.",
@@ -10737,6 +10738,34 @@
         "ui/src/pages/CompanyEnvironments.ssh-host-auth.test.tsx",
         "ui/src/pages/CompanyEnvironments.tsx"
       ]
+    },
+    {
+      "id": "STUDIO-0185",
+      "title": "A review that only waits for its paused role is neither shown nor counted in the owner's Inbox",
+      "status": "implemented-locally-validated-not-deployed",
+      "problem": "A pause cuts the run that carried the owner's answer, or refuses its wake. The task then stays in review with no active path, reads \"stalled\", and the owner's attention feed asked for a decision again (\"Choose how this task continues\") although the owner had answered and only the role was expected. While every role was paused, each of these tasks was added to the Inbox count, and the entries left by themselves once the roles worked again.",
+      "reason": "The owner asked that a card already answered, whose next step only waits for a role, no longer appear in the Inbox nor count in its number.",
+      "observedOnUpstream": "v2026.1214.0",
+      "owner": "studio",
+      "origin": "Studio fork only.",
+      "paths": [
+        "server/src/__tests__/review-waits-for-role.test.ts",
+        "server/src/services/attention-source-lanes.ts",
+        "server/src/services/attention.ts",
+        "server/src/services/issues.ts",
+        "server/src/services/latest-agent-run.ts",
+        "server/src/services/pause-missed-wakes.ts",
+        "server/src/services/pause-resume-continuation.ts",
+        "server/src/services/review-waits-for-role.ts"
+      ],
+      "commits": [
+        "75c908ddaa166c19e76d93a8fa8343f3e05bf61b"
+      ],
+      "validation": "22 Dec 2026, Linux, vitest on v2026.1214.0 plus this branch: review-waits-for-role.test.ts with the feed's own tests, 41 passed; 50 neighbouring files, 47 passed together, two passed when run alone, and the third is the test of STUDIO-0184, corrected on this branch; server type check without error. Played on a local instance with a real browser at three sizes (computer, folded phone, open phone): during the pause the Inbox counts 1 and lists only the review nobody follows; the same play without this record counts 2.",
+      "migration": "None.",
+      "rollback": "Revert the commits of this record and rebuild the files listed in paths.",
+      "retireWhen": "An official release leaves out of the owner's feed a review whose next step only waits for a paused role.",
+      "recordNote": "The proof read is that the pause took the role's work, not that the owner had answered: a review never answered is also left out while its role is in the pause, and comes back at most fifteen minutes after the role is ready, or a day after the proof. No event is sent at the end of that window: the entry shows at the next read of the feed. The cost of the added reads was not measured on a large database."
     },
     {
       "id": "STUDIO-0191",

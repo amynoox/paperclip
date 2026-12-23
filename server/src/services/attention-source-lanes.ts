@@ -353,6 +353,7 @@ async function loadBlockedLane(options: AttentionSourceLaneOptions) {
     return {
       blockedIssues: [] as BlockedAttentionIssue[],
       countedBlockerAttention: null as Awaited<ReturnType<ReturnType<typeof issueService>["listBlockerAttention"]>> | null,
+      stalledReviewIdsByRootId: new Map<string, string[]>(),
       usedFastBlockedOrder: false,
     };
   }
@@ -366,6 +367,7 @@ async function loadBlockedLane(options: AttentionSourceLaneOptions) {
     return {
       blockedIssues: [] as BlockedAttentionIssue[],
       countedBlockerAttention: null as Awaited<ReturnType<ReturnType<typeof issueService>["listBlockerAttention"]>> | null,
+      stalledReviewIdsByRootId: new Map<string, string[]>(),
       usedFastBlockedOrder: true,
     };
   }
@@ -383,6 +385,7 @@ async function loadBlockedLane(options: AttentionSourceLaneOptions) {
       return {
         blockedIssues: fastRoots as BlockedAttentionIssue[],
         countedBlockerAttention: batch.attention,
+        stalledReviewIdsByRootId: batch.stalledReviewIdsByRootId,
         usedFastBlockedOrder: true,
       };
     }
@@ -392,12 +395,13 @@ async function loadBlockedLane(options: AttentionSourceLaneOptions) {
   const orderedRoots = await timing.time("lane_blocked_roots", () =>
     issuesSvc.listBlockerAttentionRoots(companyId, { status: "blocked", readCondition }),
   );
-  const countedBlockerAttention = await timing.time("lane_blocker_graph", () =>
-    issuesSvc.listBlockerAttention(companyId, orderedRoots),
+  const orderedBatch = await timing.time("lane_blocker_graph", () =>
+    issuesSvc.listBlockerAttentionBatch(companyId, orderedRoots),
   );
   return {
     blockedIssues: orderedRoots as BlockedAttentionIssue[],
-    countedBlockerAttention,
+    countedBlockerAttention: orderedBatch.attention,
+    stalledReviewIdsByRootId: orderedBatch.stalledReviewIdsByRootId,
     usedFastBlockedOrder: false,
   };
 }
@@ -844,7 +848,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       pendingApprovals,
       { openDecisions, bundleRows },
       pendingJoins,
-      { blockedIssues, countedBlockerAttention, usedFastBlockedOrder },
+      { blockedIssues, countedBlockerAttention, stalledReviewIdsByRootId, usedFastBlockedOrder },
       { scheduledByRun, failedRows, failedRunsWithNewerRun },
       openBudgetIncidents,
       erroredAgents,
@@ -939,6 +943,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         blockedRowById,
         usedFastBlockedOrder,
         blockerAttentionOf,
+        stalledReviewIdsByRootId,
         scheduledByRun,
         survivingFailedRows,
         openBudgetIncidents,
