@@ -35,6 +35,10 @@ function unconfirmedStopPasses(agent: Pick<LifecycleRow, "lifecycleState" | "lif
   const previous = (agent.lifecycleOperation as UnconfirmedStopOperation | null)?.unconfirmedStopPasses;
   return (typeof previous === "number" ? previous : 0) + 1;
 }
+
+/** STUDIO-0195: makes a pass due now, at the usual pace again. A pass in progress is followed by another one. */
+const stoppingWokenNow = () => sql`(${agents.lifecycleOperation} - 'retryAt' - 'unconfirmedStopPasses')
+    || case when ${agents.lifecycleOperation} ? 'leaseOwner' then '{"recheckRequested":true}'::jsonb else '{}'::jsonb end`;
 /** STUDIO-0074: the person who asks to resume an agent: the user and how that user was signed in. */
 export type ResumeRequester = { userId: string; source: string };
 /**
@@ -133,8 +137,7 @@ export async function wakeStoppingAgentLifecycleInTransaction(
   if (!agent || !operation || !["pausing", "terminating", "cleaning_up"].includes(agent.lifecycleState)
     || (!operation.retryAt && !operation.leaseOwner)) return false;
   await notify();
-  await tx.update(agents).set({ lifecycleOperation: sql`(${agents.lifecycleOperation} - 'retryAt')
-    || case when ${agents.lifecycleOperation} ? 'leaseOwner' then '{"recheckRequested":true}'::jsonb else '{}'::jsonb end` })
+  await tx.update(agents).set({ lifecycleOperation: stoppingWokenNow() })
     .where(eq(agents.id, agentId));
   return true;
 }
@@ -155,7 +158,8 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
       const [restarted] = await tx.update(agents).set({ lifecycleError: null, lifecycleVersion: agent.lifecycleVersion + 1,
         lifecycleOperation: { ...agent.lifecycleOperation, id: randomUUID(), responsibleUserId: options.responsibleUserId,
           hostComplete: false, completedPluginIds: [], attempts: 0, leaseOwner: undefined, leaseUntil: undefined, leaseHolder: undefined,
-          retryAt: undefined, retryRequired: undefined, verificationFailures: undefined, waitingForSignal: undefined, recheckRequested: undefined },
+          retryAt: undefined, retryRequired: undefined, verificationFailures: undefined, waitingForSignal: undefined, recheckRequested: undefined,
+          ...({ unconfirmedStopPasses: undefined } satisfies UnconfirmedStopOperation) },
         updatedAt: new Date(),
       }).where(eq(agents.id, agent.id)).returning();
       return restarted;
@@ -163,13 +167,13 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     if (agent.lifecycleOperation?.leaseUntil && Date.parse(agent.lifecycleOperation.leaseUntil) > Date.now()) {
       await effects.notifyWork(tx);
       const [requested] = await tx.update(agents).set({ lifecycleOperation:
-        sql`${agents.lifecycleOperation} || '{"recheckRequested":true}'::jsonb`, updatedAt: new Date(),
+        sql`(${agents.lifecycleOperation} - 'unconfirmedStopPasses') || '{"recheckRequested":true}'::jsonb`, updatedAt: new Date(),
       }).where(eq(agents.id, agent.id)).returning();
       return requested;
     }
     await effects.notifyWork(tx);
     const [updated] = await tx.update(agents).set({ lifecycleError: null,
-      lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt' - 'retryRequired' - 'verificationFailures' - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'waitingForSignal' - 'recheckRequested'`, updatedAt: new Date() }).where(eq(agents.id, agent.id)).returning();
+      lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt' - 'retryRequired' - 'verificationFailures' - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'waitingForSignal' - 'recheckRequested' - 'unconfirmedStopPasses'`, updatedAt: new Date() }).where(eq(agents.id, agent.id)).returning();
     return updated;
   }
   if (command === "resume" && !["ready", "paused", "pausing", "resuming"].includes(agent.lifecycleState)) transition(agent.lifecycleState, command);
@@ -205,6 +209,13 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
   const recordedRequester = (agent.lifecycleOperation as PauseResumeOperation | null)?.resumeRequestedBy;
   const resumeRequestedBy = command === "resume" ? options.requestedBy : recordedRequester;
   if (next === agent.lifecycleState) {
+    // STUDIO-0195: a deletion asked again (the agent's page, the deletion of its company) does not sit out the slow hour.
+    if (command === "terminate" && ["terminating", "cleaning_up"].includes(next) && agent.lifecycleOperation) {
+      await effects.notifyWork(tx);
+      const [woken] = await tx.update(agents).set({ lifecycleOperation: stoppingWokenNow(), updatedAt: new Date() })
+        .where(eq(agents.id, agent.id)).returning();
+      return woken;
+    }
     // A person's resume that does not change the state yet (the pause is still stopping runs, another hold remains,
     // or the agent is already resuming: a second click, or a second person just after the first) still says who
     // asked, on the operation in progress.

@@ -134,4 +134,60 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect((await row(f.id)).lifecycleState).toBe("terminated");
     } finally { await f.work.stop(); }
   });
+
+  it("a deletion asked again starts a pass at once, at the usual pace", async () => {
+    const f = await stopping("delete");
+    try {
+      await f.after(UNCONFIRMED_STOP_FAST_PASSES);
+      around(await f.pass(), HOUR);
+      const calls = f.calls();
+      const again = await createAgentLifecycle(db).terminateAgent(f.id);
+      expect(again?.lifecycleState).toBe("terminating");
+      await expect.poll(async () => {
+        const { leaseOwner, retryAt } = await operation(f.id);
+        return f.calls() > calls && !leaseOwner && Boolean(retryAt);
+      }, { timeout: 10_000 }).toBe(true);
+      expect(await operation(f.id)).toMatchObject({ unconfirmedStopPasses: 1 });
+      expect(Date.parse(String((await operation(f.id)).retryAt)) - Date.now()).toBeLessThan(2 * MINUTE);
+      await f.after(UNCONFIRMED_STOP_FAST_PASSES);
+      await f.pass();
+      f.answer("complete");
+      await createAgentLifecycle(db).terminateAgent(f.id);
+      await expect.poll(async () => (await row(f.id)).lifecycleState, { timeout: 10_000 }).toBe("terminated");
+    } finally { await f.work.stop(); }
+  });
+
+  it("a deletion asked again during a pass is followed by another pass at once", async () => {
+    const f = await stopping("delete");
+    try {
+      await f.after(UNCONFIRMED_STOP_FAST_PASSES + 5);
+      await db.update(agents).set({ lifecycleOperation: { ...await operation(f.id), leaseOwner: randomUUID(),
+        leaseUntil: new Date(Date.now() + MINUTE).toISOString() } as never }).where(eq(agents.id, f.id));
+      await createAgentLifecycle(db).terminateAgent(f.id);
+      const op = await operation(f.id);
+      expect(op).toMatchObject({ recheckRequested: true });
+      expect(op).not.toHaveProperty("unconfirmedStopPasses");
+    } finally { await f.work.stop(); }
+  });
+
+  it("a retry goes back to the usual pace, and a repeated deletion of a deleted agent changes nothing", async () => {
+    const f = await stopping("delete");
+    try {
+      await f.after(UNCONFIRMED_STOP_FAST_PASSES + 5);
+      await createAgentLifecycle(db).retry(f.id);
+      await expect.poll(async () => {
+        const { leaseOwner, retryAt } = await operation(f.id);
+        return !leaseOwner && Boolean(retryAt);
+      }, { timeout: 10_000 }).toBe(true);
+      expect(await operation(f.id)).toMatchObject({ unconfirmedStopPasses: 1 });
+      f.answer("complete");
+      await createAgentLifecycle(db).retry(f.id);
+      await expect.poll(async () => (await row(f.id)).lifecycleState, { timeout: 10_000 }).toBe("terminated");
+      const done = await row(f.id);
+      const calls = f.calls();
+      await createAgentLifecycle(db).terminateAgent(f.id);
+      expect(await row(f.id)).toEqual(done);
+      expect(f.calls()).toBe(calls);
+    } finally { await f.work.stop(); }
+  });
 });
