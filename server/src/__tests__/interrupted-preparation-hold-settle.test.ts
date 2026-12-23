@@ -429,8 +429,9 @@ suite("held interrupted preparations on the shared ownership path", () => {
     for (let round = 0; round < 40; round += 1) {
       await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
       const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
-      expect(task!.status).toBe(status);
       const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, latest));
+      // STUDIO-0083: the silent retries keep their number; once they are spent, the task goes to the Board instead of staying silent.
+      expect(task!.status).toBe(next ? status : "blocked");
       if (!next) break;
       expect(next!.contextSnapshot).toMatchObject({ retryReason: "interrupted_preparation",
         executionRetryAccounting: { interruptedPreparations: successors + 1 } });
@@ -445,7 +446,7 @@ suite("held interrupted preparations on the shared ownership path", () => {
       latest = next!.id;
     }
     expect(successors).toBe(cap);
-    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status });
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "blocked" });
     await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() })
       .where(and(eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
     await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.now() - 31 * 60_000) })
