@@ -1706,6 +1706,9 @@ export interface PluginIssuesClient {
    * refuses a card of anyone else, another kind of card and a card that was
    * already answered. Nobody is woken: a withdrawal is not an answer. A card
    * that is already withdrawn is returned as it is, so a call can be repeated.
+   * A withdrawn key is spent: `create` with it returns the withdrawn card and
+   * asks nobody, so a question asked again later needs a new key. A task in
+   * review that waited only for this card stays in review until someone acts.
    * A host without this method rejects the call.
    */
   withdrawInteraction(

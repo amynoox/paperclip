@@ -84,7 +84,7 @@ describe("a plugin withdraws its own question", () => {
       eq(activityLog.entityId, f.issueId), eq(activityLog.action, "issue.thread_interaction_withdrawn")));
     expect(traces).toHaveLength(1);
     expect(traces[0]).toMatchObject({ actorType: "plugin", actorId: "plugin-one" });
-    expect(traces[0]!.details).toMatchObject({ interactionId: card.id, interactionKind: "ask_user_questions", interactionStatus: "cancelled" });
+    expect(traces[0]!.details).toMatchObject({ interactionId: card.id, interactionKind: "ask_user_questions", interactionStatus: "cancelled", reason: "Enough machines now." });
 
     // A repeated call changes nothing and leaves no second trace.
     expect(await withdraw(f, card.id, "fleet/1")).toMatchObject({ id: card.id, status: "cancelled" });
@@ -177,5 +177,76 @@ describe("a plugin withdraws its own question", () => {
       { answers: [{ questionId: "next", optionIds: ["wait"] }] } as any, { agentId: null, userId: "board" });
     await expect(withdraw(f, card.id, "fleet/answered")).rejects.toThrow();
     expect(await stored(card.id)).toMatchObject({ status: "answered", resolvedByUserId: "board" });
+  });
+
+  it("refuses the card of the server after the plugin logged a creation of its own for it", async () => {
+    const f = await seed();
+    const services = host();
+    const card = await issueThreadInteractionService(db).create(
+      { id: f.issueId, companyId: f.companyId } as any, question("card/forged") as any, { agentId: null, userId: null });
+    await services.activity.log({
+      companyId: f.companyId, message: "issue.thread_interaction_created", entityType: "issue", entityId: f.issueId,
+      metadata: { interactionId: card.id, createdByPluginId: "plugin-one" },
+    });
+    await expect(withdraw(f, card.id, "card/forged", services)).rejects.toThrow(refusal);
+    // Asking with the same key gives the card of the server back; the trace of that call does not claim it either.
+    expect((await ask(f, "card/forged", services)).id).toBe(card.id);
+    await expect(withdraw(f, card.id, "card/forged", services)).rejects.toThrow(refusal);
+    expect((await stored(card.id)).status).toBe("pending");
+  });
+
+  it("writes one creation trace for a new card and keeps the plugin's own card its own after a repeated ask", async () => {
+    const f = await seed();
+    const created = () => db.select().from(activityLog).where(and(
+      eq(activityLog.entityId, f.issueId), eq(activityLog.action, "issue.thread_interaction_created")));
+    const card = await ask(f, "fleet/twice");
+    expect(await created()).toHaveLength(1);
+    expect((await created())[0]!.details).toMatchObject({
+      interactionId: card.id, interactionKind: "ask_user_questions", interactionStatus: "pending", continuationPolicy: "none",
+      sourcePluginId: "plugin-one", createdByPluginId: "plugin-one",
+    });
+    expect((await ask(f, "fleet/twice")).id).toBe(card.id);
+    expect(await withdraw(f, card.id, "fleet/twice")).toMatchObject({ status: "cancelled" });
+  });
+
+  it("spends the key: only a new key asks again", async () => {
+    const f = await seed();
+    const card = await ask(f, "fleet/spent");
+    await withdraw(f, card.id, "fleet/spent");
+    expect(await ask(f, "fleet/spent")).toMatchObject({ id: card.id, status: "cancelled" });
+    expect(await cards(f)).toHaveLength(0);
+    const next = await ask(f, "fleet/spent/2");
+    expect(next).toMatchObject({ status: "pending" });
+    expect(next.id).not.toBe(card.id);
+    expect(await cards(f)).toHaveLength(1);
+  });
+
+  it("completes a withdrawal whose trace is missing, and lets two calls at once both succeed", async () => {
+    const f = await seed();
+    const traces = () => db.select().from(activityLog).where(and(
+      eq(activityLog.entityId, f.issueId), eq(activityLog.action, "issue.thread_interaction_withdrawn")));
+    const card = await ask(f, "fleet/trace");
+    await issueThreadInteractionService(db).withdrawInteraction(
+      { id: f.issueId, companyId: f.companyId, status: "in_progress" }, card.id, { reason: "Interrupted." },
+      { agentId: null, userId: null }, { allowClosedIssueForOwnPlugin: true });
+    expect(await traces()).toHaveLength(0);
+    await withdraw(f, card.id, "fleet/trace");
+    expect((await traces()).map((trace) => trace.details)).toEqual([expect.objectContaining({ interactionId: card.id, reason: "Interrupted." })]);
+
+    const both = await ask(f, "fleet/both");
+    const results = await Promise.all([withdraw(f, both.id, "fleet/both"), withdraw(f, both.id, "fleet/both")]);
+    expect(results.map((result: any) => [result.id, result.status])).toEqual([[both.id, "cancelled"], [both.id, "cancelled"]]);
+  });
+
+  it("wakes nobody, even for a card whose answer would wake the assignee", async () => {
+    const f = await seed();
+    const services = host();
+    const card = await services.issues.createInteraction({
+      companyId: f.companyId, issueId: f.issueId,
+      interaction: { ...question("fleet/wake"), continuationPolicy: "wake_assignee" },
+    } as any);
+    await withdraw(f, card.id, "fleet/wake", services);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).toHaveLength(0);
   });
 });
