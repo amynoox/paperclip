@@ -358,8 +358,8 @@ A wait for the host's signal is deliberate: it shows no row, and the period star
 again after it. For an agent parked before `startedAt` existed, the server records
 the agent's last write once, at startup.
 
-The recorded cause names the environment when the check of a managed Anthropic or
-OpenAI connection could not reach its machine. Other providers keep the generic
+The recorded cause names the environment when the check of a managed Claude or
+Codex connection could not reach its machine. Other providers keep the generic
 message. The text never repeats the output of the check, the host or the account.
 
 ## Existing installations
