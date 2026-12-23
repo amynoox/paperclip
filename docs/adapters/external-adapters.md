@@ -384,6 +384,29 @@ async function detectModel() {
 return { type, execute, testEnvironment, detectModel: () => detectModel() };
 ```
 
+## Optional: Running Agents on Another Machine
+
+An adapter can send an agent's runs to another machine while the agent stays on the local environment. Paperclip then has to look for the harness on that machine: the server may not have it at all, and a harness found on the server proves nothing about the machine that does the work. Name the real environment with `resolveVerificationEnvironment`:
+
+```ts
+async function resolveVerificationEnvironment({ companyId, agentId, environmentId }) {
+  const machine = await findMachineFor(companyId, agentId);
+  // null: this agent runs on the server, so test it there as usual.
+  return machine ? { environmentId: machine.environmentId } : null;
+}
+
+return { type, execute, testEnvironment, resolveVerificationEnvironment };
+```
+
+- Agent setup and the Test button call it only for a saved agent that would be tested on the server. `environmentId` is the local environment that would be used, or `null`.
+- Saving an agent calls it too when that save tests the harness; a failure then refuses the save.
+- It is not called when the instance runs agents only in its managed sandbox.
+- It is only useful for an adapter that replaces a built-in type whose agents can already use SSH or sandbox environments. Paperclip builds no remote execution target for any other type, so the check would keep failing.
+- Return the id of an SSH or sandbox environment that the agent's company can use. Your `testEnvironment` then receives that environment's execution target. Environment variables still come from the agent's own environment.
+- If it throws, takes more than 30 seconds, or names an environment that cannot be used, the check fails and setup tries again later. The harness is never tested on the server instead.
+- Keep it read-only: reserve nothing and start no provider.
+- Without this function, the harness is tested in the agent's own environment, as before.
+
 ## Publishing
 
 ```sh

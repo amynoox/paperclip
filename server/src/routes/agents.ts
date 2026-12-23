@@ -3613,6 +3613,8 @@ export function agentRoutes(
           agentId: savedAgentId ?? undefined,
           adapterType: type,
           environmentId: requestedEnvironmentId,
+          // A provider API test uses no machine, so there is none to look up.
+          workEnvironmentResolved: Boolean(providerApiTest),
         });
 
       let releaseStatus: "released" | "failed" = "released";
@@ -3673,10 +3675,10 @@ export function agentRoutes(
           }
         }
 
-        // If the caller explicitly selected an environment, never fall back to
-        // probing the host when we couldn't resolve that environment's
-        // execution target. Surface the diagnostic checks instead.
-        if (requestedEnvironmentId && !executionTarget && fallbackChecks.length > 0) {
+        // Never fall back to probing the host when we couldn't resolve the
+        // execution target of the selected environment, or of the one where
+        // the adapter runs this agent. Surface the diagnostic checks instead.
+        if (!executionTarget && fallbackChecks.length > 0) {
           const combinedChecks = [...fallbackChecks, ...environmentEnvChecks];
           const status: AdapterEnvironmentTestResult["status"] = combinedChecks.some((c) => c.level === "error")
             ? "fail"

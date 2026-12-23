@@ -265,6 +265,29 @@ describePostgres("saved harness account preflight", () => {
     expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
   });
 
+  it("verifies an agent where its adapter runs it and never reuses that pass", async () => {
+    const [machine] = await db.insert(environments).values({ name: `Build machine ${fixtureNumber}`, driver: "ssh", status: "active", config: {} }).returning();
+    const resolveVerificationEnvironment = vi.fn().mockResolvedValue({ environmentId: machine!.id });
+    vi.spyOn(serverAdapters, "getServerAdapter").mockReturnValue({ resolveVerificationEnvironment } as never);
+    await expect(verify()).resolves.toBe("complete");
+    await expect(verify()).resolves.toBe("complete");
+    expect(resolveVerificationEnvironment).toHaveBeenNthCalledWith(1, { companyId: agent.companyId, agentId: agent.id, environmentId: null });
+    expect(resolveVerificationEnvironment).toHaveBeenCalledTimes(2);
+    expect(allocate).toHaveBeenCalledTimes(2);
+    expect(allocate).toHaveBeenLastCalledWith(expect.objectContaining({ environmentId: machine!.id, workEnvironmentResolved: true }));
+    expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
+  });
+
+  it("retries later, without testing on the server, when the adapter cannot name the machine", async () => {
+    const resolveVerificationEnvironment = vi.fn().mockRejectedValueOnce(new Error("The machine list is unavailable")).mockResolvedValue(null);
+    vi.spyOn(serverAdapters, "getServerAdapter").mockReturnValue({ resolveVerificationEnvironment } as never);
+    await expect(verify()).rejects.toMatchObject({ code: "test_environment_unavailable" });
+    expect(allocate).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+    await expect(verify()).resolves.toBe("complete");
+    expect(allocate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ environmentId: null }));
+  });
+
   it("does not record a failed verification", async () => {
     probe.mockResolvedValueOnce({ ...passed, status: "fail", checks: [{ code: "opencode_hello_probe_timed_out", level: "error", message: "timed out" }] });
     await expect(verify()).rejects.toMatchObject({ code: "harness_probe_timed_out" });
