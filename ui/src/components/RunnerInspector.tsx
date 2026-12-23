@@ -57,6 +57,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
+import { useRunAccessChanges } from "@/lib/run-access-changes";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { useCopyAction } from "@/lib/use-copy-action";
 
@@ -673,6 +674,11 @@ export function RunnerInspector({
   const [rawTraceAccess, setRawTraceAccess] = useState<RawTraceAccess | null>(null);
   const rawTraceAccessRef = useRef<RawTraceAccess | null>(null);
   const rawTraceAccessEpochRef = useRef(0);
+  // STUDIO-0186: a restriction placed on this run, or lifted, empties the inspector and reads the run again.
+  const [accessGeneration, setAccessGeneration] = useState(0);
+  useRunAccessChanges((changedRunId) => {
+    if (changedRunId === runId) setAccessGeneration((value) => value + 1);
+  });
   const canInspectRaw =
     open && rawTraceAccess?.runId === runId ? rawTraceAccess.allowed : null;
 
@@ -686,7 +692,7 @@ export function RunnerInspector({
     setSelectedKey(null);
     setSelectedFrameId(null);
     setRevealed({});
-  }, [open, runId]);
+  }, [open, runId, accessGeneration]);
 
   const denyRawTraceAccess = useCallback(() => {
     const currentAccess = rawTraceAccessRef.current;
@@ -728,7 +734,7 @@ export function RunnerInspector({
   // Transient failures keep what is shown and retry; a real failure is
   // rendered as readable copy with a Retry button.
   const load = useResilientFetch({
-    key: ["runner-inspection", runId, open],
+    key: ["runner-inspection", runId, open, accessGeneration],
     enabled: open,
     fetcher: async () => {
       const loadEpoch = rawTraceAccessEpochRef.current;

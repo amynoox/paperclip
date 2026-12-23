@@ -308,6 +308,7 @@ import {
   type ListReviewAttentionOptions,
 } from "./issue-review-attention.js";
 import { secretSafeTaskTitle } from "./task-title-secrets.js";
+import { runIsNotRestricted } from "./run-access-restrictions.js";
 
 const ALL_ISSUE_STATUSES = [
   "backlog",
@@ -6959,10 +6960,11 @@ export function issueService(db: Db) {
       ),
     ];
     if (runIds.length === 0) return comments;
+    // A restricted run gives no text back to its withheld comment.
     const runResults = await db
       .select({ id: heartbeatRuns.id, resultJson: heartbeatRuns.resultJson })
       .from(heartbeatRuns)
-      .where(inArray(heartbeatRuns.id, runIds));
+      .where(and(inArray(heartbeatRuns.id, runIds), runIsNotRestricted(heartbeatRuns.id)));
     const resultByRunId = new Map(
       runResults.map((run) => [run.id, parseObject(run.resultJson)]),
     );

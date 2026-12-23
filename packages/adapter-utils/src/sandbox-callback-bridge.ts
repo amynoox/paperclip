@@ -204,6 +204,9 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "GET", path: /^\/api\/companies\/[^/]+\/live-runs$/ },
   { method: "GET", path: /^\/api\/heartbeat-runs\/[^/]+$/ },
   { method: "GET", path: /^\/api\/heartbeat-runs\/[^/]+\/(?:events|log|workspace-operations|issues)$/ },
+  // STUDIO-0186: a role that holds runs:restrict may close a run and read the receipt. Lifting stays with the Board.
+  { method: "GET", path: /^\/api\/heartbeat-runs\/[^/]+\/access-restriction$/ },
+  { method: "POST", path: /^\/api\/heartbeat-runs\/[^/]+\/access-restriction$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/(?:runs|recovery-actions)$/ },
   // Settle a recovery action (e.g. a stranded assigned task) of a task the role holds or manages. The server decides who
   // may (requireRecoveryActionAuthority) and keeps the Board-only outcomes there: false positive, cancel, execution

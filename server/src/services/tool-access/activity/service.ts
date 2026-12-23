@@ -6,7 +6,8 @@ import { agents, connectionTokenIssuances, authUsers, heartbeatRuns, issues, too
 import type { ToolConnectionActivityResponse, ToolRunDecision, ToolRunDecisionLookup } from "@paperclipai/shared";
 import { notFound } from "../../../errors.js";
 import { listConnectionLifecycleEvents } from "../../tool-connection-activity.js";
-import { toToolInvocation, toToolActionRequest, toToolCallEvent, userFallbackName, denialReasonForDecision } from "./projection.js";
+import { toToolInvocation, toToolActionRequest, toToolCallEvent, userFallbackName, denialReasonForDecision, withoutToolCallContent } from "./projection.js";
+import { isRunRestricted, restrictedRunIds } from "../../run-access-restrictions.js";
 type ConnectionLookup = (idOrUid: string, companyId?: string) => Promise<typeof toolConnections.$inferSelect>;
 
 export function createToolActivityService(db: Db, getConnectionRow: ConnectionLookup) {
@@ -125,7 +126,9 @@ listConnectionActivity: async (
         }
         rows = visible;
       }
-      const events = rows.map(toToolCallEvent);
+      const closedRuns = await restrictedRunIds(db, rows.map((row) => row.runId));
+      const events = rows.map((row) =>
+        toToolCallEvent(row.runId && closedRuns.has(row.runId) ? withoutToolCallContent(row) : row));
 
       const issueIds = [
         ...new Set(rows.map((row) => row.issueId).filter(Boolean)),
@@ -262,7 +265,7 @@ listConnectionActivity: async (
           ),
         )
         .limit(1);
-      if (!run) throw notFound("Run not found");
+      if (!run || await isRunRestricted(db, runId)) throw notFound("Run not found");
 
       const invocationRows = await db
         .select()

@@ -10,16 +10,17 @@ import {
   type authorizationService,
 } from "./authorization.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { restrictedRunIds } from "./run-access-restrictions.js";
 
 type RunIssueBinding = {
+  /** The run itself, or null for a binding that stands for a task and no run: only a run can be restricted. */
+  id: string | null;
   companyId: string;
   scopeKind?: "company" | "issue" | null;
   issueId?: string | null;
 };
 
-export async function canActorReadHeartbeatRun(
-  db: Db,
-  access: {
+type RunReadAccess = {
     decideReads?: ReturnType<typeof authorizationService>["decideReads"];
     decide(input: {
       actor: AuthorizationActor;
@@ -34,9 +35,26 @@ export async function canActorReadHeartbeatRun(
         assigneeUserId: null;
       };
     }): Promise<AuthorizationDecision>;
-  },
+};
+
+/**
+ * STUDIO-0186: a restricted run is refused to every reader, whatever the task allows, until the restriction is lifted.
+ */
+export async function canActorReadHeartbeatRun(
+  db: Db,
+  access: RunReadAccess,
   actor: AuthorizationActor,
   run: RunIssueBinding,
+): Promise<boolean> {
+  if (!(await canActorReadRunTask(db, access, actor, run))) return false;
+  return !run.id || !(await restrictedRunIds(db, [run.id])).has(run.id);
+}
+
+async function canActorReadRunTask(
+  db: Db,
+  access: RunReadAccess,
+  actor: AuthorizationActor,
+  run: Omit<RunIssueBinding, "id">,
 ): Promise<boolean> {
   if (run.scopeKind === "company") return true;
   const issueId = run.issueId;
@@ -68,12 +86,7 @@ export async function canActorReadHeartbeatRun(
   return decision.allowed;
 }
 
-export async function getHeartbeatRunReadDecisions(
-  db: Db,
-  access: Parameters<typeof canActorReadHeartbeatRun>[1],
-  actor: AuthorizationActor,
-  runs: readonly RunIssueBinding[],
-  options?: {
+type RunReadOptions = {
     /**
      * Company ID for which the caller already verified `company_scope:read`
      * in this request. When set for an eligible board actor, existence and
@@ -81,7 +94,48 @@ export async function getHeartbeatRunReadDecisions(
      * instead of separate issue-existence, issue-privacy, and project reads.
      */
     verifiedCompanyScopeReadId?: string;
-  },
+};
+
+export async function getHeartbeatRunReadDecisions(
+  db: Db,
+  access: RunReadAccess,
+  actor: AuthorizationActor,
+  runs: readonly RunIssueBinding[],
+  options?: RunReadOptions,
+): Promise<boolean[]> {
+  const taskDecisions = await getRunTaskReadDecisions(db, access, actor, runs, options);
+  const restricted = await restrictedRunIds(db, runs.map((run, index) => taskDecisions[index] ? run.id : null));
+  if (restricted.size === 0) return taskDecisions;
+  return taskDecisions.map((allowed, index) => {
+    const runId = runs[index]!.id;
+    return allowed && !(runId && restricted.has(runId));
+  });
+}
+
+/**
+ * Among refused runs, those only their restriction closes: the reader may still read the task. Such a row keeps who the
+ * run answers to, so the inbox shows it to the same people as before and agrees with its badge.
+ */
+export async function runsClosedOnlyByRestriction(
+  db: Db,
+  access: RunReadAccess,
+  actor: AuthorizationActor,
+  runs: readonly (RunIssueBinding & { id: string })[],
+  decisions: readonly boolean[],
+): Promise<Set<string>> {
+  const restricted = await restrictedRunIds(db, runs.map((run, index) => decisions[index] ? null : run.id));
+  if (restricted.size === 0) return restricted;
+  const closed = runs.filter((run) => restricted.has(run.id));
+  const readable = await getRunTaskReadDecisions(db, access, actor, closed);
+  return new Set(closed.filter((_run, index) => readable[index]).map((run) => run.id));
+}
+
+async function getRunTaskReadDecisions(
+  db: Db,
+  access: RunReadAccess,
+  actor: AuthorizationActor,
+  runs: readonly RunIssueBinding[],
+  options?: RunReadOptions,
 ): Promise<boolean[]> {
   const decideReads = access.decideReads;
   if (decideReads) {
@@ -153,7 +207,7 @@ export async function getHeartbeatRunReadDecisions(
     const key = JSON.stringify([binding.companyId, binding.scopeKind === "company", binding.issueId ?? null]);
     let decision = decisions.get(key);
     if (!decision) {
-      decision = canActorReadHeartbeatRun(db, access, actor, binding);
+      decision = canActorReadRunTask(db, access, actor, binding);
       decisions.set(key, decision);
     }
     return decision;
@@ -259,11 +313,12 @@ export async function canActorReadWorkspaceOperation(
   const runIds = sourceIds("_runPrivacySources", operation.heartbeatRunId);
   for (const issueId of issueIds) {
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(issueId)) return false;
-    if (!(await canActorReadHeartbeatRun(db, access, actor, { companyId: operation.companyId, scopeKind: "issue", issueId }))) return false;
+    if (!(await canActorReadHeartbeatRun(db, access, actor, { id: null, companyId: operation.companyId, scopeKind: "issue", issueId }))) return false;
   }
   for (const runId of runIds) {
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(runId)) return false;
     const [run] = await db.select({
+      id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
       scopeKind: heartbeatRuns.scopeKind,
       issueId: heartbeatRuns.issueId,

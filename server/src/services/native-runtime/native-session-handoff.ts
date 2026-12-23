@@ -6,6 +6,7 @@ import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitize
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody } from "@paperclipai/shared";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
+import { runIsNotRestricted } from "../run-access-restrictions.js";
 
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 const ENTRY_MAX_CHARS = 4_000;
@@ -112,6 +113,8 @@ export async function buildNativeSessionHandoff(input: {
       truncated: sql<boolean>`length(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}') > ${ENTRY_MAX_CHARS}`,
     }).from(heartbeatRunEvents).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, heartbeatRunEvents.runId), eq(heartbeatRuns.companyId, companyId)))
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.agentId, agentId), eq(heartbeatRuns.agentId, agentId),
+        // STUDIO-0186: a closed run is not repeated to a later one.
+        runIsNotRestricted(heartbeatRuns.id),
         runIssueScope, eq(heartbeatRunEvents.eventType, "item.completed"),
         sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`, sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
         sql`nullif(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}', '') is not null`,
@@ -136,7 +139,7 @@ export async function buildNativeSessionHandoff(input: {
       body: excerpt(runSummaryBody),
       truncated: sql<boolean>`length(${runSummaryBody}) > ${ENTRY_MAX_CHARS}`,
     }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), runIssueScope,
-      lte(heartbeatRuns.finishedAt, input.before), afterBoundary(heartbeatRuns.createdAt),
+      runIsNotRestricted(heartbeatRuns.id), lte(heartbeatRuns.finishedAt, input.before), afterBoundary(heartbeatRuns.createdAt),
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.generation)}` : undefined,
       cutoff ? and(lte(heartbeatRuns.createdAt, cutoff.createdAt), lte(heartbeatRuns.finishedAt, cutoff.createdAt)) : undefined,
     )).orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.id)).limit(3),

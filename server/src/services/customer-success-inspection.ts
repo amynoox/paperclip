@@ -28,6 +28,7 @@ import { environmentRuntimeService } from "./environment-runtime.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { searchCustomerSuccessRuns } from "./customer-success-run-search.js";
 import { listRunPlatformDiagnostics } from "./run-platform-diagnostics.js";
+import { agentsShowingRestrictedError, isRunRestricted, runIsNotRestricted, withoutRestrictedRunErrors } from "./run-access-restrictions.js";
 
 export interface CustomerSuccessInspectionOptions {
   pluginWorkerManager?: PluginWorkerManager;
@@ -147,6 +148,14 @@ export const inspectionReaders: Record<InspectionResource, Reader> = {
   threads: { table: schema.chatConversations, parent: "endpointId" },
 };
 
+/** STUDIO-0186: the readers that carry content of a run, and their column that names it. */
+const RESTRICTED_RUN_READERS: Partial<Record<InspectionResource, string>> = {
+  runs: "id",
+  runEvents: "runId",
+  traceMetadata: "runId",
+  agentCommentary: "runId",
+};
+
 /** The table's primary key columns: a stable tie-breaker for ordered pages. */
 export function primaryKeyColumns(table: AnyPgTable): AnyPgColumn[] {
   const config = getTableConfig(table);
@@ -242,6 +251,8 @@ export async function readCustomerSuccessResource(
         }
         if (q.operation === "get" && !all[reader.id ?? "id"])
           throw unprocessable("This resource supports listing only");
+        const runColumn = RESTRICTED_RUN_READERS[q.resource!];
+        if (runColumn) predicates.push(runIsNotRestricted(all[runColumn]));
         if (q.operation === "get") predicates.push(eq(all[reader.id ?? "id"], q.resourceId!));
         if (q.parentId) {
           if (!reader.parent || !all[reader.parent])
@@ -295,12 +306,15 @@ export async function readCustomerSuccessResource(
           .orderBy(...orderBy)
           .limit(limit + (q.operation === "get" ? 0 : 1))
           .offset(q.offset ?? 0);
-        if (q.resource === "agents")
+        if (q.resource === "agents") {
+          const hidden = await agentsShowingRestrictedError(tx, rows as { id: string; errorReason?: string | null }[]);
           rows = rows.map((r) => ({
             ...r,
+            ...(hidden.has(r.id as string) ? { errorReason: null } : {}),
             adapterConfig: redactAgentAdapterConfig(r.adapterConfig as Record<string, unknown>),
             runtimeConfig: redactEventPayload(r.runtimeConfig as Record<string, unknown>),
           }));
+        }
         if (q.resource === "agentConfigRevisions")
           rows = rows.map((r) => ({
             ...r,
@@ -340,6 +354,9 @@ export async function readCustomerSuccessResource(
             diagnostics: diagnosticsByRun.get(String(r.id)) ?? [],
           }));
         }
+        // STUDIO-0186: the end of an environment repeats the error of its run.
+        if (q.resource === "activity")
+          rows = await withoutRestrictedRunErrors(tx, rows as (typeof schema.activityLog.$inferSelect)[]);
         // Match the existing structured event/config redaction, without scanning
         // prose, documents, instructions, skill contents, or workspace files.
         if (
@@ -416,6 +433,7 @@ export async function readCustomerSuccessResource(
       }
       if (q.operation === "runs.log") {
         const run = await ownRow(tx, schema.heartbeatRuns, q.companyId!, q.resourceId!);
+        if (await isRunRestricted(tx, q.resourceId!)) return unavailable("run_access_restricted");
         if (!run.logRef || !isRunLogStoreType(run.logStore)) return unavailable("run_log_unavailable");
         const result = await getRunLogStore().read(
           { store: run.logStore, logRef: String(run.logRef) },

@@ -1,6 +1,7 @@
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
+import { isRunRestricted } from "../run-access-restrictions.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
 import { MAX_ISSUES_PER_COMPANY_PASS, wakeRolesForBlockerAttention, type BlockerAttentionWakeup } from "./blocker-attention-wakes.js";
@@ -4945,7 +4946,8 @@ export function recoveryService(
     if (routerRefusalOutcome(run.errorCode, input.issue.status) !== "block") return null;
     if (!input.issue.assigneeAgentId || run.agentId !== input.issue.assigneeAgentId) return null;
     if (isStrandedIssueRecoveryIssue(input.issue)) return null;
-    const note = routerRefusalHandoverNote(run.errorCode, run.error ? redactSensitiveText(run.error) : null);
+    const note = routerRefusalHandoverNote(run.errorCode,
+      run.error && !(await isRunRestricted(db, run.id)) ? redactSensitiveText(run.error) : null);
     if (!note) return null;
     const result = await handIssueToManager(db, { enqueueWakeup: deps.enqueueWakeup }, {
       issue: input.issue,
@@ -5076,6 +5078,7 @@ export function recoveryService(
           input.successfulRunHandoffEvidence.missingDisposition,
       });
     }
+    const latestRunRestricted = input.latestRun ? await isRunRestricted(tx, input.latestRun.id) : false;
     const versionFailure = isClaudeCodeVersionFailure(input.latestRun) ? describeClaudeCodeVersionFailure(input.latestRun) : null;
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
       seed: versionFailure
@@ -5108,7 +5111,7 @@ export function recoveryService(
             agentId: input.latestRun.agentId,
             status: input.latestRun.status,
             errorCode: input.latestRun.errorCode,
-            errorSummary: input.latestRun.error
+            errorSummary: input.latestRun.error && !latestRunRestricted
               ? redactSensitiveText(input.latestRun.error)
               : null,
             providerFailureProvider: readNonEmptyString(

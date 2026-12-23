@@ -14,6 +14,7 @@ import { heartbeatsApi } from "../../api/heartbeats";
 import { instanceSettingsApi } from "../../api/instanceSettings";
 import { ApiError } from "../../api/api-error";
 import { queryKeys } from "../../lib/queryKeys";
+import { useRunAccessChanges } from "../../lib/run-access-changes";
 import { toolsApi } from "../../api/tools";
 import { getUIAdapter, buildTranscript, onAdapterChange } from "../../adapters";
 import { cn } from "../../lib/utils";
@@ -42,7 +43,18 @@ import {
 } from "./RunDetails";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
-export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType: string }) {
+/**
+ * STUDIO-0186: once the run is restricted, or the restriction lifted, the viewer starts over. Everything it read lives in
+ * its own state, so a new instance holds none of it and reads the run again from nothing.
+ */
+export function LogViewer(props: { run: HeartbeatRun; adapterType: string }) {
+  const [generation, setGeneration] = useState(0);
+  const startOver = useCallback(() => setGeneration((value) => value + 1), []);
+  useRunAccessChanges((runId) => { if (runId === props.run.id) startOver(); });
+  return <RunLogViewer key={generation} {...props} startOver={startOver} />;
+}
+
+function RunLogViewer({ run, adapterType, startOver }: { run: HeartbeatRun; adapterType: string; startOver: () => void }) {
   const { visible } = usePageVisibility();
   const connection = useConnectivityStore();
   const [events, setEvents] = useState<HeartbeatRunEvent[]>([]);
@@ -248,6 +260,16 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
         failed = eventSequenceRef.current.needsCatchup;
         failedRead = null;
       } catch (error) {
+        if (!isLive && isRunLogUnavailable(error)) {
+          // The run is closed or gone: nothing to ask again, nothing to keep on screen (STUDIO-0186).
+          if (!cancelled) {
+            if (eventsReadCursorRef.current > 0 || eventsCatchupCursorRef.current > 0) { startOver(); return; }
+            reading = false; setLoadingMoreEvents(false); setLoading(false); setEvents([]); setLogLines([]);
+            setEventsError("The content of this run is not available.");
+            loadMoreEventsRef.current = startOver;
+          }
+          return;
+        }
         failed = true; failedRead = { requested, catchup };
         connection.reportError(error);
         if (!cancelled && !isTransientError(error)) setEventsError("Could not load events. Try again.");
@@ -372,6 +394,8 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
         return { offset, result };
       } catch (error) {
         if (shouldPollShellLog && isRunLogUnavailable(error)) return { offset, result: null };
+        // A log that was served before is closed or gone: nothing read of the run stays (STUDIO-0186).
+        if (offset > 0 && isRunLogUnavailable(error)) startOver();
         throw error;
       }
     },

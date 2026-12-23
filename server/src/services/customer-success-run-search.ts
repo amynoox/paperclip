@@ -18,6 +18,7 @@ import {
 } from "./run-secret-redaction.js";
 import { getRunLogStore, isRunLogStoreType, type RunLogStore } from "./run-log-store.js";
 import { listRunPlatformDiagnostics } from "./run-platform-diagnostics.js";
+import { runIsNotRestricted } from "./run-access-restrictions.js";
 
 const DEFAULT_SEARCH_RUN_LIMIT = 100;
 const MAX_COUNTED_RUNS_IN_WINDOW = 10_000;
@@ -404,11 +405,11 @@ export async function searchCustomerSuccessRuns(
         if (!company) throw notFound("Inspection company not found");
       }
 
-      const runPredicates: SQL[] = [];
+      const runPredicates: SQL[] = [runIsNotRestricted(schema.heartbeatRuns.id)];
       if (q.companyId) runPredicates.push(eq(schema.heartbeatRuns.companyId, q.companyId));
       if (q.createdAfter) runPredicates.push(gte(schema.heartbeatRuns.createdAt, new Date(q.createdAfter)));
       if (q.createdBefore) runPredicates.push(lt(schema.heartbeatRuns.createdAt, new Date(q.createdBefore)));
-      const whereClause = runPredicates.length > 0 ? and(...runPredicates) : undefined;
+      const whereClause = and(...runPredicates);
 
       // Bound the total count scan so a stack with huge history never stalls here.
       const cappedSubquery = tx

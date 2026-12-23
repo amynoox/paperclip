@@ -9,6 +9,8 @@ import type { TranscriptEntry } from "@/adapters";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { nativeRunEventsToTranscript } from "./native-run-events";
 import { readTranscriptRequest } from "./read-transcript-request";
+import { ApiError } from "../../api/api-error";
+import { useRunAccessChanges } from "../../lib/run-access-changes";
 
 const EVENT_PAGE_SIZE = 1_000;
 const EVENT_POLL_INTERVAL_MS = 2_000;
@@ -51,6 +53,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [nativeRunsKey],
   );
+  const [historyGeneration, setHistoryGeneration] = useState(0);
   const savedHistory = useMemo(() => {
     const saved = new Map<string, SavedNativeHistory>();
     if (queryClient && options.companyId && options.enabled !== false) {
@@ -61,7 +64,9 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       }
     }
     return saved;
-  }, [queryClient, options.companyId, options.enabled, nativeRuns]);
+    // The generation reads the cache again once a run was forgotten.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queryClient, options.companyId, options.enabled, nativeRuns, historyGeneration]);
   const [eventsByRun, setEventsByRun] = useState<Map<string, HeartbeatRunEvent[]>>(new Map());
   const persistedEventsByRunRef = useRef(new Map<string, HeartbeatRunEvent[]>());
   const [errorsByRun, setErrorsByRun] = useState<Map<string, NativeRunTranscriptError>>(new Map());
@@ -102,6 +107,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     streamEpoch: number;
   } | null>(null);
 
+  const unavailableRunsRef = useRef(new Set<string>());
+
   const abortRun = useCallback((runId: string, markInterrupted: boolean) => {
     const timer = timersByRunRef.current.get(runId);
     if (timer !== undefined) {
@@ -128,6 +135,33 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     }
   }, [abortRun]);
 
+  // STUDIO-0186: drops everything read of a run, saved history included, so the next read starts from nothing.
+  const forgetRun = useCallback((runId: string) => {
+    persistedEventsByRunRef.current.delete(runId);
+    cursorByRunRef.current.delete(runId);
+    sequencesRef.current.delete(runId);
+    gapPendingRef.current.delete(runId);
+    if (queryClient && options.companyId) {
+      queryClient.removeQueries({ queryKey: ["native-run-transcript", options.companyId, runId] });
+    }
+    setEventsByRun((previous) => {
+      if (!previous.has(runId)) return previous;
+      const next = new Map(previous);
+      next.delete(runId);
+      return next;
+    });
+    setHistoryGeneration((value) => value + 1);
+  }, [queryClient, options.companyId]);
+
+  useRunAccessChanges((runId) => {
+    if (!nativeRuns.some((run) => run.id === runId)) return;
+    // A read under way may still carry the content that was just closed.
+    abortRun(runId, false);
+    unavailableRunsRef.current.delete(runId);
+    forgetRun(runId);
+    interruptedReadsRef.current.add(runId);
+  });
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -146,6 +180,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     projectionCacheRef.current.clear(); cursorByRunRef.current.clear(); conversationOnlyByRunRef.current.clear();
     persistedEventsByRunRef.current.clear();
     sequencesRef.current.clear(); gapPendingRef.current.clear(); interruptedReadsRef.current.clear();
+    unavailableRunsRef.current.clear();
   }, [options.companyId, abortAllRuns]);
   const stream = useTranscriptLiveStream(nativeRuns.filter(run => isLive(run.status)).map(run => run.id), options, event => {
     const runId = typeof event.payload.runId === "string" ? event.payload.runId : null;
@@ -212,6 +247,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       if (!retainedIds.has(id)) refreshByRunRef.current.delete(id);
     }
     for (const id of interruptedReadsRef.current) if (!retainedIds.has(id)) interruptedReadsRef.current.delete(id);
+    for (const id of unavailableRunsRef.current) if (!retainedIds.has(id)) unavailableRunsRef.current.delete(id);
     const retainMap = <T,>(previous: Map<string, T>) => {
       const next = new Map([...previous].filter(([id]) => retainedIds.has(id)));
       return next.size === previous.size ? previous : next;
@@ -320,12 +356,21 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         });
       } catch (error) {
         if (!mountedRef.current || controller.signal.aborted) return;
-        failed = true;
+        // STUDIO-0186: a finished run that answers 404 is closed or gone. Asking again would not change that, and what was
+        // shown of it goes away. Retry asks once more.
+        const unavailable = !isLive(run.status) && error instanceof ApiError && error.status === 404;
+        failed = !unavailable;
+        if (unavailable) {
+          unavailableRunsRef.current.add(run.id);
+          interruptedReadsRef.current.delete(run.id);
+          forgetRun(run.id);
+        }
         setErrorsByRun((previous) => {
           if (previous.has(run.id)) return previous;
           const next = new Map(previous);
           next.set(run.id, {
-            message: error instanceof Error ? error.message : "Native run activity could not be loaded",
+            message: unavailable ? "The content of this run is not available."
+              : error instanceof Error ? error.message : "Native run activity could not be loaded",
             failedAt: new Date().toISOString(),
           });
           errorsByRunRef.current = next;
@@ -361,6 +406,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       // terminal runs merely because another run arrived or the live stream
       // transitioned state; only live/unhydrated/errored/explicitly-retried
       // runs need a fetch.
+      if (retryChanged || companyChanged || becameActive) unavailableRunsRef.current.delete(run.id);
+      if (unavailableRunsRef.current.has(run.id)) continue;
       const needsRefresh =
         retryChanged ||
         companyChanged ||
@@ -387,7 +434,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         }
       }
     }
-  }, [nativeRuns, retryGeneration, visible, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory, abortRun, abortAllRuns]);
+  }, [nativeRuns, retryGeneration, visible, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory, abortRun, abortAllRuns, forgetRun]);
 
   const transcriptByRun = useMemo(() => {
     const transcripts = new Map<string, TranscriptEntry[]>();

@@ -31,6 +31,7 @@ import type {
 import { DECISION_TRAINING_RETENTION_POLICY } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
 import { interactionCarriesGoogleWorkspaceAction, interactionsCarryingGoogleWorkspaceAction, runsThatUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
+import { restrictedRunIds } from "./run-access-restrictions.js";
 
 type CaptureInput = {
   companyId: string;
@@ -168,6 +169,18 @@ function googleRunStub(run: typeof heartbeatRuns.$inferSelect) {
   });
 }
 
+/** STUDIO-0186: what an example keeps of a run whose content is closed. */
+function restrictedRunStub(run: { id?: unknown; agentId?: unknown; status?: unknown; startedAt?: unknown; finishedAt?: unknown }) {
+  return {
+    id: run.id,
+    agentId: run.agentId ?? null,
+    status: run.status ?? null,
+    startedAt: run.startedAt ?? null,
+    finishedAt: run.finishedAt ?? null,
+    runAccessRestricted: true,
+  };
+}
+
 function withoutHandoff<T>(run: T): T {
   const record = run as unknown as { contextSnapshot?: unknown };
   if (!record.contextSnapshot || typeof record.contextSnapshot !== "object") return run;
@@ -194,12 +207,14 @@ function snapshotRuns(example: ExportableExample) {
   return Array.isArray(runs) ? runs as Array<Record<string, unknown>> : [];
 }
 
-function omitGoogleWorkspaceContent(example: ExportableExample, googleRuns: Set<string>, googleCard: boolean) {
+function omitGoogleWorkspaceContent(example: ExportableExample, googleRuns: Set<string>, restrictedRuns: Set<string>, googleCard: boolean) {
   const snapshot = example.snapshot as unknown as { runs?: Array<Record<string, unknown>>; decision?: Record<string, unknown> };
   const runs = snapshotRuns(example);
   return {
     ...snapshot,
-    runs: runs.map((run) => typeof run.id === "string" && googleRuns.has(run.id)
+    runs: runs.map((run) => typeof run.id === "string" && restrictedRuns.has(run.id)
+      ? restrictedRunStub(run)
+      : typeof run.id === "string" && googleRuns.has(run.id)
       ? { id: run.id, agentId: run.agentId ?? null, status: run.status ?? null, startedAt: run.startedAt ?? null,
         finishedAt: run.finishedAt ?? null, googleWorkspaceContentOmitted: true }
       : withoutHandoff(run)),
@@ -213,10 +228,11 @@ export async function withoutGoogleWorkspaceContent(db: Db, companyId: string, e
   const runIds = [...new Set(examples.flatMap((example) => snapshotRuns(example).flatMap((run) =>
     typeof run.id === "string" && !run.googleWorkspaceContentOmitted && !run.contentDeleted ? [run.id] : [])))];
   const googleRuns = await runsThatUsedGoogleWorkspace(db, companyId, runIds);
+  const restrictedRuns = await restrictedRunIds(db, runIds);
   const googleCards = await interactionsCarryingGoogleWorkspaceAction(db, companyId,
     examples.flatMap((example) => example.sourceKind === "interaction" ? [example.sourceId] : []));
   return examples.map((example) =>
-    omitGoogleWorkspaceContent(example, googleRuns, example.sourceKind === "interaction" && googleCards.has(example.sourceId)));
+    omitGoogleWorkspaceContent(example, googleRuns, restrictedRuns, example.sourceKind === "interaction" && googleCards.has(example.sourceId)));
 }
 
 export async function captureDecisionSnapshot(
@@ -281,6 +297,7 @@ export async function captureDecisionSnapshot(
     .limit(1);
 
   const googleRuns = await runsThatUsedGoogleWorkspace(db, input.companyId, runs.map((run) => run.id));
+  const restrictedRuns = await restrictedRunIds(db, runs.map((run) => run.id));
   if (input.sourceKind === "interaction" && await interactionCarriesGoogleWorkspaceAction(db, input.companyId, input.sourceId)) {
     decision.payload = withoutToolActionContent(decision.payload);
   }
@@ -309,7 +326,7 @@ export async function captureDecisionSnapshot(
       },
       issue: jsonCopy(issue),
       comments: comments.map(jsonCopy),
-      runs: runs.map((run) => googleRuns.has(run.id) ? googleRunStub(run) : withoutHandoff(jsonCopy(run))),
+      runs: runs.map((run) => restrictedRuns.has(run.id) ? jsonCopy(restrictedRunStub(run)) : googleRuns.has(run.id) ? googleRunStub(run) : withoutHandoff(jsonCopy(run))),
       decision: {
         kind: input.sourceKind,
         payload: decision.payload,

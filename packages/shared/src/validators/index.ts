@@ -722,6 +722,7 @@ export {
   type AttentionClose,
   type AttentionTransfer,
 } from "./attention.js";
+export { liftRunAccessRestrictionSchema, restrictRunAccessSchema } from "./run-access-restriction.js";
 
 export {
   ENV_VAR_NAME_RE,

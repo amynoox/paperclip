@@ -1485,7 +1485,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "secrets:read" ||
       input.action === "secrets:propose" ||
       // STUDIO-0114: lifting another agent's holds is never inside a low-trust boundary.
-      input.action === "tasks:unblock"
+      input.action === "tasks:unblock" ||
+      // STUDIO-0186: closing a run for every reader is never inside a low-trust boundary.
+      input.action === "runs:restrict"
     ) {
       return lowTrustDeny(
         `${LOW_TRUST_REVIEW_PRESET} agents cannot use company-wide or privileged ${input.action} APIs by default.`,
@@ -2287,7 +2289,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
       // STUDIO-0114: these gestures were Board-only, and any non-viewer member of the company could make them.
       // A user keeps exactly that; this decision is what an agent's run checks against its responsible user.
-      if (input.action === "tasks:unblock") {
+      // STUDIO-0186: restricting a run follows the same rule. Lifting is not covered: its route asks for an instance admin.
+      if (input.action === "tasks:unblock" || input.action === "runs:restrict") {
         const membership = await getActiveMembership(companyId, "user", input.actor.userId);
         if (membership && membership.membershipRole !== "viewer") {
           return allow({
@@ -2887,6 +2890,25 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         });
       }
       return grantDecision;
+    }
+
+    // STUDIO-0186: an explicit grant only, no role exception, no ride on canCreateAgents.
+    if (input.action === "runs:restrict") {
+      if (!isSimpleAssignableAgentStatus(actorAgent.status)) {
+        return deny({
+          action: input.action,
+          reason: "deny_missing_membership",
+          explanation: "Actor agent is not active in the target company.",
+        });
+      }
+      return decidePrincipalGrant({
+        companyId,
+        principalType: "agent",
+        principalId: actorAgentId,
+        action: input.action,
+        permissionKey: "runs:restrict",
+        scope: input.scope,
+      });
     }
 
     if (permissionKey) {

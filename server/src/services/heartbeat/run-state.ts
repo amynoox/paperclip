@@ -62,6 +62,7 @@ import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, HEARTBEAT_RUN_LIST_MAX_LIMIT } from "
 import { isUnsafeSessionWorkspaceCwd } from "../session-workspace-cwd.js";
 import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { presentStorageFailureMessage } from "../../storage/storage-unavailable.js";
+import { isRunRestricted } from "../run-access-restrictions.js";
 
 export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON =
   "execution_review_participant_recovery";
@@ -1543,7 +1544,7 @@ export function createHeartbeatRunState(db: Db) {
       costUsd: latestRun?.resultCostUsd,
       costUsdCamel: latestRun?.resultCostUsdCamel,
     });
-    const latestTextSummary =
+    const latestTextSummary = await isRunRestricted(db, latestRun.id) ? null :
       readNonEmptyString(latestSummary?.summary) ??
       readNonEmptyString(latestSummary?.result) ??
       readNonEmptyString(latestSummary?.message) ??

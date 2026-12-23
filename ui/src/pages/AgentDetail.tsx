@@ -29,6 +29,7 @@ import { runCancellationLabel } from "../lib/run-cancellation-label";
 import { stopFailedNativeRun } from "../lib/native-run-stop";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { ApiError } from "../api/client";
+import { runToShow } from "../lib/run-access-changes";
 import { activityApi } from "../api/activity";
 import { accessApi } from "../api/access";
 import { issuesApi } from "../api/issues";
@@ -3015,7 +3016,7 @@ export function RunAccountingMetrics({ run }: { run: HeartbeatRun }) {
 function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown> }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const { data: hydratedRun } = useQuery({
+  const { data: hydratedRun, error: runReadError } = useQuery({
     queryKey: queryKeys.runDetail(initialRun.id),
     queryFn: () => heartbeatsApi.get(initialRun.id),
     enabled: Boolean(initialRun.id),
@@ -3023,7 +3024,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
       (query.state.data ?? initialRun).status,
     ),
   });
-  const run = hydratedRun ?? initialRun;
+  const run = useMemo(() => runToShow(hydratedRun ?? initialRun, runReadError), [hydratedRun, initialRun, runReadError]);
   const { data: boardAccess } = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),
@@ -3218,7 +3219,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
   const hasSession = !!(run.sessionIdBefore || run.sessionIdAfter);
   const sessionChanged = run.sessionIdBefore && run.sessionIdAfter && run.sessionIdBefore !== run.sessionIdAfter;
   const sessionId = run.sessionIdAfter || run.sessionIdBefore;
-  const hasNonZeroExit = run.exitCode !== null && run.exitCode !== 0;
+  const hasNonZeroExit = run.exitCode != null && run.exitCode !== 0;
 
   return (
     <div className="space-y-4 min-w-0">

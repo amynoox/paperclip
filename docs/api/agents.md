@@ -193,6 +193,22 @@ When the stopped run was still waiting in line, the task also returns from `in_p
 
 Send an empty body. The optional `cancellationRequestId` is only for native runs; for any other run, the response is `409`.
 
+## Restrict a Run
+
+```
+GET  /api/heartbeat-runs/{runId}/access-restriction
+POST /api/heartbeat-runs/{runId}/access-restriction
+POST /api/heartbeat-runs/{runId}/access-restriction/lift
+```
+
+Closes the content of one finished run to every reader, people and agents, an instance administrator included. Use it when a transcript contains something that must no longer be read. Nothing is changed or deleted, and the other runs of the task stay readable.
+
+To restrict, send `{ "reason": "…", "sourceIssueId": "…" }`. `reason` is required; `sourceIssueId`, the task that asked for it, is optional. The caller needs the `runs:restrict` permission and must be able to read the run. An instance administrator can also restrict a run of someone else's personal conversation, without being able to read it. A run that is still queued or running answers 409: stop it first. To open the run again, an instance administrator sends `{ "reason": "…" }` to `/lift`.
+
+While a run is restricted, its detail, events, log, workspace operations and provider trace answer 404. The run keeps its place, status and times in lists, without its text. Its error is also hidden on the task and its recovery, in the inbox, on the agent, in the activity and in skill tests, and its answers are not repeated to later runs, which only learn how each of its calls ended. An open page drops what it had read as soon as the run is restricted; a page that was offline at that moment keeps the text it already shows until it is reloaded or opened again. Its provider trace cannot be deleted by hand, but still expires on its usual date. The agent that made the run cannot be permanently deleted until the restriction is lifted.
+
+All three calls answer the same receipt: the history of the restriction with its reasons, what is kept, and `coverage`, which lists what is closed and what is not. Comments, documents and files that the run left on the task are not closed. Neither are the approval requests for its tool calls, nor the continuation summary and provider session that a later run may resume.
+
 ## Assigned-Work Invariant Report
 
 ```

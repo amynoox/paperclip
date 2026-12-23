@@ -9,6 +9,7 @@ import {
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
+import { restrictedRunIds } from "./run-access-restrictions.js";
 import { assignedToolName } from "./native-runtime/assigned-mcp-tools.js";
 
 /**
@@ -176,7 +177,10 @@ export async function listToolCallProgress(db: Db, companyId: string, issueId: s
       gte(toolInvocations.completedAt, new Date(now.getTime() - FINISHED_REPORT_MS)),
     )).orderBy(desc(toolInvocations.completedAt)).limit(50),
   ]);
-  return [...running, ...finished].flatMap((row) => {
+  // STUDIO-0186: a call of a closed run is still reported as ended, without its progress text.
+  const closedRuns = await restrictedRunIds(db, [...running, ...finished].map((row) => row.runId));
+  return [...running, ...finished].flatMap((saved) => {
+    const row = saved.runId && closedRuns.has(saved.runId) ? { ...saved, progress: null } : saved;
     const done = row.completedAt !== null;
     const savedAt = row.progress ? Date.parse(String(row.progress.updatedAt)) : NaN;
     const at = done ? row.completedAt! : Number.isFinite(savedAt) ? new Date(savedAt) : now;

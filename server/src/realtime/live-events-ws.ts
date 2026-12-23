@@ -53,6 +53,7 @@ const { WebSocket, WebSocketServer } = require("ws") as {
 
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
+import { runIsNotRestricted } from "../services/run-access-restrictions.js";
 import { canActorReadCase } from "../services/case-access.js";
 
 interface UpgradeContext {
@@ -338,7 +339,11 @@ export function setupLiveEventsWebSocketServer(
       const payload = event.payload;
       const issueId = typeof payload.issueId === "string" ? payload.issueId
         : payload.entityType === "issue" && typeof payload.entityId === "string" ? payload.entityId : null;
-      const runId = typeof payload.runId === "string" ? payload.runId
+      // Placing or lifting a restriction must reach the screens that show the run, so it is judged on the task alone,
+      // and on the restricted run itself: `runId` is then the run of the agent that asked for it.
+      const aboutRestriction = event.type === "activity.logged"
+        && (payload.action === "heartbeat_run.access_restricted" || payload.action === "heartbeat_run.access_restriction_lifted");
+      const runId = !aboutRestriction && typeof payload.runId === "string" ? payload.runId
         : payload.entityType === "heartbeat_run" && typeof payload.entityId === "string" ? payload.entityId : null;
       if (event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress") {
         const allowed = await sharedDeliveryRead(reads, "transcript-scope", async () => (await access.decide({
@@ -349,19 +354,21 @@ export function setupLiveEventsWebSocketServer(
       const readBindings: Parameters<typeof getHeartbeatRunReadDecisions>[3][number][] = [];
       let navigationTask: { id: string; parentId: string | null } | undefined;
       if (issueId) {
-        readBindings.push({ companyId: event.companyId, scopeKind: "issue", issueId });
+        readBindings.push({ id: null, companyId: event.companyId, scopeKind: "issue", issueId });
       }
       if (runId) {
-        const run = await sharedDeliveryRead(reads, `run:${runId}`, async () => (await db.select({
+        const run = await sharedDeliveryRead(reads, `${aboutRestriction ? "run-task" : "run"}:${runId}`, async () => (await db.select({
           companyId: heartbeatRuns.companyId,
           scopeKind: heartbeatRuns.scopeKind,
           issueId: heartbeatRuns.issueId,
           // Reuse this narrow binding for navigation hints after authorization.
           parentId: issues.parentId,
         }).from(heartbeatRuns).leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
-          .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, event.companyId))))[0]);
+          // A restricted run is left out here (STUDIO-0186): this read runs for every delivery, so it asks no second question.
+          .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, event.companyId),
+            aboutRestriction ? undefined : runIsNotRestricted(heartbeatRuns.id))))[0]);
         if (!run) return null;
-        readBindings.push(run);
+        readBindings.push({ ...run, id: null });
         if (run.issueId) navigationTask = { id: run.issueId, parentId: run.parentId };
       }
       if (!(await sharedDeliveryRead(reads, `read:${issueId ?? ""}:${runId ?? ""}`, async () =>

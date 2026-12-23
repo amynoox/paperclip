@@ -1,6 +1,6 @@
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { secretSafeTaskTitle } from "../services/task-title-secrets.js";
-import { plugins, heartbeatRunEvents } from "@paperclipai/db";
+import { plugins, heartbeatRunEvents, heartbeatRunAccessRestrictions } from "@paperclipai/db";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -290,6 +290,58 @@ describe("live-event run read boundaries", () => {
       await db.update(agents).set({ permissions: restrictedPermissions }).where(eq(agents.id, agent.id));
       expect(await transcriptAllowed()).toBe(false);
       expect((await batch()).filter(message => ["heartbeat.run.event", "heartbeat.run.log"].includes(message.type))).toEqual([]);
+    } finally {
+      socket.terminate();
+      await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
+      await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  it("tells the readers of the task that a run was restricted, whichever run asked for it", async () => {
+    const companyId = randomUUID(), viewer = randomUUID(), issueId = randomUUID(), hiddenIssueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Restriction events", issuePrefix: `RE${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values({ id: viewer, name: "Fixture operator", email: `${viewer}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: viewer, membershipRole: "operator", status: "active" });
+    const [agent] = await db.insert(agents).values({ companyId, name: "Reader", adapterType: "process", permissions: {
+      trustPreset: "low_trust_review", authorizationPolicy: {
+        trustPreset: "low_trust_review", trustBoundary: { mode: "low_trust_review", companyId, rootIssueId: issueId },
+      },
+    } }).returning();
+    await db.insert(issues).values([
+      { id: issueId, companyId, title: "Readable task", assigneeAgentId: agent.id, responsibleUserId: viewer },
+      { id: hiddenIssueId, companyId, title: "Task out of reach", responsibleUserId: viewer },
+    ]);
+    const [run, asking] = await db.insert(heartbeatRuns).values([
+      { companyId, agentId: agent.id, scopeKind: "issue" as const, issueId, status: "succeeded" },
+      { companyId, agentId: agent.id, scopeKind: "issue" as const, issueId: hiddenIssueId, status: "running" },
+    ]).returning();
+    await db.insert(heartbeatRunAccessRestrictions).values({ companyId, runId: run.id, reason: "Fixture", restrictedByUserId: viewer });
+    const token = randomBytes(32).toString("hex");
+    await db.insert(agentApiKeys).values({ companyId, agentId: agent.id, name: "Unscoped fixture", responsibleUserId: viewer,
+      keyHash: createHash("sha256").update(token).digest("hex") });
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, { deploymentMode: "authenticated" });
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    const messages: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+    socket.on("message", bytes => messages.push(JSON.parse(bytes.toString())));
+    const activity = (action: string, entityId: string) => publishLiveEvent({ companyId, type: "activity.logged", payload: {
+      actorType: "agent", actorId: agent.id, action, entityType: "heartbeat_run", entityId, agentId: agent.id, runId: asking.id, details: {},
+    } });
+    try {
+      await once(socket, "open");
+      const barrier = randomUUID();
+      activity("heartbeat_run.access_restricted", run.id);
+      activity("heartbeat_run.access_restriction_lifted", run.id);
+      activity("heartbeat_run.access_restricted", asking.id);
+      activity("heartbeat_run.other", run.id);
+      publishLiveEvent({ companyId, type: "agent.status", payload: { agentId: barrier, status: "idle" } });
+      await expect.poll(() => messages.some(message => message.payload?.agentId === barrier)).toBe(true);
+      expect(messages.filter(message => message.type === "activity.logged").map(message => [message.payload?.action, message.payload?.entityId]))
+        .toEqual([["heartbeat_run.access_restricted", run.id], ["heartbeat_run.access_restriction_lifted", run.id]]);
     } finally {
       socket.terminate();
       await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));

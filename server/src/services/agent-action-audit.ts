@@ -7,6 +7,7 @@ import { createActivityDetailsRedactor } from "./activity-log.js";
 import { badRequest } from "../errors.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { activityEntityIdCondition, caseAwareActivitySource } from "./case-activity-source.js";
+import { withoutRestrictedRunErrors } from "./run-access-restrictions.js";
 
 export interface AgentActionAuditFilters {
   companyId: string;
@@ -165,7 +166,7 @@ export function agentActionAuditService(db: Db) {
       }
 
       const redactDetails = await createActivityDetailsRedactor(db);
-      const items = page.map((row) => {
+      const items = (await withoutRestrictedRunErrors(db, page)).map((row) => {
         const comment = row.entityType === "issue_comment" ? comments.get(row.entityId) : undefined;
         const issue = row.entityType === "issue" ? issueMap.get(row.entityId) : undefined;
         const document = row.entityType === "issue_document" ? documents.get(row.entityId) : undefined;

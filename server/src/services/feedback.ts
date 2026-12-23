@@ -53,6 +53,7 @@ import { isObjectJournalBusyError } from "./object-byte-journal.js";
 import { recoverSettledNativeRunLog } from "./native-runtime/native-run-log-recovery.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { announceInstanceSettingsChange } from "./instance-settings-cache.js";
+import { isRunRestricted } from "./run-access-restrictions.js";
 
 const FEEDBACK_SCHEMA_VERSION = "paperclip-feedback-envelope-v2";
 const FEEDBACK_BUNDLE_VERSION = "paperclip-feedback-bundle-v2";
@@ -1527,6 +1528,25 @@ async function buildFeedbackTraceBundleFromRow(
 
     if (!run || run.companyId !== row.companyId) {
       appendNote(notes, "source_run_unavailable");
+    } else if (await isRunRestricted(db, run.id)) {
+      adapterType = run.adapterType;
+      appendNote(notes, "run_access_restricted");
+      paperclipRun = {
+        id: run.id,
+        companyId: run.companyId,
+        agentId: run.agentId,
+        adapterType: run.adapterType,
+        status: run.status,
+        startedAt: run.startedAt?.toISOString() ?? null,
+        finishedAt: run.finishedAt?.toISOString() ?? null,
+        runAccessRestricted: true,
+      };
+      files.push(makeBundleFile({
+        path: "paperclip/run.json",
+        contentType: "application/json",
+        source: "paperclip_run",
+        contents: `${JSON.stringify(paperclipRun, null, 2)}\n`,
+      }));
     } else if (await sessionUsedGoogleWorkspace(db, {
       companyId: run.companyId, agentId: run.agentId, runId: run.id, sessionIds: [run.sessionIdBefore, run.sessionIdAfter],
     })) {

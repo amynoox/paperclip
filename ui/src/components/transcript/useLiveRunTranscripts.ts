@@ -10,6 +10,7 @@ import { instanceSettingsApi } from "../../api/instanceSettings";
 import { heartbeatsApi } from "../../api/heartbeats";
 import { buildTranscript, getUIAdapter, onAdapterChange, type RunLogChunk, type TranscriptEntry } from "../../adapters";
 import { queryKeys } from "../../lib/queryKeys";
+import { useRunAccessChanges } from "../../lib/run-access-changes";
 import {
   mergeRunLogChunks,
   parsePersistedLogContent,
@@ -165,7 +166,12 @@ export function useLiveRunTranscripts({
     retired.add(prior);
     if (retired.size > 8) retired.delete(retired.values().next().value!);
     retiredLogIdentitiesRef.current.set(runId, retired);
-    logOffsetByRunRef.current.set(runId, 0); logReadLimitByRunRef.current.delete(runId);
+    dropLogContent(runId);
+    logOffsetByRunRef.current.set(runId, 0);
+    return "changed";
+  };
+  const dropLogContent = (runId: string) => {
+    logOffsetByRunRef.current.delete(runId); logReadLimitByRunRef.current.delete(runId);
     pendingLogRowsByRunRef.current.delete(runId); pendingLogRowsByRunRef.current.delete(`${runId}:records`);
     trimmedSeqFloorByRunRef.current.delete(runId); sequencesRef.current.delete(runId);
     for (const key of seenChunkKeysRef.current) if (key.includes(`:${runId}:`)) seenChunkKeysRef.current.delete(key);
@@ -174,8 +180,20 @@ export function useLiveRunTranscripts({
       if (!previous.has(runId)) return previous;
       const next = new Set(previous); next.delete(runId); return next;
     });
-    return "changed";
   };
+  // STUDIO-0186: nothing read of the run stays, not even which log it was, so the next read starts from nothing.
+  const forgetRun = (runId: string) => {
+    dropLogContent(runId);
+    logIdentityRef.current.delete(runId); retiredLogIdentitiesRef.current.delete(runId);
+    gapPendingRef.current.delete(runId); transcriptCacheRef.current.delete(runId);
+  };
+  useRunAccessChanges((runId) => {
+    if (!runs.some((run) => run.id === runId)) return;
+    forgetRun(runId);
+    missingTerminalLogRunIdsRef.current.delete(runId);
+    // Starts the reads again: one under way may still carry the content that was just closed.
+    setRetryGeneration((value) => value + 1);
+  });
 
   const [truncatedRunIds, setTruncatedRunIds] = useState<ReadonlySet<string>>(new Set());
   const missingTerminalLogRunIdsRef = useRef(new Set<string>());
@@ -498,7 +516,12 @@ export function useLiveRunTranscripts({
             return next;
           });
           // A newly started run may not have created its log yet.
-          if (isTerminalStatus(run.status)) { missingTerminalLogRunIdsRef.current.add(run.id); failed = false; }
+          if (isTerminalStatus(run.status)) {
+            missingTerminalLogRunIdsRef.current.add(run.id); failed = false;
+            // A log that was served before is closed or gone (STUDIO-0186). One that never was says nothing of what
+            // the live stream brought.
+            if (logOffsetByRunRef.current.has(run.id)) forgetRun(run.id);
+          }
         } else {
           setErrorsByRun((previous) => {
             if (previous.has(run.id)) return previous;

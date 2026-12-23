@@ -182,6 +182,8 @@ import {
   addApprovalCommentSchema,
   // Attention
   attentionCloseSchema,
+  liftRunAccessRestrictionSchema,
+  restrictRunAccessSchema,
   attentionTransferSchema,
   // Cost / budget
   createCostEventSchema,
@@ -8778,6 +8780,33 @@ registry.registerPath({
     404: r.notFound,
     409: r.conflict,
   },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/heartbeat-runs/{runId}/access-restriction",
+  tags: ["runs"],
+  summary: "Read whether a run's content is restricted, by whom and what that covers",
+  request: { params: z.object({ runId: heartbeatRunIdParamSchema }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/heartbeat-runs/{runId}/access-restriction",
+  tags: ["runs"],
+  summary: "Restrict the content of a finished run for every reader",
+  request: { params: z.object({ runId: heartbeatRunIdParamSchema }), body: jsonBody(restrictRunAccessSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/heartbeat-runs/{runId}/access-restriction/lift",
+  tags: ["runs"],
+  summary: "Lift the restriction of a run (instance admin)",
+  request: { params: z.object({ runId: heartbeatRunIdParamSchema }), body: jsonBody(liftRunAccessRestrictionSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({

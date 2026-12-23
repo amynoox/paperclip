@@ -2,11 +2,18 @@ import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
 import { activityLog, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
+import { restrictedRunIds } from "./run-access-restrictions.js";
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 export const RUNNER_API_COMPLETED_ACTION = "runner.api_completed";
+
+/** The call was applied, but its saved answer is not available: none was kept, or its run is closed (STUDIO-0186). */
+const appliedReceipt = (receipt: Record<string, unknown>, status: unknown) => ({
+  digest: receipt.digest, operationId: receipt.operationId, state: "completed",
+  result: { ok: true, status, operationId: receipt.operationId, outcome: "applied",
+    guidance: "An earlier attempt of this exact call was applied. Read the current state for its result." } });
 
 const UNKNOWN_API_OUTCOME = { ok: false, status: null, error: "api_outcome_unknown", outcome: "unknown",
   guidance: "An earlier attempt of this operation may already have applied. Read the current state, and do not repeat the change if it is already there. Independent work and reads remain available." };
@@ -77,6 +84,7 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
     ne(heartbeatRuns.id, input.runId),
     or(inArray(heartbeatRuns.id, [...ancestry]),
       sql`${heartbeatRuns.createdAt} < (select created_at from heartbeat_runs where id = ${input.runId})`)));
+  const closedRuns = await restrictedRunIds(db, sources.filter((source) => ancestry.has(source.id)).map((source) => source.id));
   let completed: Record<string, unknown> | null = null;
   for (const source of sources) {
     for (const [callKey, value] of Object.entries(record(source.result?.apiToolReceipts))) {
@@ -89,9 +97,7 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
         const settlement = await settleUnknownApiReceipt(db, input, source, callKey);
         if (settlement === "fenced") return { state: "pending", result: UNKNOWN_API_OUTCOME };
         if (typeof settlement === "object" && ancestry.has(source.id) && receipt.digest === input.digest) {
-          completed = { digest: receipt.digest, operationId: receipt.operationId, state: "completed",
-            result: { ok: true, status: settlement.status, operationId: receipt.operationId, outcome: "applied",
-              guidance: "An earlier attempt of this exact call was applied. Read the current state for its result." } };
+          completed = appliedReceipt(receipt, settlement.status);
         }
         continue;
       }
@@ -103,7 +109,9 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
       if (result.ok !== true) return { state: "pending", result: UNKNOWN_API_OUTCOME };
       // Successful effects belong to their original intent, not every later
       // request on this task. Uncertain effects above retain their wider fence.
-      if (ancestry.has(source.id) && receipt.digest === input.digest) completed = receipt;
+      if (ancestry.has(source.id) && receipt.digest === input.digest) {
+        completed = closedRuns.has(source.id) ? appliedReceipt(receipt, result.status) : receipt;
+      }
     }
   }
   return completed;
