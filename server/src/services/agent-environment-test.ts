@@ -8,9 +8,10 @@ import { and, eq } from "drizzle-orm";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { AdapterEnvironmentCheck, AdapterEnvironmentTestContext, AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import { parseObject } from "@paperclipai/adapter-utils/server-utils";
-import { aiRoutingHarness, ADAPTER_AUTH_MISSING_CHECK_CODE, AI_CONNECTION_CAPABILITIES, type AiConnectionBinding } from "@paperclipai/shared";
-import { requireServerAdapter } from "../adapters/index.js";
+import { isUuidLike, aiRoutingHarness, ADAPTER_AUTH_MISSING_CHECK_CODE, AI_CONNECTION_CAPABILITIES, type AiConnectionBinding } from "@paperclipai/shared";
+import { getServerAdapter, requireServerAdapter } from "../adapters/index.js";
 import { forbidden, HttpError, unprocessable } from "../errors.js";
+import { logger } from "../middleware/logger.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { environmentService } from "./environments.js";
@@ -39,6 +40,9 @@ function finishManagedConnectionTest(adapterType: string, context: AdapterEnviro
     : check);
   return { ...result, checks, status: checks.some(check => check.level === "error") ? "fail" : checks.some(check => check.level === "warn") ? "warn" : "pass" };
 }
+
+/** How long an adapter may take to name the environment where an agent works. */
+export const WORK_ENVIRONMENT_ANSWER_TIMEOUT_MS = 30_000;
 
 export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: PluginWorkerManager) {
   const instanceSettings = instanceSettingsService(db);
@@ -69,6 +73,61 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   }
 
   /**
+   * The environment a check of this agent must run in. An adapter can send an
+   * agent's runs to another machine while the agent stays on the local
+   * environment; looking for the harness on the server would then reject an
+   * agent that can work, or accept one that cannot. Such an adapter names the
+   * real environment, exactly as managed-sandbox-only mode redirects a local
+   * test. Every other case returns the requested environment unchanged.
+   *
+   * Fails closed: when the adapter cannot answer, or names an environment this
+   * company cannot use, the check does not run on the server instead.
+   */
+  async function resolveAdapterWorkEnvironmentId(input: {
+    agentId?: string;
+    companyId: string;
+    adapterType: string;
+    environmentId: string | null;
+  }): Promise<string | null> {
+    if (!input.agentId) return input.environmentId;
+    const resolveWorkEnvironment = getServerAdapter(input.adapterType).resolveVerificationEnvironment;
+    if (!resolveWorkEnvironment) return input.environmentId;
+    if (input.environmentId) {
+      const requested = await environmentsSvc.getById(input.environmentId);
+      if (requested?.driver !== "local") return input.environmentId;
+    }
+    // The managed sandbox redirect wins: a real run never leaves it.
+    if ((await instanceSettings.getExperimental()).enableManagedSandboxOnly === true) return input.environmentId;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // Agent setup waits for this answer: without a limit, one adapter that
+      // never answers would hold back the setup of every other agent.
+      const answer = await Promise.race([
+        resolveWorkEnvironment({
+          companyId: input.companyId, agentId: input.agentId, environmentId: input.environmentId,
+        }),
+        new Promise<never>((_resolve, reject) => {
+          deadline = setTimeout(() => reject(new Error("The adapter did not answer in time")), WORK_ENVIRONMENT_ANSWER_TIMEOUT_MS);
+        }),
+      ]);
+      if (answer === null) return input.environmentId;
+      const workEnvironmentId = asRecord(answer)?.environmentId;
+      if (typeof workEnvironmentId !== "string" || !isUuidLike(workEnvironmentId)) throw new Error("The adapter returned no environment id");
+      await assertAdapterTestEnvironmentForCompany(input.companyId, workEnvironmentId, input.adapterType);
+      const work = await environmentsSvc.getById(workEnvironmentId);
+      if (!work || work.driver === "local") throw new Error("The adapter did not name a remote environment");
+      return work.id;
+    } catch (cause) {
+      logger.warn({ err: cause, companyId: input.companyId, agentId: input.agentId, adapterType: input.adapterType },
+        "Adapter did not name a usable environment for this agent's check");
+      throw Object.assign(new Error("The environment where this agent works could not be determined", { cause }),
+        { code: "test_environment_unavailable" });
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
+  /**
    * Resolve the execution target the adapter should run its test probes against.
    *
    * - No environmentId / local environment → returns a local target so the
@@ -89,6 +148,8 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     companyId: string;
     adapterType: string;
     environmentId: string | null;
+    /** The caller already applied resolveAdapterWorkEnvironmentId. */
+    workEnvironmentResolved?: boolean;
   }): Promise<{
     executionTarget: AdapterExecutionTarget | null;
     environmentName: string | null;
@@ -98,7 +159,27 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   }> {
     const noopRelease = async () => {};
 
-    if (!input.environmentId) {
+    let environmentId: string | null;
+    try {
+      environmentId = input.workEnvironmentResolved ? input.environmentId : await resolveAdapterWorkEnvironmentId(input);
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code !== "test_environment_unavailable") throw error;
+      return {
+        executionTarget: null,
+        environmentName: null,
+        fallbackChecks: [
+          {
+            code: "adapter_work_environment_unavailable",
+            level: "error",
+            message: "The adapter runs this agent on another machine, but that environment could not be determined. The test did not run.",
+            hint: "Check the adapter's settings and the environment it uses, then test again.",
+          },
+        ],
+        release: noopRelease,
+      };
+    }
+
+    if (!environmentId) {
       return {
         executionTarget: null,
         environmentName: null,
@@ -107,7 +188,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       };
     }
 
-    const requestedEnvironment = await environmentsSvc.getById(input.environmentId);
+    const requestedEnvironment = await environmentsSvc.getById(environmentId);
     if (!requestedEnvironment) {
       return {
         executionTarget: null,
@@ -670,5 +751,5 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   }
 
 
-  return { resolveAdapterTestEnvironmentId, resolveAdapterTestExecutionContext, assertAdapterTestEnvironmentForCompany, assertAdapterTestEnvironmentBinding, testManagedEnvironment };
+  return { resolveAdapterTestEnvironmentId, resolveAdapterWorkEnvironmentId, resolveAdapterTestExecutionContext, assertAdapterTestEnvironmentForCompany, assertAdapterTestEnvironmentBinding, testManagedEnvironment };
 }

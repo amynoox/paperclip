@@ -563,6 +563,17 @@ export interface ServerAdapterModule {
     defaultEnvironmentId: string | null;
     config: Record<string, unknown>; context: Record<string, unknown>;
   }) => Promise<AdapterTaskInteractionWait | null>;
+  /** Names the environment this agent's runs really use when the adapter sends
+   * them away from the server although the agent is set to the local environment.
+   * Setup and the Test button then check the harness there instead of on the
+   * server. `environmentId` is the local environment that would be tested, or
+   * null for the server itself. Null means the agent runs on the server. An
+   * error, an unusable answer or no answer within 30 seconds fails the check;
+   * it never falls back to the server. Only for a type whose agents can use SSH
+   * or sandbox environments. Read-only: reserves nothing, starts no provider. */
+  resolveVerificationEnvironment?: (input: {
+    companyId: string; agentId: string; environmentId: string | null;
+  }) => Promise<{ environmentId: string } | null>;
   execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult>;
   testEnvironment(ctx: AdapterEnvironmentTestContext): Promise<AdapterEnvironmentTestResult>;
   acp?: AcpTargetDescriptor;
