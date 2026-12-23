@@ -10838,6 +10838,29 @@
         "ui/src/lib/attention-obligations.ts",
         "ui/src/lib/attention.ts"
       ]
+    },
+    {
+      "id": "STUDIO-0195",
+      "title": "A deletion whose remote stop nothing can prove is retried once an hour",
+      "status": "implemented-locally-validated-not-deployed",
+      "problem": "A deleted agent leaves terminating only when each of its cancelled runs on a remote machine has a proof that the remote process stopped. When the machine left the fleet, nothing can bring that proof any more. The deletion was retried for ever at the usual pace, and each pass read the whole run history of the agent again.",
+      "reason": "A deletion that cannot finish must not cost work on the server for ever.",
+      "observedOnUpstream": "v2026.1214.0",
+      "owner": "studio",
+      "origin": "Studio fork only.",
+      "paths": [
+        "server/src/modules/agent-lifecycle/__tests__/unconfirmed-stop-retries.test.ts",
+        "server/src/modules/agent-lifecycle/adapters/postgres.ts"
+      ],
+      "commits": [
+        "77913467fa5c623381bee560a5ba826cb3c1d316",
+        "99caf9b0b9dd57652c604b4af36dc52ff1b9d3a9"
+      ],
+      "validation": "The new tests and three test files around the lifecycle: 160 tests passed, 0 failed, 8 of them new. With the slow pace set back to one minute, the tests of the slow pace fail. Type check: 0 errors. Not tried on a running instance.",
+      "migration": "None. The lifecycle operation, an existing JSON column, gains an optional unconfirmedStopPasses.",
+      "rollback": "Revert the commits and rebuild. An unconfirmedStopPasses already written is ignored, and the deletion is retried at the usual pace again.",
+      "retireWhen": "When the official version ends, or slows, a deletion whose remote stop can never be proven.",
+      "recordNote": "Only the cost falls. The agent stays in terminating, and nobody is told yet. A pause, another reason to wait and an error keep their pace. A deletion asked again, or a Retry, starts a pass at once and goes back to the usual pace. A proof that arrives by another path is noticed at the next pass, at most one hour later."
     }
   ]
 }
