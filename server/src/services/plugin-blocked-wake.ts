@@ -4,8 +4,10 @@
 // (plugin-host-services.ts, requestWakeup and requestWakeups) and at the two doors of the queue (heartbeat/queue.ts,
 // admission and the start of the run). The worker router needs one way through: it tells the maintenance issue that
 // a machine was lent to it, and it carries to the role that holds a machine the request to lend it and its return;
-// the role's issue may be the one that waits on the maintenance issue. This is a RIGHT of that one plugin, and it is
-// narrow. A wake passes when, and only when:
+// the role's issue may be the one that waits on the maintenance issue. STUDIO-0187: it also asks a host of a co-op
+// test to give its machine back when the guests find none left, and tells it when that is over; the host's issue may be
+// the one that waits on its guest's issue. This is a RIGHT of that one plugin, and it is narrow. A wake passes when,
+// and only when:
 // - its reason is in a closed list (PLUGIN_BLOCKED_ISSUE_WAKE_REASONS, packages/shared);
 // - the plugin that asks is the worker router, by its key (PLUGIN_BLOCKED_ISSUE_WAKE_PLUGIN_KEYS), and its manifest
 //   declares `blockedIssueWakeups: true` (it holds `issues.wakeup`, as for any wake);
