@@ -26,6 +26,10 @@ import { readPluginBlockedWake } from "../modules/run-dispatch/domain/wake-conte
 const MACHINE_LENT = "worker_router_machine_lent";
 const LOAN_REQUESTED = "worker_router_loan_requested";
 const LOAN_RETURNED = "worker_router_loan_returned";
+// STUDIO-0187: a host of a co-op test is asked to give its machine back, and is told when it may ask for one again.
+const YIELD_REQUESTED = "worker_router_yield_requested";
+const YIELD_OVER = "worker_router_yield_over";
+const ROUTER_REASONS = [MACHINE_LENT, LOAN_REQUESTED, LOAN_RETURNED, YIELD_REQUESTED, YIELD_OVER];
 const ORDINARY = "worker_router_group_ready";
 const REFUSED = "Issue is blocked by unresolved blockers";
 const ROUTER_KEY = "amynoox.worker-router";
@@ -36,9 +40,9 @@ describe("a plugin's wake on a blocked issue: the list, the declaration, the mar
   const baseManifest = { id: "studio.worker-router-fixture", apiVersion: 1, version: "0.1.0", displayName: "Fixture router",
     description: "Fixture", author: "Tests", categories: ["connector"], capabilities: ["issues.wakeup"], entrypoints: { worker: "worker.js" } };
 
-  it("the right is two closed lists: one plugin, the worker router by its key, and three reasons, the router's own", () => {
+  it("the right is two closed lists: one plugin, the worker router by its key, and five reasons, the router's own", () => {
     expect([...PLUGIN_BLOCKED_ISSUE_WAKE_PLUGIN_KEYS]).toEqual([ROUTER_KEY]);
-    expect([...PLUGIN_BLOCKED_ISSUE_WAKE_REASONS]).toEqual([MACHINE_LENT, LOAN_REQUESTED, LOAN_RETURNED]);
+    expect([...PLUGIN_BLOCKED_ISSUE_WAKE_REASONS]).toEqual(ROUTER_REASONS);
     // The plugin holds the right by its key AND its declaration: neither alone.
     expect(holdsBlockedIssueWakeRight({ pluginKey: ROUTER_KEY, manifest: { blockedIssueWakeups: true } })).toBe(true);
     expect(holdsBlockedIssueWakeRight({ pluginKey: OTHER_PLUGIN_KEY, manifest: { blockedIssueWakeups: true } })).toBe(false);
@@ -68,7 +72,7 @@ describe("a plugin's wake on a blocked issue: the list, the declaration, the mar
 
   it("the plugin's door writes the mark only for a listed reason and the plugin that holds the right", () => {
     const router = { pluginId: "p1", pluginKey: ROUTER_KEY, manifest: { blockedIssueWakeups: true } };
-    for (const reason of [MACHINE_LENT, LOAN_REQUESTED, LOAN_RETURNED]) {
+    for (const reason of ROUTER_REASONS) {
       expect(pluginBlockedWakeMark({ ...router, reason })).toEqual({ pluginId: "p1", reason });
     }
     expect(pluginBlockedWakeMark({ ...router, reason: ORDINARY })).toBeNull();
@@ -206,7 +210,7 @@ vi.setConfig({ testTimeout: 120_000 });
     });
   };
 
-  it.each([MACHINE_LENT, LOAN_REQUESTED, LOAN_RETURNED])("the router's wake `%s` starts the assignee's run on the blocked issue, in the bounded mode; it lifts no blocker, changes no status, and wakes no other issue", async (reason) => {
+  it.each(ROUTER_REASONS)("the router's wake `%s` starts the assignee's run on the blocked issue, in the bounded mode; it lifts no blocker, changes no status, and wakes no other issue", async (reason) => {
     const f = await seed();
     // Another issue of the same role waits on the same blocker: it is not named by the wake.
     const otherIssueId = randomUUID();
@@ -227,6 +231,42 @@ vi.setConfig({ testTimeout: 120_000 });
     expect(launchesOf(otherIssueId)).toHaveLength(0);
     expect(await runsOf(f, otherIssueId)).toHaveLength(0);
     expect(await issueOf(otherIssueId)).toMatchObject({ status: "blocked" });
+  });
+
+  it("a co-op host whose issue waits on its own guest's issue: asked to give its machine back, then told that the guest was served, it runs both times and still waits on the guest", async () => {
+    // STUDIO-0187: here the blocker is the guest's issue, and the guest is the one that waits for the host's machine.
+    const f = await seed();
+    const hostStillWaits = async () => {
+      expect(await issueOf(f.issueId)).toMatchObject({ status: "blocked", assigneeAgentId: f.agentId });
+      expect(await issueOf(f.blockerId)).toMatchObject({ status: "todo", assigneeAgentId: f.otherAgentId });
+      expect(await db.select().from(issueRelations).where(and(eq(issueRelations.issueId, f.blockerId), eq(issueRelations.relatedIssueId, f.issueId)))).toHaveLength(1);
+    };
+    for (const [index, reason] of [YIELD_REQUESTED, YIELD_OVER].entries()) {
+      await f.services.issues.requestWakeup({ issueId: f.issueId, companyId: f.companyId, reason });
+      const own = await started(f, index + 1);
+      expect(own).toHaveLength(index + 1);
+      expect(own[index]!.context).toMatchObject({ wakeReason: reason, dependencyBlockedInteraction: true, unresolvedBlockerIssueIds: [f.blockerId] });
+      await hostStillWaits();
+    }
+    expect((await runsOf(f)).map((run) => run.status)).toEqual(["succeeded", "succeeded"]);
+    // The guest's role was not woken by either of them.
+    expect(launchesOf(f.blockerId)).toHaveLength(0);
+    // A near name is no listed reason.
+    for (const reason of ["worker_router_yield", "worker_router_yield_other"]) {
+      await expect(f.services.issues.requestWakeup({ issueId: f.issueId, companyId: f.companyId, reason }), reason).rejects.toThrow(REFUSED);
+    }
+  });
+
+  it("the same reason comes twice on one blocked issue, each time with its own idempotency key: two runs, and the issue still waits on its blocker", async () => {
+    const f = await seed();
+    for (const turn of [1, 2]) {
+      await f.services.issues.requestWakeup({ issueId: f.issueId, companyId: f.companyId, reason: YIELD_OVER, idempotencyKey: `yield-over:${turn}` });
+      const own = await started(f, turn);
+      expect(own).toHaveLength(turn);
+      expect(own[turn - 1]!.context).toMatchObject({ wakeReason: YIELD_OVER, dependencyBlockedInteraction: true, unresolvedBlockerIssueIds: [f.blockerId] });
+    }
+    expect((await runsOf(f)).map((run) => run.status)).toEqual(["succeeded", "succeeded"]);
+    expect(await issueOf(f.issueId)).toMatchObject({ status: "blocked", assigneeAgentId: f.agentId });
   });
 
   it("the wake carries fixed data only: a text the plugin passes as its source does not reach the run", async () => {
@@ -286,10 +326,12 @@ vi.setConfig({ testTimeout: 120_000 });
 
   it.each(["backlog", "done", "cancelled"])("an issue that is `%s` stays refused, with a listed reason and the declaration", async (status) => {
     const f = await seed({ issueStatus: status });
-    await expect(f.services.issues.requestWakeup({ issueId: f.issueId, companyId: f.companyId, reason: LOAN_REQUESTED }))
-      .rejects.toThrow(`Issue is not wakeable in status: ${status}`);
-    await expect(f.services.issues.requestWakeups({ issueIds: [f.issueId], companyId: f.companyId, reason: LOAN_REQUESTED }))
-      .rejects.toThrow(`Issue is not wakeable in status: ${status}`);
+    for (const reason of PLUGIN_BLOCKED_ISSUE_WAKE_REASONS) {
+      await expect(f.services.issues.requestWakeup({ issueId: f.issueId, companyId: f.companyId, reason }), reason)
+        .rejects.toThrow(`Issue is not wakeable in status: ${status}`);
+      await expect(f.services.issues.requestWakeups({ issueIds: [f.issueId], companyId: f.companyId, reason }), reason)
+        .rejects.toThrow(`Issue is not wakeable in status: ${status}`);
+    }
     await held(f);
   });
 
