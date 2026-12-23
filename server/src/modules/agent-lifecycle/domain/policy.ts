@@ -60,6 +60,20 @@ export function isLifecycleWorkPending(state: AgentLifecycleState): boolean {
   return ["preparing", "verifying", "pausing", "resuming", "terminating", "cleaning_up"].includes(state);
 }
 
+function isPreparation(state: string) {
+  return state === "preparing" || state === "verifying";
+}
+
+/** STUDIO-0193: one stay in preparation keeps its first date, so a retry or a saved configuration does not restart it. */
+export function preparationStartedAt(
+  previous: { lifecycleState: string; lifecycleOperation?: { startedAt?: string } | null },
+  next: string,
+  now = new Date(),
+): string | undefined {
+  if (!isPreparation(next)) return undefined;
+  return (isPreparation(previous.lifecycleState) ? previous.lifecycleOperation?.startedAt : undefined) ?? now.toISOString();
+}
+
 export function assertAgentPurgeAllowed(agent: { lifecycleState: string }) {
   if (!["terminated", "rejected"].includes(agent.lifecycleState)) {
     throw new AgentLifecycleConflict("Complete termination before deleting the agent");

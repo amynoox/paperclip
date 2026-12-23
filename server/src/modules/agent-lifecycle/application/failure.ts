@@ -1,4 +1,5 @@
 import { readAiConnectionConfigurationFailure } from "../../../lib/ai-connection-configuration-failure.js";
+import { environmentAccessFailureText, readEnvironmentAccessFailure } from "../../../lib/environment-access-failure.js";
 import type { LifecycleFailure } from "./ports.js";
 
 // Only fixed text may leave this boundary. Provider errors can contain secrets.
@@ -43,7 +44,8 @@ export function lifecycleFailureCode(error: unknown): string | undefined {
   if (selectionFailure) return selectionFailure;
   const candidate = error as { code?: unknown; cause?: { code?: unknown } } | null;
   return [candidate?.code, candidate?.cause?.code].find((code): code is string =>
-    typeof code === "string" && (Object.hasOwn(reasons, code) || transientCodes.has(code)));
+    typeof code === "string" && (Object.hasOwn(reasons, code) || transientCodes.has(code)))
+    ?? (readEnvironmentAccessFailure(error) ? "environment_access_failed" : undefined);
 }
 
 export function lifecycleFailureMessage(context: LifecycleFailure, error: unknown): string {
@@ -58,7 +60,9 @@ export function lifecycleFailureMessage(context: LifecycleFailure, error: unknow
     : ["save_plugins", "complete_host", "complete_plugin", "transition"].includes(context.stage)
       ? `${phase}: saving progress` : phase;
   const code = lifecycleFailureCode(error);
-  const reason = code && Object.hasOwn(connectionReasons, code) ? connectionReasons[code as keyof typeof connectionReasons]
+  const environmentFailure = readEnvironmentAccessFailure(error);
+  const reason = environmentFailure ? environmentAccessFailureText(environmentFailure)
+    : code && Object.hasOwn(connectionReasons, code) ? connectionReasons[code as keyof typeof connectionReasons]
     : code && Object.hasOwn(reasons, code) ? reasons[code as keyof typeof reasons]
     : "Paperclip could not complete this step. It will retry automatically. If this continues, contact your instance administrator.";
   return `${step} failed. ${reason}${lifecycleVerificationNeedsRetry(context, error)

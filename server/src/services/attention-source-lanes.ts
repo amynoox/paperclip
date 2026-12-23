@@ -32,6 +32,7 @@ import type { AttentionReadTiming } from "./attention-read-timing.js";
 import {
   ATTENTION_AGENT_ERROR_STATUS,
   HUMAN_RECOVERY_OWNER_TYPES,
+  agentVerificationStuckCondition,
   collapsePendingConfirmationsToNewest,
   listFailedRunsWithNewerRun,
   loadNewestSettledConfirmationAt,
@@ -553,6 +554,7 @@ async function loadBudgetIncidentLane(options: AttentionSourceLaneOptions) {
 function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
   const { readDb, companyId, includeAllSources, timing } = options;
   if (!includeAllSources) return Promise.resolve([]);
+  const verificationStuck = agentVerificationStuckCondition();
   return timing.time("lane_errored_agents", () =>
     readDb
       .select({
@@ -562,6 +564,10 @@ function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
         role: agents.role,
         status: agents.status,
         errorReason: agents.errorReason,
+        verificationStuck,
+        lifecycleState: agents.lifecycleState,
+        lifecycleError: agents.lifecycleError,
+        lifecycleOperation: agents.lifecycleOperation,
         lastRunId: agentRuntimeState.lastRunId,
         lastError: agentRuntimeState.lastError,
         createdAt: agents.createdAt,
@@ -569,7 +575,7 @@ function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
       })
       .from(agents)
       .leftJoin(agentRuntimeState, and(eq(agentRuntimeState.agentId, agents.id), eq(agentRuntimeState.companyId, companyId)))
-      .where(and(eq(agents.companyId, companyId), eq(agents.status, ATTENTION_AGENT_ERROR_STATUS)))
+      .where(and(eq(agents.companyId, companyId), or(eq(agents.status, ATTENTION_AGENT_ERROR_STATUS), verificationStuck)))
       .orderBy(desc(agents.updatedAt), desc(agents.id)),
   );
 }

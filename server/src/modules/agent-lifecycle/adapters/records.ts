@@ -63,8 +63,8 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
           pauseReason: holds[0] ?? null,
           pausedAt: holds.length ? new Date() : null,
           lifecycleOperation: joinsPreparation
-            ? { ...setup.lifecycleOperation!, retryAt: undefined, responsibleUserId }
-            : { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0, resumeState: "preparing" as const, responsibleUserId },
+            ? { ...setup.lifecycleOperation!, startedAt: new Date().toISOString(), retryAt: undefined, responsibleUserId }
+            : { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0, startedAt: new Date().toISOString(), resumeState: "preparing" as const, responsibleUserId },
           status: createdStatus,
           companyId,
         };

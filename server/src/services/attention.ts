@@ -1,5 +1,5 @@
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
-import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
+import { agentErrorAlertKey, agentPreparationStartedAt, agentVerificationAlertKey, ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { and, asc, eq, inArray, isNull, notInArray, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -2365,13 +2365,56 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
 
         const knownLimitRuns = new Set(collected.flatMap(item => item.providerLimit ? [item.providerLimit.runId] : []));
-        const unresolvedErrors = erroredAgents.flatMap(agent => agent.lastRunId && !knownLimitRuns.has(agent.lastRunId)
+        const unresolvedErrors = erroredAgents.flatMap(agent => !agent.verificationStuck && agent.lastRunId && !knownLimitRuns.has(agent.lastRunId)
           ? [agent.lastRunId] : []);
         for (const run of await recoveredProviderRuns(readDb, companyId, unresolvedErrors, readCondition)) knownLimitRuns.add(run.id);
         for (const agent of erroredAgents) {
+          if (agent.verificationStuck) {
+            // STUDIO-0193: one row per agent, dated from the start of this preparation so that its retries do not renew it.
+            const since = agentPreparationStartedAt(agent);
+            const reason = agent.lifecycleError
+              ?? `The agent is still ${agent.lifecycleState === "preparing" ? "being prepared" : "being verified"} and is not ready to work.`;
+            add(createItem({
+              companyId,
+              sourceKind: "agent_error_alert",
+              subject: {
+                kind: "agent",
+                id: agent.id,
+                companyId,
+                title: agent.name,
+                identifier: null,
+                status: agent.status,
+                href: `/${prefix}/agents/${agent.id}`,
+                metadata: { role: agent.role, errorReason: reason },
+              },
+              whyNow: "Agent cannot finish its verification and does no work until it does.",
+              decisionVerbs: decisionVerbs(
+                { id: "inspect", label: "Inspect", description: "Inspect the agent's verification." },
+              ),
+              inlineResolvable: false,
+              entryRule: "agents.lifecycle_state in ('preparing','verifying') without a hold beyond the threshold",
+              exitRule: "Agent becomes ready, is put on hold, or the row is dismissed.",
+              dedupKey: agentVerificationAlertKey(agent.id),
+              severity: "high",
+              activityAt: toIso(since),
+              createdAt: toIso(agent.createdAt),
+              updatedAt: toIso(since),
+              relatedIssue: null,
+              detail: {
+                kind: "agent_error",
+                agentName: agent.name,
+                failureReasonExcerpt: excerpt(reason),
+                images: [],
+              },
+            }), { issueId: null, companyScoped: true }, {
+              content: { verificationSince: toIso(since) },
+              since,
+            });
+            continue;
+          }
           if (agent.lastRunId && knownLimitRuns.has(agent.lastRunId) && agent.lastError && agent.errorReason
             && (agent.errorReason === agent.lastError || agent.errorReason === agent.lastError.slice(0, 499) + "…")) continue;
-          const dedupKey = `agent_error:${agent.id}`;
+          const dedupKey = agentErrorAlertKey(agent.id);
           add(createItem({
             companyId,
             sourceKind: "agent_error_alert",

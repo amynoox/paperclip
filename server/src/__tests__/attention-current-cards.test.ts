@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
+  decisionRetention,
   activityLog,
   agents,
   agentWakeupRequests,
@@ -267,6 +268,60 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     expect(await errors()).toHaveLength(0);
     await db.update(agents).set({ errorReason: "Different failure" }).where(eq(agents.id, workerId));
     expect(await errors()).toHaveLength(1);
+  });
+
+  it("shows one row for an agent that cannot finish its verification, and drops it by itself", async () => {
+    const { companyId, workerId } = await seedCompany();
+    const since = new Date(Date.now() - 60 * 60_000);
+    const operation = { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 40, resumeState: "ready" as const };
+    const put = (patch: Partial<typeof agents.$inferInsert>) => db.update(agents).set(patch).where(eq(agents.id, workerId));
+    const rows = async (view: AttentionFeedView = "company") =>
+      (await list(companyId, SCOTT, view)).filter(item => item.sourceKind === "agent_error_alert");
+    const stuck = { status: "paused", lifecycleState: "verifying", lifecycleHolds: [], pauseReason: null,
+      lifecycleError: "The machine did not answer in time.", lifecycleOperation: { ...operation, startedAt: since.toISOString() } } as const;
+
+    await put({ ...stuck, lifecycleHolds: [], lifecycleOperation: { ...operation, startedAt: new Date().toISOString() } });
+    expect(await rows()).toHaveLength(0);
+    await put(stuck as never);
+    const [first, ...others] = await rows();
+    expect(others).toHaveLength(0);
+    expect(first).toMatchObject({ severity: "high", activityAt: since.toISOString(), subject: { id: workerId } });
+    expect(first!.detail).toMatchObject({ kind: "agent_error", failureReasonExcerpt: "The machine did not answer in time." });
+
+    // The summary, read before the feed, treats an archive the same way: one made before the alert is ignored.
+    const count = async () => (await attentionService(db).summary(companyId, { userId: SCOTT })).countsBySourceKind.agent_error_alert;
+    const archive = (at: Date) => db.update(decisionRetention).set({ archivedAt: at, archivedReason: "manual_verification" })
+      .where(and(eq(decisionRetention.companyId, companyId), eq(decisionRetention.sourceId, workerId)));
+    await archive(new Date(since.getTime() + 60_000));
+    expect(await count()).toBe(1);
+    expect((await rows()).map(row => row.archivedAt ?? null)).toEqual([null]);
+    await archive(new Date());
+    expect(await count()).toBe((await rows()).filter(row => !row.archivedAt).length);
+    expect(await count()).toBe(0);
+    await db.delete(decisionRetention).where(eq(decisionRetention.companyId, companyId));
+
+    // A later try writes the agent again: the row keeps its date.
+    await put({ updatedAt: new Date(), lifecycleOperation: { ...operation, attempts: 41, startedAt: since.toISOString() } });
+    expect((await rows()).map(row => row.activityAt)).toEqual([since.toISOString()]);
+    // An agent in error as well still has one row.
+    await put({ status: "error", errorReason: "Older failure" });
+    expect(await rows()).toHaveLength(1);
+
+    await put({ lifecycleOperation: { ...operation, startedAt: since.toISOString(), waitingForSignal: true }, status: "paused" });
+    expect(await rows()).toHaveLength(0);
+    // Parked before the date existed: its last write counts.
+    await put({ updatedAt: since, lifecycleOperation: { ...operation, retryRequired: true } });
+    expect(await rows()).toHaveLength(1);
+    await put({ pauseReason: "setup" });
+    expect(await rows()).toHaveLength(0);
+    await put({ pauseReason: null });
+    await db.update(companies).set({ status: "paused" }).where(eq(companies.id, companyId));
+    expect(await rows()).toHaveLength(0);
+    await db.update(companies).set({ status: "active" }).where(eq(companies.id, companyId));
+    expect(await rows()).toHaveLength(1);
+
+    await put({ lifecycleState: "ready", status: "idle", lifecycleOperation: null, lifecycleError: null });
+    expect(await rows()).toHaveLength(0);
   });
 
   it("keeps unverified quota retries task-scoped through archive, exhaustion, and recovery", async () => {
