@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { agents, agentApiKeys, companies, budgetPolicies, type Db } from "@paperclipai/db";
 import type { AgentLifecycleOperation } from "@paperclipai/shared";
-import { AgentLifecycleConflict, canConfigureAgentConnection, compatibilityStatus, isLifecycleWorkPending, transition, type LifecycleCommand } from "../domain/policy.js";
+import { AgentLifecycleConflict, canConfigureAgentConnection, compatibilityStatus, isLifecycleWorkPending, preparationStartedAt, transition, type LifecycleCommand } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
 import type { LifecycleStore } from "../application/ports.js";
 
@@ -210,6 +210,7 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
   const operation: AgentLifecycleOperation = {
     responsibleUserId: agent.lifecycleOperation?.responsibleUserId,
     id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0,
+    startedAt: preparationStartedAt(agent, next),
     resumeState: next === "pausing"
       ? agent.lifecycleState === "preparing" || agent.lifecycleState === "verifying" ? agent.lifecycleState : agent.lifecycleOperation?.resumeState ?? "ready"
       : agent.lifecycleOperation?.resumeState,
@@ -333,7 +334,8 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
     async defer(agent, owner, error, now, options) {
       if (options?.waitForSignal && agent.lifecycleState === "verifying") {
         const rows = await db.update(agents).set({ lifecycleError: null,
-          lifecycleOperation: sql`(${agents.lifecycleOperation} - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'retryAt' - 'waitingForSignal' - 'recheckRequested')
+          // STUDIO-0193: a wait for the host's signal is deliberate, so the stay is dated again from the next try.
+          lifecycleOperation: sql`(${agents.lifecycleOperation} - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'retryAt' - 'waitingForSignal' - 'recheckRequested' - 'startedAt')
             || case when coalesce(${agents.lifecycleOperation}->>'recheckRequested', 'false') = 'true'
               then '{}'::jsonb else '{"waitingForSignal":true}'::jsonb end`,
           updatedAt: now,
@@ -356,7 +358,9 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
             then ${agents.lifecycleOperation} - 'verificationFailures' else ${agents.lifecycleOperation} end)
           - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'retryAt' - 'retryRequired' - 'waitingForSignal' - 'recheckRequested')
           || case when coalesce(${agents.lifecycleOperation}->>'recheckRequested', 'false') = 'true'
-            then '{}'::jsonb else ${JSON.stringify(retry)}::jsonb end`,
+            then '{}'::jsonb else ${JSON.stringify(retry)}::jsonb end
+          || case when ${agents.lifecycleOperation}->>'startedAt' is null and ${agents.lifecycleState} in ('preparing', 'verifying')
+            then ${JSON.stringify({ startedAt: now.toISOString() })}::jsonb else '{}'::jsonb end`,
         updatedAt: now,
       }).where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, agent.lifecycleVersion),
         sql`${agents.lifecycleOperation}->>'leaseOwner' = ${owner}`)).returning({ id: agents.id });

@@ -1,5 +1,6 @@
 import { managedAiHomeEnvironment } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
 export { managedAiSessionFingerprintConfig } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
+import { classifyEnvironmentCheckError, classifyEnvironmentCheckResult, recordEnvironmentAccessFailure } from "../lib/environment-access-failure.js";
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import type { ManagedAiCredentialWritebackBinding } from "./managed-ai-credential-writeback.js";
 import { OPENROUTER_ATTRIBUTION_HEADERS, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
@@ -147,6 +148,7 @@ export async function assertManagedAiProjectAuth(
   }
   if (target?.kind === "remote" && files.length) {
     // Only inspect for conflicting keys; never return configuration or credential values.
+    const transport = target.transport;
     const result = await runAdapterExecutionTargetProcess(
       `ai-auth-check-${Date.now()}`,
       target,
@@ -192,13 +194,16 @@ done`,
         graceSec: 1,
         onLog: async () => {},
       },
-    );
+    ).catch((error: unknown) => {
+      if (transport === "ssh" && error instanceof Error) recordEnvironmentAccessFailure(error, classifyEnvironmentCheckError(error));
+      throw error;
+    });
     if (result.exitCode === 42) throw projectAuthConflict(files);
     // The check fails closed, but an unfinished check is not a found conflict.
     if (result.exitCode !== 0)
-      throw new Error(
+      throw recordEnvironmentAccessFailure(new Error(
         `Paperclip could not check the environment's project authentication settings (${result.timedOut ? "timed out" : `exit ${result.exitCode ?? result.signal ?? "unknown"}`}). The run did not start; it can be retried.`,
-      );
+      ), classifyEnvironmentCheckResult(transport, result));
     return;
   }
   let directory =

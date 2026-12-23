@@ -1,5 +1,6 @@
 import { connectionIntentService } from "./connection-intents.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
+import { nameEnvironmentAccessFailure } from "../lib/environment-access-failure.js";
 import { logger } from "../middleware/logger.js";
 import { createHmac } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
@@ -259,6 +260,9 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       if (verifiedDigest) await db.update(agents).set({ harnessVerifiedDigest: verifiedDigest, harnessVerifiedAt: new Date() })
         .where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)));
       return "complete";
+    } catch (error) {
+      nameEnvironmentAccessFailure(error, target.environmentName, target.executionTarget);
+      throw error;
     } finally { await target.release(status); }
   }
   return { async verify(snapshot: LifecycleAgent) {

@@ -2,6 +2,7 @@ import { and, eq, gte, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { decisionRetention, decisionTriage, type Db } from "@paperclipai/db";
 import type { AttentionItem, AttentionSourceKind } from "@paperclipai/shared";
+import { agentAlertArchiveIsStale } from "./attention-source-eligibility.js";
 import {
   createIssueReviewPathClassifier,
   type IssueLivenessAgentInput,
@@ -216,8 +217,9 @@ function sourceKey(sourceKind: string, sourceId: string) {
  * Summary counts and task ids only depend on two persisted triage/retention
  * facts: whether an item is archived (`decision_retention.archived_at IS NOT NULL`)
  * and whether it is currently snoozed (`decision_triage.snoozed_until > now`).
- * `decisionRetentionService.syncItems` never sets `archived_at`, so reading
- * those two index-backed conditions directly produces identical counts while
+ * `decisionRetentionService.syncItems` never sets `archived_at`, and it clears
+ * it only when `agentAlertArchiveIsStale` holds, which this read applies too. So
+ * those two index-backed conditions produce identical counts while
  * performing zero write transactions, zero `FOR UPDATE` locks, and zero
  * `decision_queues` / `decision_retention` mutations.
  */
@@ -247,6 +249,7 @@ export async function enrichAttentionItemsForSummary(
         sourceKind: decisionRetention.sourceKind,
         sourceId: decisionRetention.sourceId,
         archivedAt: decisionRetention.archivedAt,
+        archivedReason: decisionRetention.archivedReason,
       })
       .from(decisionRetention)
       .where(and(
@@ -270,12 +273,7 @@ export async function enrichAttentionItemsForSummary(
 
   if (archivedRows.length === 0 && snoozedRows.length === 0) return items;
 
-  const archivedAtByKey = new Map<string, string>();
-  for (const row of archivedRows) {
-    if (row.archivedAt) {
-      archivedAtByKey.set(sourceKey(row.sourceKind, row.sourceId), row.archivedAt.toISOString());
-    }
-  }
+  const archiveByKey = new Map(archivedRows.map((row) => [sourceKey(row.sourceKind, row.sourceId), row]));
   const snoozedUntilByKey = new Map<string, string>();
   for (const row of snoozedRows) {
     if (row.snoozedUntil) {
@@ -285,7 +283,8 @@ export async function enrichAttentionItemsForSummary(
 
   return items.map((item) => {
     const key = sourceKey(item.sourceKind, item.subject.id);
-    const archivedAt = archivedAtByKey.get(key) ?? null;
+    const archive = archiveByKey.get(key);
+    const archivedAt = archive?.archivedAt && !agentAlertArchiveIsStale(item, archive) ? archive.archivedAt.toISOString() : null;
     const snoozedUntil = snoozedUntilByKey.get(key) ?? null;
     if (archivedAt === null && snoozedUntil === null) return item;
     return {

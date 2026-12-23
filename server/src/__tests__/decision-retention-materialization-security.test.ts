@@ -139,6 +139,49 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await service.revive(input)).archivedAt).toBeNull();
   });
 
+  it("archives a stuck verification, and shows the next one again", async () => {
+    const service = decisionRetentionService(db), input = mutation("agent_error_alert", agentId);
+    const stuck = (startedAt: Date) => db.update(agents).set({ status: "paused", lifecycleState: "verifying", lifecycleHolds: [],
+      lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 3, resumeState: "ready",
+        startedAt: startedAt.toISOString() } }).where(eq(agents.id, agentId));
+    const sync = (startedAt: Date) => service.syncItems(companyId, [{ sourceKind: "agent_error_alert", subject: { id: agentId },
+      dedupKey: `agent_verification:${agentId}`, activityAt: startedAt.toISOString() }]);
+    const first = new Date(Date.now() - 60 * 60_000);
+    await stuck(first);
+    expect((await service.archive(input)).archivedAt).toBeInstanceOf(Date);
+    await sync(first);
+    expect((await service.getState(companyId, "agent_error_alert", agentId))!.archivedAt).toBeInstanceOf(Date);
+    const next = new Date(Date.now() + 60_000);
+    await sync(next);
+    expect(await service.getState(companyId, "agent_error_alert", agentId)).toMatchObject({ archivedAt: null, archivedByUserId: null });
+    await stuck(first);
+    expect((await service.archive(input)).archivedAt).toBeInstanceOf(Date);
+  });
+
+  it("does not let an archive made before the verification alert, or for it, hide what comes next", async () => {
+    const service = decisionRetentionService(db), input = mutation("agent_error_alert", agentId);
+    const state = () => service.getState(companyId, "agent_error_alert", agentId);
+    const sync = (dedupKey: string, activityAt: Date) => service.syncItems(companyId, [{ sourceKind: "agent_error_alert",
+      subject: { id: agentId }, dedupKey: `${dedupKey}:${agentId}`, activityAt: activityAt.toISOString() }]);
+    const minutes = (count: number) => new Date(Date.now() + count * 60_000);
+    // An ordinary error archived while the verification was still young says nothing about the later alert.
+    await db.update(agents).set({ status: "error" }).where(eq(agents.id, agentId));
+    await service.archive(input);
+    await sync("agent_verification", minutes(-5));
+    expect((await state())!.archivedAt).toBeNull();
+    // An archived verification alert does not hide a later error, and an ordinary archive still holds.
+    await db.update(agents).set({ status: "paused", lifecycleState: "verifying", lifecycleHolds: [],
+      lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 3, resumeState: "ready",
+        startedAt: minutes(-60).toISOString() } }).where(eq(agents.id, agentId));
+    expect((await service.archive(input)).archivedAt).toBeInstanceOf(Date);
+    await sync("agent_error", minutes(1));
+    expect((await state())!.archivedAt).toBeNull();
+    await db.update(agents).set({ status: "error", lifecycleState: "ready", lifecycleOperation: null }).where(eq(agents.id, agentId));
+    await service.archive(input);
+    await sync("agent_error", minutes(2));
+    expect((await state())!.archivedAt).toBeInstanceOf(Date);
+  });
+
   it("preserves historical productivity and terminal-leaf rows without inventing a new source", async () => {
     const row = await issue(); const service = decisionRetentionService(db);
     await service.syncItems(companyId, ["productivity_review", "blocker_attention"].map(sourceKind => ({ sourceKind: sourceKind as AttentionSourceKind, subject: { id: row.id }, activityAt: row.updatedAt.toISOString() })));

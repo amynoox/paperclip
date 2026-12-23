@@ -290,6 +290,43 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await current(agent.id)).lifecycleState).toBe("ready");
   });
 
+  it("keeps the first date of a verification through retries and saved configuration, and drops it when ready", async () => {
+    const { agent, work, runHost } = await failed("harness_probe_timed_out");
+    const since = agent.lifecycleOperation!.startedAt;
+    expect(Date.parse(since!)).not.toBeNaN();
+    const retryNow = () => db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'` }).where(eq(agents.id, agent.id));
+    await retryNow();
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleOperation!.startedAt).toBe(since);
+    await createAgentLifecycle(db).updateConfiguration(agent.id, { adapterConfig: { command: process.execPath } });
+    expect((await current(agent.id)).lifecycleOperation!.startedAt).toBe(since);
+    // An agent already stuck when this date was introduced gets one at its next failure.
+    await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'startedAt' - 'retryAt'` }).where(eq(agents.id, agent.id));
+    await work.process(agent.id);
+    expect(Date.parse((await current(agent.id)).lifecycleOperation!.startedAt!)).toBeGreaterThanOrEqual(Date.parse(since!));
+    runHost.mockResolvedValue("complete");
+    await retryNow();
+    await work.process(agent.id);
+    const ready = await current(agent.id);
+    expect(ready.lifecycleState).toBe("ready");
+    expect(ready.lifecycleOperation?.startedAt).toBeUndefined();
+  });
+
+  it("dates once, at startup, an agent parked before the date existed", async () => {
+    const { agent, work, driver } = await failed();
+    await work.stop();
+    const parkedAt = new Date(Date.now() - 86_400_000);
+    await db.update(agents).set({ updatedAt: parkedAt, lifecycleOperation: sql`${agents.lifecycleOperation} - 'startedAt'` })
+      .where(eq(agents.id, agent.id));
+    const restarted = startAgentLifecycle(db, createAgentLifecycleEffects(), driver, () => true); workers.push(restarted);
+    await restarted.hasPending();
+    const dated = await current(agent.id);
+    expect(dated.lifecycleOperation!.startedAt).toBe(parkedAt.toISOString());
+    expect(dated.updatedAt).toEqual(parkedAt);
+    await createAgentLifecycle(db).updateConfiguration(agent.id, { name: "Renamed later" });
+    expect((await current(agent.id)).lifecycleOperation!.startedAt).toBe(parkedAt.toISOString());
+  });
+
   it("rechecks changed execution configuration but leaves a name edit waiting", async () => {
     const { agent, work, runHost } = await failed();
     const lifecycle = createAgentLifecycle(db);
@@ -358,6 +395,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(agent.lifecycleOperation).not.toHaveProperty("retryAt");
     expect(agent.lifecycleOperation).not.toHaveProperty("retryRequired");
     expect(agent.lifecycleOperation).not.toHaveProperty("leaseOwner");
+    // The wait is deliberate: the time before it is not counted when the verification resumes.
+    expect(agent.lifecycleOperation).not.toHaveProperty("startedAt");
     const store = createLifecycleStore(db, createAgentLifecycleEffects()), calls = runHost.mock.calls.length;
     const later = new Date(Date.now() + 86_400_000);
     expect(await store.pending(100, later)).not.toContain(agent.id);

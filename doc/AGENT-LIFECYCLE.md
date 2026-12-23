@@ -266,6 +266,10 @@ The host stores a fixed error message. It does not store the provider error text
 Server logs identify the failed step, phase, operation, and plugin when available.
 They include only known error codes. Unknown codes become `unclassified`.
 They do not include provider messages, stacks, or configuration values.
+When a check cannot use the agent's environment, the message and the log name that
+environment and one cause from a fixed list, such as a refused SSH key.
+They never contain the output of the check. A name that carries an address, a host
+name, an account, or a path is not repeated.
 A failure before the agent is read can have only a step and agent ID.
 A scan failure has no agent ID.
 
@@ -345,6 +349,18 @@ Shutdown waits for active work.
 The agent API returns `lifecycleState`, `lifecycleVersion`, and `lifecycleError`.
 A board user can retry through `POST /api/agents/:id/lifecycle/retry`.
 The route applies the existing company access checks.
+
+An agent that stays in `preparing` or `verifying` for more than 15 minutes, with
+nothing holding it, gets one row in the attention list. The row shows the
+recorded cause. A retry neither adds a row nor renews it. The row leaves when the
+agent becomes ready. The operation keeps the start of the period in `startedAt`.
+A wait for the host's signal is deliberate: it shows no row, and the period starts
+again after it. For an agent parked before `startedAt` existed, the server records
+the agent's last write once, at startup.
+
+The recorded cause names the environment when the check of a managed Anthropic or
+OpenAI connection could not reach its machine. Other providers keep the generic
+message. The text never repeats the output of the check, the host or the account.
 
 ## Existing installations
 
