@@ -2154,6 +2154,16 @@ export interface WorkerToHostMethods {
     },
     result: IssueThreadInteraction,
   ];
+  "issues.withdrawInteraction": [
+    params: {
+      issueId: string;
+      interactionId: string;
+      companyId: string;
+      idempotencyKey: string;
+      reason?: string;
+    },
+    result: IssueThreadInteraction,
+  ];
   "issues.listInteractions": [
     params: { issueId: string; companyId: string },
     result: IssueThreadInteraction[],

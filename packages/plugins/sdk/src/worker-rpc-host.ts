@@ -1023,6 +1023,16 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           });
         },
 
+        async withdrawInteraction(issueId: string, interactionId: string, input, companyId: string) {
+          return callHost("issues.withdrawInteraction", {
+            issueId,
+            interactionId,
+            companyId,
+            idempotencyKey: input.idempotencyKey,
+            reason: input.reason,
+          });
+        },
+
         async suggestTasks(
           issueId: string,
           interaction,

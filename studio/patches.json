@@ -10838,6 +10838,36 @@
         "ui/src/lib/attention-obligations.ts",
         "ui/src/lib/attention.ts"
       ]
+    },
+    {
+      "id": "STUDIO-0196",
+      "title": "A plugin withdraws a question it raised itself",
+      "status": "implemented-locally-validated-not-deployed",
+      "problem": "A plugin could raise a question on an issue and could not take it back. When the reason for the question went away, the card stayed in the decision list until a person answered it for nothing.",
+      "reason": "A person must see only the decisions that still need one.",
+      "observedOnUpstream": "v2026.1214.0",
+      "owner": "studio",
+      "origin": "Studio fork only.",
+      "paths": [
+        "packages/plugins/sdk/src/host-client-factory.ts",
+        "packages/plugins/sdk/src/protocol.ts",
+        "packages/plugins/sdk/src/testing.ts",
+        "packages/plugins/sdk/src/types.ts",
+        "packages/plugins/sdk/src/worker-rpc-host.ts",
+        "packages/plugins/sdk/tests/withdraw-interaction.test.ts",
+        "server/src/__tests__/plugin-interaction-withdraw.test.ts",
+        "server/src/services/issue-thread-interactions.ts",
+        "server/src/services/plugin-host-services.ts"
+      ],
+      "commits": [
+        "18c608e2907071bb1f7f269a1fc5d352796b6052",
+        "4c9187078ce194d280a54f35883a65574f009616"
+      ],
+      "validation": "Server tests of the withdrawal (13): only its own card, a forged creation trace refused, repeated and simultaneous calls, closed issue, nobody woken. SDK tests (2). Wider run over plugins, cards and issues: 96 files, 1,638 passed, 1 skipped, 0 failed. Full typecheck: 0 errors. Red check: when the host keeps the mark a plugin sends, the test of the forged trace fails, and only that one. Not tried on a running instance.",
+      "migration": "None.",
+      "rollback": "Revert the commits and rebuild. A plugin that calls the method then gets an unknown method error; cards already withdrawn stay withdrawn.",
+      "retireWhen": "When the official version lets a plugin withdraw a card it raised.",
+      "recordNote": "Limited to ask_user_questions cards without an author. The card does not name its plugin, so the host writes a mark of its own in the trace of the creation, in the same transaction, and reads it back. Cards raised before this patch have no mark and cannot be withdrawn."
     }
   ]
 }
