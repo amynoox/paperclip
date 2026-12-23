@@ -10572,6 +10572,33 @@
       "recordNote": "Closes this race only. A wake that does not name the cut run and comes before the retry is written can still leave two successors; this was read in the code, not measured."
     },
     {
+      "id": "STUDIO-0194",
+      "title": "An agent that its adapter runs on another machine is verified on that machine",
+      "status": "implemented-locally-validated-not-deployed",
+      "problem": "An adapter plugin can run an agent on another machine while the agent stays on the local environment. Agent setup looked for the engine on the server, so a new agent whose engine is only on its machine was refused and never became ready.",
+      "reason": "The engine has to be checked where the agent works. A check on the server rejects an agent that can work, or accepts one that cannot.",
+      "observedOnUpstream": "v2026.1214.0",
+      "owner": "studio",
+      "origin": "Studio fork only.",
+      "paths": [
+        "docs/adapters/external-adapters.md",
+        "packages/adapter-utils/src/types.ts",
+        "server/src/__tests__/agent-harness-verification-preflight.test.ts",
+        "server/src/__tests__/agent-test-environment-routes.test.ts",
+        "server/src/routes/agents.ts",
+        "server/src/services/agent-environment-test.ts",
+        "server/src/services/agent-harness-verification.ts"
+      ],
+      "commits": [
+        "9c72e0b5550a8a62b1d7aca741880bf96ce6c5aa"
+      ],
+      "validation": "23 test files around agent setup, the Test button, environments and saves, on the final code: 976 tests passed, 0 failed. They cover an adapter that fails, answers with something unusable or never answers. Type check: 0 errors. The function itself was only simulated: no adapter provides it yet, and nothing was tried on a running instance.",
+      "migration": "None.",
+      "rollback": "Revert the commits and rebuild. An adapter that provides the function is then ignored.",
+      "retireWhen": "When the official version checks an agent in the environment that its adapter really uses.",
+      "recordNote": "No effect until an adapter provides resolveVerificationEnvironment. A failure or an unusable answer fails the check and never falls back to the server. A pass obtained on another machine is never reused."
+    },
+    {
       "id": "STUDIO-0190",
       "title": "A run whose file copy-back finds the restore lock busy is retried, not failed",
       "status": "implemented-locally-validated-not-deployed",
