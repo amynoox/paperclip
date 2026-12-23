@@ -252,7 +252,21 @@ vi.setConfig({ testTimeout: 120_000 });
     // The guest's role was not woken by either of them.
     expect(launchesOf(f.blockerId)).toHaveLength(0);
     // A near name is no listed reason.
-    await expect(f.services.issues.requestWakeup({ issueId: f.issueId, companyId: f.companyId, reason: "worker_router_yield" })).rejects.toThrow(REFUSED);
+    for (const reason of ["worker_router_yield", "worker_router_yield_other"]) {
+      await expect(f.services.issues.requestWakeup({ issueId: f.issueId, companyId: f.companyId, reason }), reason).rejects.toThrow(REFUSED);
+    }
+  });
+
+  it("the same reason comes twice on one blocked issue, each time with its own idempotency key: two runs, and the issue still waits on its blocker", async () => {
+    const f = await seed();
+    for (const turn of [1, 2]) {
+      await f.services.issues.requestWakeup({ issueId: f.issueId, companyId: f.companyId, reason: YIELD_OVER, idempotencyKey: `yield-over:${turn}` });
+      const own = await started(f, turn);
+      expect(own).toHaveLength(turn);
+      expect(own[turn - 1]!.context).toMatchObject({ wakeReason: YIELD_OVER, dependencyBlockedInteraction: true, unresolvedBlockerIssueIds: [f.blockerId] });
+    }
+    expect((await runsOf(f)).map((run) => run.status)).toEqual(["succeeded", "succeeded"]);
+    expect(await issueOf(f.issueId)).toMatchObject({ status: "blocked", assigneeAgentId: f.agentId });
   });
 
   it("the wake carries fixed data only: a text the plugin passes as its source does not reach the run", async () => {
@@ -312,10 +326,12 @@ vi.setConfig({ testTimeout: 120_000 });
 
   it.each(["backlog", "done", "cancelled"])("an issue that is `%s` stays refused, with a listed reason and the declaration", async (status) => {
     const f = await seed({ issueStatus: status });
-    await expect(f.services.issues.requestWakeup({ issueId: f.issueId, companyId: f.companyId, reason: LOAN_REQUESTED }))
-      .rejects.toThrow(`Issue is not wakeable in status: ${status}`);
-    await expect(f.services.issues.requestWakeups({ issueIds: [f.issueId], companyId: f.companyId, reason: LOAN_REQUESTED }))
-      .rejects.toThrow(`Issue is not wakeable in status: ${status}`);
+    for (const reason of PLUGIN_BLOCKED_ISSUE_WAKE_REASONS) {
+      await expect(f.services.issues.requestWakeup({ issueId: f.issueId, companyId: f.companyId, reason }), reason)
+        .rejects.toThrow(`Issue is not wakeable in status: ${status}`);
+      await expect(f.services.issues.requestWakeups({ issueIds: [f.issueId], companyId: f.companyId, reason }), reason)
+        .rejects.toThrow(`Issue is not wakeable in status: ${status}`);
+    }
     await held(f);
   });
 
