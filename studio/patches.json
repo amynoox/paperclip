@@ -10587,9 +10587,10 @@
         "server/src/services/plugin-blocked-wake.ts"
       ],
       "commits": [
-        "c43296fba11714af74112f3b4b5583fef7814ce1"
+        "c43296fba11714af74112f3b4b5583fef7814ce1",
+        "1d9b763f7ec766ed5ec7343823c2cfcb746f2de7"
       ],
-      "validation": "23 Dec 2026, Linux, vitest on v2026.1214.0 plus this branch: plugin-blocked-wake.test.ts, plugin-blocked-wake-not-coalesced.test.ts and coordination-run.test.ts, 57 passed, 0 failed. Without the two reasons, plugin-blocked-wake.test.ts: 5 failed, 22 passed, the five being the new cases. Type check without error. On a local instance with the worker router installed, a host whose issue is blocked by its guest's issue: without the patch the first request is refused; with it each of the two wakes is accepted and starts exactly one run with its own reason, the issue stays blocked by the same single issue, and the neighbouring reason worker_router_yield is still refused. The router's own decision to ask was not part of that trial: the same call was sent through an action added for the trial.",
+      "validation": "23 Dec 2026, Linux, vitest on v2026.1214.0 plus this branch: plugin-blocked-wake.test.ts, plugin-blocked-wake-not-coalesced.test.ts and coordination-run.test.ts, 58 passed, 0 failed. Without the two reasons, measured before the last test (the same reason twice) was added, plugin-blocked-wake.test.ts: 5 failed, 22 passed, the five being the new cases. Type check without error. On a local instance with the worker router installed, a host whose issue is blocked by its guest's issue: without the patch the first request is refused; with it each of the two wakes is accepted and starts exactly one run with its own reason, the issue stays blocked by the same single issue, and the neighbouring reason worker_router_yield is still refused. The router's own decision to ask was not part of that trial: the same call was sent through an action added for the trial.",
       "migration": "None.",
       "rollback": "Revert the commit and rebuild. The server then refuses these two wakes again; an installed router keeps working, without this remedy for a blocked host.",
       "retireWhen": "With STUDIO-0086, or when the worker router no longer sends these two reasons.",
