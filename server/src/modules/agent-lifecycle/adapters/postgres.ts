@@ -18,6 +18,27 @@ const LIFECYCLE_PENDING_MAX_MS = 60_000;
 export function lifecyclePendingRetryDelayMs(passes: number) {
   return Math.min(LIFECYCLE_PENDING_MAX_MS, LIFECYCLE_PENDING_BASE_MS * 2 ** Math.max(0, passes - 1));
 }
+
+/**
+ * STUDIO-0195: an agent being deleted waits for the proof that its work on a remote machine has stopped. When nothing
+ * can bring that proof any more (the machine left the fleet), the wait has no end, and each pass reads the agent's
+ * whole run history again. After this many passes that ended on this reason, the next ones come once an hour.
+ */
+export const UNCONFIRMED_STOP_FAST_PASSES = 20;
+const UNCONFIRMED_STOP_SLOW_MS = 60 * 60_000;
+
+/** STUDIO-0195: counted apart from `pendingPasses`, which the other reasons to wait share. */
+type UnconfirmedStopOperation = { unconfirmedStopPasses?: unknown };
+
+function unconfirmedStopPasses(agent: Pick<LifecycleRow, "lifecycleState" | "lifecycleOperation">, pendingReason?: string) {
+  if (agent.lifecycleState !== "terminating" || pendingReason !== "remote_stop_unconfirmed") return undefined;
+  const previous = (agent.lifecycleOperation as UnconfirmedStopOperation | null)?.unconfirmedStopPasses;
+  return (typeof previous === "number" ? previous : 0) + 1;
+}
+
+/** STUDIO-0195: makes a pass due now, at the usual pace again. A pass in progress is followed by another one. */
+const stoppingWokenNow = () => sql`(${agents.lifecycleOperation} - 'retryAt' - 'unconfirmedStopPasses')
+    || case when ${agents.lifecycleOperation} ? 'leaseOwner' then '{"recheckRequested":true}'::jsonb else '{}'::jsonb end`;
 /** STUDIO-0074: the person who asks to resume an agent: the user and how that user was signed in. */
 export type ResumeRequester = { userId: string; source: string };
 /**
@@ -116,8 +137,7 @@ export async function wakeStoppingAgentLifecycleInTransaction(
   if (!agent || !operation || !["pausing", "terminating", "cleaning_up"].includes(agent.lifecycleState)
     || (!operation.retryAt && !operation.leaseOwner)) return false;
   await notify();
-  await tx.update(agents).set({ lifecycleOperation: sql`(${agents.lifecycleOperation} - 'retryAt')
-    || case when ${agents.lifecycleOperation} ? 'leaseOwner' then '{"recheckRequested":true}'::jsonb else '{}'::jsonb end` })
+  await tx.update(agents).set({ lifecycleOperation: stoppingWokenNow() })
     .where(eq(agents.id, agentId));
   return true;
 }
@@ -138,7 +158,8 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
       const [restarted] = await tx.update(agents).set({ lifecycleError: null, lifecycleVersion: agent.lifecycleVersion + 1,
         lifecycleOperation: { ...agent.lifecycleOperation, id: randomUUID(), responsibleUserId: options.responsibleUserId,
           hostComplete: false, completedPluginIds: [], attempts: 0, leaseOwner: undefined, leaseUntil: undefined, leaseHolder: undefined,
-          retryAt: undefined, retryRequired: undefined, verificationFailures: undefined, waitingForSignal: undefined, recheckRequested: undefined },
+          retryAt: undefined, retryRequired: undefined, verificationFailures: undefined, waitingForSignal: undefined, recheckRequested: undefined,
+          ...({ unconfirmedStopPasses: undefined } satisfies UnconfirmedStopOperation) },
         updatedAt: new Date(),
       }).where(eq(agents.id, agent.id)).returning();
       return restarted;
@@ -146,13 +167,13 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     if (agent.lifecycleOperation?.leaseUntil && Date.parse(agent.lifecycleOperation.leaseUntil) > Date.now()) {
       await effects.notifyWork(tx);
       const [requested] = await tx.update(agents).set({ lifecycleOperation:
-        sql`${agents.lifecycleOperation} || '{"recheckRequested":true}'::jsonb`, updatedAt: new Date(),
+        sql`(${agents.lifecycleOperation} - 'unconfirmedStopPasses') || '{"recheckRequested":true}'::jsonb`, updatedAt: new Date(),
       }).where(eq(agents.id, agent.id)).returning();
       return requested;
     }
     await effects.notifyWork(tx);
     const [updated] = await tx.update(agents).set({ lifecycleError: null,
-      lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt' - 'retryRequired' - 'verificationFailures' - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'waitingForSignal' - 'recheckRequested'`, updatedAt: new Date() }).where(eq(agents.id, agent.id)).returning();
+      lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt' - 'retryRequired' - 'verificationFailures' - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'waitingForSignal' - 'recheckRequested' - 'unconfirmedStopPasses'`, updatedAt: new Date() }).where(eq(agents.id, agent.id)).returning();
     return updated;
   }
   if (command === "resume" && !["ready", "paused", "pausing", "resuming"].includes(agent.lifecycleState)) transition(agent.lifecycleState, command);
@@ -188,6 +209,13 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
   const recordedRequester = (agent.lifecycleOperation as PauseResumeOperation | null)?.resumeRequestedBy;
   const resumeRequestedBy = command === "resume" ? options.requestedBy : recordedRequester;
   if (next === agent.lifecycleState) {
+    // STUDIO-0195: a deletion asked again (the agent's page, the deletion of its company) does not sit out the slow hour.
+    if (command === "terminate" && ["terminating", "cleaning_up"].includes(next) && agent.lifecycleOperation) {
+      await effects.notifyWork(tx);
+      const [woken] = await tx.update(agents).set({ lifecycleOperation: stoppingWokenNow(), updatedAt: new Date() })
+        .where(eq(agents.id, agent.id)).returning();
+      return woken;
+    }
     // A person's resume that does not change the state yet (the pause is still stopping runs, another hold remains,
     // or the agent is already resuming: a second click, or a second person just after the first) still says who
     // asked, on the operation in progress.
@@ -345,10 +373,14 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       }
       const previousPasses = (agent.lifecycleOperation as { pendingPasses?: unknown } | null)?.pendingPasses;
       const pendingPasses = options?.pendingReason ? (typeof previousPasses === "number" ? previousPasses : 0) + 1 : undefined;
+      const stopPasses = unconfirmedStopPasses(agent, options?.pendingReason);
+      const pendingDelayMs = stopPasses !== undefined && stopPasses > UNCONFIRMED_STOP_FAST_PASSES ? UNCONFIRMED_STOP_SLOW_MS
+        : pendingPasses ? lifecyclePendingRetryDelayMs(pendingPasses) : 2_000;
       const retry: Partial<AgentLifecycleOperation> = options?.retryRequired && ["verifying", "resuming"].includes(agent.lifecycleState)
         ? { retryRequired: true }
-        : { retryAt: new Date(now.getTime() + (error ? 60_000 : pendingPasses ? lifecyclePendingRetryDelayMs(pendingPasses) : 2_000)).toISOString() };
+        : { retryAt: new Date(now.getTime() + (error ? 60_000 : pendingDelayMs)).toISOString() };
       if (options?.pendingReason && pendingPasses) Object.assign(retry, { pendingReason: options.pendingReason, pendingPasses });
+      if (stopPasses !== undefined) Object.assign(retry, { unconfirmedStopPasses: stopPasses });
       if (options?.verificationFailures !== undefined && agent.lifecycleState === "verifying") {
         retry.verificationFailures = options.verificationFailures;
       }
