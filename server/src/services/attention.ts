@@ -1,5 +1,5 @@
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
-import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
+import { agentErrorAlertKey, agentPreparationStartedAt, agentVerificationAlertKey, ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { and, asc, eq, inArray, isNull, notInArray, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -61,6 +61,7 @@ import {
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import { listBlockerAttentionRoleWokenIssueIds } from "./recovery/blocker-attention-wakes.js";
+import { reviewsLeftToTheirRole } from "./review-waits-for-role.js";
 import { authorizationService, canActorReadApproval, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { humanCreatedIssueCondition } from "./issue-participation.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
@@ -1670,6 +1671,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         blockedRowById,
         usedFastBlockedOrder,
         blockerAttentionOf,
+        stalledReviewIdsByRootId,
         scheduledByRun,
         survivingFailedRows,
         openBudgetIncidents,
@@ -2015,6 +2017,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         // role's to move; the entry stays only when nobody could be woken, or when the owner must decide (below).
         const roleWokenIssueIds = await listBlockerAttentionRoleWokenIssueIds(readDb, companyId,
           blockedIssues.map((issue) => ({ ...issue, blockerAttention: blockerAttentionOf(issue) })));
+        // STUDIO-0185: a stalled review whose continuation only waits for a paused or just resumed role is that role's
+        // to move, for its own review entry and for the entry of the tasks it blocks.
+        const leftToRole = await reviewsLeftToTheirRole(readDb, { companyId, now: new Date(now), issueIds: [
+          ...reviewRows.filter((review) => reviewAttentionByIssueId.get(review.id)?.state === "stalled").map((review) => review.id),
+          ...[...stalledReviewIdsByRootId.values()].flat(),
+        ] });
         for (const issue of blockedIssues) {
           const descriptor = issue.unblockDescriptor;
           const humanOwnerMatches = descriptor?.owner === "board"
@@ -2067,7 +2075,15 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           if (!terminalBlockerRequiresAttention(blockerAttention)) continue;
           if (blockerAttention.state === "needs_attention" && roleWokenIssueIds.has(issue.id)) continue;
           const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
-          const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
+          // STUDIO-0185: the entry goes only when every stalled review behind the task is left to its role; otherwise it
+          // names a review the owner is expected on.
+          const stalledReviewIds = stalledReviewIdsByRootId.get(issue.id) ?? [];
+          const expectedReviewIds = stalledReviewIds.filter((id) => !leftToRole.has(id));
+          if (stalledReviewIds.length > 0 && expectedReviewIds.length === 0) continue;
+          const sampledIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
+          const terminalIssueId = leftToRole.has(sampledIssueId)
+            ? expectedReviewIds.find((id) => getExecutionIssue(id)) ?? sampledIssueId
+            : sampledIssueId;
           const terminalSummary = (countsOnly && terminalIssueId === issue.id
             ? issue
             : getExecutionIssue(terminalIssueId))
@@ -2158,6 +2174,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           const stalled = reviewAttention?.state === "stalled";
           if (!requiresReviewAttention({ hasHumanParticipant, hasUserAssignee: Boolean(review.assigneeUserId),
             hasPendingApproval: Boolean(pendingApprovalId), stalled })) continue;
+          if (stalled && !hasHumanParticipant && !review.assigneeUserId && !pendingApprovalId && leftToRole.has(review.id)) continue;
           const issue = summaryOnly ? review : getExecutionIssue(review.id);
           if (!issue) continue;
           const dedupKey = `review:${review.id}`;
@@ -2365,13 +2382,56 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
 
         const knownLimitRuns = new Set(collected.flatMap(item => item.providerLimit ? [item.providerLimit.runId] : []));
-        const unresolvedErrors = erroredAgents.flatMap(agent => agent.lastRunId && !knownLimitRuns.has(agent.lastRunId)
+        const unresolvedErrors = erroredAgents.flatMap(agent => !agent.verificationStuck && agent.lastRunId && !knownLimitRuns.has(agent.lastRunId)
           ? [agent.lastRunId] : []);
         for (const run of await recoveredProviderRuns(readDb, companyId, unresolvedErrors, readCondition)) knownLimitRuns.add(run.id);
         for (const agent of erroredAgents) {
+          if (agent.verificationStuck) {
+            // STUDIO-0193: one row per agent, dated from the start of this preparation so that its retries do not renew it.
+            const since = agentPreparationStartedAt(agent);
+            const reason = agent.lifecycleError
+              ?? `The agent is still ${agent.lifecycleState === "preparing" ? "being prepared" : "being verified"} and is not ready to work.`;
+            add(createItem({
+              companyId,
+              sourceKind: "agent_error_alert",
+              subject: {
+                kind: "agent",
+                id: agent.id,
+                companyId,
+                title: agent.name,
+                identifier: null,
+                status: agent.status,
+                href: `/${prefix}/agents/${agent.id}`,
+                metadata: { role: agent.role, errorReason: reason },
+              },
+              whyNow: "Agent cannot finish its verification and does no work until it does.",
+              decisionVerbs: decisionVerbs(
+                { id: "inspect", label: "Inspect", description: "Inspect the agent's verification." },
+              ),
+              inlineResolvable: false,
+              entryRule: "agents.lifecycle_state in ('preparing','verifying') without a hold beyond the threshold",
+              exitRule: "Agent becomes ready, is put on hold, or the row is dismissed.",
+              dedupKey: agentVerificationAlertKey(agent.id),
+              severity: "high",
+              activityAt: toIso(since),
+              createdAt: toIso(agent.createdAt),
+              updatedAt: toIso(since),
+              relatedIssue: null,
+              detail: {
+                kind: "agent_error",
+                agentName: agent.name,
+                failureReasonExcerpt: excerpt(reason),
+                images: [],
+              },
+            }), { issueId: null, companyScoped: true }, {
+              content: { verificationSince: toIso(since) },
+              since,
+            });
+            continue;
+          }
           if (agent.lastRunId && knownLimitRuns.has(agent.lastRunId) && agent.lastError && agent.errorReason
             && (agent.errorReason === agent.lastError || agent.errorReason === agent.lastError.slice(0, 499) + "…")) continue;
-          const dedupKey = `agent_error:${agent.id}`;
+          const dedupKey = agentErrorAlertKey(agent.id);
           add(createItem({
             companyId,
             sourceKind: "agent_error_alert",

@@ -1641,7 +1641,9 @@ export type PluginCapability = (typeof PLUGIN_CAPABILITIES)[number];
  * unresolved blockers. Two closed lists, here and nowhere else:
  * - the plugins that hold the right, by their key (the manifest id, re-read in the database): the worker router;
  * - the reasons (the router's contract of 22 Nov 2026): a machine lent to the maintenance of an issue, the request
- *   to lend a machine, and the return of that machine.
+ *   to lend a machine, and the return of that machine; and (STUDIO-0187) the request to a host of a co-op test to
+ *   give its machine back so that a waiting guest can be served, and the end of that request. The host's issue may
+ *   be the one that waits on its guest's issue: refused, that request would never reach the one role that can act.
  * Any other plugin, and any other reason, keeps the ordinary refusal.
  */
 export const PLUGIN_BLOCKED_ISSUE_WAKE_PLUGIN_KEYS = ["amynoox.worker-router"] as const;
@@ -1649,6 +1651,8 @@ export const PLUGIN_BLOCKED_ISSUE_WAKE_REASONS = [
   "worker_router_machine_lent",
   "worker_router_loan_requested",
   "worker_router_loan_returned",
+  "worker_router_yield_requested",
+  "worker_router_yield_over",
 ] as const;
 
 export const PLUGIN_DATABASE_NAMESPACE_MODES = ["schema"] as const;

@@ -1,5 +1,6 @@
 import { connectionIntentService } from "./connection-intents.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
+import { nameEnvironmentAccessFailure } from "../lib/environment-access-failure.js";
 import { logger } from "../middleware/logger.js";
 import { createHmac } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
@@ -213,6 +214,12 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       credentialSecretRefs: credentialRefs, externalCredential: connection?.externalCredential ?? null,
       credentialVersions } : null;
     const credentialVersions = await readCredentialVersions();
+    // The adapter can run this agent on another machine than the environment
+    // it is set to. The harness is then checked there. What that machine has
+    // installed is not named here, so such a pass is never reused.
+    const workEnvironmentId = providerApi ? null : await tests.resolveAdapterWorkEnvironmentId({
+      agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, environmentId });
+    if (workEnvironmentId !== environmentId) runner = null;
     // A configuration that already passed in this runner image is verified:
     // a restart or a return to verifying never boots another test sandbox.
     // A local probe without a managed AI connection can use the host's own
@@ -223,7 +230,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     if (digest && agent.harnessVerifiedDigest === digest) return "complete";
     const target = providerApi
       ? { executionTarget: null, environmentName: null, fallbackChecks: [], release: async (_status?: "released" | "failed") => {} }
-      : await tests.resolveAdapterTestExecutionContext({ agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, environmentId });
+      : await tests.resolveAdapterTestExecutionContext({ agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, environmentId: workEnvironmentId, workEnvironmentResolved: true });
     let status: "released" | "failed" = "failed";
     // A holder, so the account the probe callback records survives control-flow narrowing.
     const probed: { account: { connectionId: string; grantId: string } | null } = { account: null };
@@ -259,6 +266,9 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       if (verifiedDigest) await db.update(agents).set({ harnessVerifiedDigest: verifiedDigest, harnessVerifiedAt: new Date() })
         .where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)));
       return "complete";
+    } catch (error) {
+      nameEnvironmentAccessFailure(error, target.environmentName, target.executionTarget);
+      throw error;
     } finally { await target.release(status); }
   }
   return { async verify(snapshot: LifecycleAgent) {

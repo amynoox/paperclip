@@ -10563,9 +10563,10 @@
         "server/src/services/heartbeat/retries.ts"
       ],
       "commits": [
-        "d7cf00c6c304b0f8161a800fb53a9306d624e10e"
+        "d7cf00c6c304b0f8161a800fb53a9306d624e10e",
+        "15d2753e3735b4afdb4bdd92ad6c18fae0b6c81f"
       ],
-      "validation": "22 Dec 2026, Linux, vitest on v2026.1214.0 plus this branch: pause-cut-single-successor.test.ts, 6 passed; with the search by previousRunId removed, the two cases where the sweep's wake comes first fail. 16 files with its neighbours: 749 passed, 0 failed; server type check without error.",
+      "validation": "22 Dec 2026, Linux, vitest on v2026.1214.0 plus this branch: pause-cut-single-successor.test.ts, 6 passed; with the search by previousRunId removed, the two cases where the sweep's wake comes first fail. 16 files with its neighbours: 749 passed, 0 failed; server type check without error. Later the same day the test waited for the first engine to start before it counted runs, because it failed under load: 3 passes of 6 passed; with the fix removed, 2 fail and 4 pass.",
       "migration": "None.",
       "rollback": "Revert the commits of this record and rebuild the files listed in paths.",
       "retireWhen": "An official release gives a cut run one successor whichever pass continues it.",
@@ -10739,6 +10740,59 @@
       ]
     },
     {
+      "id": "STUDIO-0185",
+      "title": "A review that only waits for its paused role is neither shown nor counted in the owner's Inbox",
+      "status": "implemented-locally-validated-not-deployed",
+      "problem": "A pause cuts the run that carried the owner's answer, or refuses its wake. The task then stays in review with no active path, reads \"stalled\", and the owner's attention feed asked for a decision again (\"Choose how this task continues\") although the owner had answered and only the role was expected. While every role was paused, each of these tasks was added to the Inbox count, and the entries left by themselves once the roles worked again.",
+      "reason": "The owner asked that a card already answered, whose next step only waits for a role, no longer appear in the Inbox nor count in its number.",
+      "observedOnUpstream": "v2026.1214.0",
+      "owner": "studio",
+      "origin": "Studio fork only.",
+      "paths": [
+        "server/src/__tests__/review-waits-for-role.test.ts",
+        "server/src/services/attention-source-lanes.ts",
+        "server/src/services/attention.ts",
+        "server/src/services/issues.ts",
+        "server/src/services/latest-agent-run.ts",
+        "server/src/services/pause-missed-wakes.ts",
+        "server/src/services/pause-resume-continuation.ts",
+        "server/src/services/review-waits-for-role.ts"
+      ],
+      "commits": [
+        "75c908ddaa166c19e76d93a8fa8343f3e05bf61b"
+      ],
+      "validation": "22 Dec 2026, Linux, vitest on v2026.1214.0 plus this branch: review-waits-for-role.test.ts with the feed's own tests, 41 passed; 50 neighbouring files, 47 passed together, two passed when run alone, and the third is the test of STUDIO-0184, corrected on this branch; server type check without error. Played on a local instance with a real browser at three sizes (computer, folded phone, open phone): during the pause the Inbox counts 1 and lists only the review nobody follows; the same play without this record counts 2.",
+      "migration": "None.",
+      "rollback": "Revert the commits of this record and rebuild the files listed in paths.",
+      "retireWhen": "An official release leaves out of the owner's feed a review whose next step only waits for a paused role.",
+      "recordNote": "The proof read is that the pause took the role's work, not that the owner had answered: a review never answered is also left out while its role is in the pause, and comes back at most fifteen minutes after the role is ready, or a day after the proof. No event is sent at the end of that window: the entry shows at the next read of the feed. The cost of the added reads was not measured on a large database."
+    },
+    {
+      "id": "STUDIO-0187",
+      "title": "Two more reasons for the worker router's wake on a blocked issue: a co-op host is asked for its machine, then told it is over",
+      "status": "implemented-locally-validated-not-deployed",
+      "problem": "In a co-op test the host keeps its machine while its issue waits on its guest's issue. When no machine is left for the guest, each waits for the other. The worker router can ask one host to give its machine back, but the server refused that wake because the host's issue has an unresolved blocker, so the request never reached the one role that could act.",
+      "reason": "The worker router settles this deadlock from version 0.30.55 on. Its request has to reach the host whatever the state of the host's issue.",
+      "observedOnUpstream": "v2026.1214.0",
+      "owner": "studio",
+      "origin": "Studio fork only. Extends STUDIO-0086.",
+      "paths": [
+        "packages/shared/src/constants.ts",
+        "server/src/__tests__/plugin-blocked-wake-not-coalesced.test.ts",
+        "server/src/__tests__/plugin-blocked-wake.test.ts",
+        "server/src/services/plugin-blocked-wake.ts"
+      ],
+      "commits": [
+        "c43296fba11714af74112f3b4b5583fef7814ce1",
+        "1d9b763f7ec766ed5ec7343823c2cfcb746f2de7"
+      ],
+      "validation": "23 Dec 2026, Linux, vitest on v2026.1214.0 plus this branch: plugin-blocked-wake.test.ts, plugin-blocked-wake-not-coalesced.test.ts and coordination-run.test.ts, 58 passed, 0 failed. Without the two reasons, measured before the last test (the same reason twice) was added, plugin-blocked-wake.test.ts: 5 failed, 22 passed, the five being the new cases. Type check without error. On a local instance with the worker router installed, a host whose issue is blocked by its guest's issue: without the patch the first request is refused; with it each of the two wakes is accepted and starts exactly one run with its own reason, the issue stays blocked by the same single issue, and the neighbouring reason worker_router_yield is still refused. The router's own decision to ask was not part of that trial: the same call was sent through an action added for the trial.",
+      "migration": "None.",
+      "rollback": "Revert the commit and rebuild. The server then refuses these two wakes again; an installed router keeps working, without this remedy for a blocked host.",
+      "retireWhen": "With STUDIO-0086, or when the worker router no longer sends these two reasons.",
+      "recordNote": "The order of the two installations is free: an earlier router never sends these reasons, and an earlier server only refuses them. The run started this way receives the same instructions as the other wakes of STUDIO-0086: its blocked work stays blocked."
+    },
+    {
       "id": "STUDIO-0191",
       "title": "The assignee of a blocked issue can ask for one coordination run on it, to put a decision to a person",
       "status": "implemented-locally-validated-not-deployed",
@@ -10838,6 +10892,129 @@
         "ui/src/lib/attention-obligations.ts",
         "ui/src/lib/attention.ts"
       ]
+    },
+    {
+      "id": "STUDIO-0193",
+      "title": "A verification that keeps failing names its cause and shows one attention row",
+      "status": "implemented-locally-validated-not-deployed",
+      "problem": "An agent whose environment cannot be reached fails its verification again and again. Its page only said that the test environment is unavailable, without the environment or the cause, and nothing appeared in the attention list, so the agent could stay out of service without anyone being told.",
+      "reason": "The operator has to learn that an agent is out of service, and what to repair, without reading the server.",
+      "observedOnUpstream": "v2026.1214.0",
+      "owner": "studio",
+      "origin": "Studio fork only.",
+      "paths": [
+        "doc/AGENT-LIFECYCLE.md",
+        "packages/shared/src/types/agent-lifecycle.ts",
+        "server/src/__tests__/attention-current-cards.test.ts",
+        "server/src/__tests__/decision-retention-materialization-security.test.ts",
+        "server/src/__tests__/environment-access-failure.test.ts",
+        "server/src/lib/environment-access-failure.ts",
+        "server/src/modules/agent-lifecycle/__tests__/verification-retry.test.ts",
+        "server/src/modules/agent-lifecycle/adapters/configuration.ts",
+        "server/src/modules/agent-lifecycle/adapters/postgres.ts",
+        "server/src/modules/agent-lifecycle/adapters/records.ts",
+        "server/src/modules/agent-lifecycle/application/failure.ts",
+        "server/src/modules/agent-lifecycle/domain/policy.ts",
+        "server/src/modules/agent-lifecycle/index.ts",
+        "server/src/services/agent-environment-test.ts",
+        "server/src/services/agent-harness-verification.ts",
+        "server/src/services/agent-lifecycle.ts",
+        "server/src/services/ai-connection-runtime.ts",
+        "server/src/services/attention-source-eligibility.ts",
+        "server/src/services/attention-source-lanes.ts",
+        "server/src/services/attention-summary-enrichment.ts",
+        "server/src/services/attention.ts",
+        "server/src/services/decision-retention.ts"
+      ],
+      "commits": [
+        "44049c637a7aa0b02d0272c1abb5c8a0584f2c50",
+        "0372795258cf7d25b280edfb1e69a2e195540a86"
+      ],
+      "validation": "Wide pass of the 47 test files around the lifecycle, the verification, the attention list and the decision retention: 1,085 tests passed, 2 failed on a time limit under load (engine-stop-proof, approval-retention-work). The two files, run again alone on the same code: 77 passed, 0 failed. Type check: 0 errors. Not tried on a running instance.",
+      "migration": "None. The lifecycle operation, an existing JSON column, gains an optional startedAt.",
+      "rollback": "Revert the commits and rebuild. A startedAt already written is ignored.",
+      "retireWhen": "When the official version records the cause of a failed environment check and alerts on an agent that stays in verification.",
+      "recordNote": "The output of the check is matched against a closed list of causes and never kept. The threshold is 15 minutes. An agent that was already stuck before this patch is dated once, at startup, from its last write. The named cause covers managed Claude and Codex connections only. Which failures are retried, and how often, does not change."
+    },
+    {
+      "id": "STUDIO-0194",
+      "title": "An agent that its adapter runs on another machine is verified on that machine",
+      "status": "implemented-locally-validated-not-deployed",
+      "problem": "An adapter plugin can run an agent on another machine while the agent stays on the local environment. Agent setup looked for the engine on the server, so a new agent whose engine is only on its machine was refused and never became ready.",
+      "reason": "The engine has to be checked where the agent works. A check on the server rejects an agent that can work, or accepts one that cannot.",
+      "observedOnUpstream": "v2026.1214.0",
+      "owner": "studio",
+      "origin": "Studio fork only.",
+      "paths": [
+        "docs/adapters/external-adapters.md",
+        "packages/adapter-utils/src/types.ts",
+        "server/src/__tests__/agent-harness-verification-preflight.test.ts",
+        "server/src/__tests__/agent-test-environment-routes.test.ts",
+        "server/src/routes/agents.ts",
+        "server/src/services/agent-environment-test.ts",
+        "server/src/services/agent-harness-verification.ts"
+      ],
+      "commits": [
+        "9c72e0b5550a8a62b1d7aca741880bf96ce6c5aa"
+      ],
+      "validation": "23 test files around agent setup, the Test button, environments and saves, on the final code: 976 tests passed, 0 failed. They cover an adapter that fails, answers with something unusable or never answers. Type check: 0 errors. The function itself was only simulated: no adapter provides it yet, and nothing was tried on a running instance.",
+      "migration": "None.",
+      "rollback": "Revert the commits and rebuild. An adapter that provides the function is then ignored.",
+      "retireWhen": "When the official version checks an agent in the environment that its adapter really uses.",
+      "recordNote": "No effect until an adapter provides resolveVerificationEnvironment. A failure or an unusable answer fails the check and never falls back to the server. A pass obtained on another machine is never reused."
+    },
+    {
+      "id": "STUDIO-0195",
+      "title": "A deletion whose remote stop nothing can prove is retried once an hour",
+      "status": "implemented-locally-validated-not-deployed",
+      "problem": "A deleted agent leaves terminating only when each of its cancelled runs on a remote machine has a proof that the remote process stopped. When the machine left the fleet, nothing can bring that proof any more. The deletion was retried for ever at the usual pace, and each pass read the whole run history of the agent again.",
+      "reason": "A deletion that cannot finish must not cost work on the server for ever.",
+      "observedOnUpstream": "v2026.1214.0",
+      "owner": "studio",
+      "origin": "Studio fork only.",
+      "paths": [
+        "server/src/modules/agent-lifecycle/__tests__/unconfirmed-stop-retries.test.ts",
+        "server/src/modules/agent-lifecycle/adapters/postgres.ts"
+      ],
+      "commits": [
+        "77913467fa5c623381bee560a5ba826cb3c1d316",
+        "99caf9b0b9dd57652c604b4af36dc52ff1b9d3a9"
+      ],
+      "validation": "The new tests and three test files around the lifecycle: 160 tests passed, 0 failed, 8 of them new. With the slow pace set back to one minute, the tests of the slow pace fail. Type check: 0 errors. Not tried on a running instance.",
+      "migration": "None. The lifecycle operation, an existing JSON column, gains an optional unconfirmedStopPasses.",
+      "rollback": "Revert the commits and rebuild. An unconfirmedStopPasses already written is ignored, and the deletion is retried at the usual pace again.",
+      "retireWhen": "When the official version ends, or slows, a deletion whose remote stop can never be proven.",
+      "recordNote": "Only the cost falls. The agent stays in terminating, and nobody is told yet. A pause, another reason to wait and an error keep their pace. A deletion asked again, or a Retry, starts a pass at once and goes back to the usual pace. A proof that arrives by another path is noticed at the next pass, at most one hour later."
+    },
+    {
+      "id": "STUDIO-0196",
+      "title": "A plugin withdraws a question it raised itself",
+      "status": "implemented-locally-validated-not-deployed",
+      "problem": "A plugin could raise a question on an issue and could not take it back. When the reason for the question went away, the card stayed in the decision list until a person answered it for nothing.",
+      "reason": "A person must see only the decisions that still need one.",
+      "observedOnUpstream": "v2026.1214.0",
+      "owner": "studio",
+      "origin": "Studio fork only.",
+      "paths": [
+        "packages/plugins/sdk/src/host-client-factory.ts",
+        "packages/plugins/sdk/src/protocol.ts",
+        "packages/plugins/sdk/src/testing.ts",
+        "packages/plugins/sdk/src/types.ts",
+        "packages/plugins/sdk/src/worker-rpc-host.ts",
+        "packages/plugins/sdk/tests/withdraw-interaction.test.ts",
+        "server/src/__tests__/plugin-interaction-withdraw.test.ts",
+        "server/src/services/issue-thread-interactions.ts",
+        "server/src/services/plugin-host-services.ts"
+      ],
+      "commits": [
+        "18c608e2907071bb1f7f269a1fc5d352796b6052",
+        "4c9187078ce194d280a54f35883a65574f009616"
+      ],
+      "validation": "Server tests of the withdrawal (13): only its own card, a forged creation trace refused, repeated and simultaneous calls, closed issue, nobody woken. SDK tests (2). Wider run over plugins, cards and issues: 96 files, 1,638 passed, 1 skipped, 0 failed. Full typecheck: 0 errors. Red check: when the host keeps the mark a plugin sends, the test of the forged trace fails, and only that one. Not tried on a running instance.",
+      "migration": "None.",
+      "rollback": "Revert the commits and rebuild. A plugin that calls the method then gets an unknown method error; cards already withdrawn stay withdrawn.",
+      "retireWhen": "When the official version lets a plugin withdraw a card it raised.",
+      "recordNote": "Limited to ask_user_questions cards without an author. The card does not name its plugin, so the host writes a mark of its own in the trace of the creation, in the same transaction, and reads it back. Cards raised before this patch have no mark and cannot be withdrawn."
     }
   ]
 }

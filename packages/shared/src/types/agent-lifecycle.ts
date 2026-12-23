@@ -24,6 +24,8 @@ export interface AgentLifecycleOperation {
   /** Failed generic host verification tests for this saved configuration. */
   verificationFailures?: number;
   attempts: number;
+  /** When the agent last entered preparation or verification; kept across both, and across retries, until it is ready. */
+  startedAt?: string;
   responsibleUserId?: string | null;
   /** Why a pause started: its holds and the company's pause reason at that moment. Runs the
    * pause stops record it, so a budget resume continues only work its own budget stopped. */

@@ -31,7 +31,7 @@ const mockSecretService = vi.hoisted(() => ({
 const mockEnvironmentService = vi.hoisted(() => ({
   getById: vi.fn(),
   releaseLease: vi.fn(),
-  listBoundCompanyIds: vi.fn(async () => [] as string[]),
+  listBoundCompanyIds: vi.fn(async (_environmentId: string) => [] as string[]),
   findManagedSandboxEnvironment: vi.fn(async () => null as Record<string, unknown> | null),
   findKubernetesEnvironment: vi.fn(async () => null as Record<string, unknown> | null),
 }));
@@ -1540,6 +1540,97 @@ describe("agent test-environment route", () => {
       // The guard passes and the route proceeds to secret resolution.
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockSecretService.normalizeAdapterConfigForPersistence).toHaveBeenCalled();
+    });
+  });
+
+  describe("agent that its adapter runs on another machine", () => {
+    const agentId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const local = { id: "33333333-3333-4333-8333-333333333333", companyId: null, name: "Local", driver: "local", status: "active", config: {} };
+    const machine = { id: "55555555-5555-4555-8555-555555555555", companyId: null, name: "Build machine", driver: "ssh", status: "active",
+      config: { useHostAuth: true, host: "fixture.invalid", username: "fixture", remoteWorkspacePath: "/workspace" } };
+    const target = { kind: "remote", transport: "ssh", remoteCwd: "/workspace", spec: { host: "fixture.invalid", port: 22, username: "fixture", remoteCwd: "/workspace", remoteWorkspacePath: "/workspace", useHostAuth: true } };
+    const resolveVerificationEnvironment = vi.fn();
+    const runTest = async (body: Record<string, unknown> = {}) => request(await createApp())
+      .post("/api/companies/company-1/adapters/external_test/test-environment")
+      .send({ agentId, adapterConfig: {}, environmentId: local.id, ...body });
+
+    beforeEach(async () => {
+      resolveVerificationEnvironment.mockReset().mockResolvedValue({ environmentId: machine.id });
+      const { registerServerAdapter } = await import("../adapters/index.js");
+      registerServerAdapter({ ...externalAdapter, resolveVerificationEnvironment });
+      mockAgentService.getById.mockResolvedValue({ id: agentId, companyId: "company-1", adapterType: "external_test",
+        adapterConfig: {}, runtimeConfig: {}, defaultEnvironmentId: local.id });
+      mockEnvironmentService.getById.mockImplementation(async (id: string) => [local, machine].find(item => item.id === id) ?? null);
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue(target);
+    });
+
+    it.each([local.id, null])("tests the harness on that machine, not on the server (%s)", async environmentId => {
+      const response = await runTest({ environmentId });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(resolveVerificationEnvironment).toHaveBeenCalledExactlyOnceWith({ companyId: "company-1", agentId, environmentId });
+      expect(testEnvironmentSpy).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ executionTarget: target, environmentName: "Build machine" }));
+    });
+
+    it("tests on the server when the adapter runs the agent there", async () => {
+      resolveVerificationEnvironment.mockResolvedValue(null);
+      expect((await runTest()).status).toBe(200);
+      expect(testEnvironmentSpy).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ executionTarget: null }));
+      expect(mockResolveEnvironmentExecutionTarget).not.toHaveBeenCalled();
+    });
+
+    it("does not ask for an environment that is already remote", async () => {
+      expect((await runTest({ environmentId: machine.id })).status).toBe(200);
+      expect(resolveVerificationEnvironment).not.toHaveBeenCalled();
+      expect(testEnvironmentSpy).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ executionTarget: target }));
+    });
+
+    it.each([
+      ["the adapter fails", async () => { throw new Error("private machine list at fixture.invalid"); }],
+      ["the answer has no usable id", async () => ({ environmentId: "build-machine" })],
+      ["the environment is local", async () => ({ environmentId: local.id })],
+      ["the environment does not exist", async () => ({ environmentId: "66666666-6666-4666-8666-666666666666" })],
+    ])("reports a failed test and never probes the server when %s", async (_name, answer) => {
+      resolveVerificationEnvironment.mockImplementation(answer);
+      const response = await runTest({ environmentId: null });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body).toMatchObject({ status: "fail", checks: [{ code: "adapter_work_environment_unavailable", level: "error" }] });
+      expect(JSON.stringify(response.body)).not.toContain("fixture.invalid");
+      expect(testEnvironmentSpy).not.toHaveBeenCalled();
+    });
+
+    it("stops waiting for an adapter that never answers", async () => {
+      resolveVerificationEnvironment.mockImplementation(() => new Promise(() => {}));
+      const realSetTimeout = globalThis.setTimeout;
+      const limits: number[] = [];
+      const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number, ...args: unknown[]) => {
+        if (ms !== 30_000) return realSetTimeout(run, ms, ...args as []);
+        limits.push(ms);
+        return realSetTimeout(run, 0);
+      }) as typeof setTimeout);
+      try {
+        const response = await runTest({ environmentId: null });
+        expect(response.body).toMatchObject({ status: "fail", checks: [{ code: "adapter_work_environment_unavailable", level: "error" }] });
+        expect(limits).toEqual([30_000]);
+        expect(testEnvironmentSpy).not.toHaveBeenCalled();
+      } finally {
+        timer.mockRestore();
+      }
+    });
+
+    it("refuses an environment bound to another company", async () => {
+      mockEnvironmentService.listBoundCompanyIds.mockImplementation(async (id: string) => id === machine.id ? ["company-2"] : []);
+      expect((await runTest()).body).toMatchObject({ status: "fail", checks: [{ code: "adapter_work_environment_unavailable" }] });
+      expect(mockResolveEnvironmentExecutionTarget).not.toHaveBeenCalled();
+      expect(testEnvironmentSpy).not.toHaveBeenCalled();
+    });
+
+    it("keeps the managed sandbox when the instance runs nowhere else", async () => {
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: true });
+      const sandbox = { id: "44444444-4444-4444-8444-444444444444", companyId: null, name: "Managed sandbox", driver: "sandbox", status: "active", config: { provider: "fake-plugin" } };
+      mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue(sandbox);
+      await runTest();
+      expect(resolveVerificationEnvironment).not.toHaveBeenCalled();
+      expect(mockEnvironmentRuntime.acquireRunLease).toHaveBeenCalledWith(expect.objectContaining({ environment: expect.objectContaining({ id: sandbox.id }) }));
     });
   });
 

@@ -176,7 +176,7 @@ export async function pauseCutRunLeftToResume(db: Db, input: {
 }
 
 /** A stop a budget caused has its own continuation (budget-resume-continuation.ts). */
-function cutForBudget(run: { resultJson: Record<string, unknown> | null }) {
+export function cutForBudget(run: { resultJson: Record<string, unknown> | null }) {
   const pauseStop = record(run.resultJson?.pauseStop);
   const holds = Array.isArray(pauseStop.holds) ? pauseStop.holds : [];
   return holds.includes("budget") || pauseStop.companyPauseReason === "budget"

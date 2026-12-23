@@ -32,6 +32,7 @@ import type { AttentionReadTiming } from "./attention-read-timing.js";
 import {
   ATTENTION_AGENT_ERROR_STATUS,
   HUMAN_RECOVERY_OWNER_TYPES,
+  agentVerificationStuckCondition,
   collapsePendingConfirmationsToNewest,
   listFailedRunsWithNewerRun,
   loadNewestSettledConfirmationAt,
@@ -353,6 +354,7 @@ async function loadBlockedLane(options: AttentionSourceLaneOptions) {
     return {
       blockedIssues: [] as BlockedAttentionIssue[],
       countedBlockerAttention: null as Awaited<ReturnType<ReturnType<typeof issueService>["listBlockerAttention"]>> | null,
+      stalledReviewIdsByRootId: new Map<string, string[]>(),
       usedFastBlockedOrder: false,
     };
   }
@@ -366,6 +368,7 @@ async function loadBlockedLane(options: AttentionSourceLaneOptions) {
     return {
       blockedIssues: [] as BlockedAttentionIssue[],
       countedBlockerAttention: null as Awaited<ReturnType<ReturnType<typeof issueService>["listBlockerAttention"]>> | null,
+      stalledReviewIdsByRootId: new Map<string, string[]>(),
       usedFastBlockedOrder: true,
     };
   }
@@ -383,6 +386,7 @@ async function loadBlockedLane(options: AttentionSourceLaneOptions) {
       return {
         blockedIssues: fastRoots as BlockedAttentionIssue[],
         countedBlockerAttention: batch.attention,
+        stalledReviewIdsByRootId: batch.stalledReviewIdsByRootId,
         usedFastBlockedOrder: true,
       };
     }
@@ -392,12 +396,13 @@ async function loadBlockedLane(options: AttentionSourceLaneOptions) {
   const orderedRoots = await timing.time("lane_blocked_roots", () =>
     issuesSvc.listBlockerAttentionRoots(companyId, { status: "blocked", readCondition }),
   );
-  const countedBlockerAttention = await timing.time("lane_blocker_graph", () =>
-    issuesSvc.listBlockerAttention(companyId, orderedRoots),
+  const orderedBatch = await timing.time("lane_blocker_graph", () =>
+    issuesSvc.listBlockerAttentionBatch(companyId, orderedRoots),
   );
   return {
     blockedIssues: orderedRoots as BlockedAttentionIssue[],
-    countedBlockerAttention,
+    countedBlockerAttention: orderedBatch.attention,
+    stalledReviewIdsByRootId: orderedBatch.stalledReviewIdsByRootId,
     usedFastBlockedOrder: false,
   };
 }
@@ -553,6 +558,7 @@ async function loadBudgetIncidentLane(options: AttentionSourceLaneOptions) {
 function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
   const { readDb, companyId, includeAllSources, timing } = options;
   if (!includeAllSources) return Promise.resolve([]);
+  const verificationStuck = agentVerificationStuckCondition();
   return timing.time("lane_errored_agents", () =>
     readDb
       .select({
@@ -562,6 +568,10 @@ function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
         role: agents.role,
         status: agents.status,
         errorReason: agents.errorReason,
+        verificationStuck,
+        lifecycleState: agents.lifecycleState,
+        lifecycleError: agents.lifecycleError,
+        lifecycleOperation: agents.lifecycleOperation,
         lastRunId: agentRuntimeState.lastRunId,
         lastError: agentRuntimeState.lastError,
         createdAt: agents.createdAt,
@@ -569,7 +579,7 @@ function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
       })
       .from(agents)
       .leftJoin(agentRuntimeState, and(eq(agentRuntimeState.agentId, agents.id), eq(agentRuntimeState.companyId, companyId)))
-      .where(and(eq(agents.companyId, companyId), eq(agents.status, ATTENTION_AGENT_ERROR_STATUS)))
+      .where(and(eq(agents.companyId, companyId), or(eq(agents.status, ATTENTION_AGENT_ERROR_STATUS), verificationStuck)))
       .orderBy(desc(agents.updatedAt), desc(agents.id)),
   );
 }
@@ -844,7 +854,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       pendingApprovals,
       { openDecisions, bundleRows },
       pendingJoins,
-      { blockedIssues, countedBlockerAttention, usedFastBlockedOrder },
+      { blockedIssues, countedBlockerAttention, stalledReviewIdsByRootId, usedFastBlockedOrder },
       { scheduledByRun, failedRows, failedRunsWithNewerRun },
       openBudgetIncidents,
       erroredAgents,
@@ -939,6 +949,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         blockedRowById,
         usedFastBlockedOrder,
         blockerAttentionOf,
+        stalledReviewIdsByRootId,
         scheduledByRun,
         survivingFailedRows,
         openBudgetIncidents,

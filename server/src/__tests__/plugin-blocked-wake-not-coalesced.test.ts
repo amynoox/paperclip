@@ -21,6 +21,9 @@ import { wakeMustNotJoinActiveRun } from "../modules/wake-queue/domain/context.j
 const MACHINE_LENT = "worker_router_machine_lent";
 const LOAN_REQUESTED = "worker_router_loan_requested";
 const LOAN_RETURNED = "worker_router_loan_returned";
+// STUDIO-0187: a co-op host asked for its machine, then told that its guest was served.
+const YIELD_REQUESTED = "worker_router_yield_requested";
+const YIELD_OVER = "worker_router_yield_over";
 const ROUTER_KEY = "amynoox.worker-router";
 const adapterType = "codex_local";
 
@@ -278,14 +281,17 @@ vi.setConfig({ testTimeout: 120_000 });
     expect(commentId).toBeTruthy();
   });
 
-  it("two wakes of the router in a row: two runs, each with its own reason", async () => {
+  it.each([
+    [LOAN_REQUESTED, LOAN_RETURNED],
+    [YIELD_REQUESTED, YIELD_OVER],
+  ])("two wakes of the router in a row, %s then %s: two runs, each with its own reason", async (first, second) => {
     const f = await seed();
     const release = await busyElsewhere(f);
-    await routerWake(f, LOAN_REQUESTED);
-    await routerWake(f, LOAN_RETURNED);
+    await routerWake(f, first);
+    await routerWake(f, second);
     release();
     await settled(f, 2);
-    expect(story(f), await state(f)).toEqual([[LOAN_REQUESTED, true, true], [LOAN_RETURNED, true, true]]);
+    expect(story(f), await state(f)).toEqual([[first, true, true], [second, true, true]]);
   });
 
   it("the blocker is lifted while the router's run waits to start: the router's run starts with its own reason, and the wake for the lifted blocker starts after it", async () => {

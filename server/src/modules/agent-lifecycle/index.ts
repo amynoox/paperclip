@@ -176,6 +176,12 @@ export function startAgentLifecycle(db: Db, effects: LifecycleEffects, driver: L
   async function initializeRecovery() {
     if (recoveryInitialized) return;
     return recoveryInitialization ??= (async () => {
+      // STUDIO-0193: agents parked by an earlier version carry no date; keep their last write, which any save would move.
+      await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} || jsonb_build_object('startedAt',
+        to_char(${agents.updatedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))` }).where(and(
+        inArray(agents.lifecycleState, ["preparing", "verifying"]), sql`${agents.lifecycleOperation} is not null`,
+        sql`${agents.lifecycleOperation}->>'startedAt' is null`,
+        sql`coalesce(${agents.lifecycleOperation}->>'waitingForSignal', 'false') <> 'true'`));
       const [last] = await db.select({ id: agents.id }).from(agents).where(recoveryCondition)
         .orderBy(desc(agents.id)).limit(1);
       recoveryThrough = last?.id; recoveryDone = !last; recoveryInitialized = true;

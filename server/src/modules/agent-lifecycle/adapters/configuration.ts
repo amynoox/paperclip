@@ -6,7 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { agents, type Db } from "@paperclipai/db";
 import { agentRecordQueries, adapterConfigWithoutInstructions, AGENT_CONFIGURATION_FIELDS, jsonEqual, type AgentConfigurationPatch, type UpdateAgentOptions } from "../../../lib/agent-records.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
-import { AgentLifecycleConflict, canConfigureAgentConnection } from "../domain/policy.js";
+import { AgentLifecycleConflict, canConfigureAgentConnection, preparationStartedAt } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
 
 export async function detachDeletedSecretFromAgentConfig(
@@ -80,6 +80,8 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
       id: randomUUID(), hostComplete: false,
       completedPluginIds: [], attempts: 0, leaseOwner: undefined, leaseUntil: undefined, leaseHolder: undefined,
       retryAt: undefined, retryRequired: undefined, verificationFailures: undefined,
+      startedAt: preparationStartedAt(current, pauseForEnvironment || stopSetup ? "pausing"
+        : prepareSetup || prepareEnvironment ? "preparing" : current.lifecycleState),
       waitingForSignal: undefined, recheckRequested: undefined,
       // With no new hold, completed pause work resumes automatically, then verifies the new environment.
       ...(pauseForEnvironment ? { resumeState: "verifying" as const,
