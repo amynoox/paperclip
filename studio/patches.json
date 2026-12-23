@@ -10892,6 +10892,49 @@
         "ui/src/lib/attention-obligations.ts",
         "ui/src/lib/attention.ts"
       ]
+    },
+    {
+      "id": "STUDIO-0193",
+      "title": "A verification that keeps failing names its cause and shows one attention row",
+      "status": "implemented-locally-validated-not-deployed",
+      "problem": "An agent whose environment cannot be reached fails its verification again and again. Its page only said that the test environment is unavailable, without the environment or the cause, and nothing appeared in the attention list, so the agent could stay out of service without anyone being told.",
+      "reason": "The operator has to learn that an agent is out of service, and what to repair, without reading the server.",
+      "observedOnUpstream": "v2026.1214.0",
+      "owner": "studio",
+      "origin": "Studio fork only.",
+      "paths": [
+        "doc/AGENT-LIFECYCLE.md",
+        "packages/shared/src/types/agent-lifecycle.ts",
+        "server/src/__tests__/attention-current-cards.test.ts",
+        "server/src/__tests__/decision-retention-materialization-security.test.ts",
+        "server/src/__tests__/environment-access-failure.test.ts",
+        "server/src/lib/environment-access-failure.ts",
+        "server/src/modules/agent-lifecycle/__tests__/verification-retry.test.ts",
+        "server/src/modules/agent-lifecycle/adapters/configuration.ts",
+        "server/src/modules/agent-lifecycle/adapters/postgres.ts",
+        "server/src/modules/agent-lifecycle/adapters/records.ts",
+        "server/src/modules/agent-lifecycle/application/failure.ts",
+        "server/src/modules/agent-lifecycle/domain/policy.ts",
+        "server/src/modules/agent-lifecycle/index.ts",
+        "server/src/services/agent-environment-test.ts",
+        "server/src/services/agent-harness-verification.ts",
+        "server/src/services/agent-lifecycle.ts",
+        "server/src/services/ai-connection-runtime.ts",
+        "server/src/services/attention-source-eligibility.ts",
+        "server/src/services/attention-source-lanes.ts",
+        "server/src/services/attention-summary-enrichment.ts",
+        "server/src/services/attention.ts",
+        "server/src/services/decision-retention.ts"
+      ],
+      "commits": [
+        "44049c637a7aa0b02d0272c1abb5c8a0584f2c50",
+        "0372795258cf7d25b280edfb1e69a2e195540a86"
+      ],
+      "validation": "Wide pass of the 47 test files around the lifecycle, the verification, the attention list and the decision retention: 1,085 tests passed, 2 failed on a time limit under load (engine-stop-proof, approval-retention-work). The two files, run again alone on the same code: 77 passed, 0 failed. Type check: 0 errors. Not tried on a running instance.",
+      "migration": "None. The lifecycle operation, an existing JSON column, gains an optional startedAt.",
+      "rollback": "Revert the commits and rebuild. A startedAt already written is ignored.",
+      "retireWhen": "When the official version records the cause of a failed environment check and alerts on an agent that stays in verification.",
+      "recordNote": "The output of the check is matched against a closed list of causes and never kept. The threshold is 15 minutes. An agent that was already stuck before this patch is dated once, at startup, from its last write. The named cause covers managed Claude and Codex connections only. Which failures are retried, and how often, does not change."
     }
   ]
 }

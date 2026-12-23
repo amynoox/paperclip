@@ -1,5 +1,5 @@
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
-import { heartbeatRuns, issueRecoveryActions, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { agents, companies, heartbeatRuns, issueRecoveryActions, issueThreadInteractions, type Db } from "@paperclipai/db";
 
 export const HUMAN_RECOVERY_OWNER_TYPES = ["user", "board"] as const;
 const OPEN_RECOVERY_ATTENTION_STATUSES = ["active", "escalated"] as const;
@@ -10,6 +10,58 @@ export function recoveryActionAttentionCondition() {
 }
 export const ATTENTION_BUDGET_WARNING_PERCENT = 85;
 export const ATTENTION_AGENT_ERROR_STATUS = "error";
+/** STUDIO-0193: a check that passes on a later try stays silent; one that lasts longer than this needs a person. */
+export const AGENT_VERIFICATION_ATTENTION_MS = 15 * 60_000;
+
+export function agentVerificationAlertKey(agentId: string) {
+  return `agent_verification:${agentId}`;
+}
+
+export function agentErrorAlertKey(agentId: string) {
+  return `agent_error:${agentId}`;
+}
+
+/** Marks an archive made while the row was the verification alert. */
+export const VERIFICATION_ARCHIVE_REASON = "manual_verification";
+
+/**
+ * An agent has one retention row for all its alerts, and an archived row cannot be archived again. An archive made
+ * before a stay in verification became an alert says nothing about that alert, and an archive of a verification alert
+ * says nothing about a later error of the agent. The feed and its summary both read an archive through this test.
+ */
+export function agentAlertArchiveIsStale(
+  item: { dedupKey?: string; activityAt: string; subject: { id: string } },
+  archive: { archivedAt: Date | null; archivedReason: string | null },
+) {
+  if (!archive.archivedAt) return false;
+  const activityAt = new Date(item.activityAt).getTime();
+  if (item.dedupKey === agentVerificationAlertKey(item.subject.id)) {
+    return archive.archivedAt.getTime() < activityAt + AGENT_VERIFICATION_ATTENTION_MS;
+  }
+  return item.dedupKey === agentErrorAlertKey(item.subject.id)
+    && archive.archivedReason === VERIFICATION_ARCHIVE_REASON
+    && archive.archivedAt.getTime() < activityAt;
+}
+
+/** Agents parked before the date was recorded fall back to their last write. */
+export function agentPreparationStartedAt(agent: { lifecycleOperation: { startedAt?: string } | null; updatedAt: Date }) {
+  return agent.lifecycleOperation?.startedAt ? new Date(agent.lifecycleOperation.startedAt) : agent.updatedAt;
+}
+
+/**
+ * An agent that nobody holds back, yet is still preparing or verifying after the threshold: its check fails again and
+ * again, or stopped until a person repairs the configuration. An agent on hold, an unfinished setup draft, an agent
+ * that waits for its host's signal and an agent of a company that is not active are all waiting on purpose.
+ */
+export function agentVerificationStuckCondition(now = new Date()): SQL<boolean> {
+  return sql<boolean>`(${agents.lifecycleState} in ('preparing', 'verifying')
+    and ${agents.lifecycleHolds} = '[]'::jsonb
+    and ${agents.pauseReason} is distinct from 'setup'
+    and coalesce(${agents.lifecycleOperation}->>'waitingForSignal', 'false') <> 'true'
+    and coalesce((${agents.lifecycleOperation}->>'startedAt')::timestamptz, ${agents.updatedAt})
+      <= ${new Date(now.getTime() - AGENT_VERIFICATION_ATTENTION_MS).toISOString()}::timestamptz
+    and exists (select 1 from ${companies} where ${companies.id} = ${agents.companyId} and ${companies.status} = 'active'))`;
+}
 
 function confirmationAudienceKey(row: { issueId: string; addresseeUserId?: string | null; addresseeAgentId?: string | null }) {
   return `${row.issueId}:${row.addresseeUserId ?? ""}:${row.addresseeAgentId ?? ""}`;

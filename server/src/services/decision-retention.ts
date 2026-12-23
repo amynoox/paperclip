@@ -1,5 +1,5 @@
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
-import { recoveryActionAttentionCondition, requiresReviewAttention, terminalBlockerRequiresAttention, ATTENTION_AGENT_ERROR_STATUS } from "./attention-source-eligibility.js";
+import { agentAlertArchiveIsStale, agentErrorAlertKey, agentPreparationStartedAt, agentVerificationAlertKey, agentVerificationStuckCondition, recoveryActionAttentionCondition, requiresReviewAttention, terminalBlockerRequiresAttention, ATTENTION_AGENT_ERROR_STATUS, VERIFICATION_ARCHIVE_REASON } from "./attention-source-eligibility.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
 import { issueService } from "./issues.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
@@ -38,7 +38,7 @@ export const DEFAULT_DECISION_SHELF_DAYS = 30;
 export const DEFAULT_DECISION_ARCHIVE_DAYS = 90;
 const DAY_MS = 86_400_000;
 
-type RetentionSource = Pick<AttentionItem, "sourceKind" | "activityAt"> & { subject: Pick<AttentionItem["subject"], "id"> };
+type RetentionSource = Pick<AttentionItem, "sourceKind" | "activityAt"> & Partial<Pick<AttentionItem, "dedupKey">> & { subject: Pick<AttentionItem["subject"], "id"> };
 type ArchiveSource = RetentionSource & Pick<AttentionItem, "keep" | "archivedAt" | "retentionVersion">;
 
 export type DecisionRetentionState = typeof decisionRetention.$inferSelect;
@@ -151,7 +151,7 @@ export function decisionRetentionService(
     const initialByKey = new Map(initialRows.map(row => [sourceKey(row.sourceKind, row.sourceId), row]));
     const needsSync = unique.some((item) => {
       const row = initialByKey.get(itemSourceKey(item));
-      return !row || row.sourceActivityAt.getTime() !== new Date(item.activityAt).getTime();
+      return !row || row.sourceActivityAt.getTime() !== new Date(item.activityAt).getTime() || agentAlertArchiveIsStale(item, row);
     });
     if (!needsSync) return initialByKey;
     return db.transaction(async tx => {
@@ -172,11 +172,18 @@ export function decisionRetentionService(
       const byKey = new Map(rows.map(row => [sourceKey(row.sourceKind, row.sourceId), row]));
       for (const item of unique) {
         const key = itemSourceKey(item), row = byKey.get(key), activityAt = new Date(item.activityAt);
-        if (!row || row.sourceActivityAt.getTime() === activityAt.getTime()) continue;
+        if (!row) continue;
+        const reopen = agentAlertArchiveIsStale(item, row);
+        if (!reopen && row.sourceActivityAt.getTime() === activityAt.getTime()) continue;
         await notifyRetentionWork(tx, item.sourceKind, { companyId, sourceId: item.subject.id });
+        // STUDIO-0193: reopening is fenced by the version read above, so it never undoes an archive made meanwhile.
         const [updated] = await tx.update(decisionRetention).set({
+          ...(reopen ? { archivedAt: null, archivedReason: null, archivedByType: null, archivedByAgentId: null,
+            archivedByUserId: null, archivedByRunId: null } : {}),
           sourceActivityAt: activityAt, version: sql`${decisionRetention.version} + 1`, updatedAt: new Date(),
-        }).where(and(eq(decisionRetention.id, row.id), ne(decisionRetention.sourceActivityAt, activityAt))).returning();
+        }).where(and(eq(decisionRetention.id, row.id), reopen
+          ? eq(decisionRetention.version, row.version)
+          : ne(decisionRetention.sourceActivityAt, activityAt))).returning();
         if (updated) byKey.set(key, updated);
       }
       return byKey;
@@ -234,11 +241,17 @@ export function decisionRetentionService(
     }
     if (input.sourceKind === "agent_error_alert") {
       const [source] = await database.select().from(agents).where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.sourceId))).for("update");
-      if (!source || (!await existingState() && source.status !== ATTENTION_AGENT_ERROR_STATUS)) throw notFound("Attention source not found");
+      const stuck = source
+        ? (await database.select({ id: agents.id }).from(agents).where(and(eq(agents.id, source.id), agentVerificationStuckCondition()))).length > 0
+        : false;
+      if (!source || (!stuck && !await existingState() && source.status !== ATTENTION_AGENT_ERROR_STATUS)) throw notFound("Attention source not found");
       await decisionRetentionService(database).syncItems(input.companyId, [{
-        sourceKind: input.sourceKind, subject: { id: input.sourceId }, activityAt: source.updatedAt.toISOString(),
+        sourceKind: input.sourceKind, subject: { id: input.sourceId },
+        ...(stuck ? { dedupKey: agentVerificationAlertKey(source.id), activityAt: agentPreparationStartedAt(source).toISOString() }
+          : { ...(source.status === ATTENTION_AGENT_ERROR_STATUS ? { dedupKey: agentErrorAlertKey(source.id) } : {}),
+            activityAt: source.updatedAt.toISOString() }),
       }]);
-      return;
+      return stuck ? VERIFICATION_ARCHIVE_REASON : undefined;
     }
     if (["review", "blocker_attention", "productivity_review"].includes(input.sourceKind)) {
       const [source] = await database.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.sourceId))).for("update");
@@ -339,10 +352,10 @@ export function decisionRetentionService(
     }
     const now = new Date();
     const updated = await writeRetention(input.companyId, input.sourceKind, input.sourceId, async tx => {
-      await materializeSourceState(tx, input);
+      const archivedReason = await materializeSourceState(tx, input) ?? "manual";
       return tx.update(decisionRetention).set(input.archived ? {
         archivedAt: now,
-        archivedReason: "manual",
+        archivedReason,
         ...archiveActorColumns(input.actor),
         archiveVersion: sql`${decisionRetention.archiveVersion} + 1`,
         version: sql`${decisionRetention.version} + 1`,
