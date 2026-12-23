@@ -10572,6 +10572,30 @@
       "recordNote": "Closes this race only. A wake that does not name the cut run and comes before the retry is written can still leave two successors; this was read in the code, not measured."
     },
     {
+      "id": "STUDIO-0187",
+      "title": "Two more reasons for the worker router's wake on a blocked issue: a co-op host is asked for its machine, then told it is over",
+      "status": "implemented-locally-validated-not-deployed",
+      "problem": "In a co-op test the host keeps its machine while its issue waits on its guest's issue. When no machine is left for the guest, each waits for the other. The worker router can ask one host to give its machine back, but the server refused that wake because the host's issue has an unresolved blocker, so the request never reached the one role that could act.",
+      "reason": "The worker router settles this deadlock from version 0.30.55 on. Its request has to reach the host whatever the state of the host's issue.",
+      "observedOnUpstream": "v2026.1214.0",
+      "owner": "studio",
+      "origin": "Studio fork only. Extends STUDIO-0086.",
+      "paths": [
+        "packages/shared/src/constants.ts",
+        "server/src/__tests__/plugin-blocked-wake-not-coalesced.test.ts",
+        "server/src/__tests__/plugin-blocked-wake.test.ts",
+        "server/src/services/plugin-blocked-wake.ts"
+      ],
+      "commits": [
+        "c43296fba11714af74112f3b4b5583fef7814ce1"
+      ],
+      "validation": "23 Dec 2026, Linux, vitest on v2026.1214.0 plus this branch: plugin-blocked-wake.test.ts, plugin-blocked-wake-not-coalesced.test.ts and coordination-run.test.ts, 57 passed, 0 failed. Without the two reasons, plugin-blocked-wake.test.ts: 5 failed, 22 passed, the five being the new cases. Type check without error. On a local instance with the worker router installed, a host whose issue is blocked by its guest's issue: without the patch the first request is refused; with it each of the two wakes is accepted and starts exactly one run with its own reason, the issue stays blocked by the same single issue, and the neighbouring reason worker_router_yield is still refused. The router's own decision to ask was not part of that trial: the same call was sent through an action added for the trial.",
+      "migration": "None.",
+      "rollback": "Revert the commit and rebuild. The server then refuses these two wakes again; an installed router keeps working, without this remedy for a blocked host.",
+      "retireWhen": "With STUDIO-0086, or when the worker router no longer sends these two reasons.",
+      "recordNote": "The order of the two installations is free: an earlier router never sends these reasons, and an earlier server only refuses them. The run started this way receives the same instructions as the other wakes of STUDIO-0086: its blocked work stays blocked."
+    },
+    {
       "id": "STUDIO-0190",
       "title": "A run whose file copy-back finds the restore lock busy is retried, not failed",
       "status": "implemented-locally-validated-not-deployed",
