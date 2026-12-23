@@ -93,8 +93,9 @@ export function readEnvironmentAccessFailure(error: unknown): EnvironmentAccessF
 
 /**
  * An environment name is free text. One that carries an address, a host name, an
- * account or a path is not repeated: the message then speaks of "the agent's
- * environment".
+ * account or a path is not repeated: the message then speaks of "the environment
+ * where this agent works". An adapter can run the agent on another machine than
+ * the environment it is set to, so its own environment is not named instead.
  */
 export function publishableEnvironmentName(name: string | null | undefined): string | null {
   const value = name?.trim();
@@ -106,6 +107,6 @@ export function publishableEnvironmentName(name: string | null | undefined): str
 }
 
 export function environmentAccessFailureText({ cause, environmentName }: EnvironmentAccessFailure): string {
-  const text = texts[cause].replace("{environment}", environmentName ? `the environment "${environmentName}"` : "the agent's environment");
+  const text = texts[cause].replace("{environment}", environmentName ? `the environment "${environmentName}"` : "the environment where this agent works");
   return `${text}, or select another environment in Configuration. Paperclip will retry automatically.`;
 }

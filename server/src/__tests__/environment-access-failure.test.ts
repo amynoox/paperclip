@@ -74,6 +74,14 @@ describe("environment access failures (STUDIO-0193)", () => {
     expect(readEnvironmentAccessFailure(error)).toEqual({ cause: "timed_out", environmentName: published });
   });
 
+  it("does not blame the agent's own setting when the machine's name is withheld", () => {
+    const error = recordEnvironmentAccessFailure(new Error("x"), "unreachable");
+    nameEnvironmentAccessFailure(error, "gpu-01 studio", { kind: "remote", transport: "ssh", remoteCwd: "/work",
+      spec: { host: "gpu-01", username: "runner" } } as never);
+    expect(environmentAccessFailureText(readEnvironmentAccessFailure(error)!))
+      .toMatch(/^The machine of the environment where this agent works could not be reached\./);
+  });
+
   it("names the environment of an unavailable target, and nothing else", () => {
     const unavailable = Object.assign(new Error("x"), { code: "test_environment_unavailable" });
     nameEnvironmentAccessFailure(unavailable, "Worker 01");
