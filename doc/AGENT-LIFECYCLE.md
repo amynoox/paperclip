@@ -266,10 +266,11 @@ The host stores a fixed error message. It does not store the provider error text
 Server logs identify the failed step, phase, operation, and plugin when available.
 They include only known error codes. Unknown codes become `unclassified`.
 They do not include provider messages, stacks, or configuration values.
-When a check cannot use the agent's environment, the message and the log name that
-environment and one cause from a fixed list, such as a refused SSH key.
+When a check cannot use the environment where the agent works, the message and the log
+name that environment and one cause from a fixed list, such as a refused SSH key.
 They never contain the output of the check. A name that carries an address, a host
-name, an account, or a path is not repeated.
+name, an account, or a path is not repeated: the message then says "the environment
+where this agent works".
 A failure before the agent is read can have only a step and agent ID.
 A scan failure has no agent ID.
 
