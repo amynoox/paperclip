@@ -19,6 +19,7 @@ import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
+import { restrictedRunIds } from "./run-access-restrictions.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
 const maxRequeueChain = 32;
@@ -131,6 +132,19 @@ function continuationApiResult(operationId: string, result: unknown, companyId: 
   }
   return { ...response, data: { ...reference, contentOmitted: true,
     contentSha256: `sha256:${createHash("sha256").update(serialized).digest("hex")}` } };
+}
+
+const RESTRICTED_API_OUTCOMES = new Set(["applied", "completed", "succeeded", "failed", "rejected", "unknown"]);
+
+/** STUDIO-0186: how a call of a closed run ended (done, refused or not known), without what it returned or said. */
+function restrictedApiResult(result: unknown): Record<string, unknown> {
+  const { ok, status, outcome } = object(result);
+  return {
+    ...(typeof ok === "boolean" ? { ok } : {}),
+    ...(typeof status === "number" || status === null ? { status } : {}),
+    ...(typeof outcome === "string" && RESTRICTED_API_OUTCOMES.has(outcome) ? { outcome } : {}),
+    contentRestricted: true,
+  };
 }
 
 export class StaleExecutionContinuationError extends Error {
@@ -513,6 +527,8 @@ export async function buildExecutionContinuation(input: {
       ),
     )
     .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id));
+  // STUDIO-0186: a later run still learns how each action of a closed run ended, so it does not repeat one that is done; not what it returned.
+  const closedRuns = await restrictedRunIds(db, [requestedSourceRunId, ...priorRuns.map((run) => run.id)]);
   const completedActions = priorRuns.flatMap((run) =>
     Object.entries(object(object(run.result).apiToolReceipts)).flatMap(
       ([receiptId, receipt]) => {
@@ -524,7 +540,9 @@ export async function buildExecutionContinuation(input: {
                 runId: run.id,
                 receiptId,
                 operationId: value.operationId,
-                result: continuationApiResult(value.operationId, value.result, companyId),
+                result: closedRuns.has(run.id)
+                  ? restrictedApiResult(value.result)
+                  : continuationApiResult(value.operationId, value.result, companyId),
               },
             ]
           : [];
@@ -695,8 +713,9 @@ export async function buildExecutionContinuation(input: {
     // from requestContext and encodes it in the fenced, non-authoritative
     // continuation-evidence section. It cannot supply objective or authority.
     completedWork: input.summary ??
-      string(object(object(sourceRun?.result).nativeResult).summary)?.slice(0, 32_000) ??
-      string(object(sourceRun?.result).summary)?.slice(0, 32_000) ?? null,
+      (requestedSourceRunId && closedRuns.has(requestedSourceRunId) ? null :
+        string(object(object(sourceRun?.result).nativeResult).summary)?.slice(0, 32_000) ??
+        string(object(sourceRun?.result).summary)?.slice(0, 32_000) ?? null),
     completedActions,
     unresolvedInteractionIds: interactions
       .filter((row) => row.status === "pending")

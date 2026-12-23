@@ -1,6 +1,7 @@
 import { and, count, desc, eq, ilike, isNull, or, sql, type SQL } from "drizzle-orm";
 import { agentCommentary, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { AgentCommentaryDetail, AgentCommentaryEntry, AgentCommentaryPage, AgentCommentaryQuery } from "@paperclipai/shared";
+import { runIsNotRestricted } from "./run-access-restrictions.js";
 
 const entryFields = {
   id: agentCommentary.id,
@@ -16,6 +17,7 @@ export function agentCommentaryReader(db: Db) {
   function visible(companyId: string, readCondition: SQL) {
     return and(
       eq(agentCommentary.companyId, companyId),
+      runIsNotRestricted(agentCommentary.runId),
       or(
         and(isNull(agentCommentary.issueId), sql`coalesce(
           ${heartbeatRuns.nativeIssueId}::text,

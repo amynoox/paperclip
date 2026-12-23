@@ -2383,7 +2383,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               identifier: null,
               status: agent.status,
               href: `/${prefix}/agents/${agent.id}`,
-              metadata: { role: agent.role, errorReason: agent.errorReason },
+              metadata: { role: agent.role, errorReason: agent.shownErrorReason },
             },
             whyNow: "Agent is in error status and needs operator action or dismissal.",
             // PAP-749 Rule 7: the fix happens on the agent page; hiding the alert
@@ -2403,7 +2403,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             detail: {
               kind: "agent_error",
               agentName: agent.name,
-              failureReasonExcerpt: excerpt(agent.errorReason),
+              failureReasonExcerpt: excerpt(agent.shownErrorReason),
               images: [],
             },
           }), { issueId: null, companyScoped: true }, {

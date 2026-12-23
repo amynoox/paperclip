@@ -55,6 +55,7 @@ import {
   loadWaitingOnOpenSubtasks,
   type RetryDependencies,
 } from "./task-interruption-loaders.js";
+import { restrictedRunIds } from "./run-access-restrictions.js";
 
 // These scheduled runs wait for a shared resource; none records a failed
 // attempt. Their dispatcher re-checks the resource, so the run can stay
@@ -915,6 +916,21 @@ export async function taskInterruptionPresentations(
       },
       { "paperclip.issue_list.issue_count": offered.length },
     );
+  }
+  // STUDIO-0186: an explanation goes with the run that recorded it, so a closed run gives none.
+  const explained = [...result.entries()].flatMap(([issueId, presentation]) => {
+    if (!presentation?.observedRunId || !(presentation.providerFailure || presentation.workspaceFailure || presentation.setupFailure)) return [];
+    const run = runMap.get(issueId);
+    return [{ presentation, observedRunId: presentation.observedRunId,
+      providerFailureRunId: run?.providerFailureRunId ?? presentation.observedRunId,
+      setupFailureRunId: run?.setupFailureRunId ?? presentation.observedRunId }];
+  });
+  const closedRuns = await restrictedRunIds(db, explained.flatMap((row) =>
+    [row.observedRunId, row.providerFailureRunId, row.setupFailureRunId]));
+  for (const { presentation, observedRunId, providerFailureRunId, setupFailureRunId } of explained) {
+    if (closedRuns.has(observedRunId)) delete presentation.workspaceFailure;
+    if (closedRuns.has(providerFailureRunId)) delete presentation.providerFailure;
+    if (closedRuns.has(setupFailureRunId)) delete presentation.setupFailure;
   }
   // Redact each explanation with the registry of the run that recorded it: the
   // workspace failure is the observed run's, while a scheduled retry's provider

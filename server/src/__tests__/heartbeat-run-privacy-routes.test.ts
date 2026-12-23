@@ -664,10 +664,10 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const observedDb = drizzle(db.$client, { schema, logger: { logQuery(query) { queries.push(query); } } }) as typeof db;
     const access = authorizationService(observedDb);
     const actor = { type: "agent" as const, companyId: fixture.companyId, agentId: fixture.grantedAgentId };
-    const bindings = [...ids, fixture.issueId].map(issueId => ({ companyId: fixture.companyId, scopeKind: "issue" as const, issueId }));
+    const bindings = [...ids, fixture.issueId].map(issueId => ({ id: null, companyId: fixture.companyId, scopeKind: "issue" as const, issueId }));
     const runs = [...bindings, ...bindings, { ...bindings[0], companyId: randomUUID() },
-      { ...bindings[0], issueId: randomUUID() }, { companyId: fixture.companyId, scopeKind: "company" as const },
-      { companyId: fixture.companyId, scopeKind: "issue" as const }];
+      { ...bindings[0], issueId: randomUUID() }, { id: null, companyId: fixture.companyId, scopeKind: "company" as const },
+      { id: null, companyId: fixture.companyId, scopeKind: "issue" as const }];
     const individual = await getHeartbeatRunReadDecisions(observedDb, { decide: access.decide }, actor, runs);
     const individualCount = queries.length;
     queries.length = 0;
@@ -688,7 +688,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     try {
       const access = authorizationService(db);
       const actor = { type: "board" as const, userId: fixture.ownerUserId };
-      const binding = { companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
+      const binding = { id: null, companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
       const runs = [binding, { ...binding, issueId: randomUUID() }, { ...binding, companyId: randomUUID() }];
       const expected = await getHeartbeatRunReadDecisions(db, { decide: access.decide }, actor, runs);
       expect(await getHeartbeatRunReadDecisions(db, access, actor, runs)).toEqual(expected);
@@ -710,7 +710,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const observedDb = drizzle(db.$client, { schema, logger: { logQuery(query, params) { queries.push({ query, params }); } } }) as typeof db;
     const access = authorizationService(observedDb);
     const actor = { type: "agent" as const, companyId: fixture.companyId, agentId: fixture.ownerAgentId };
-    const runs = ids.map(issueId => ({ companyId: fixture.companyId, scopeKind: "issue" as const, issueId }));
+    const runs = ids.map(issueId => ({ id: null, companyId: fixture.companyId, scopeKind: "issue" as const, issueId }));
     expect(await getHeartbeatRunReadDecisions(observedDb, access, actor, runs)).toEqual(ids.map(() => true));
     const existence = queries.filter(({ query }) => query.startsWith('select "id" from "issues"'));
     expect(existence.map(({ params }) => params.length).sort((a, b) => a - b)).toEqual([2, 501]);
@@ -721,7 +721,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const fixture = await seedFixture();
     const access = authorizationService(db);
     const actor = { type: "agent" as const, companyId: fixture.companyId, agentId: fixture.ownerAgentId };
-    const binding = { companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
+    const binding = { id: null, companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
     const decideReads = vi.spyOn(access, "decideReads");
     const pending = getHeartbeatRunReadDecisions(db, access, actor, [binding, binding]);
     binding.issueId = randomUUID();
@@ -745,7 +745,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const actor = { type: "agent" as const, companyId: fixture.companyId, agentId: fixture.ownerAgentId };
     expect(await getHeartbeatRunReadDecisions(observedDb, access, actor, [])).toEqual([]);
     expect(await getHeartbeatRunReadDecisions(observedDb, access, actor, [
-      { companyId: fixture.companyId, scopeKind: "company" }, { companyId: fixture.companyId, scopeKind: "issue" },
+      { id: null, companyId: fixture.companyId, scopeKind: "company" }, { id: null, companyId: fixture.companyId, scopeKind: "issue" },
     ])).toEqual([true, false]);
     expect(queries).toEqual([]);
     expect(decideReads).not.toHaveBeenCalled();
@@ -760,7 +760,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       companyId: fixture.companyId,
       agentId: viewer === "owner" ? fixture.ownerAgentId : fixture.otherAgentId,
     };
-    const binding = { companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
+    const binding = { id: null, companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
     const decisions = await getHeartbeatRunReadDecisions(db, { decide: access.decide }, actor, Array.from({ length: 200 }, () => ({ ...binding })));
     expect(decisions).toEqual(Array(200).fill(viewer === "owner"));
     expect(decide).toHaveBeenCalledTimes(1);
@@ -771,11 +771,11 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const fixture = await seedFixture();
     const access = authorizationService(db);
     const actor = { type: "agent" as const, companyId: fixture.companyId, agentId: fixture.ownerAgentId };
-    const binding = { companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
+    const binding = { id: null, companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
     expect(await getHeartbeatRunReadDecisions(db, access, actor, [binding, { ...binding, companyId: randomUUID() }])).toEqual([true, false]);
     expect(await getHeartbeatRunReadDecisions(db, access, { ...actor, agentId: fixture.otherAgentId }, [
       { ...binding, scopeKind: "company" }, binding, { ...binding, scopeKind: null },
-      { companyId: fixture.companyId, scopeKind: "issue" },
+      { id: null, companyId: fixture.companyId, scopeKind: "issue" },
     ])).toEqual([true, false, false, false]);
   });
 
@@ -784,7 +784,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const access = authorizationService(db);
     const decide = vi.spyOn(access, "decide");
     const actor = { type: "agent" as const, companyId: fixture.companyId, agentId: fixture.ownerAgentId };
-    const binding = { companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
+    const binding = { id: null, companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
     const pending = getHeartbeatRunReadDecisions(db, { decide: access.decide }, actor, [binding, binding]);
     binding.issueId = randomUUID();
     expect(await pending).toEqual([true, true]);
@@ -796,7 +796,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
   it("does not share decisions between actors", async () => {
     const fixture = await seedFixture();
     const access = authorizationService(db);
-    const binding = { companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
+    const binding = { id: null, companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
     const actor = { type: "agent" as const, companyId: fixture.companyId, agentId: fixture.ownerAgentId };
     expect(await getHeartbeatRunReadDecisions(db, access, actor, [binding])).toEqual([true]);
     expect(await getHeartbeatRunReadDecisions(db, access, { ...actor, agentId: fixture.otherAgentId }, [binding])).toEqual([false]);
@@ -821,7 +821,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     expect(await canActorReadWorkspaceOperation(observedDb, authorizationService(observedDb), {
       type: "agent", companyId: fixture.companyId, agentId: fixture.grantedAgentId,
     }, operation)).toBe(true);
-    expect(queries.some(query => query.startsWith('select "company_id", "scope_kind", "issue_id" from "heartbeat_runs"'))).toBe(true);
+    expect(queries.some(query => query.startsWith('select "id", "company_id", "scope_kind", "issue_id" from "heartbeat_runs"'))).toBe(true);
     expect(queries.filter(query => query.startsWith("select ")).join("\n")).not.toMatch(/"runner_profile_json"|"stdout_excerpt"/);
     await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.subjectId, fixture.grantedAgentId));
     expect((await request(app).get(`/api/heartbeat-runs/${fixture.privateRunId}/events`)).status).toBe(404);
@@ -858,7 +858,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const error = new Error("authorization unavailable");
     const decide = vi.spyOn(access, "decide").mockRejectedValue(error);
     const actor = { type: "agent" as const, companyId: fixture.companyId, agentId: fixture.ownerAgentId };
-    const binding = { companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
+    const binding = { id: null, companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
     await expect(getHeartbeatRunReadDecisions(db, { decide: access.decide }, actor, Array(20).fill(binding))).rejects.toBe(error);
     expect(decide).toHaveBeenCalledTimes(1);
     decide.mockRestore();
@@ -869,7 +869,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const fixture = await seedFixture();
     const access = authorizationService(db);
     const actor = { type: "agent" as const, companyId: fixture.companyId, agentId: fixture.ownerAgentId };
-    const binding = { companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
+    const binding = { id: null, companyId: fixture.companyId, scopeKind: "issue" as const, issueId: fixture.issueId };
     expect(await getHeartbeatRunReadDecisions(db, access, actor, [binding])).toEqual([true]);
     await db.delete(issues).where(eq(issues.id, fixture.issueId));
     expect(await getHeartbeatRunReadDecisions(db, access, actor, [binding])).toEqual([false]);

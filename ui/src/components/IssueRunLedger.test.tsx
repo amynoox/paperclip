@@ -7,6 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunForIssue } from "../api/activity";
 import { IssueRunLedgerContent } from "./IssueRunLedger";
 
+vi.mock("./RunnerInspector", () => ({
+  RunnerInspector: ({ run }: { run: { resultJson?: unknown } }) => <div data-inspected>{JSON.stringify(run.resultJson)}</div>,
+}));
+
 vi.mock("@/lib/router", () => ({
   Link: ({ children, to, ...props }: { children: ReactNode; to: string } & ComponentProps<"a">) => (
     <a href={to} {...props}>{children}</a>
@@ -75,6 +79,18 @@ function renderLedger(props: Partial<ComponentProps<typeof IssueRunLedgerContent
     />,
   );
 }
+
+// STUDIO-0186: the inspector follows the list, so what a closed run said does not stay in an inspector already open.
+describe("IssueRunLedger open inspector", () => {
+  it("shows the run as the list has it now", () => {
+    window.history.replaceState(null, "", "/?inspectRun=run-00000000");
+    renderLedger({ runs: [createRun({ resultJson: { summary: "private result" } })] });
+    expect(document.querySelector("[data-inspected]")?.textContent).toContain("private result");
+    renderLedger({ runs: [createRun({ resultJson: null })] });
+    expect(document.querySelector("[data-inspected]")?.textContent).toBe("null");
+    window.history.replaceState(null, "", "/");
+  });
+});
 
 // STUDIO-0164: a wake the dependency gate refused before any start is a wait for the blocking tasks.
 describe("IssueRunLedger blocker wait", () => {

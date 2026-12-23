@@ -105,6 +105,7 @@ import {
   SANDBOX_STARTUP_SPAN_ATTRS,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { recordProviderPluginSpan, type ParsedTraceparent } from "../instrumentation.js";
+import { restrictedRunIds, withoutRestrictedRunErrors } from "./run-access-restrictions.js";
 
 // ---------------------------------------------------------------------------
 // SSRF protection for plugin HTTP fetch
@@ -1320,9 +1321,11 @@ export function buildHostServices(
       .where(and(eq(heartbeatRuns.companyId, companyId), inArray(issueIdExpr, issueIds), statusCondition))
       .orderBy(desc(heartbeatRuns.createdAt))
       .limit(100);
+    const closedRuns = await restrictedRunIds(db, rows.map((row) => row.id));
 
     return rows.map((row) => ({
       ...row,
+      error: closedRuns.has(row.id) ? null : row.error,
       startedAt: row.startedAt?.toISOString() ?? null,
       finishedAt: row.finishedAt?.toISOString() ?? null,
       createdAt: row.createdAt.toISOString(),
@@ -3603,7 +3606,7 @@ export function buildHostServices(
           .orderBy(desc(activityLog.createdAt))
           .limit(limit)
           .offset(offset);
-        return rows.map((row) => ({
+        return (await withoutRestrictedRunErrors(db, rows)).map((row) => ({
           ...row,
           details: row.details && typeof row.details === "object"
             ? sanitizeRecord(row.details)

@@ -95,6 +95,14 @@ function registerModuleMocks() {
     getNativeReviewAssignment: mockNativeReviewAssignment,
   }));
   vi.doMock("../services/execution-projection.js", () => mockExecutionProjection);
+
+  // The restriction reads its own table, which the query stubs of this file do not model.
+  vi.doMock("../services/run-access-restrictions.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../services/run-access-restrictions.js")>()),
+    restrictedRunIds: async () => new Set<string>(),
+    isRunRestricted: async () => false,
+    agentsShowingRestrictedError: async () => new Set<string>(),
+  }));
   vi.doMock("../routes/authz.js", async () =>
     vi.importActual("../routes/authz.js"),
   );

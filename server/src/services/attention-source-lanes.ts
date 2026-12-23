@@ -47,6 +47,7 @@ import { budgetService } from "./budgets.js";
 import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { BLOCKER_ATTENTION_MAX_NODES, issueService } from "./issues.js";
+import { agentsShowingRestrictedError, restrictedRunIds } from "./run-access-restrictions.js";
 
 export const PENDING_INTERACTION_STATUSES = ["pending"] as const;
 const UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -494,7 +495,11 @@ async function loadFailedRunLane(options: AttentionSourceLaneOptions) {
       scheduledProviderWaits(readDb, companyId),
     ]);
     const scheduledByRun = new Map(scheduled.map((run) => [run.id, run.limit]));
-    const failedRows = [...exhausted, ...scheduled];
+    // STUDIO-0186: a closed run keeps its card, without what it said.
+    const closedRuns = summaryOnly
+      ? new Set<string>()
+      : await restrictedRunIds(readDb, [...exhausted, ...scheduled].map((row) => row.id));
+    const failedRows = [...exhausted, ...scheduled].map((row) => closedRuns.has(row.id) ? { ...row, error: null } : row);
     const newerRunProbes = failedRows.flatMap((row) => {
       if (scheduledByRun.has(row.id)) return [];
       if ("providerResumed" in row && row.providerLimited && row.providerResumed) return [];
@@ -551,10 +556,10 @@ async function loadBudgetIncidentLane(options: AttentionSourceLaneOptions) {
 }
 
 function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
-  const { readDb, companyId, includeAllSources, timing } = options;
+  const { readDb, companyId, summaryOnly, includeAllSources, timing } = options;
   if (!includeAllSources) return Promise.resolve([]);
-  return timing.time("lane_errored_agents", () =>
-    readDb
+  return timing.time("lane_errored_agents", async () => {
+    const rows = await readDb
       .select({
         id: agents.id,
         companyId: agents.companyId,
@@ -570,8 +575,10 @@ function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
       .from(agents)
       .leftJoin(agentRuntimeState, and(eq(agentRuntimeState.agentId, agents.id), eq(agentRuntimeState.companyId, companyId)))
       .where(and(eq(agents.companyId, companyId), eq(agents.status, ATTENTION_AGENT_ERROR_STATUS)))
-      .orderBy(desc(agents.updatedAt), desc(agents.id)),
-  );
+      .orderBy(desc(agents.updatedAt), desc(agents.id));
+    const hidden = summaryOnly ? new Set<string>() : await agentsShowingRestrictedError(readDb, rows);
+    return rows.map((row) => ({ ...row, shownErrorReason: hidden.has(row.id) ? null : row.errorReason }));
+  });
 }
 
 async function loadReviewAndInteractionPreLane(

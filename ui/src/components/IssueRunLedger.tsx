@@ -1055,7 +1055,7 @@ export function IssueRunLedgerContent({
       {inspectedRun ? (
         <RunnerInspector
           runId={inspectedRun.runId}
-          run={inspectedRun}
+          run={ledgerRuns.find((run) => run.runId === inspectedRun.runId) ?? inspectedRun}
           open
           onOpenChange={(nextOpen) => {
             if (!nextOpen) setInspectedRun(null);

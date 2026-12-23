@@ -39,6 +39,8 @@ import {
   companySkillRepositorySnapshots,
   costEvents,
   documents,
+  heartbeatRunAccessRestrictions,
+  heartbeatRuns,
   issueAttachments,
   issueDocuments,
   issues,
@@ -6946,8 +6948,20 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
   async function hydrateTestRuns(companyId: string, rows: CompanySkillTestRunRow[]): Promise<CompanySkillTestRun[]> {
     const costByIssueId = await testRunCostByIssueIds(companyId, rows.map((row) => row.issueId));
+    // STUDIO-0186: a test run repeats the error of the run that did its task.
+    const failedIssueIds = [...new Set(rows.flatMap((row) => row.error ? [row.issueId] : []))];
+    const runIssueId = sql<string>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`;
+    const closed = new Set(failedIssueIds.length === 0 ? [] : (await db
+      .select({ issueId: runIssueId })
+      .from(heartbeatRunAccessRestrictions)
+      .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunAccessRestrictions.runId))
+      .where(and(
+        eq(heartbeatRunAccessRestrictions.companyId, companyId),
+        isNull(heartbeatRunAccessRestrictions.liftedAt),
+        inArray(runIssueId, failedIssueIds),
+      ))).map((row) => row.issueId));
     return rows.map((row) => toCompanySkillTestRun(
-      row,
+      closed.has(row.issueId) ? { ...row, error: null } : row,
       costByIssueId.get(row.issueId) ?? emptyTestRunCost(),
       Boolean(row.harnessIssueDeletedAt),
     ));

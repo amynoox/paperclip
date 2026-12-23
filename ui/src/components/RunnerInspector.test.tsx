@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/api/client";
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
 import { RunnerInspector } from "./RunnerInspector";
+import { publishRunAccessChange } from "@/lib/run-access-changes";
 import { isBlockedFromReplay, replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
 
 const accessMock = vi.hoisted(() => vi.fn());
@@ -375,6 +376,31 @@ describe("RunnerInspector", () => {
     );
     expect(container.textContent).not.toContain("Reveal exact frame");
     expect(container.textContent).not.toContain("revoked-secret");
+  });
+
+  it("empties itself when the content of its run is closed while open, and fills again once it is opened", async () => {
+    traceMock.mockResolvedValue(traceInspection("run-1", "run-1-redacted"));
+    flushSync(() => root.render(<RunnerInspector runId="run-1" run={{ status: "succeeded", resultJson: null }} open onOpenChange={vi.fn()} />));
+    await flush();
+    expect(container.textContent).toContain("run-1-redacted");
+    const reads = eventsMock.mock.calls.length;
+    publishRunAccessChange("run-2");
+    await flush();
+    expect(eventsMock.mock.calls.length).toBe(reads);
+
+    const closed = new ApiError("Heartbeat run not found", 404, { error: "not_found" });
+    eventsMock.mockRejectedValue(closed);
+    traceMock.mockRejectedValue(closed);
+    publishRunAccessChange("run-1");
+    await flush();
+    expect(eventsMock.mock.calls.length).toBeGreaterThan(reads);
+    expect(container.textContent).not.toContain("run-1-redacted");
+
+    eventsMock.mockResolvedValue([]);
+    traceMock.mockResolvedValue(traceInspection("run-1", "run-1-redacted"));
+    publishRunAccessChange("run-1");
+    await flush();
+    expect(container.textContent).toContain("run-1-redacted");
   });
 
   it("does not let a stale initial access check override a newer denial", async () => {

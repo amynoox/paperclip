@@ -11,6 +11,7 @@ import { publishLiveEvent } from "../live-events.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
+import { isRunRestricted, runIsNotRestricted } from "../run-access-restrictions.js";
 
 const UNSAFE_EXPORT = "native_workspace_sync_out_unsafe_archive";
 const scanCursors = new WeakMap<Db, string>();
@@ -88,7 +89,8 @@ async function recoverCandidate(db: Db, candidate: { runId: string; companyId: s
       const [latestContract] = await tx.select({ id: completionContracts.id }).from(completionContracts).where(and(
         eq(completionContracts.companyId, run.companyId), eq(completionContracts.issueId, issue.id),
       )).orderBy(desc(completionContracts.revision)).limit(1);
-      const eligible = !explicitlySettled && !newerRun && !otherAction && latestContract?.id === result.completionContractId
+      // STUDIO-0186: a closed run is not set going again; lifting the restriction asks this recovery to look once more.
+      const eligible = !(await isRunRestricted(tx, run.id)) && !explicitlySettled && !newerRun && !otherAction && latestContract?.id === result.completionContractId
         && ["blocked", "in_review"].includes(issue.status) && issue.assigneeAgentId === run.agentId
         && ["failed", "succeeded"].includes(run.status) && run.nativePhase === "terminal_failure"
         && (!issue.executionRunId || issue.executionRunId === run.id)
@@ -165,6 +167,7 @@ function findOwedUnsafeExports(db: Db, scope?: UnsafeWorkspaceExportScope, after
       after ? gt(nativeRunFinalizations.runId, after) : undefined,
       runId ? eq(nativeRunFinalizations.runId, runId) : undefined,
       or(exists(staleAction), and(
+        runIsNotRestricted(heartbeatRuns.id),
         notExists(explicitlySettled), notExists(competingAction), notExists(newerRun),
         eq(nativeRunResults.completionContractId, latestContract),
         inArray(issues.status, ["blocked", "in_review"]), eq(issues.assigneeAgentId, heartbeatRuns.agentId),

@@ -105,6 +105,11 @@ export function toToolCallEvent(
   };
 }
 
+/** STUDIO-0186: what a tool call of a closed run may still show: which tool, when, how it was decided and how it ended. */
+export function withoutToolCallContent(row: typeof toolCallEvents.$inferSelect): typeof toolCallEvents.$inferSelect {
+  return { ...row, argumentsSummary: null, requestSummary: null, resultSummary: null, errorMessage: null, metadata: null };
+}
+
 export function userFallbackName(userId: string): string {
   if (userId === "local-board") return "Board";
   return userId;

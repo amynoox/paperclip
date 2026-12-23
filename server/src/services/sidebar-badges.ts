@@ -114,7 +114,9 @@ export function sidebarBadgeService(db: Db) {
         !isDismissed(extra?.dismissals ?? new Map(), `run:${row.id}`, row.createdAt),
       );
       const failedRuns = extra?.actor
-        ? (await getHeartbeatRunReadDecisions(db, authorization, extra.actor, failures.map((row) => ({ ...row, companyId })))).filter(Boolean).length
+        ? (await getHeartbeatRunReadDecisions(db, authorization, extra.actor,
+          // The inbox keeps a restricted run's line, without its content, so the count asks for the task only (STUDIO-0186).
+          failures.map((row) => ({ ...row, id: null, companyId })))).filter(Boolean).length
         : failures.length;
 
       const joinRequests = (extra?.joinRequests ?? []).filter((row) =>

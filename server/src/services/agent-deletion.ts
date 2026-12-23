@@ -8,11 +8,12 @@ import { notifyInstructionCollection } from "./instruction-collection-notificati
 import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
 import { notifyInstructionCommit } from "./instruction-commit-notifications.js";
 import { notifyScheduledRetryCancellation } from "./scheduled-retry-cancellation-notifications.js";
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, eq, not, or, sql } from "drizzle-orm";
 import { agents, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeupRequests, activityLog,
   budgetReservations, costEvents, financeEvents, heartbeatRunEvents, heartbeatRuns, issueExecutionDecisions, issues, issueComments,
   caseHandoffs, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { conflict } from "../errors.js";
+import { runIsNotRestricted } from "./run-access-restrictions.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { deleteAgentAdmissionHistory } from "../modules/execution-admission/index.js";
 
@@ -32,6 +33,12 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   )).limit(1);
   if (decisionHold) throw conflict("Wait for active decisions or resolve their unknown charges in Costs before deleting this agent", {
     code: "agent_decision_accounting_pending",
+  });
+  // STUDIO-0186: a restriction promises that the run is kept, and deleting its agent would delete it.
+  const [restrictedRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.agentId, id), not(runIsNotRestricted(heartbeatRuns.id)))).limit(1);
+  if (restrictedRun) throw conflict("A run of this agent is restricted: lift the restriction before deleting the agent", {
+    code: "agent_run_access_restricted",
   });
   const [classifierHold] = await tx.select({ id: budgetReservations.id }).from(budgetReservations).where(and(
     eq(budgetReservations.companyId, companyId), eq(budgetReservations.agentId, id),

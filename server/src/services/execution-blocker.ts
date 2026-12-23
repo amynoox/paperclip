@@ -22,6 +22,7 @@ import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-loc
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
 import { NATIVE_HUMAN_SELF_HANDOFF_KEY } from "./native-runtime/native-human-self-handoff.js";
+import { restrictedRunIds } from "./run-access-restrictions.js";
 
 const blockerContextKeys = ["issueId", "taskId", "source", "connectionIntentResolution",
   "interactionKind", "interactionStatus", "mutation", "interactionId"] as const;
@@ -512,19 +513,22 @@ function projectExecutionBlocker(input: {
   workspaceRecoveryState: ExecutionBlocker["workspaceRecovery"]; canReconstructWorkspace: boolean;
   reconstructionPending: boolean; savedMessageCount: number; eligibleContinuation: boolean;
   recoveredFailure: boolean; canRetry: boolean; chatBinding: BlockerChatBinding | undefined; heldRefusal: string | undefined;
+  /** STUDIO-0186: the run is closed, so only our own fixed sentences may describe it. */
+  contentRestricted: boolean;
 }): ExecutionBlocker {
   const {
     action, restoreHold, conversation, run, runId, withoutWorkspace, workspaceRepairRequired,
     workspaceRecoveryState, canReconstructWorkspace, reconstructionPending, savedMessageCount,
-    eligibleContinuation, recoveredFailure, canRetry, chatBinding, heldRefusal,
+    eligibleContinuation, recoveredFailure, canRetry, chatBinding, heldRefusal, contentRestricted,
   } = input;
   const cancellation = run ? readRunCancellation(run.resultJson) : null;
   const runError = run && canRetry && isPreDispatchReviewWait(run)
     ? "Waiting for review; this continuation never started."
     : run?.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED ? NATIVE_CLEANUP_SETTLING_MESSAGE
     : run?.errorCode === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED ? EXECUTION_FINALIZATION_DEADLINE_MESSAGE
-    : cancellation?.reason ?? (run?.status === "cancelled"
+    : (contentRestricted ? null : cancellation?.reason) ?? (run?.status === "cancelled"
       ? "Execution was cancelled; its source was not recorded."
+      : contentRestricted ? null
       : run?.error ? withoutSqlStatementText(run.error, readRunFailureCause(run.resultJson)) : run?.error);
   const retryOffered = canRetry && (!chatBinding || recoveredFailure) && heldRetryOffersRetry(heldRefusal);
   const workspaceRecovery = workspaceRecoveryState?.status === "recovered"
@@ -855,7 +859,7 @@ export async function listExecutionBlockersForIssues(
     issueId: chatConversations.issueId, state: chatConversations.state, endpointStatus: chatEndpoints.status,
     connectionStatus: toolConnections.status, connectionEnabled: toolConnections.enabled,
   };
-  const [chatBindingRows, heldRefusalByIssue] = await Promise.all([
+  const [chatBindingRows, heldRefusalByIssue, closedRuns] = await Promise.all([
     chatBindingIssueIds.length === 1
       ? db.select(chatBindingSelect).from(chatConversations)
         .leftJoin(chatEndpoints, and(eq(chatEndpoints.companyId, companyId), eq(chatEndpoints.id, chatConversations.endpointId)))
@@ -870,6 +874,7 @@ export async function listExecutionBlockersForIssues(
           .orderBy(chatConversations.issueId)
         : [],
     heldRefusalCandidates.size ? resolveHeldTaskRetryRefusals(db, companyId, heldRefusalCandidates) : Promise.resolve(new Map<string, string>()),
+    restrictedRunIds(db, evaluated.map((ctx) => ctx.run?.id)),
   ]);
 
   const chatBindingByIssue = new Map<string, BlockerChatBinding>();
@@ -883,6 +888,7 @@ export async function listExecutionBlockersForIssues(
     const canRetry = ctx.canRetryCandidate && Boolean(ctx.run && retryableRunIds.has(ctx.run.id));
     const heldRefusal = heldRefusalByIssue.get(ctx.issueId);
     result.set(ctx.issueId, projectExecutionBlocker({
+      contentRestricted: Boolean(ctx.run && closedRuns.has(ctx.run.id)),
       action: ctx.action, restoreHold: ctx.restoreHold, conversation: ctx.conversation, run: ctx.run, runId: ctx.runId,
       withoutWorkspace: ctx.withoutWorkspace, workspaceRepairRequired: ctx.workspaceRepairRequired,
       workspaceRecoveryState: ctx.workspaceRecoveryState, canReconstructWorkspace: ctx.canReconstructWorkspace,

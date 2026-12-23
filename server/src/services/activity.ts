@@ -30,6 +30,7 @@ import { inUuidArray } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
+import { restrictedRunIds, withoutRestrictedRunErrors } from "./run-access-restrictions.js";
 
 export interface ActivityFilters {
   companyId: string;
@@ -463,7 +464,7 @@ export function activityService(db: Db) {
         )
         .orderBy(desc(activityLog.createdAt))
         .limit(limit)
-        .then((rows) => rows.map((r) => r.activityLog));
+        .then((rows) => withoutRestrictedRunErrors(db, rows.map((r) => r.activityLog)));
     },
 
     inputFactsForIssue: async (companyId: string, issueId: string, commentIds: string[]) => {
@@ -684,12 +685,13 @@ export function activityService(db: Db) {
         }).from(agentWakeupRequests)
           .where(and(eq(agentWakeupRequests.companyId, companyId), inUuidArray(agentWakeupRequests.id, retryWakeIds)))
         : Promise.resolve([]);
-      const [exhaustionRows, leaseRows, executionByRunId, [savedPlan], retryWakes] = await Promise.all([
+      const [exhaustionRows, leaseRows, executionByRunId, [savedPlan], retryWakes, restricted] = await Promise.all([
         exhaustionRowsQuery,
         leaseRowsQuery,
         executionProjectionsForRuns(db, companyId, runIds, new Date(), { retryDatabaseReads: true }),
         savedPlanQuery,
         retryWakesQuery,
+        restrictedRunIds(db, runIds),
       ]);
       const retryWakeById = new Map(retryWakes.map(wake => [wake.id, wake]));
       const retryPersonIds = [...new Set(retryWakes.flatMap(wake =>
@@ -718,7 +720,12 @@ export function activityService(db: Db) {
         }
       }
 
-      return runs.map((run) => {
+      return runs.map((storedRun) => {
+        // STUDIO-0186: a restricted run keeps its place, status and timing here; what it wrote does not show.
+        const accessRestricted = restricted.has(storedRun.runId);
+        const run = accessRestricted
+          ? { ...storedRun, error: null, resultJson: null, failureCause: null, livenessReason: null, nextAction: null }
+          : storedRun;
         const leaseRow = leaseByRunId.get(run.runId);
         const leaseMetadata = leaseRow?.lease.metadata ?? null;
         const workspacePath =
@@ -729,6 +736,7 @@ export function activityService(db: Db) {
               : null;
         return {
           ...run,
+          ...(accessRestricted ? { accessRestricted } : {}),
           failureCause: normalizeRunFailureCause(run.failureCause),
           resultJson: run.resultJson ? {
             ...run.resultJson,

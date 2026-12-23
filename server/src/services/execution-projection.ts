@@ -25,6 +25,7 @@ import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
+import { restrictedRunIds } from "./run-access-restrictions.js";
 import {
   executionRunColumns,
   type ExecutionProjectionRunInput,
@@ -373,7 +374,10 @@ export async function executionProjectionsForRuns(
     const decisionId = coordinatorByRun.get(run.id)?.decisionId;
     return Boolean(issue && decisionId && issue.status === "in_progress" && issue.lastStatusDecisionId === decisionId);
   };
-  for (const run of runs) {
+  // STUDIO-0186: a run may write its own next action, so a restricted run does not show it. Few runs carry one.
+  const closedRunIds = await restrictedRunIds(db, runs.flatMap((run) => run.nextAction ? [run.id] : []));
+  for (const storedRun of runs) {
+    const run = closedRunIds.has(storedRun.id) ? { ...storedRun, nextAction: null } : storedRun;
     const issueId = run.nativeIssueId ?? text(run.contextSnapshot?.issueId);
     const matching = recovery.filter(
       (row) =>

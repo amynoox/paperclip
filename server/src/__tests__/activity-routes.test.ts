@@ -36,6 +36,8 @@ vi.mock("../services/case-activity-access.js", () => ({
   caseActivityReadSqlCondition: vi.fn(async () => caseReadCondition),
 }));
 
+vi.mock("../services/run-access-restrictions.js", () => ({ restrictedRunIds: async () => new Set<string>() }));
+
 vi.mock("../services/activity.js", () => ({
   activityService: () => mockActivityService,
   normalizeActivityLimit: (limit: number | undefined) => {

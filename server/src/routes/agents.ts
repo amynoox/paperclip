@@ -322,7 +322,11 @@ import {
   getHeartbeatRunReadDecisions,
   canActorReadWorkspaceOperation,
   redactHeartbeatRunListRow,
+  runsClosedOnlyByRestriction,
 } from "../services/heartbeat-run-privacy.js";
+import { agentsShowingRestrictedError, isRunRestricted, recoveryActionsForReaders, restrictedRunIds } from "../services/run-access-restrictions.js";
+import { runAccessRestrictionChanges } from "../services/run-access-restriction-changes.js";
+import { liftRunAccessRestrictionSchema, restrictRunAccessSchema } from "@paperclipai/shared";
 import {
   PaperclipRunnerProviderProfileError,
   resolvePaperclipRunnerProviderProfile,
@@ -365,6 +369,7 @@ const RUN_LOG_DEFAULT_LIMIT_BYTES = 256_000;
 const RUN_LOG_MAX_LIMIT_BYTES = 1024 * 1024;
 
 type RunReadBinding = {
+  id: string | null;
   companyId: string;
   scopeKind?: "company" | "issue" | null;
   issueId?: string | null;
@@ -856,6 +861,11 @@ export function agentRoutes(
     if (await actorCanReadRun(req, run)) return true;
     res.status(404).json({ error: notFoundMessage });
     return false;
+  }
+
+  /** STUDIO-0186: for the routes that read a run without the shared read check. Same answer as that check. */
+  async function assertRunNotRestricted(runId: string) {
+    if (await isRunRestricted(db, runId)) throw notFound("Heartbeat run not found");
   }
 
   // The company-scoped adapter login-session service. It runs the device-login
@@ -1386,13 +1396,14 @@ export function agentRoutes(
     agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
     options?: { restricted?: boolean },
   ) {
-    const [chainOfCommand, accessState] = await Promise.all([
+    const [chainOfCommand, accessState, [shownAgent]] = await Promise.all([
       svc.getChainOfCommand(agent.id),
       buildAgentAccessState(agent),
+      withoutRestrictedErrors([agent]),
     ]);
 
     const baseAgent = redactAgentRowForResponse(
-      options?.restricted ? redactForRestrictedAgentView(agent) : agent,
+      options?.restricted ? redactForRestrictedAgentView(shownAgent!) : shownAgent!,
     );
 
     return {
@@ -3065,6 +3076,16 @@ export function agentRoutes(
     };
   }
 
+  /** STUDIO-0186: an agent repeats the error of its last failed run; a closed run is not read there either. */
+  async function withoutRestrictedErrors<T extends { id: string; errorReason?: string | null }>(rows: T[]): Promise<T[]> {
+    const hidden = await agentsShowingRestrictedError(db, rows);
+    return hidden.size ? rows.map((row) => hidden.has(row.id) ? { ...row, errorReason: null } : row) : rows;
+  }
+
+  async function presentAgentRow<T extends { id: string; errorReason?: string | null; adapterConfig?: unknown }>(agent: T): Promise<T> {
+    return redactAgentRowForResponse((await withoutRestrictedErrors([agent]))[0]!);
+  }
+
   function redactForRestrictedAgentView(agent: Awaited<ReturnType<typeof svc.getById>>) {
     if (!agent) return null;
     return {
@@ -4184,7 +4205,7 @@ export function agentRoutes(
       });
       return;
     }
-    const result = await filterAgentsForActor(req, await svc.list(companyId));
+    const result = await withoutRestrictedErrors(await filterAgentsForActor(req, await svc.list(companyId)));
     const canReadConfigs = await actorCanReadConfigurationsForCompany(req, companyId);
     if (canReadConfigs) {
       // STUDIO-0145: what each role runs on now, from the usage cache only; a failure never hides the list.
@@ -4345,7 +4366,7 @@ export function agentRoutes(
     }
 
     const issuesSvc = issueService(db);
-    const recoveryActionsSvc = issueRecoveryActionService(db);
+    const recoveryActionsSvc = recoveryActionsForReaders(db, issueRecoveryActionService(db));
     const rows = await issuesSvc.list(req.actor.companyId, {
       readCondition: await issueReadSqlCondition(db, req.actor),
       assigneeAgentId: req.actor.agentId,
@@ -4595,7 +4616,7 @@ export function agentRoutes(
       details: { revisionId },
     });
 
-    res.json({ ...redactAgentRowForResponse(updated), ...(rollbackWarnings.length ? { configurationWarnings: rollbackWarnings } : {}) });
+    res.json({ ...(await presentAgentRow(updated)), ...(rollbackWarnings.length ? { configurationWarnings: rollbackWarnings } : {}) });
   });
 
   router.get("/agents/:id/runtime-state", async (req, res) => {
@@ -4606,7 +4627,8 @@ export function agentRoutes(
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
     const state = await heartbeat.getRuntimeState(id);
-    res.json(state);
+    const closed = state?.lastError ? (await restrictedRunIds(db, [state.lastRunId])).size > 0 : false;
+    res.json(closed ? { ...state, lastError: null } : state);
   });
 
   router.get("/agents/:id/task-sessions", async (req, res) => {
@@ -4617,9 +4639,11 @@ export function agentRoutes(
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
     const sessions = await heartbeat.listTaskSessions(id);
+    const closedRuns = await restrictedRunIds(db, sessions.map((session) => session.lastError ? session.lastRunId : null));
     res.json(
       sessions.map((session) => ({
         ...session,
+        lastError: session.lastRunId && closedRuns.has(session.lastRunId) ? null : session.lastError,
         sessionParamsJson: redactEventPayload(session.sessionParamsJson ?? null),
       })),
     );
@@ -4724,7 +4748,7 @@ export function agentRoutes(
             }, decisionNote: null, decidedByUserId: null, decidedAt: null, updatedAt: new Date(),
           });
         }
-        res.status(200).json({ agent: redactAgentRowForResponse(setupAgent), approval, idempotent: true });
+        res.status(200).json({ agent: await presentAgentRow(setupAgent), approval, idempotent: true });
         return;
       }
       if (hireInput.adapterConfig && agentHarnessType(hireInput.adapterType ?? "process", hireInput.adapterConfig)
@@ -6188,7 +6212,7 @@ export function agentRoutes(
       details: summarizeAgentUpdateDetails(patchData),
     });
 
-    res.json({ ...redactAgentRowForResponse(agent), ...redactAgentConfiguration(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
+    res.json({ ...await presentAgentRow(agent), ...redactAgentConfiguration(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
   });
 
   router.post("/agents/:id/lifecycle/retry", async (req, res) => {
@@ -6203,7 +6227,7 @@ export function agentRoutes(
     await logActivity(db, { companyId: agent.companyId, actorType: actor.actorType, actorId: actor.actorId,
       agentId: actor.agentId, runId: actor.runId, agentApiKeyId: actor.agentApiKeyId,
       action: "agent.lifecycle_retried", entityType: "agent", entityId: agent.id });
-    res.json(redactAgentRowForResponse(agent));
+    res.json(await presentAgentRow(agent));
   });
 
   router.post("/agents/:id/pause", async (req, res) => {
@@ -6231,7 +6255,7 @@ export function agentRoutes(
       entityId: agent.id,
     });
 
-    res.json({ ...redactAgentRowForResponse(agent), ...(stopPending ? { pauseStopPending: true } : {}) });
+    res.json({ ...(await presentAgentRow(agent)), ...(stopPending ? { pauseStopPending: true } : {}) });
   });
 
   router.post("/agents/:id/resume", async (req, res) => {
@@ -6276,7 +6300,7 @@ export function agentRoutes(
     // `pausing` after a 200).
     if (agent.lifecycleState === "pausing") {
       res.status(202).json({
-        ...redactAgentRowForResponse(agent),
+        ...(await presentAgentRow(agent)),
         resumeDeferred: {
           reason: "pause_in_progress",
           remainingHolds: agent.lifecycleHolds,
@@ -6287,7 +6311,7 @@ export function agentRoutes(
       });
       return;
     }
-    res.json(redactAgentRowForResponse(agent));
+    res.json(await presentAgentRow(agent));
   });
 
   router.post("/agents/:id/clear-error", async (req, res) => {
@@ -6319,7 +6343,7 @@ export function agentRoutes(
       entityId: agent.id,
     });
 
-    res.json(redactAgentRowForResponse(agent));
+    res.json(await presentAgentRow(agent));
   });
 
   router.post("/agents/:id/approve", async (req, res) => {
@@ -6355,7 +6379,7 @@ export function agentRoutes(
       details: { source: "agent_detail", approvalId: decision.approval?.id ?? null },
     });
 
-    res.json(redactAgentRowForResponse(agent));
+    res.json(await presentAgentRow(agent));
   });
 
   router.post("/agents/:id/terminate", async (req, res) => {
@@ -6411,7 +6435,7 @@ export function agentRoutes(
       },
     });
 
-    res.json(redactAgentRowForResponse(agent));
+    res.json(await presentAgentRow(agent));
   });
 
   router.delete("/agents/:id", async (req, res) => {
@@ -7488,8 +7512,12 @@ export function agentRoutes(
     const recentRuns = await heartbeat.list(companyId, agentId, limit, { summary, offset, fullUsage });
     const runs = req.query.latestFailuresOnly === "true" ? latestFailedRunsByAgent(recentRuns) : recentRuns;
     const readDecisions = await getHeartbeatRunReadDecisions(db, access, req.actor, runs);
+    const closedOnly = await runsClosedOnlyByRestriction(db, access, req.actor, runs, readDecisions);
     res.json(await runRedactions.redactForRuns(companyId, runs.map((run, index) =>
-      readDecisions[index] ? run : redactHeartbeatRunListRow(run)),
+      readDecisions[index] ? run : {
+        ...redactHeartbeatRunListRow(run),
+        ...(closedOnly.has(run.id) ? { responsibleUserId: run.responsibleUserId } : {}),
+      }),
       req.actor.type === "board" ? getActorInfo(req).actorId : null));
   });
 
@@ -7502,7 +7530,8 @@ export function agentRoutes(
       .map((value) => value.trim())
       .filter(Boolean)
       .slice(0, 100);
-    const traces = await providerTraces.listMetadataForRuns(companyId, runIds);
+    const restricted = await restrictedRunIds(db, runIds);
+    const traces = await providerTraces.listMetadataForRuns(companyId, runIds.filter((id) => !restricted.has(id)));
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId,
@@ -7875,6 +7904,78 @@ export function agentRoutes(
     res.json(row);
   });
 
+  // STUDIO-0186: close the content of one finished run to every reader, read the receipt, open it again.
+  // The run itself is closed once restricted, so these three ask for its task only. An instance admin may act on a
+  // run whose task is a personal conversation or is gone: a restriction nobody could place or lift would be worse.
+  const runRestrictions = runAccessRestrictionChanges(db);
+
+  async function getRunForRestriction(req: Request, res: Response) {
+    const run = await getAccessibleResource(req, res, heartbeat.getRun(readHeartbeatRunId(req)), "Heartbeat run not found");
+    if (!run) return null;
+    if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return run;
+    return (await assertRunReadAllowed(req, res, { ...run, id: null })) ? run : null;
+  }
+
+  /** The task that caused a restriction is named only to those who may read it. */
+  async function presentRestriction<T extends { history: { sourceIssueId: string | null }[] }>(req: Request, companyId: string, receipt: T) {
+    const sources = [...new Set(receipt.history.flatMap((row) => row.sourceIssueId ? [row.sourceIssueId] : []))];
+    const readable = new Set<string>();
+    for (const issueId of sources) {
+      if (await canActorReadHeartbeatRun(db, access, req.actor, { id: null, companyId, scopeKind: "issue", issueId })) readable.add(issueId);
+    }
+    return { ...receipt, history: receipt.history.map((row) =>
+      row.sourceIssueId && !readable.has(row.sourceIssueId) ? { ...row, sourceIssueId: null } : row) };
+  }
+
+  router.get("/heartbeat-runs/:runId/access-restriction", async (req, res) => {
+    const run = await getRunForRestriction(req, res);
+    if (!run) return;
+    if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
+    res.set("Cache-Control", "no-store");
+    res.json(await presentRestriction(req, run.companyId, await runRestrictions.receipt(run.companyId, run.id)));
+  });
+
+  router.post("/heartbeat-runs/:runId/access-restriction", validate(restrictRunAccessSchema), async (req, res) => {
+    const run = await getRunForRestriction(req, res);
+    if (!run) return;
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "runs:restrict",
+      resource: run.issueId
+        ? { type: "issue", companyId: run.companyId, issueId: run.issueId }
+        : { type: "company", companyId: run.companyId },
+    });
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    const sourceIssueId: string | null = req.body.sourceIssueId ?? null;
+    if (sourceIssueId) {
+      const readable = await canActorReadHeartbeatRun(db, access, req.actor, {
+        id: null, companyId: run.companyId, scopeKind: "issue", issueId: sourceIssueId,
+      });
+      if (!readable) throw notFound("Source task not found");
+    }
+    const { actorType, actorId, agentId, runId, agentApiKeyId } = getActorInfo(req);
+    res.json(await presentRestriction(req, run.companyId, await runRestrictions.restrict({
+      companyId: run.companyId,
+      runId: run.id,
+      reason: req.body.reason,
+      sourceIssueId,
+      actor: { actorType, actorId, agentId, runId, agentApiKeyId },
+    })));
+  });
+
+  router.post("/heartbeat-runs/:runId/access-restriction/lift", validate(liftRunAccessRestrictionSchema), async (req, res) => {
+    assertInstanceAdmin(req);
+    const run = await getRunForRestriction(req, res);
+    if (!run) return;
+    const { actorType, actorId, agentId, runId, agentApiKeyId } = getActorInfo(req);
+    res.json(await presentRestriction(req, run.companyId, await runRestrictions.lift({
+      companyId: run.companyId,
+      runId: run.id,
+      reason: req.body.reason,
+      actor: { actorType, actorId, agentId, runId, agentApiKeyId },
+    })));
+  });
+
   router.get("/heartbeat-runs/:runId/provider-trace", async (req, res) => {
     assertInstanceAdmin(req);
     const runId = readHeartbeatRunId(req);
@@ -7885,6 +7986,7 @@ export function agentRoutes(
       "Heartbeat run not found",
     );
     if (!run) return;
+    await assertRunNotRestricted(run.id);
     const inspection = await providerTraces.inspect(run.id, run.companyId);
     await logActivity(db, {
       companyId: run.companyId,
@@ -7915,6 +8017,7 @@ export function agentRoutes(
       );
       if (!run) return;
 
+      await assertRunNotRestricted(run.id);
       const trace = await providerTraces.getByRun(run.id, run.companyId);
       let unavailable: WorkspaceDiffReprojectionSkipReason | null = null;
       if (!trace || trace.deletedAt) unavailable = { reason: "trace_unavailable" };
@@ -7980,6 +8083,7 @@ export function agentRoutes(
         "Heartbeat run not found",
       );
       if (!run) return;
+      await assertRunNotRestricted(run.id);
       const frame = await providerTraces.revealFrame(
         run.id,
         run.companyId,
@@ -8016,6 +8120,7 @@ export function agentRoutes(
         "Heartbeat run not found",
       );
       if (!run) return;
+      await assertRunNotRestricted(run.id);
       const download = await providerTraces.download(run.id, run.companyId);
       if (!download) throw notFound("Provider trace not found");
       await logActivity(db, {
@@ -8051,6 +8156,9 @@ export function agentRoutes(
       "Heartbeat run not found",
     );
     if (!run) return;
+    if (await isRunRestricted(db, run.id)) {
+      throw conflict("This run is restricted: lift the restriction before deleting its trace");
+    }
     const removed = await providerTraces.remove(run.id, run.companyId);
     if (!removed) throw notFound("Provider trace not found");
     await logActivity(db, {
@@ -8187,7 +8295,7 @@ export function agentRoutes(
       eq(heartbeatRuns.companyId, issue.companyId),
       sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
     )).orderBy(sql`case when ${heartbeatRuns.id} = ${issue.executionRunId} then 0 when ${heartbeatRuns.status} = 'running' then 1 else 2 end`, desc(heartbeatRuns.createdAt)).limit(1);
-    res.json(run ? { runId: run.id, agentId: run.agentId, recoveryAction: await issueRecoveryActionService(db).getActiveForIssue(issue.companyId, issue.id), execution: await executionProjectionForRun(db, issue.companyId, run.id) } : null);
+    res.json(run ? { runId: run.id, agentId: run.agentId, recoveryAction: await recoveryActionsForReaders(db, issueRecoveryActionService(db)).getActiveForIssue(issue.companyId, issue.id), execution: await executionProjectionForRun(db, issue.companyId, run.id) } : null);
   });
 
   router.get("/issues/:issueId/active-run", async (req, res) => {

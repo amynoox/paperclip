@@ -4,6 +4,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useNativeRunTranscripts } from "./useNativeRunTranscripts";
+import { ApiError } from "../../api/api-error";
+import { publishRunAccessChange } from "../../lib/run-access-changes";
 import { TRANSCRIPT_REQUEST_TIMEOUT_MS } from "./read-transcript-request";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -50,6 +52,60 @@ describe("useNativeRunTranscripts", () => {
     act(() => root.unmount());
     container.remove();
     vi.useRealTimers();
+  });
+
+  it("drops what it holds of a run that is restricted while it is on screen, and shows it again once lifted", async () => {
+    let state: ReturnType<typeof useNativeRunTranscripts>;
+    function Shown() {
+      state = useNativeRunTranscripts([{ id: "shown", runtimeMode: "native", status: "succeeded" }], { companyId: "company-1" });
+      return null;
+    }
+    const client = new QueryClient();
+    const key = ["native-run-transcript", "company-1", "shown", false, "succeeded"];
+    const saved = { id: 1, runId: "shown", seq: 1, eventType: "item.delta", createdAt: new Date(0), payload: {
+      prpEvent: { schemaVersion: 1, seq: 1, eventType: "item.delta", payload: { text: "private" } } } };
+    client.setQueryData(key, { events: [saved], cursor: 1 });
+    const page = <QueryClientProvider client={client}><Shown /></QueryClientProvider>;
+    eventsMock.mockResolvedValue([]);
+    await act(async () => { root.render(page); });
+    expect(state!.transcriptByRun.has("shown")).toBe(true);
+
+    eventsMock.mockRejectedValue(new ApiError("Heartbeat run not found", 404, null));
+    await act(async () => { publishRunAccessChange("another-run"); });
+    expect(state!.transcriptByRun.has("shown")).toBe(true);
+    await act(async () => { publishRunAccessChange("shown"); });
+    expect(state!.transcriptByRun.has("shown")).toBe(false);
+    expect(client.getQueryData(key)).toBeUndefined();
+    expect(state!.errorsByRun.has("shown")).toBe(true);
+
+    eventsMock.mockResolvedValue([saved]);
+    await act(async () => { publishRunAccessChange("shown"); });
+    expect(eventsMock.mock.lastCall?.[1]).toBe(0);
+    expect(state!.transcriptByRun.has("shown")).toBe(true);
+    expect(state!.errorsByRun.has("shown")).toBe(false);
+    client.clear();
+  });
+
+  it("stops asking for a finished run that answers 404, and asks again on Retry", async () => {
+    let state: ReturnType<typeof useNativeRunTranscripts>;
+    function Closed({ extra }: { extra?: boolean }) {
+      state = useNativeRunTranscripts([
+        { id: "closed", runtimeMode: "native", status: "succeeded" },
+        ...(extra ? [{ id: "new", runtimeMode: "native" as const, status: "succeeded" }] : []),
+      ]);
+      return null;
+    }
+    eventsMock.mockImplementation((id) => id === "closed"
+      ? Promise.reject(new ApiError("Heartbeat run not found", 404, null)) : Promise.resolve([]));
+    const asked = () => eventsMock.mock.calls.filter(([id]) => id === "closed").length;
+    await act(async () => { root.render(<Closed />); });
+    expect(asked()).toBe(1);
+    expect(state!.errorsByRun.has("closed")).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    await act(async () => { root.render(<Closed extra />); });
+    expect(asked()).toBe(1);
+    await act(async () => { state!.retry(); });
+    expect(asked()).toBe(2);
   });
 
   it("expands from sequence zero without duplicating the preview or withholding new runs", async () => {

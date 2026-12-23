@@ -20,6 +20,8 @@ import { forbidden, HttpError } from "../errors.js";
 import { accessService } from "../services/index.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
 import { listConnectionLifecycleEvents } from "../services/tool-connection-activity.js";
+import { restrictedRunIds } from "../services/run-access-restrictions.js";
+import { withoutToolCallContent } from "../services/tool-access/activity/projection.js";
 import { logger } from "../middleware/logger.js";
 
 const TOOL_ACTIVITY_EVENT_TYPES = [
@@ -1068,6 +1070,10 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
       const applicationsById = new Map(applicationRows.map((row) => [row.id, row]));
       const connectionsById = new Map(connectionRows.map((row) => [row.id, row]));
 
+      // STUDIO-0186: a call of a closed run stays in the audit, without its arguments, result and error text.
+      const closedRuns = await restrictedRunIds(db, visible.map((candidate) =>
+        candidate.kind === "lifecycle" ? null : candidate.item.row.runId));
+
       const events = visible.map((candidate) => {
         if (candidate.kind === "lifecycle") {
           const lifecycle = candidate.item;
@@ -1107,8 +1113,11 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
           };
         }
 
-        const item = candidate.item;
-        const row = item.row;
+        const closed = Boolean(candidate.item.row.runId && closedRuns.has(candidate.item.row.runId));
+        const item = closed
+          ? { ...candidate.item, invocationArgumentsSummary: null, invocationResultSummary: null, invocationErrorMessage: null }
+          : candidate.item;
+        const row = closed ? withoutToolCallContent(item.row) : item.row;
         const agentId = row.agentId ?? item.invocationAgentId;
         const connectionId = row.connectionId ?? item.invocationConnectionId;
         const connection = connectionId ? connectionsById.get(connectionId) ?? null : null;

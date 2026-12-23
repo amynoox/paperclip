@@ -1,6 +1,7 @@
 import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/live-transcript-interests";
 import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type RunStartupStage } from "@paperclipai/shared";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
+import { publishRunAccessChange } from "../lib/run-access-changes";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { invalidateCommentInputFacts } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery } from "../lib/live-reconcile";
@@ -71,6 +72,7 @@ import type { RunForIssue } from "../api/activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
 import type { CompanyUserDirectoryResponse } from "../api/access";
 import type { CaseDetail, IssueCaseLink } from "../api/cases";
+import { detachInflightGets } from "../api/client";
 import { issuesApi } from "../api/issues";
 import { authApi } from "../api/auth";
 import type { CompanyListResult } from "../api/companies-query";
@@ -1715,6 +1717,23 @@ function invalidateActivityQueries(
   const actorType = readString(payload.actorType);
   const actorId = readString(payload.actorId);
   const details = readRecord(payload.details);
+  if (entityId && (action === "heartbeat_run.access_restricted" || action === "heartbeat_run.access_restriction_lifted")) {
+    // STUDIO-0186: a read already on its way was answered under the earlier access, so none of the reads below may join it.
+    detachInflightGets();
+    // Reset, not only refreshed, so what was read of the run does not stay on screen after a refusal.
+    void queryClient.resetQueries({ queryKey: queryKeys.runDetail(entityId) });
+    queryClient.removeQueries({ predicate: ({ queryKey }) =>
+      queryKey[0] === "native-run-transcript" && queryKey[1] === companyId && queryKey[2] === entityId });
+    void queryClient.resetQueries({ queryKey: queryKeys.tools.runDecisions(companyId, entityId) });
+    queryClient.invalidateQueries({ queryKey: ["heartbeats", companyId] });
+    queryClient.invalidateQueries({ predicate: ({ queryKey }) => queryKey[0] === "issues" && queryKey[1] === "runs" });
+    // The run's error is repeated on its agent, in the inbox, in the recovery of its task and in its skill test.
+    for (const queryKey of [
+      queryKeys.attention(companyId), queryKeys.agents.list(companyId), ["agents", "detail"], ["agents", "runtime-state"],
+      queryKeys.issues.list(companyId), ["issues", "detail"], ["company-skills", companyId],
+    ]) queryClient.invalidateQueries({ queryKey });
+    publishRunAccessChange(entityId);
+  }
   const subtaskParents = Array.isArray(payload.recentSubtaskParentIds)
     ? payload.recentSubtaskParentIds.filter((id): id is string => typeof id === "string") : undefined;
   if (action?.startsWith("recent_tasks.")) {

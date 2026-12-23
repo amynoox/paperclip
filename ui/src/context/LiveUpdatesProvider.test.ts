@@ -13,6 +13,7 @@ vi.mock("../api/issues", () => ({
 import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
+import { api } from "../api/client";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
 import { issueListOlderPageKey, parseMineOlderPageKey, queryKeys } from "../lib/queryKeys";
@@ -96,6 +97,63 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       expect(keys.map(key => client.getQueryState(key)?.isInvalidated)).toEqual(keys.map(() => refreshed));
     }
     client.clear();
+  });
+
+  it.each(["heartbeat_run.access_restricted", "heartbeat_run.access_restriction_lifted"])("drops what was read of the run after %s", (action) => {
+    const client = new QueryClient();
+    const history = ["native-run-transcript", "company-1", "run-1", false, "succeeded"];
+    const otherHistory = ["native-run-transcript", "company-1", "run-2", false, "succeeded"];
+    client.setQueryData(queryKeys.runDetail("run-1"), { id: "run-1", error: "private" });
+    client.setQueryData(queryKeys.runDetail("run-2"), { id: "run-2" });
+    client.setQueryData(history, ["private"]);
+    client.setQueryData(otherHistory, ["kept"]);
+    client.setQueryData(queryKeys.issues.runs("TASK-1"), []);
+    client.setQueryData(queryKeys.heartbeats("company-1", "agent-1"), []);
+    client.setQueryData(queryKeys.tools.runDecisions("company-1", "run-1"), ["private"]);
+    client.setQueryData(queryKeys.runWorkspaceOperations("run-1"), ["private"]);
+    const copies = [queryKeys.attention("company-1"), queryKeys.agents.list("company-1"), queryKeys.agents.detail("agent-1"),
+      queryKeys.agents.runtimeState("agent-1"), queryKeys.issues.list("company-1"), queryKeys.issues.detail("TASK-1"),
+      queryKeys.companySkills.testRuns("company-1", "skill-1"),
+      queryKeys.companySkills.testRunDetail("company-1", "skill-1", "test-run-1")];
+    for (const key of copies) client.setQueryData(key, []);
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+      entityType: "heartbeat_run", entityId: "run-1", action, details: {},
+    }, { userId: "user-1", agentId: null });
+    expect(client.getQueryData(queryKeys.tools.runDecisions("company-1", "run-1"))).toBeUndefined();
+    expect(client.getQueryData(queryKeys.runWorkspaceOperations("run-1"))).toBeUndefined();
+    expect(client.getQueryState(queryKeys.heartbeats("company-1", "agent-1"))?.isInvalidated).toBe(true);
+    expect(client.getQueryData(queryKeys.runDetail("run-1"))).toBeUndefined();
+    expect(client.getQueryData(history)).toBeUndefined();
+    expect(client.getQueryData(queryKeys.runDetail("run-2"))).toEqual({ id: "run-2" });
+    expect(client.getQueryData(otherHistory)).toEqual(["kept"]);
+    expect(client.getQueryState(queryKeys.issues.runs("TASK-1"))?.isInvalidated).toBe(true);
+    for (const key of copies) expect(client.getQueryState(key)?.isInvalidated, JSON.stringify(key)).toBe(true);
+    client.clear();
+  });
+
+  it.each(["heartbeat_run.access_restricted", "heartbeat_run.access_restriction_lifted"])("does not reuse a read that was on its way before %s", async (action) => {
+    const answers: Array<(body: unknown) => void> = [];
+    const fetchMock = vi.fn(() => new Promise((resolve) => {
+      answers.push((body) => resolve({ ok: true, status: 200, json: async () => body }));
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new QueryClient();
+    try {
+      const before = api.get("/heartbeat-runs/run-1");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+        entityType: "heartbeat_run", entityId: "run-1", action, details: {},
+      }, { userId: "user-1", agentId: null });
+      const after = api.get("/heartbeat-runs/run-1");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      answers[0]!({ access: "earlier" });
+      answers[1]!({ access: "current" });
+      expect(await before).toEqual({ access: "earlier" });
+      expect(await after).toEqual({ access: "current" });
+    } finally {
+      vi.unstubAllGlobals();
+      client.clear();
+    }
   });
 
   it("discovers first proactive deliveries without invalidating another human's chat list", () => {

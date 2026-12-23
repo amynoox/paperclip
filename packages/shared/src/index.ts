@@ -2405,6 +2405,8 @@ export {
   type ResubmitApproval,
   type AddApprovalComment,
   attentionCloseSchema,
+  liftRunAccessRestrictionSchema,
+  restrictRunAccessSchema,
   attentionTransferSchema,
   type AttentionClose,
   type AttentionTransfer,

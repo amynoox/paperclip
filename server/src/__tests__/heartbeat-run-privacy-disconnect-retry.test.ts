@@ -6,7 +6,7 @@ import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 const companyId = "00000000-0000-4000-8000-000000000001";
 const issueId = "00000000-0000-4000-8000-000000000003";
 const actor = { type: "board", userId: "user-1", source: "session" } as AuthorizationActor;
-const run = { companyId, scopeKind: "issue" as const, issueId };
+const run = { id: null, companyId, scopeKind: "issue" as const, issueId };
 
 function disconnected(code = "CONNECTION_CLOSED") {
   return new Error("Failed query", {
@@ -84,7 +84,7 @@ describe("heartbeat run read decision connection recovery", () => {
     expect(missing.decide).not.toHaveBeenCalled();
 
     const company = fixture();
-    await expect(canActorReadHeartbeatRun(company.db, company.access, actor, { companyId, scopeKind: "company" }))
+    await expect(canActorReadHeartbeatRun(company.db, company.access, actor, { id: null, companyId, scopeKind: "company" }))
       .resolves.toBe(true);
     expect(company.select).not.toHaveBeenCalled();
   });

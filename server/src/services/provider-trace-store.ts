@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { providerTraceRecords } from "@paperclipai/db";
+import { heartbeatRuns, providerTraceRecords } from "@paperclipai/db";
 import type {
   ProviderTraceFrame,
   ProviderTraceMetadata,
@@ -15,6 +15,8 @@ import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
 import { loadStorageConfig } from "../storage/config.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logActivity } from "./activity-log.js";
+import { isRunRestricted } from "./run-access-restrictions.js";
+import { conflict } from "../errors.js";
 
 export const PROVIDER_TRACE_MAX_BYTES = 64 * 1024 * 1024;
 export const PROVIDER_TRACE_RETENTION_MS = 24 * 60 * 60 * 1_000;
@@ -616,12 +618,21 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     return { row, bytes: await readBytes(row.traceRef, "interactive") };
   }
 
+  /** STUDIO-0186: a restriction takes the same lock on the run, so a trace is never deleted under one that was just placed. */
+  async function assertDeletable(tx: Pick<Db, "select">, runId: string) {
+    await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
+    if (await isRunRestricted(tx, runId)) {
+      throw conflict("This run is restricted: lift the restriction before deleting its trace");
+    }
+  }
+
   async function remove(runId: string, companyId: string) {
     const row = await getByRun(runId, companyId);
     if (!row) return null;
     if (providerTraceCleanupRef(row.traceRef)) {
       const now = new Date();
       await db.transaction(async tx => {
+        await assertDeletable(tx, runId);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.providerTraceRetention);
         await tx.update(providerTraceRecords).set({ status: "deleted", deletedAt: row.deletedAt ?? now, updatedAt: now })
           .where(and(eq(providerTraceRecords.id, row.id), eq(providerTraceRecords.traceRef, row.traceRef)));
@@ -632,10 +643,13 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
         .where(and(eq(providerTraceRecords.id, row.id), eq(providerTraceRecords.traceRef, row.traceRef))).returning())[0] ?? null;
     }
     if (row.deletedAt) return null;
-    await removeTraceFiles(row.traceRef);
-    const now = new Date();
-    return db.update(providerTraceRecords).set({ status: "deleted", deletedAt: now, updatedAt: now })
-      .where(eq(providerTraceRecords.id, row.id)).returning().then(rows => rows[0] ?? null);
+    return db.transaction(async tx => {
+      await assertDeletable(tx, runId);
+      await removeTraceFiles(row.traceRef);
+      const now = new Date();
+      return tx.update(providerTraceRecords).set({ status: "deleted", deletedAt: now, updatedAt: now })
+        .where(eq(providerTraceRecords.id, row.id)).returning().then(rows => rows[0] ?? null);
+    });
   }
 
   async function nextRetentionDeadline() {

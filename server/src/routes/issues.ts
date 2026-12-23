@@ -79,6 +79,7 @@ import { deliverConversationComments, heldConversationComments, isConversation }
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
+import { recoveryActionsForReaders, withoutRestrictedRestoreFailures } from "../services/run-access-restrictions.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { executionHoldOf, listExecutionHolds } from "../services/execution-hold.js";
@@ -3856,7 +3857,7 @@ export function issueRoutes(
   const projectsSvc = projectService(db);
   const goalsSvc = goalService(db);
   const issueApprovalsSvc = issueApprovalService(db);
-  const recoveryActionsSvc = issueRecoveryActionService(db);
+  const recoveryActionsSvc = recoveryActionsForReaders(db, issueRecoveryActionService(db));
   const executionWorkspacesSvc = executionWorkspaceServiceDirect(db, { pluginWorkerManager: opts.pluginWorkerManager });
   const workProductsSvc = workProductService(db);
   const activitySvc = activityService(db);
@@ -4338,6 +4339,8 @@ export function issueRoutes(
     if (!readable.allowed) return null;
     // A recorded origin task stands on its own; the run is shown only when visible.
     const runVisible = run ? await canActorReadHeartbeatRun(db, access, req.actor, {
+      // Provenance names the run and shows none of its content, so a restriction does not hide it.
+      id: null,
       companyId: run.companyId,
       scopeKind: run.scopeKind,
       issueId: run.issueId ?? run.nativeIssueId ?? sourceIssue.id,
@@ -10769,7 +10772,7 @@ export function issueRoutes(
         actionId ? eq(issueRecoveryActions.id, actionId) : undefined,
       )).orderBy(desc(issueRecoveryActions.createdAt)).limit(actionId ? 1 : 20);
       if (actionId && !rows[0]) throw notFound("Recovery source not found.");
-      const actions = rows.map(issueRecoveryActionReadModel);
+      const actions = await withoutRestrictedRestoreFailures(db, rows.map(issueRecoveryActionReadModel));
       const sourceInspection = actionId ? await inspectWorkspaceSource(db, {
         companyId: issue.companyId, issueId: issue.id, runId, actionId,
       }) : undefined;
@@ -10792,8 +10795,8 @@ export function issueRoutes(
     )).orderBy(desc(issueRecoveryActions.createdAt));
     res.json({
       active,
-      actions: [...(active ? [active] : []), ...retainedHolds
-        .filter(action => action.id !== active?.id).map(issueRecoveryActionReadModel)],
+      actions: [...(active ? [active] : []), ...await withoutRestrictedRestoreFailures(db, retainedHolds
+        .filter(action => action.id !== active?.id).map(issueRecoveryActionReadModel))],
     });
   });
 
@@ -11703,7 +11706,7 @@ export function issueRoutes(
           issue: "workspaceRepairOnly" in result
             ? { ...result.issue, activeRecoveryAction: await recoveryActionsSvc.getActiveForIssue(result.issue.companyId, result.issue.id) }
             : result.issue,
-          recoveryAction: result.recoveryAction,
+          recoveryAction: (await withoutRestrictedRestoreFailures(db, [result.recoveryAction]))[0],
         });
         return;
       }
@@ -11861,7 +11864,7 @@ export function issueRoutes(
             ? await recoveryActionsSvc.getActiveForIssue(result.issue.companyId, result.issue.id)
             : null,
         },
-        recoveryAction: result.recoveryAction,
+        recoveryAction: (await withoutRestrictedRestoreFailures(db, [result.recoveryAction]))[0],
       });
     },
   );
@@ -14224,7 +14227,8 @@ export function issueRoutes(
     if (createBody.originRunId) {
       const [originRun] = await db.select().from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.id, createBody.originRunId), eq(heartbeatRuns.companyId, companyId)));
-      if (!originRun || !(await canActorReadHeartbeatRun(db, access, req.actor, originRun))) {
+      // Naming the origin reads nothing of the run: follow-up tasks stay possible after a restriction.
+      if (!originRun || !(await canActorReadHeartbeatRun(db, access, req.actor, { ...originRun, id: null }))) {
         res.status(404).json({ error: "Origin run not found" });
         return;
       }
