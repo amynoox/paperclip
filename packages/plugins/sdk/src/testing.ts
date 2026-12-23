@@ -1890,6 +1890,30 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       async requestCheckboxConfirmation(issueId, interaction, companyId, options) {
         return this.createInteraction(issueId, { ...interaction, kind: "request_checkbox_confirmation" }, companyId, options) as Promise<any>;
       },
+      async withdrawInteraction(issueId, interactionId, input, companyId) {
+        requireCapability(manifest, capabilitySet, "issue.interactions.create");
+        if (!isInCompany(issues.get(issueId), companyId)) throw new Error(`Issue not found: ${issueId}`);
+        const list = issueInteractions.get(issueId) ?? [];
+        const current = list.find((entry) => entry.id === interactionId);
+        if (
+          !current || current.kind !== "ask_user_questions" || current.createdByAgentId || current.createdByUserId ||
+          !input.idempotencyKey || current.idempotencyKey !== input.idempotencyKey
+        ) {
+          throw new Error(`Interaction not found: ${interactionId}`);
+        }
+        if (current.status === "cancelled") return current;
+        if (current.status !== "pending") throw new Error(`Interaction is already ${current.status}`);
+        const now = new Date();
+        const withdrawn = {
+          ...current,
+          status: "cancelled",
+          result: { version: 1, outcome: "withdrawn", reason: input.reason?.trim() || null, answers: [], summaryMarkdown: null },
+          resolvedAt: now,
+          updatedAt: now,
+        } as IssueThreadInteraction;
+        list[list.indexOf(current)] = withdrawn;
+        return withdrawn;
+      },
       async listInteractions(issueId, companyId) {
         requireCapability(manifest, capabilitySet, "issue.interactions.read");
         if (!isInCompany(issues.get(issueId), companyId)) return [];

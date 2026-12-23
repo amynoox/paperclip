@@ -1562,7 +1562,7 @@ export interface PluginIssueAttachmentContent {
  * - `issue.comments.read` for `listComments`
  * - `issue.comments.create` for `createComment`
  * - `issue.comments.create_human_attributed` for `createComment` calls that pass `actorUserId`
- * - `issue.interactions.create` for `createInteraction`, `suggestTasks`, `askUserQuestions`, `requestConfirmation`, and `requestCheckboxConfirmation`
+ * - `issue.interactions.create` for `createInteraction`, `suggestTasks`, `askUserQuestions`, `requestConfirmation`, `requestCheckboxConfirmation`, and `withdrawInteraction`
  * - `issue.interactions.read` for `listInteractions`
  * - `issue.interactions.respond` for `respondInteraction`
  * - `issue.attachments.read` for `listAttachments` and `getAttachmentContent`
@@ -1698,6 +1698,24 @@ export interface PluginIssuesClient {
     interaction: CreateIssueThreadInteractionInput,
     companyId: string,
     options?: { authorAgentId?: string },
+  ): Promise<IssueThreadInteraction>;
+  /**
+   * STUDIO-0196: withdraw a pending `ask_user_questions` card this plugin
+   * created itself, without an author, when the question no longer needs an
+   * answer. `idempotencyKey` is the key the card was created with. The host
+   * refuses a card of anyone else, another kind of card and a card that was
+   * already answered. Nobody is woken: a withdrawal is not an answer. A card
+   * that is already withdrawn is returned as it is, so a call can be repeated.
+   * A withdrawn key is spent: `create` with it returns the withdrawn card and
+   * asks nobody, so a question asked again later needs a new key. A task in
+   * review that waited only for this card stays in review until someone acts.
+   * A host without this method rejects the call.
+   */
+  withdrawInteraction(
+    issueId: string,
+    interactionId: string,
+    input: { idempotencyKey: string; reason?: string },
+    companyId: string,
   ): Promise<IssueThreadInteraction>;
   suggestTasks(
     issueId: string,

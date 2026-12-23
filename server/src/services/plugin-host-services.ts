@@ -78,7 +78,7 @@ import {
   writePluginLocalFolderTextAtomic,
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -1219,14 +1219,19 @@ export function buildHostServices(
     payload: redactEventPayload(approval.payload) ?? {},
   });
 
+  /** STUDIO-0196: written by the host alone, in the trace of a card this very plugin created. */
+  const CARD_CREATOR_DETAIL = "createdByPluginId";
+
   const pluginActivityDetails = (
     details: Record<string, unknown> | null | undefined,
     actor?: { actorAgentId?: string | null; actorUserId?: string | null; actorRunId?: string | null },
   ) => {
     const initiatingActorType = actor?.actorAgentId ? "agent" : actor?.actorUserId ? "user" : null;
     const initiatingActorId = actor?.actorAgentId ?? actor?.actorUserId ?? null;
+    // A plugin may log any action with any details: it must not be able to claim a card with them.
+    const { [CARD_CREATOR_DETAIL]: _reserved, ...given } = details ?? {};
     return {
-      ...(details ?? {}),
+      ...given,
       sourcePluginId: pluginId,
       sourcePluginKey: pluginKey,
       initiatingActorType,
@@ -1275,6 +1280,32 @@ export function buildHostServices(
       entityId: input.entityId,
       details: pluginActivityDetails(input.details, input.actor),
     });
+  };
+
+  const interactionTraces = (companyId: string, issueId: string, interactionId: string, action: string) => and(
+    eq(activityLog.companyId, companyId),
+    eq(activityLog.entityType, "issue"),
+    eq(activityLog.entityId, issueId),
+    eq(activityLog.action, action),
+    sql`${activityLog.details} ->> 'interactionId' = ${interactionId}`,
+  );
+
+  /**
+   * STUDIO-0196: this plugin's call created the card. Its creation trace, written with the card, carries a detail only
+   * the host writes; neither a trace the plugin logs itself nor a repeated call that gets an existing card back has it.
+   */
+  const createdInteraction = async (companyId: string, issueId: string, interactionId: string) => {
+    const [created] = await db
+      .select({ id: activityLog.id })
+      .from(activityLog)
+      .where(and(
+        interactionTraces(companyId, issueId, interactionId, "issue.thread_interaction_created"),
+        eq(activityLog.actorType, "plugin"),
+        eq(activityLog.actorId, pluginId),
+        sql`${activityLog.details} ->> ${CARD_CREATOR_DETAIL} = ${pluginId}`,
+      ))
+      .limit(1);
+    return Boolean(created);
   };
 
   const collectIssueSubtreeIds = async (companyId: string, rootIssueId: string) => {
@@ -2782,23 +2813,48 @@ export function buildHostServices(
           if (!inCompany(named, companyId) || !(await pluginCanReadIssue(named))) refuseAddresseeWakeIssue();
         }
         // STUDIO-0128: a card a role addresses to a person as a technical gesture goes to the technical-gesture role.
+        const createdBy = { actorAgentId: params.authorAgentId ?? null };
+        const createdDetails = (card: { id: string; kind: string; status: string; continuationPolicy: string }) => ({
+          identifier: issue.identifier,
+          interactionId: card.id,
+          interactionKind: card.kind,
+          interactionStatus: card.status,
+          continuationPolicy: card.continuationPolicy,
+        });
+        // STUDIO-0196: the trace of a new card is written with the card, so a card always says which plugin created it.
+        let created: ActivityPublication[] | null = null;
         const interaction = await issueThreadInteractionService(db).createFromRole(issue, params.interaction as CreateIssueThreadInteraction, {
           agentId: params.authorAgentId ?? null,
-        });
-        await logPluginActivity({
-          companyId,
-          action: "issue.thread_interaction_created",
-          entityType: "issue",
-          entityId: issue.id,
-          actor: { actorAgentId: params.authorAgentId ?? null },
-          details: {
-            identifier: issue.identifier,
-            interactionId: interaction.id,
-            interactionKind: interaction.kind,
-            interactionStatus: interaction.status,
-            continuationPolicy: interaction.continuationPolicy,
+        }, {
+          async afterInsertInTransaction(tx, row) {
+            // An insert that was refused and tried again starts over.
+            const publications: ActivityPublication[] = [];
+            await logActivity(tx, {
+              companyId,
+              actorType: "plugin",
+              actorId: pluginId,
+              agentId: createdBy.actorAgentId,
+              action: "issue.thread_interaction_created",
+              entityType: "issue",
+              entityId: issue.id,
+              details: { ...pluginActivityDetails(createdDetails(row), createdBy), [CARD_CREATOR_DETAIL]: pluginId },
+            }, publications);
+            created = publications;
           },
         });
+        const publications = created as ActivityPublication[] | null;
+        if (publications) {
+          for (const publication of publications) publishActivity(publication);
+        } else {
+          await logPluginActivity({
+            companyId,
+            action: "issue.thread_interaction_created",
+            entityType: "issue",
+            entityId: issue.id,
+            actor: createdBy,
+            details: createdDetails(interaction),
+          });
+        }
         // STUDIO-0026: a card a plugin addresses to an agent reaches that agent
         // exactly like a card created through the issue interaction route
         // (same attention rule, same idempotency key). A plugin cannot request
@@ -2857,6 +2913,54 @@ export function buildHostServices(
             );
         }
         return interaction as any;
+      },
+      // STUDIO-0196: a plugin takes back its own question, never a card of a role, a person, the server or another
+      // plugin. The card does not name its plugin; the trace written at its creation does.
+      async withdrawInteraction(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
+        const current = await interactions.getById(params.interactionId);
+        const own = current && current.issueId === issue.id && current.companyId === companyId &&
+          current.kind === "ask_user_questions" && !current.createdByAgentId && !current.createdByUserId &&
+          Boolean(params.idempotencyKey) && current.idempotencyKey === params.idempotencyKey &&
+          (await createdInteraction(companyId, issue.id, current.id));
+        if (!own) throw new Error(`Interaction "${params.interactionId}" is not a question of this plugin on this issue`);
+        const alreadyWithdrawn = (card: { status: string }) => card.status === "cancelled";
+        let withdrawn: NonNullable<Awaited<ReturnType<typeof interactions.getById>>> = current;
+        if (!alreadyWithdrawn(current)) {
+          try {
+            withdrawn = await interactions.withdrawInteraction(issue, current.id, { reason: params.reason }, {
+              agentId: null,
+              userId: null,
+            }, { allowClosedIssueForOwnPlugin: true });
+          } catch (error) {
+            // Two calls at the same moment: the second one finds the card withdrawn, as a repeated call does.
+            const now = await interactions.getById(current.id);
+            if (!now || !alreadyWithdrawn(now)) throw error;
+            withdrawn = now;
+          }
+        }
+        // A call that withdrew the card but stopped before its trace is completed by the next one.
+        const result = withdrawn.result as { outcome?: string; reason?: string | null } | null | undefined;
+        const [traced] = await db.select({ id: activityLog.id }).from(activityLog)
+          .where(interactionTraces(companyId, issue.id, withdrawn.id, "issue.thread_interaction_withdrawn")).limit(1);
+        if (result?.outcome === "withdrawn" && !traced) {
+          await logPluginActivity({
+            companyId,
+            action: "issue.thread_interaction_withdrawn",
+            entityType: "issue",
+            entityId: issue.id,
+            details: {
+              identifier: issue.identifier,
+              interactionId: withdrawn.id,
+              interactionKind: withdrawn.kind,
+              interactionStatus: withdrawn.status,
+              reason: result.reason ?? null,
+            },
+          });
+        }
+        return withdrawn as any;
       },
       async listInteractions(params) {
         const companyId = ensureCompanyId(params.companyId);
