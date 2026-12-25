@@ -3597,9 +3597,11 @@ describe("AI chain accounts per agent (STUDIO-0145)", () => {
     const save = (userId: string, steps: unknown[]) => request(appOf(userId)).patch(`/api/agents/${role}?companyId=${companyId}`)
       .send({ runtimeConfig: { aiFallback: { enabled: false, steps } } });
     // 203.1 and 203.2
-    const accepted = await save("alice", [claude, openai]);
+    const accepted = await save("alice", [{ ...claude, label: "Alice chain Claude" }, openai]);
     expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
     expect(accepted.body.runtimeConfig.aiFallback.steps).toEqual([claude, openai]);
+    // Every member reads the role's settings: a person's own account is kept without its name.
+    expect((await request(appOf("bob")).get(`/api/companies/${companyId}/agents`)).text).not.toContain("Alice chain");
     // 203.8: neither listed nor accepted when sent by hand.
     expect((await service.list(companyId, "alice", role)).some(entry => entry.id === bobs.connectionId)).toBe(false);
     const refused = await save("alice", [claude, bobs]);

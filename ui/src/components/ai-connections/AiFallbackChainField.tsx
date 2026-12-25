@@ -48,7 +48,9 @@ function stepKey(step: AiFallbackStepValue) {
 }
 
 /** The server keeps a step's label up to 80 characters; a connection's name may be longer. */
-function stepLabel(name: string) {
+function stepLabel({ name, ownership }: { name: string; ownership?: string }) {
+  // The role's settings are read by the whole company: a person's own account is not named there.
+  if (ownership === "personal") return undefined;
   return name.slice(0, 80).trim();
 }
 
@@ -201,13 +203,13 @@ export function AiFallbackChainField({ companyId, agentId, runtimeConfig, readOn
   const chooseEngine = (index: number, engine: Engine) => {
     if (engine === "codex") return setStep(index, { engine: "codex" });
     const account = claudeAccounts[0];
-    if (account) setStep(index, { engine: "claude", connectionId: account.id, grantId: account.grantId, label: stepLabel(account.name) });
+    if (account) setStep(index, { engine: "claude", connectionId: account.id, grantId: account.grantId, label: stepLabel(account) });
   };
   const chooseAccount = (index: number, step: AiFallbackStepValue, choice: string) => {
     const { connectionId: _c, grantId: _g, label: _l, ...rest } = step;
     if (step.engine === "codex" && choice === OWN) return setStep(index, { ...rest, engine: "codex" });
     const account = (step.engine === "claude" ? claudeAccounts : openaiAccounts).find(item => `${item.id}:${item.grantId}` === choice);
-    if (account) setStep(index, { ...rest, engine: step.engine, connectionId: account.id, grantId: account.grantId, label: stepLabel(account.name) } as AiFallbackStepValue);
+    if (account) setStep(index, { ...rest, engine: step.engine, connectionId: account.id, grantId: account.grantId, label: stepLabel(account) } as AiFallbackStepValue);
   };
   const setField = (index: number, step: AiFallbackStepValue, field: "model" | "effort", value: string) => {
     const next = { ...step } as Record<string, unknown>;
@@ -219,9 +221,9 @@ export function AiFallbackChainField({ companyId, agentId, runtimeConfig, readOn
   const addStep = () => {
     const used = new Set(draft.steps.map(stepKey));
     const candidates: AiFallbackStepValue[] = [
-      ...claudeAccounts.map(account => ({ engine: "claude" as const, connectionId: account.id, grantId: account.grantId, label: stepLabel(account.name) })),
+      ...claudeAccounts.map(account => ({ engine: "claude" as const, connectionId: account.id, grantId: account.grantId, label: stepLabel(account) })),
       { engine: "codex" },
-      ...openaiAccounts.map(account => ({ engine: "codex" as const, connectionId: account.id, grantId: account.grantId, label: stepLabel(account.name) })),
+      ...openaiAccounts.map(account => ({ engine: "codex" as const, connectionId: account.id, grantId: account.grantId, label: stepLabel(account) })),
     ];
     const next = candidates.find(step => !used.has(stepKey(step))) ?? candidates[0];
     if (next) update({ steps: [...draft.steps, next] });
@@ -305,7 +307,7 @@ export function AiFallbackChainField({ companyId, agentId, runtimeConfig, readOn
                   <span>Account</span>
                   <select id={`${fieldId}-account`} aria-label={`Account of step ${index + 1}`} className={selectClass} value={accountChoice} disabled={readOnly}
                     onChange={event => chooseAccount(index, step, event.target.value)}>
-                    {!accountKnown && <option value={accountChoice}>{step.label ?? "Unavailable account"}</option>}
+                    {!accountKnown && <option value={accountChoice}>{step.label ?? "An account you cannot see"}</option>}
                     {step.engine === "codex" && <option value={OWN}>{ownIsNamed ? "Account set on the role" : `Own sign-in (responsible user)${ownDefault ? ` · yours: ${ownDefault.name}` : ""}`}</option>}
                     {accountList.map(item => <option key={`${item.id}:${item.grantId}`} value={`${item.id}:${item.grantId}`}>{`${item.name} · ${item.ownership === "personal" ? "Personal" : "Shared"}`}</option>)}
                   </select>

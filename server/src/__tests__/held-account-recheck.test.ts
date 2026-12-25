@@ -8,7 +8,7 @@ import {
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import * as aiRuntime from "../services/ai-connection-runtime.js";
 import { aiConnectionService } from "../services/ai-connections.js";
-import { aiFallbackLimitBlock, applyAiFallbackOnSave, applyAiFallbackStep, describeAiChainNow, describeAiFallbackUsageFor, planAiFallback, settleAiChainOnSave } from "../services/ai-fallback-chain.js";
+import { aiFallbackLimitBlock, applyAiFallbackOnSave, applyAiFallbackStep, describeAiChainNow, describeAiFallbackUsageFor, planAiFallback, recordAiFallbackChainFull, recordAiFallbackPaidCredits, recordPaidCreditsRun, settleAiChainOnSave } from "../services/ai-fallback-chain.js";
 import { forgetAccountUsage, readAccountUsage, setAiFallbackUsageProbeForTests } from "../services/ai-fallback-usage.js";
 import { CONVERSATION_CONTINUATION_POLICY } from "../services/conversation-continuation.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -559,6 +559,40 @@ describePostgres("held work when an AI account changes", () => {
     expect(plan!.target).toBeNull();
     // The stopped run announced its return before the shared account's.
     expect(await aiFallbackLimitBlock(db, await f.agentOf(agentId), plan!)).toMatchObject({ step: 2, engine: "codex", accountName: null });
+  }, 60_000);
+
+  it("STUDIO-0203: the activity everyone reads tells of a personal account without its name, its usage nor its return", async () => {
+    const f = await seed();
+    const agentId = await f.role(), now = new Date();
+    const mine = { engine: "codex", ...f.after, label: "A private name" };
+    const activity = async () => (await db.select({ details: activityLog.details }).from(activityLog).where(eq(activityLog.entityId, agentId)))
+      .flatMap(row => (row.details as any)?.aiFallback?.kind ? [(row.details as any).aiFallback] : []);
+    const plan = async () => (await planAiFallback(db, await f.agentOf(agentId), now, { responsibleUserId: f.userId }))!;
+    // Onto the personal account on paid credits, then from it, full, onto the shared one.
+    await db.update(agents).set({ runtimeConfig: { aiConnection: { ...OWN, mode: "shared", ...f.shared },
+      aiFallback: { enabled: true, steps: [{ engine: "codex", ...f.shared, label: "Team" }, mine],
+        saved: { codex: { adapterConfig: {}, aiConnection: OWN } } } } }).where(eq(agents.id, agentId));
+    const base = await plan();
+    const usageOf = { state: "paid_credits", until: now.toISOString(), checkedAt: now.toISOString(), errorCode: null, source: "read" } as never;
+    const onto = { ...base, current: 0, target: 1, usageState: [null, usageOf] };
+    expect(await applyAiFallbackStep(db, await f.agentOf(agentId), onto, { runId: null, now })).toBe(true);
+    const agent = await f.agentOf(agentId), on = { ...onto, current: 1 };
+    expect(await recordAiFallbackPaidCredits(db, agent, on, { runId: null as never, now })).toBe("paid_credits");
+    await recordAiFallbackChainFull(db, agent, { ...on, target: null }, { runId: null as never, resetAt: now, now });
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId, status: "succeeded", finishedAt: now, invocationSource: "on_demand",
+      contextSnapshot: { aiConnection: { provider: "anthropic", ...f.after } }, resultJson: { claudeRateLimit: { status: "allowed", isUsingOverage: true, overageSeen: true, rateLimitType: "five_hour", overageStatus: "allowed", resetsAt: now.toISOString() } } }).returning();
+    expect(await recordPaidCreditsRun(db, agent, run!, now)).toBe(true);
+    expect(await applyAiFallbackStep(db, agent, { ...on, target: 0, blockedUntil: [null, now] as never }, { runId: null, now })).toBe(true);
+
+    const written = await activity();
+    expect(JSON.stringify(written)).not.toContain("private name");
+    expect(JSON.stringify(written)).not.toContain("My ");
+    const one = (kind: string) => written.find(entry => entry.kind === kind);
+    expect(one("switch")).toMatchObject({ from: "Team", to: "Personal account (step 2)", usageState: null });
+    expect(one("return")).toMatchObject({ from: "Personal account (step 2)", to: "Team", fromResetAt: null });
+    expect(one("chain_full")).toMatchObject({ from: "Personal account (step 2)" });
+    expect(one("paid_credits")).toMatchObject({ stepLabel: "Personal account (step 2)", usageState: null, includedAgainAt: null, checkedAt: null });
+    expect(one("paid_credits_run")).toMatchObject({ connectionName: "Personal account", usageState: null, includedAgainAt: null, rateLimitType: null, overageStatus: null });
   }, 60_000);
 
   it("STUDIO-0203: the agents list names a shared account, and never a person's own nor an address", async () => {

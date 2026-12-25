@@ -138,19 +138,23 @@ it("STUDIO-0203: tells the role's own sign-in from the step the role is on, and 
   expect(optionsOf("Account of step 1")[0]).toBe("Account set on the role");
 });
 
-it("STUDIO-0203: saves a personal account by its name, cut to what the server keeps, and never shows an address", async () => {
-  const name = "A personal account with a very long name ".repeat(3).trim();
-  mocks.list.mockResolvedValue({ currentUserId: "owner", canManageConnections: true, connections: [account("long", name, { ownership: "personal", accountLabel: "me@example.test" })] });
+it("STUDIO-0203: saves a shared account by its name, cut to what the server keeps, and a personal one without its name", async () => {
+  const name = "A shared account with a very long name ".repeat(3).trim();
+  mocks.list.mockResolvedValue({ currentUserId: "owner", canManageConnections: true, connections: [account("long", name), account("mine", "My own account", { ownership: "personal", accountLabel: "me@example.test" })] });
   render();
   await settle();
   flushSync(() => button("+ Add a step").click());
   flushSync(() => button("+ Add a step").click());
   flushSync(() => button("Save").click());
   await settle();
-  const [step] = mocks.update.mock.calls[0]![1].runtimeConfig.aiFallback.steps;
+  const [step, mine] = mocks.update.mock.calls[0]![1].runtimeConfig.aiFallback.steps;
   expect(step).toMatchObject({ engine: "claude", connectionId: "long" });
   expect(step.label.length).toBeLessThanOrEqual(80);
   expect(name.startsWith(step.label)).toBe(true);
+  // Every member reads the role's settings: the account is found again by its id, for the one who may see it.
+  expect(mine).toMatchObject({ connectionId: "mine", grantId: "mine-grant" });
+  expect(mine.label).toBeUndefined();
+  expect(optionsOf("Account of step 2")).toContain("My own account · Personal");
   expect(container.textContent).not.toContain("me@example.test");
 });
 
