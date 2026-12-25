@@ -11091,13 +11091,14 @@
         "ui/src/pages/IssueDetail.tsx"
       ],
       "commits": [
-        "230f42c5660f4ecc42ccebfc113cf60672063048"
+        "230f42c5660f4ecc42ccebfc113cf60672063048",
+        "7aa1609975b9ed86bae8ccb24c86d86d934082e1"
       ],
-      "validation": "Not validated yet. Run with plain Node and stubbed imports: ai-fallback-held-reads (6) and ai-fallback-run-usage (9) pass. Type check without the dependencies installed: no new error compared with the parent commit, which does not cover the calls into missing packages. Never run: the full type check, every test with a database (held-account-recheck, ai-fallback-chain, server-startup-feedback-export) and the tests of the screens.",
+      "validation": "Not validated yet. Run with plain Node and stubbed imports: ai-fallback-held-reads (7) and ai-fallback-run-usage (9) pass. Type check without the dependencies installed: no new error compared with the parent commit, which does not cover the calls into missing packages. Never run: the full type check, every test with a database (held-account-recheck, ai-fallback-chain, server-startup-feedback-export) and the tests of the screens.",
       "migration": "None. One delivery queue is added in code. A held retry's context, an existing JSON column, gains aiLimitBlock.",
       "rollback": "Revert the commits and rebuild. Retries already held keep their time; an aiLimitBlock already written is ignored.",
       "retireWhen": "With the chain itself (STUDIO-0138).",
-      "recordNote": "Limits: a role without a chain and a connection pool keep their own rules; retries of the other lanes (transient failures, provider quota recovery) are not released; a success of one role does not lift a limit another role met; a membership change is seen by the pass of every 15 minutes, not at once; a role on an SSH host's own sign-in is not chosen by the chain. When no step has an account that can start a run, held work keeps its time. An account that reads full and without credits as the last step does not release held work, although new work still tries it, as before."
+      "recordNote": "Limits: a role without a chain and a connection pool keep their own rules; retries of the other lanes (transient failures, provider quota recovery) are not released; a success of one role does not lift a limit another role met; a membership change is seen by the pass of every 15 minutes, not at once; a role on an SSH host's own sign-in is not chosen by the chain. When no step has an account that can start a run, held work keeps its time. An account that reads full and without credits as the last step does not release held work, although new work still tries it, as before. An OpenAI account last read full, whose newer reads are refused, stays closed until its announced return on every step but the last, even if a run succeeded on it since."
     }
   ]
 }
