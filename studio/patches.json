@@ -11040,7 +11040,7 @@
         "999352227f29a342edec5d64a28011cc3b27fb7d",
         "1f747a918d76ec36797e0c83c8b5585f8084c8b2"
       ],
-      "validation": "Not validated yet: no type check and no database test was run. Only the pure logic was run, with plain Node and stubbed imports: the tests of ai-fallback-run-usage (9), parse (75) and parse.rate-limit (9) pass. The new tests of ai-fallback-chain and of execute.auth-classification were never run.",
+      "validation": "On Windows, on 2026-12-25: the type check passes for every package but packages/db, whose migration check fails the same way without this patch. The tests of the chain and of the run usage (50) and of the Claude refusals (185) pass on this branch. The whole server suite was run on the head of STUDIO-0203, which holds the three patches: 42126 tests green, 2736 red, 697 skipped. Every red file was run again on the commit before the three patches; no test is red only with them. The reds are of this machine (symbolic links, git on temporary paths, process signals, SSH workspaces). Never run: the browser tests, any test on Linux, any trial on a running installation.",
       "migration": "None. The claudeRateLimit of a run's result, an existing JSON column, gains an optional model.",
       "rollback": "Revert the commits and rebuild. A model already written is ignored.",
       "retireWhen": "With the chain itself (STUDIO-0138), or when the official version judges an account per model and per present default.",
@@ -11097,12 +11097,15 @@
       "commits": [
         "230f42c5660f4ecc42ccebfc113cf60672063048",
         "7aa1609975b9ed86bae8ccb24c86d86d934082e1",
-        "0b342a47bc83f5267e17ef9c704cda5e4bb7d7f8"
+        "0b342a47bc83f5267e17ef9c704cda5e4bb7d7f8",
+        "2514689ab0cf4b908f38ba27c90e8f39e02e37f6",
+        "b0222b57f9af7b3a6ab716c7fdd873c71986fbfd"
       ],
-      "validation": "Not validated yet. Run with plain Node and stubbed imports: ai-fallback-held-reads (7), ai-fallback-run-usage (9) and wake-context (24) pass. Type check without the dependencies installed: no new error compared with the parent commit, which does not cover the calls into missing packages. Never run: the full type check, every test with a database (held-account-recheck, ai-fallback-chain, server-startup-feedback-export) and the tests of the screens. The test of ten retries released together stops at the decision to start and replaces the scheduling: to be played again on a running server.",
+      "validation": "On Windows, on 2026-12-25: the server and screen type checks pass. held-account-recheck (17) and the tests of the chain, its reads and its usage pass on this branch with a real test database (77 in all). They play ten tasks stopped on the limit from the refusal to the end of the work on a running server with a stub engine, and a chain turned off then on again while an old refusal still runs. The whole screen suite passes on the head of STUDIO-0203 (8136 tests). The whole server suite was run on the head of STUDIO-0203, which holds the three patches: 42126 tests green, 2736 red, 697 skipped. Every red file was run again on the commit before the three patches; no test is red only with them. The reds are of this machine (symbolic links, git on temporary paths, process signals, SSH workspaces). Never run: the browser tests, any test on Linux, any trial on a running installation.",
       "migration": "None. One delivery queue is added in code. A held retry's context, an existing JSON column, gains aiLimitBlock.",
       "rollback": "Revert the commits and rebuild. Retries already held keep their time; an aiLimitBlock already written is ignored.",
       "retireWhen": "With the chain itself (STUDIO-0138).",
+<<<<<<< HEAD
       "recordNote": "Limits: a role without a chain and a connection pool keep their own rules; retries of the other lanes (transient failures, provider quota recovery) are not released; a success of one role does not lift a limit another role met; a membership change is seen by the pass of every 15 minutes, not at once; a role on an SSH host's own sign-in is not chosen by the chain. When no step has an account that can start a run, held work keeps its time. An account that reads full and without credits as the last step does not release held work, although new work still tries it, as before. An OpenAI account last read full, whose newer reads are refused, stays closed until its announced return on every step but the last, even if a run succeeded on it since."
     },
     {
@@ -11135,6 +11138,9 @@
       "rollback": "Take personal accounts out of the chains first and make sure no role is still bound to one: a role keeps its binding (mode delegated) after its step is removed when no other step can be used. Then revert the commits and rebuild. The version before binds every named step as shared, so it cannot use a personal one.",
       "retireWhen": "With the chain itself (STUDIO-0138).",
       "recordNote": "Needs STUDIO-0204. Limits: a conversation turn started by another person while the role is on a personal account still fails at its start; another administrator who changes the model by hand while the role is on someone's personal account is refused, as before; the two routes that create a role store a chain without this check; a member who may read the role's settings sees the name of a personal step, never its address nor its usage; the agents list still says when a role on a personal account runs on paid credits."
+=======
+      "recordNote": "Limits: a role without a chain and a connection pool keep their own rules; retries of the other lanes (transient failures, provider quota recovery) are not released; a success of one role does not lift a limit another role met; a membership change is seen by the pass of every 15 minutes, not at once; a role on an SSH host's own sign-in is not chosen by the chain. When no step has an account that can start a run, held work keeps its time. An account that reads full and without credits as the last step does not release held work, although new work still tries it, as before. An OpenAI account last read full, whose newer reads are refused, stays closed until its announced return on every step but the last, even if a run succeeded on it since. When a role is given a task's comment and the task's own role is woken while that call waits for an account, the call is dropped, as before: a mention does not start a role in this version, so this concerns a comment received before the task changed hands. A card addressed to a role that is not the task's, when every account of that role is out of allowance, is not kept waiting for the account: the wait is refused as a task given to someone else, and only the relaunch of unanswered questions applies. Both exist without this patch."
+>>>>>>> studio/2026.1214.0-held-retries
     }
   ]
 }
