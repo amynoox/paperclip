@@ -6,7 +6,7 @@ import {
   toolApplications, toolConnectionInstalls, toolConnections,
 } from "@paperclipai/db";
 import { aiConnectionService } from "../services/ai-connections.js";
-import { aiFallbackLimitBlock, applyAiFallbackStep, describeAiFallbackUsageFor, planAiFallback } from "../services/ai-fallback-chain.js";
+import { aiFallbackLimitBlock, applyAiFallbackStep, describeAiChainNow, describeAiFallbackUsageFor, planAiFallback } from "../services/ai-fallback-chain.js";
 import { forgetAccountUsage, readAccountUsage, setAiFallbackUsageProbeForTests } from "../services/ai-fallback-usage.js";
 import { recheckHeldAccounts, standingAiLimit } from "../services/heartbeat/held-account-recheck.js";
 import { createProviderLimitWait, moveRetryAt, releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
@@ -365,6 +365,20 @@ describePostgres("held work when an AI account changes", () => {
     expect(plan!.target).toBeNull();
     // The stopped run announced its return before the shared account's.
     expect(await aiFallbackLimitBlock(db, await f.agentOf(agentId), plan!)).toMatchObject({ step: 2, engine: "codex", accountName: null });
+  }, 60_000);
+
+  it("STUDIO-0203: the agents list names a shared account, and never a person's own nor an address", async () => {
+    const f = await seed();
+    const agentId = await f.role(), address = await f.account("team@example.test", "organization");
+    const shown = async (aiConnection: Record<string, unknown>) => {
+      await db.update(agents).set({ runtimeConfig: { aiConnection } }).where(eq(agents.id, agentId));
+      return (await describeAiChainNow(db, f.companyId, [await f.agentOf(agentId)], new Date())).get(agentId)!.accountName;
+    };
+    const on = (mode: string, account: Record<string, unknown>) => shown({ provider: "openai", method: "subscription", mode, ...account });
+    expect(await on("shared", f.shared)).toBe("Studio");
+    expect(await on("delegated", f.after)).toBe("Personal account");
+    expect(await on("shared", address)).toBeNull();
+    expect(await shown(OWN)).toBe("Own sign-in");
   }, 60_000);
 
   it("STUDIO-0203: spreads the runs of two people whose steps differ, from the second move on", () => {

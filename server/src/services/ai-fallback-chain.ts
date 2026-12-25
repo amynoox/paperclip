@@ -771,20 +771,23 @@ export type AiChainNow = {
  * engine, account, model and effort, and whether the account is past its
  * included usage on paid credits. Reads the usage cache only: listing reads
  * nothing from a provider. One query for the account names of the whole list.
+ * STUDIO-0203: everyone who sees the list reads them, so a role on a person's
+ * own account says "Personal account" and nothing more.
  */
 export async function describeAiChainNow(
   db: Db, companyId: string, list: Array<Pick<Agent, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig">>, now: Date,
 ): Promise<Map<string, AiChainNow>> {
   const managed = list.filter(agent => agent.adapterType === "claude_local" || agent.adapterType === "codex_local");
   const ids = [...new Set(managed.flatMap((agent) => {
-    const id = record(record(agent.runtimeConfig).aiConnection).connectionId;
+    const id = record(record(agent.runtimeConfig).aiConnection).grantId;
     return typeof id === "string" ? [id] : [];
   }))];
-  const names = new Map<string, string>();
+  const accounts = new Map<string, { name: string; kind: string }>();
   if (ids.length) {
-    const rows = await db.select({ id: toolConnections.id, name: toolConnections.name }).from(toolConnections)
-      .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, ids)));
-    for (const row of rows) names.set(row.id, row.name);
+    const rows = await db.select({ id: connectionGrants.id, connectionId: toolConnections.id, name: toolConnections.name, kind: connectionGrants.kind }).from(connectionGrants)
+      .innerJoin(toolConnections, and(eq(toolConnections.companyId, connectionGrants.companyId), eq(toolConnections.id, connectionGrants.connectionId)))
+      .where(and(eq(connectionGrants.companyId, companyId), inArray(connectionGrants.id, ids)));
+    for (const row of rows) accounts.set(`${row.connectionId}:${row.id}`, row);
   }
   const result = new Map<string, AiChainNow>();
   for (const agent of managed) {
@@ -793,7 +796,9 @@ export async function describeAiChainNow(
     const connectionId = typeof binding.connectionId === "string" ? binding.connectionId : null;
     const grantId = typeof binding.grantId === "string" ? binding.grantId : null;
     const model = typeof config.model === "string" && config.model ? config.model : null;
-    const accountName = connectionId ? names.get(connectionId) ?? null : binding.mode === "responsible_user" ? "Own sign-in" : null;
+    const account = accounts.get(`${connectionId}:${grantId}`);
+    const accountName = connectionId ? account?.kind === "user" ? "Personal account" : publicAccountName(account)
+      : binding.mode === "responsible_user" ? "Own sign-in" : null;
     let paidCredits = false;
     if (connectionId && grantId) {
       const read = cachedAccountUsage({ companyId: agent.companyId, connectionId, grantId });
@@ -914,6 +919,11 @@ export function earliestChainLimit(plan: AiFallbackPlan): { resetAt: Date; reset
   return { resetAt, resetReported: source?.resetReported ?? false, sourceRunId: source?.sourceRunId ?? null };
 }
 
+/** An account's name where people other than its owner read it: never a personal account's, nor one that looks like an address. */
+function publicAccountName(account: { name: string; kind: string } | undefined): string | null {
+  return account?.kind === "organization" && !account.name.includes("@") ? account.name : null;
+}
+
 /**
  * STUDIO-0204, for the person who looks at held work: the step expected back
  * first, its account by the name the company gave it, and when. Null unless
@@ -932,11 +942,11 @@ export async function aiFallbackLimitBlock(db: Db, agent: Pick<Agent, "companyId
     .innerJoin(toolConnections, and(eq(toolConnections.companyId, connectionGrants.companyId), eq(toolConnections.id, connectionGrants.connectionId)))
     .where(and(eq(connectionGrants.companyId, agent.companyId), eq(connectionGrants.id, account.grantId), eq(connectionGrants.connectionId, account.connectionId))).limit(1) : [];
   // The step's label is no way around it: the screen that saves the chain copies the account's name there.
-  const name = connection?.kind === "organization" ? connection.name : step.connectionId ? null : "Own sign-in";
+  const name = connection?.kind === "organization" || step.connectionId ? publicAccountName(connection) : "Own sign-in";
   // Reported by a stopped run, or by the read of a full account.
   const reported = earliest.resetReported || (plan.usage[index]?.limits ?? [])
     .some(limit => limit.resetsAt !== null && Date.parse(limit.resetsAt) === earliest.resetAt.getTime());
-  return { step: index + 1, engine: step.engine, accountName: name && !name.includes("@") ? name : null,
+  return { step: index + 1, engine: step.engine, accountName: name,
     resetAt: earliest.resetAt.toISOString(), resetReported: reported };
 }
 
