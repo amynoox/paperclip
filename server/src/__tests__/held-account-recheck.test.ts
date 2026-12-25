@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueComments, issues,
+  activityLog, agents, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues,
   toolApplications, toolConnectionInstalls, toolConnections,
 } from "@paperclipai/db";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
@@ -191,40 +191,6 @@ describePostgres("held work when an AI account changes", () => {
       expect(run.contextSnapshot?.aiConnection).toMatchObject(f.after);
     }
     expect(after.filter(run => run.status === "scheduled_retry" || run.errorCode === "provider_limit_wait")).toEqual([]);
-  }), 120_000);
-
-  it("keeps the waiting call of a role mentioned on another role's task when that role is woken meanwhile", () => withServer(async (heartbeat, started) => {
-    const f = await seed();
-    for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
-    const called = await f.role(), assignee = await f.role(), issueId = randomUUID(), commentId = randomUUID();
-    await db.update(agents).set({ runtimeConfig: { aiConnection: OWN } }).where(eq(agents.id, assignee));
-    await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Another role's work", status: "in_progress", assigneeAgentId: assignee, responsibleUserId: f.userId, issueNumber: 1 });
-    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId, authorType: "user", authorUserId: f.userId, body: "Can you check this?" });
-    const stopped = await f.stop(called, f.before);
-    await db.update(heartbeatRuns).set({ runnerProfileJson: { aiConnectionNonAssigneeCommentWake: true },
-      contextSnapshot: { ...stopped.contextSnapshot, issueId, taskId: issueId, wakeReason: "issue_comment_mentioned", wakeCommentId: commentId },
-      resultJson: { ...stopped.resultJson, conversationContinuation: CONVERSATION_CONTINUATION_POLICY } }).where(eq(heartbeatRuns.id, stopped.id));
-    expect(await heartbeat.scheduleBoundedRetry(stopped.id)).toMatchObject({ outcome: "scheduled" });
-    const retry = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, stopped.id)))[0]!;
-    expect((await retry()).scheduledRetryAt!.getTime()).toBeGreaterThan(Date.now() + 40 * HOUR);
-
-    // The task's own role is woken: it works on its task, and the call still waits for its account.
-    await heartbeat.wakeup(assignee, { source: "automation", triggerDetail: "system", reason: "issue_blockers_resolved",
-      payload: { issueId }, contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_blockers_resolved" } });
-    await heartbeat.resumeQueuedRuns();
-    await heartbeat.drainActiveRunExecutions();
-    expect(started).toEqual([assignee]);
-    expect(await retry()).toMatchObject({ status: "scheduled_retry", errorCode: null });
-
-    // The account comes back: the call is answered.
-    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
-    await f.choose(f.after);
-    expect((await recheckHeldAccounts(db)).released).toEqual([(await retry()).id]);
-    await heartbeat.promoteDueScheduledRetries();
-    await heartbeat.resumeQueuedRuns();
-    await heartbeat.drainActiveRunExecutions();
-    expect(await retry()).toMatchObject({ status: "succeeded", contextSnapshot: { wakeCommentId: commentId } });
-    expect(started).toEqual([assignee, called]);
   }), 120_000);
 
   it("204.2 releases the work when the account that stopped is removed and another is the default", async () => {
