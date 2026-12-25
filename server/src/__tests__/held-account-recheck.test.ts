@@ -2,12 +2,16 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns,
+  activityLog, agents, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueComments, issues,
   toolApplications, toolConnectionInstalls, toolConnections,
 } from "@paperclipai/db";
+import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
+import * as aiRuntime from "../services/ai-connection-runtime.js";
 import { aiConnectionService } from "../services/ai-connections.js";
-import { planAiFallback } from "../services/ai-fallback-chain.js";
+import { applyAiFallbackOnSave, planAiFallback, settleAiChainOnSave } from "../services/ai-fallback-chain.js";
 import { forgetAccountUsage, readAccountUsage, setAiFallbackUsageProbeForTests } from "../services/ai-fallback-usage.js";
+import { CONVERSATION_CONTINUATION_POLICY } from "../services/conversation-continuation.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { recheckHeldAccounts, standingAiLimit } from "../services/heartbeat/held-account-recheck.js";
 import { createProviderLimitWait, releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
@@ -128,6 +132,100 @@ describePostgres("held work when an AI account changes", () => {
     }
     expect((await recheckHeldAccounts(db))).toEqual({ released: [], nextAt: null });
   }, 60_000);
+
+  /** A running server with a Codex engine that only finishes the task: the queue, the start and the choice of the account are the real ones. */
+  async function withServer(play: (heartbeat: ReturnType<typeof heartbeatService>, started: string[]) => Promise<void>) {
+    const heartbeat = heartbeatService(db);
+    const started: string[] = [];
+    registerServerAdapter({ type: "codex_local", supportsLocalAgentJwt: false,
+      execute: async (input) => {
+        started.push(input.agent.id);
+        await db.update(issues).set({ status: "done" }).where(eq(issues.id, String(input.context.issueId)));
+        return { exitCode: 0, signal: null, timedOut: false, resultJson: {} };
+      },
+      testEnvironment: async () => ({ adapterType: "codex_local", status: "pass", checks: [], testedAt: new Date().toISOString() }) });
+    // The account is chosen as for any run; only its credential is not delivered.
+    vi.spyOn(aiRuntime, "prepareManagedAiRuntime").mockImplementation(async (database, input) => {
+      const { attribution, connection } = await aiConnectionService(database).select({ ...input, userId: input.responsibleUserId, model: input.config.model });
+      return { config: input.config, attribution, accountName: connection.name, identity: "fixture", sessionIdentity: "fixture", cleanup: async () => undefined } as never;
+    });
+    try {
+      await play(heartbeat, started);
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+      unregisterServerAdapter("codex_local");
+      vi.restoreAllMocks();
+    }
+  }
+
+  it("as a running server plays it: ten tasks stopped on the limit all run on the new default, and none waits again", () => withServer(async (heartbeat, started) => {
+    const f = await seed();
+    for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+    const roles: string[] = [];
+    for (let index = 0; index < 10; index += 1) {
+      const agentId = await f.role(), issueId = randomUUID();
+      const stopped = await f.stop(agentId, f.before);
+      await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: `Task ${index}`, status: "in_progress", assigneeAgentId: agentId,
+        responsibleUserId: f.userId, issueNumber: index + 1, executionRunId: stopped.id, executionLockedAt: new Date() });
+      await db.update(heartbeatRuns).set({ scopeKind: "issue", issueId, contextSnapshot: { ...stopped.contextSnapshot, issueId, taskId: issueId },
+        resultJson: { ...stopped.resultJson, conversationContinuation: CONVERSATION_CONTINUATION_POLICY } }).where(eq(heartbeatRuns.id, stopped.id));
+      expect(await heartbeat.scheduleBoundedRetry(stopped.id)).toMatchObject({ outcome: "scheduled" });
+      roles.push(agentId);
+    }
+    const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId));
+    const held = (await runs()).filter(run => run.status === "scheduled_retry");
+    expect(held).toHaveLength(10);
+    for (const run of held) expect(run.scheduledRetryAt!.getTime()).toBeGreaterThan(Date.now() + 40 * HOUR);
+    expect((await recheckHeldAccounts(db)).released).toEqual([]);
+
+    await f.choose(f.after);
+    expect((await recheckHeldAccounts(db)).released.sort()).toEqual(held.map(run => run.id).sort());
+    await heartbeat.promoteDueScheduledRetries();
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect([...started].sort()).toEqual([...roles].sort());
+    const after = await runs();
+    for (const { id } of held) {
+      const run = after.find(row => row.id === id)!;
+      expect(run.status, run.error ?? undefined).toBe("succeeded");
+      expect(run.contextSnapshot?.aiConnection).toMatchObject(f.after);
+    }
+    expect(after.filter(run => run.status === "scheduled_retry" || run.errorCode === "provider_limit_wait")).toEqual([]);
+  }), 120_000);
+
+  it("keeps the waiting call of a role mentioned on another role's task when that role is woken meanwhile", () => withServer(async (heartbeat, started) => {
+    const f = await seed();
+    for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+    const called = await f.role(), assignee = await f.role(), issueId = randomUUID(), commentId = randomUUID();
+    await db.update(agents).set({ runtimeConfig: { aiConnection: OWN } }).where(eq(agents.id, assignee));
+    await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Another role's work", status: "in_progress", assigneeAgentId: assignee, responsibleUserId: f.userId, issueNumber: 1 });
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId, authorType: "user", authorUserId: f.userId, body: "Can you check this?" });
+    const stopped = await f.stop(called, f.before);
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { aiConnectionNonAssigneeCommentWake: true },
+      contextSnapshot: { ...stopped.contextSnapshot, issueId, taskId: issueId, wakeReason: "issue_comment_mentioned", wakeCommentId: commentId },
+      resultJson: { ...stopped.resultJson, conversationContinuation: CONVERSATION_CONTINUATION_POLICY } }).where(eq(heartbeatRuns.id, stopped.id));
+    expect(await heartbeat.scheduleBoundedRetry(stopped.id)).toMatchObject({ outcome: "scheduled" });
+    const retry = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, stopped.id)))[0]!;
+    expect((await retry()).scheduledRetryAt!.getTime()).toBeGreaterThan(Date.now() + 40 * HOUR);
+
+    // The task's own role is woken: it works on its task, and the call still waits for its account.
+    await heartbeat.wakeup(assignee, { source: "automation", triggerDetail: "system", reason: "issue_blockers_resolved",
+      payload: { issueId }, contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_blockers_resolved" } });
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(started).toEqual([assignee]);
+    expect(await retry()).toMatchObject({ status: "scheduled_retry", errorCode: null });
+
+    // The account comes back: the call is answered.
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+    await f.choose(f.after);
+    expect((await recheckHeldAccounts(db)).released).toEqual([(await retry()).id]);
+    await heartbeat.promoteDueScheduledRetries();
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(await retry()).toMatchObject({ status: "succeeded", contextSnapshot: { wakeCommentId: commentId } });
+    expect(started).toEqual([assignee, called]);
+  }), 120_000);
 
   it("204.2 releases the work when the account that stopped is removed and another is the default", async () => {
     const f = await seed();
@@ -253,6 +351,56 @@ describePostgres("held work when an AI account changes", () => {
     expect(pass.released).toEqual([held.id]);
     expect(pass.nextAt).toBeLessThanOrEqual(Date.now() + 2 * 60_000);
     expect(isDue(await f.runOf(again.id))).toBe(false);
+  }, 60_000);
+
+  // As the save of the role plays it: the switch of the chain only, on a server that may have read no account yet.
+  async function turn(f: Awaited<ReturnType<typeof seed>>, agentId: string, enabled: boolean) {
+    const existing = await f.agentOf(agentId);
+    const next = settleAiChainOnSave(existing, existing.adapterType, existing.adapterConfig,
+      { ...existing.runtimeConfig, aiFallback: { ...(existing.runtimeConfig.aiFallback as object), enabled } });
+    await db.update(agents).set({ runtimeConfig: next! }).where(eq(agents.id, agentId));
+    await applyAiFallbackOnSave(db, agentId, new Date());
+    return (await f.agentOf(agentId)).runtimeConfig.aiConnection;
+  }
+
+  it.each([
+    { name: "the default account was changed meanwhile", changed: true },
+    { name: "the account that refused has usage again", changed: false },
+  ])("starts the work of a role whose chain is turned on again while an old refusal still runs: $name", async ({ changed }) => {
+    for (const read of [true, false]) {
+      const f = await seed();
+      const agentId = await f.role();
+      const held = await f.hold(await f.stop(agentId, f.before, new Date(Date.now() - 10 * 60_000)));
+      expect(await turn(f, agentId, false)).toEqual(OWN);
+      if (changed) await f.choose(f.after);
+      else usage.set(f.before.connectionId, { used: 10 });
+      // The chain is off: it decides nothing.
+      expect((await recheckHeldAccounts(db)).released).toEqual([]);
+      if (read) for (const account of [f.shared, f.before, f.after]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+      // With no usage read yet, the save takes the first step for usable, although its account is full.
+      expect(await turn(f, agentId, true)).toMatchObject(read ? OWN : { mode: "shared", ...f.shared });
+      expect((await recheckHeldAccounts(db)).released).toEqual([held.id]);
+      // The first start reads the accounts: it comes back to the own sign-in, then starts there.
+      if (!read) expect(await f.starts(held.id)).toBe(false);
+      expect(await f.starts(held.id)).toBe(true);
+      expect((await f.agentOf(agentId)).runtimeConfig.aiConnection).toEqual(OWN);
+      expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    }
+  }, 60_000);
+
+  it("keeps the work of a role waiting when its chain is turned on again and every account is still full", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    const held = await f.hold(await f.stop(agentId, f.before));
+    await turn(f, agentId, false);
+    await turn(f, agentId, true);
+    for (let pass = 0; pass < 2; pass += 1) expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    expect(await f.runOf(held.id)).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: held.scheduledRetryAt });
+    expect(await f.starts(held.id)).toBe(false);
+    // Usable again: it starts, wherever the switch left the role.
+    await db.update(heartbeatRuns).set({ status: "scheduled_retry" }).where(eq(heartbeatRuns.id, held.id));
+    await f.choose(f.after);
+    expect((await recheckHeldAccounts(db)).released).toEqual([held.id]);
   }, 60_000);
 
   it("starts every run released together when the role has to move, the ones that find it moved already too", async () => {

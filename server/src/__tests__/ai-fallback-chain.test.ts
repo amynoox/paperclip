@@ -237,6 +237,19 @@ describePostgres("AI fallback chain", () => {
     return run!;
   }
 
+  /** The default OpenAI account of the role's person: with none, a run could not start on the role's own sign-in. */
+  async function ownSignIn(f: { companyId: string }) {
+    const connectionId = randomUUID(), grantId = randomUUID(), userId = `fallback-user-${f.companyId}`;
+    const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, applicationKey: `openai-${connectionId}`, name: "OpenAI", type: "rest_api" }).returning();
+    await db.insert(toolConnections).values({ id: connectionId, companyId: f.companyId, applicationId: application!.id, name: "Personal", uid: `openai-${connectionId}`,
+      connectionPurpose: "ai", transport: "runtime_auth", authKind: "oauth", status: "active", healthStatus: "ok", enabled: true,
+      config: { ai: { provider: "openai", method: "subscription" }, aiIsolatedSubscription: true } });
+    await db.insert(connectionGrants).values({ id: grantId, companyId: f.companyId, connectionId, kind: "user", status: "active", subjectUserId: userId });
+    await db.insert(toolConnectionInstalls).values({ companyId: f.companyId, connectionId, targetType: "company", targetId: f.companyId });
+    await db.insert(aiProviderDefaults).values({ companyId: f.companyId, userId, provider: "openai", grantId });
+    return { provider: "openai", connectionId, grantId };
+  }
+
   const runOf = async (f: { companyId: string; agentId: string }) => (await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
     status: "running", invocationSource: "automation", triggerDetail: "system", contextSnapshot: {} }).returning())[0]!.id;
   const agentOf = async (agentId: string) => (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!;
@@ -331,7 +344,7 @@ describePostgres("AI fallback chain", () => {
 
   it("retries a run stopped on a usage limit at once when another step is usable, and waits for a reset when none is", async () => {
     const heartbeat = heartbeatService(db);
-    const f = await seed(defaultSteps);
+    const f = await seed(defaultSteps), codex = await ownSignIn(f);
     const latestFailed = async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "failed"))))
       .sort((a, b) => b.finishedAt!.getTime() - a.finishedAt!.getTime())[0]!;
     const retryOf = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId)))[0];
@@ -348,7 +361,7 @@ describePostgres("AI fallback chain", () => {
 
     // Every other step is out of allowance too: the retry waits for the chain's earliest reset.
     await limitRun(f, { provider: "anthropic", connectionId: C2, grantId: G2 }, "You've hit your weekly limit · resets Dec 8 at 6am", 30, 2);
-    await limitRun(f, { provider: "openai", connectionId: OPENAI }, "You’ve hit your usage limit. Try again at Dec 6th, 2026 7:27 PM.", 20, 3);
+    await limitRun(f, codex, "You’ve hit your usage limit. Try again at Dec 6th, 2026 7:27 PM.", 20, 3);
     await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit · resets Dec 8 at 6am", 47, 0);
     const second = await latestFailed();
     expect(second.id).not.toBe(first.id);
@@ -443,13 +456,14 @@ describePostgres("AI fallback chain", () => {
       { engine: "claude", connectionId: C3, grantId: G3 },
       { engine: "codex" },
     ]);
+    const codex = await ownSignIn(f);
     const retryOf = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId)))[0];
     const weekly = "You've hit your weekly limit · resets Dec 8 at 6am";
     let failed = await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, weekly, 40, 3);
     const next: Array<[Record<string, unknown>, number, string]> = [
       [{ provider: "anthropic", connectionId: C2, grantId: G2 }, 30, weekly],
       [{ provider: "anthropic", connectionId: C3, grantId: G3 }, 20, weekly],
-      [{ provider: "openai", connectionId: OPENAI }, 10, "You’ve hit your usage limit. Try again later."],
+      [codex, 10, "You’ve hit your usage limit. Try again later."],
     ];
     for (const [connection, resetInHours, message] of next) {
       expect(await heartbeat.scheduleBoundedRetry(failed.id)).toMatchObject({ outcome: "scheduled" });

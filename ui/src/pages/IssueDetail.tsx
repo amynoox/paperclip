@@ -5106,7 +5106,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       invalidateIssueRunState();
       invalidateIssueCollections();
       pushToast({
-        title: "scheduledRetry" in result ? retryNowMessage(result) : "outcome" in result ? result.message : "Monitor check queued",
+        title: "outcome" in result ? retryNowMessage(result) : "Monitor check queued",
         tone: "outcome" in result && result.outcome !== "promoted" && result.outcome !== "already_promoted" ? "info" : "success",
       });
     },
