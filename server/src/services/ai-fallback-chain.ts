@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { and, desc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
-import { activityLog, agentConfigRevisions, agents, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
+import { and, desc, eq, gte, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
+import { activityLog, agentConfigRevisions, agents, aiProviderDefaults, connectionGrants, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
 import { readProviderFailure } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
@@ -13,7 +13,7 @@ import {
   accountUsageState, cachedAccountUsage, judgeAccountUsage, readAccountUsageForPlan,
   type AccountUsageRead, type AiFallbackUsageState,
 } from "./ai-fallback-usage.js";
-import { connectionRunUsage, readClaudeRunRateLimit, type ConnectionRunUsage } from "./ai-fallback-run-usage.js";
+import { connectionRunUsage, readClaudeRunRateLimit, type ConnectionRunUsage, type ConnectionRunUsageLookup } from "./ai-fallback-run-usage.js";
 
 /**
  * STUDIO-0138: an ordered chain of AI accounts for one agent. When a run stops
@@ -35,6 +35,11 @@ import { connectionRunUsage, readClaudeRunRateLimit, type ConnectionRunUsage } f
  * model and effort, and a company-shared OpenAI subscription for Codex, read
  * like a Claude account. The code never changes the chain itself. A role whose
  * settings were changed by hand to match no step is left alone, as before.
+ *
+ * STUDIO-0201: a step is judged on its own account and model only. A limit of
+ * one Claude model closes the step for that model. A Codex step on the role's
+ * own sign-in is judged on the account that sign-in means now, so a limit of
+ * the previous default account no longer holds the role.
  */
 
 type Agent = typeof agents.$inferSelect;
@@ -46,7 +51,13 @@ const EVIDENCE_ROWS = 200;
 /** How far back a paid credits episode is looked for. */
 const EPISODE_WINDOW_MS = 31 * 24 * 60 * 60_000;
 const EPISODE_ROWS = 50;
-const LIMIT_ERROR_CODES = ["provider_quota", "native_provider_usage_limit"];
+/** STUDIO-0201: how long a last step that keeps stopping although it reads as having credits is left, at first and at most. */
+const CREDITS_RETRY_MS = 15 * 60_000;
+const CREDITS_RETRY_MAX_MS = 2 * 60 * 60_000;
+/** Runs of one role that stop within this time of each other stopped together: one attempt, not several. */
+const SAME_STOP_MS = 60_000;
+/** The last one is what runs before STUDIO-0201 kept for an organisation's spend limit; their wording decides. */
+const LIMIT_ERROR_CODES = ["provider_quota", "native_provider_usage_limit", "claude_transient_upstream"];
 const LIMIT_CATEGORIES = ["quota_exhausted", "rate_limit"];
 
 const label = z.string().trim().min(1).max(80).optional();
@@ -133,7 +144,10 @@ export type UsageLimitScope = { scope: "account" } | { scope: "model"; model: st
 
 const NOT_A_LIMIT = /at\s+capacity|try\s+a\s+different\s+model|overloaded|temporarily\s+unavailable|high\s+demand/i;
 const MODEL_LIMIT = /you(?:'|’)ve\s+hit\s+your\s+([a-z][\w.-]*)\s+limit/i;
-const GENERIC_LIMIT_WORDS = new Set(["weekly", "usage", "session", "daily", "monthly", "5-hour", "hourly", "rate", "spending"]);
+/** "You've hit your org's monthly spend limit ... your Fable limit resets Dec 25 at 9pm": the model it names is the one that stopped. */
+const SPEND_LIMIT = /you(?:'|’)ve\s+hit\s+your\s+(?:org(?:anization)?(?:'|’)s\s+)?(?:monthly\s+)?(?:spend(?:ing)?|usage)\s+limit/i;
+const NAMED_LIMIT_RESET = /\byour\s+([a-z][\w.-]*)\s+limit\s+resets?\b/i;
+const GENERIC_LIMIT_WORDS = new Set(["weekly", "usage", "session", "daily", "monthly", "5-hour", "hourly", "rate", "spend", "spending"]);
 const ACCOUNT_LIMIT =
   /you(?:'|’)ve\s+hit\s+your\s+(?:(?:weekly|usage|session|daily|monthly|5[-\s]?hour)\s+)?limit|usage\s+limit\s+reached|claude\s+usage\s+limit|weekly\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|out\s+of\s+extra\s+usage|purchase\s+more\s+credits/i;
 
@@ -145,12 +159,18 @@ export function classifyUsageLimit(text: string | null | undefined): UsageLimitS
   if (!text || NOT_A_LIMIT.test(text)) return null;
   const model = MODEL_LIMIT.exec(text)?.[1]?.toLowerCase();
   if (model && !GENERIC_LIMIT_WORDS.has(model)) return { scope: "model", model };
+  if (SPEND_LIMIT.test(text)) {
+    // Paid usage is refused; the included usage of the other models is not concerned.
+    const named = NAMED_LIMIT_RESET.exec(text)?.[1]?.toLowerCase();
+    return named && !GENERIC_LIMIT_WORDS.has(named) ? { scope: "model", model: named } : { scope: "account" };
+  }
   return ACCOUNT_LIMIT.test(text) ? { scope: "account" } : null;
 }
 
 export type ConnectionLimit = {
   provider: string;
   connectionId: string | null;
+  grantId: string | null;
   scope: UsageLimitScope;
   resetAt: Date;
   resetReported: boolean;
@@ -196,6 +216,7 @@ export async function activeConnectionLimits(db: Db, input: { companyId: string;
     const provider = typeof connection.provider === "string" ? connection.provider : null;
     if (!provider) continue;
     const connectionId = typeof connection.connectionId === "string" ? connection.connectionId : null;
+    const grantId = typeof connection.grantId === "string" ? connection.grantId : null;
     const accountKey = `${provider}:${connectionId ?? ""}`;
     if (row.status === "succeeded") { cleared.add(accountKey); continue; }
     const failure = readProviderFailure(row.providerFailure);
@@ -210,7 +231,7 @@ export async function activeConnectionLimits(db: Db, input: { companyId: string;
     const resetReported = Number.isFinite(resetAt);
     if (!resetReported) resetAt = row.observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS;
     if (resetAt <= now) continue;
-    limits.push({ provider, connectionId, scope, resetAt: new Date(resetAt), resetReported, sourceRunId: row.id, observedAt: row.observedAt });
+    limits.push({ provider, connectionId, grantId, scope, resetAt: new Date(resetAt), resetReported, sourceRunId: row.id, observedAt: row.observedAt });
   }
   return limits;
 }
@@ -365,6 +386,61 @@ function currentStep(agent: Pick<Agent, "adapterType" | "adapterConfig" | "runti
   return best;
 }
 
+type OwnAccount = { connectionId: string; grantId: string };
+
+/**
+ * STUDIO-0201: the OpenAI account the role's own sign-in means now: the account
+ * its settings name, or the personal default of the person the run is for. With
+ * no run at hand, that person is the one of the role's latest run. Null when it
+ * cannot be told; the step is then judged as before.
+ */
+async function ownCodexAccount(db: Db, agent: Agent, binding: Record<string, unknown>, responsibleUserId: string | null | undefined): Promise<OwnAccount | null> {
+  if (binding.mode === "shared" || binding.mode === "delegated") {
+    return typeof binding.connectionId === "string" && typeof binding.grantId === "string"
+      ? { connectionId: binding.connectionId, grantId: binding.grantId } : null;
+  }
+  if (binding.mode !== "responsible_user") return null;
+  let userId = responsibleUserId ?? null;
+  if (!userId) {
+    const [run] = await db.select({ userId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), isNotNull(heartbeatRuns.responsibleUserId)))
+      .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+    userId = run?.userId ?? null;
+  }
+  if (!userId) return null;
+  const [account] = await db.select({ connectionId: connectionGrants.connectionId, grantId: connectionGrants.id }).from(aiProviderDefaults)
+    .innerJoin(connectionGrants, and(eq(connectionGrants.companyId, aiProviderDefaults.companyId), eq(connectionGrants.id, aiProviderDefaults.grantId)))
+    .where(and(eq(aiProviderDefaults.companyId, agent.companyId), eq(aiProviderDefaults.userId, userId),
+      eq(aiProviderDefaults.provider, "openai"), eq(connectionGrants.status, "active"))).limit(1);
+  return account ?? null;
+}
+
+/** The accounts among these limits that were revoked or removed: what stopped there holds nobody any more. */
+async function endedGrants(db: Db, companyId: string, limits: ConnectionLimit[]): Promise<Set<string>> {
+  const ids = [...new Set(limits.flatMap(limit => limit.grantId ? [limit.grantId] : []))];
+  if (!ids.length) return new Set();
+  const rows = await db.select({ id: connectionGrants.id }).from(connectionGrants)
+    .where(and(eq(connectionGrants.companyId, companyId), inArray(sql<string>`${connectionGrants.id}::text`, ids), ne(connectionGrants.status, "active")));
+  return new Set(rows.map(row => row.id));
+}
+
+function onAccount(limit: ConnectionLimit, account: OwnAccount) {
+  return limit.connectionId === account.connectionId && (limit.grantId === null || limit.grantId === account.grantId);
+}
+
+/**
+ * STUDIO-0201, the last step only: credits added after the step stopped open it
+ * again, when a later read shows the full account may continue on them. A step
+ * that stops again although it reads so is tried again less and less often.
+ */
+function creditsReopen(read: AccountUsageRead | null, model: string, now: Date, hits: ConnectionLimit[]): boolean {
+  if (!read || !hits.length || accountUsageState(read, model, now).state !== "paid_credits") return false;
+  const stops = hits.map(hit => hit.observedAt.getTime()).sort((a, b) => a - b);
+  const attempts = stops.filter((at, index) => index === 0 || at - stops[index - 1]! > SAME_STOP_MS).length;
+  const wait = attempts < 2 ? 0 : Math.min(CREDITS_RETRY_MS * 2 ** (attempts - 2), CREDITS_RETRY_MAX_MS);
+  return Date.parse(read.checkedAt) > stops.at(-1)! + wait;
+}
+
 function latestReset(hits: ConnectionLimit[]): Date | null {
   return hits.length ? new Date(Math.max(...hits.map(hit => hit.resetAt.getTime()))) : null;
 }
@@ -372,8 +448,11 @@ function latestReset(hits: ConnectionLimit[]): Date | null {
 /**
  * `readUsage: false` judges with the cached reads only, for callers inside a
  * transaction or a retry schedule; the dispatch of a run reads.
+ * `responsibleUserId` is the person the run is for: their default account is
+ * the one a step on the role's own sign-in uses.
  */
-export async function planAiFallback(db: Db, agent: Agent, now: Date, options: { readUsage?: boolean } = {}): Promise<AiFallbackPlan | null> {
+export async function planAiFallback(db: Db, agent: Agent, now: Date,
+  options: { readUsage?: boolean; responsibleUserId?: string | null } = {}): Promise<AiFallbackPlan | null> {
   const chain = readAiFallbackChain(agent);
   if (!chain) return null;
   const current = currentStep(agent, chain);
@@ -388,11 +467,14 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date, options: {
     chain.steps.some(step => step.engine === "codex") ? engineSource(db, agent, chain, "codex", !ownSettingsCurrent) : Promise.resolve(null),
     // STUDIO-0144: missing run evidence must not stop the chain; it then behaves as before.
     connectionRunUsage(db, { companyId: agent.companyId, connectionIds: claudeConnections, now })
-      .catch((err: unknown) => {
+      .catch((err: unknown): ConnectionRunUsageLookup => {
         logger.warn({ err, agentId: agent.id }, "AI fallback run usage unavailable");
-        return new Map<string, ConnectionRunUsage>();
+        return { of: () => null };
       }),
   ]);
+  const ownStep = codex !== null && chain.steps.some(step => step.engine === "codex" && !step.connectionId);
+  const ownAccount = ownStep ? await ownCodexAccount(db, agent, ownCodexConnection(codex.aiConnection, chain), options.responsibleUserId) : null;
+  const ended = ownStep && !ownAccount ? await endedGrants(db, agent.companyId, limits) : new Set<string>();
   const last = chain.steps.length - 1;
   const sourceOf = (step: AiFallbackStep) => step.engine === "claude" ? claude : codex;
   const accountOf = (step: AiFallbackStep) => sourceOf(step) ? readableAccount(step) : null;
@@ -415,7 +497,7 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date, options: {
   const modelOf = (step: AiFallbackStep) => String(step.model ?? sourceOf(step)?.adapterConfig.model ?? "").toLowerCase();
   const usageState = chain.steps.map((step, index) => {
     if (!accountOf(step)) return null;
-    const run = step.engine === "claude" ? runUsage.get(step.connectionId) ?? null : null;
+    const run = step.engine === "claude" ? runUsage.of(step.connectionId, modelOf(step)) : null;
     return stepUsage(usage[index] ?? null, modelOf(step), now, run);
   });
   const sharedCodex = codexAccounts(chain);
@@ -423,9 +505,12 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date, options: {
     const model = modelOf(step);
     if (step.engine === "codex") {
       if (!codex) return "unavailable";
-      // A shared account's own stopped runs; for the role's own sign-in, its runs on any other OpenAI binding.
+      // A shared account's own stopped runs. For the role's own sign-in, the runs on the account it means now;
+      // when that account cannot be told, its runs on any other OpenAI account still connected.
       let hits = limits.filter(limit => limit.provider === "openai"
-        && (step.connectionId ? limit.connectionId === step.connectionId : !(limit.connectionId && sharedCodex.has(limit.connectionId)))
+        && (step.connectionId ? limit.connectionId === step.connectionId
+          : ownAccount ? onAccount(limit, ownAccount)
+          : !(limit.connectionId && sharedCodex.has(limit.connectionId)) && !(limit.grantId && ended.has(limit.grantId)))
         && (limit.scope.scope === "account" || model === "" || model.includes(limit.scope.model)));
       if (!step.connectionId) return latestReset(hits);
       const judged = judgeAccountUsage(usage[index] ?? null, model, now);
@@ -434,6 +519,7 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date, options: {
         const checkedAt = Date.parse(usage[index]!.checkedAt);
         hits = hits.filter(hit => !(hit.observedAt.getTime() <= checkedAt));
       }
+      if (index === last && creditsReopen(usage[index] ?? null, model, now, hits)) return null;
       return latestReset(hits);
     }
     if (!claude) return "unavailable";
@@ -449,11 +535,13 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date, options: {
       hits = hits.filter(hit => (hit.scope.scope === "model" && !judged.coversModel) || !(hit.observedAt.getTime() <= checkedAt));
     }
     // STUDIO-0144: when the read cannot tell, the latest run on the account decides.
-    const run = judged ? null : runUsage.get(step.connectionId) ?? null;
+    const run = judged ? null : runUsage.of(step.connectionId, model);
     if (run?.state === "included") {
-      // A later run on included usage: the account's older failures no longer count; a model's failure still does.
-      hits = hits.filter(hit => hit.scope.scope === "model" || hit.observedAt.getTime() >= run.observedAt.getTime());
+      // A later run on included usage: the account's older failures no longer count; a model's failure still does,
+      // unless that run was of the same model.
+      hits = hits.filter(hit => (hit.scope.scope === "model" && !run.sameModel) || hit.observedAt.getTime() >= run.observedAt.getTime());
     }
+    if (index === last && creditsReopen(usage[index] ?? null, model, now, hits)) return null;
     const resets = hits.map(hit => hit.resetAt.getTime());
     // Included usage spent (paid credits in use, or the limit reached): the step is left until it comes back. Never the last step.
     if (run && run.state !== "included" && run.until && index !== last) resets.push(run.until.getTime());
@@ -985,8 +1073,8 @@ export type AiFallbackRetryDecision = { kind: "move"; from: number } | { kind: "
  * with a chain: at once when another step is usable; at the earliest reset of
  * the chain when every step is out of allowance, with one chain_full alert.
  */
-export async function aiFallbackRetryDecision(db: Db, agent: Agent, input: { runId: string; now: Date }): Promise<AiFallbackRetryDecision> {
-  const plan = await planAiFallback(db, agent, input.now, { readUsage: false });
+export async function aiFallbackRetryDecision(db: Db, agent: Agent, input: { runId: string; responsibleUserId?: string | null; now: Date }): Promise<AiFallbackRetryDecision> {
+  const plan = await planAiFallback(db, agent, input.now, { readUsage: false, responsibleUserId: input.responsibleUserId });
   if (!plan) return null;
   if (plan.target !== null) return plan.target !== plan.current ? { kind: "move", from: plan.current } : null;
   const resetAt = earliestChainReset(plan);

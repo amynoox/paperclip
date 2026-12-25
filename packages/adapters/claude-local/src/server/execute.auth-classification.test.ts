@@ -278,6 +278,15 @@ const cases: Case[] = [
     execute: { code: "provider_quota" },
   },
   {
+    id: "T3b",
+    title: "the organisation's monthly spend limit, naming one model (STUDIO-0201)",
+    stdout: jsonl(init, ...NOISY_TOOLS, failure("You've hit your org's monthly spend limit · ask your admin to raise it at https://claude.ai/admin-settings/usage · your Fable limit resets Dec 25 at 9pm (Africa/Casablanca). Switch to another model to continue.")),
+    exitCode: 1,
+    auth: false,
+    quota: true,
+    execute: { code: "provider_quota" },
+  },
+  {
     id: "T4",
     title: "usage limit, no noise (control)",
     stdout: jsonl(init, failure("Claude usage limit reached. Your limit will reset at 5pm.")),

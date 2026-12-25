@@ -9,10 +9,14 @@ import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "./system-recovery-state.js";
  * from usage that consumes paid credits, and gives the time the included usage
  * comes back. It works with the setup-token keys the usage route refuses.
  *
- * The state of a connection is the one its latest finished run reports. A
- * latest run without a recognised event (older adapter, the event missing or
- * changed shape, a run stopped before the provider answered) gives no state:
- * the chain then behaves as it did before this change.
+ * STUDIO-0201: the state is judged for one account and one model family. A
+ * limit of one model (Fable) says nothing of the others, and a run of another
+ * model on included usage does not lift it; the 5-hour and weekly limits of the
+ * account hold for every model. The latest run of the same family decides. When
+ * it has no recognised event (older adapter, the event missing or changed
+ * shape, a run stopped before the provider answered) there is no state, and the
+ * chain behaves as it did before STUDIO-0144. A run whose model was not kept
+ * counts for every family, as every run did before.
  */
 
 export type RunUsageState = "included" | "paid_credits" | "no_credits";
@@ -36,7 +40,18 @@ export type ConnectionRunUsage = {
   runId: string;
   agentId: string;
   observedAt: Date;
+  /** True when that run is known to be of the model family that was asked for. */
+  sameModel: boolean;
   rateLimit: ClaudeRunRateLimit;
+};
+
+/** The states of the connections, asked for the model a role would run there. */
+export type ConnectionRunUsageLookup = { of(connectionId: string, model: string): ConnectionRunUsage | null };
+
+type ConnectionRun = {
+  id: string; agentId: string; connectionId: string | null; observedAt: Date; rateLimit: unknown;
+  /** The model the run kept, or null when it kept none or several. */
+  model: string | null;
 };
 
 /** Finished runs are looked at over the same window as the chain's other evidence. */
@@ -90,12 +105,64 @@ export function runUsageState(rateLimit: ClaudeRunRateLimit, observedAt: Date, n
   return null;
 }
 
-/** The latest state each of these Claude connections reported in a finished run of the company. */
+/** The family of a Claude model: "claude-fable-5-2" and "fable" are both "fable"; null when none is named. */
+export function claudeModelFamily(model: string | null | undefined): string | null {
+  return (model ?? "").toLowerCase().split(/[^a-z]+/)
+    .find(word => word.length > 2 && !NOT_A_FAMILY.has(word)) ?? null;
+}
+// Words of a model's name that name no family, and what a run keeps when it does not know its model or used several.
+const NOT_A_FAMILY = new Set(["claude", "anthropic", "global", "apac", "mixed", "unknown", "default", "latest"]);
+
+/**
+ * Whether a run's limit is its model's only. The provider names the account's
+ * windows `five_hour` and `seven_day`; `seven_day_opus` and the like are one
+ * model's, and `seven_day_overage_included` was only seen on runs of the model
+ * that has an allowance of its own. `overage` closes paid usage, which leaves
+ * the included usage of the other models. A limit without a name is the account's.
+ */
+function isModelLimit(rateLimit: ClaudeRunRateLimit) {
+  const type = rateLimit.rateLimitType ?? "";
+  return type.startsWith("seven_day_") || type === "overage";
+}
+
+/** One account's state for one model family, from its finished runs, the latest first. */
+export function runUsageForModel(runs: ConnectionRun[], model: string, now: Date): ConnectionRunUsage | null {
+  const family = claudeModelFamily(model);
+  // The latest run of another model on included usage: the account's own windows were open then.
+  let open: ConnectionRunUsage | null = null;
+  for (const run of runs) {
+    const runFamily = claudeModelFamily(run.model);
+    const otherModel = family !== null && runFamily !== null && runFamily !== family;
+    const rateLimit = readClaudeRunRateLimit(run.rateLimit);
+    const judged = rateLimit ? runUsageState(rateLimit, run.observedAt, now) : null;
+    if (!rateLimit || !judged) {
+      if (otherModel) continue;
+      return open;
+    }
+    const usage: ConnectionRunUsage = {
+      connectionId: run.connectionId!, ...judged, runId: run.id, agentId: run.agentId, observedAt: run.observedAt,
+      sameModel: family !== null && runFamily === family, rateLimit,
+    };
+    if (judged.state === "included") {
+      if (!otherModel) return usage;
+      open ??= usage;
+      continue;
+    }
+    // A limit of the account, before a run that found the account open: over.
+    if (!isModelLimit(rateLimit)) {
+      if (open) continue;
+      return usage;
+    }
+    if (!otherModel) return usage;
+  }
+  return open;
+}
+
+/** What each of these Claude connections reported in the finished runs of the company. */
 export async function connectionRunUsage(db: Db, input: { companyId: string; connectionIds: string[]; now: Date }):
-  Promise<Map<string, ConnectionRunUsage>> {
-  const result = new Map<string, ConnectionRunUsage>();
+  Promise<ConnectionRunUsageLookup> {
   const ids = [...new Set(input.connectionIds)];
-  if (ids.length === 0) return result;
+  if (ids.length === 0) return { of: () => null };
   const connectionId = sql<string>`${heartbeatRuns.contextSnapshot} #>> '{aiConnection,connectionId}'`;
   const observedAt = sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})`;
   const rows = await db
@@ -105,6 +172,8 @@ export async function connectionRunUsage(db: Db, input: { companyId: string; con
       connectionId,
       observedAt: observedAt.mapWith(heartbeatRuns.updatedAt),
       rateLimit: sql<unknown>`${heartbeatRuns.resultJson} -> 'claudeRateLimit'`,
+      // The model kept with the limit, else the one the run's usage was recorded for ("mixed" when several).
+      model: sql<string | null>`coalesce(${heartbeatRuns.resultJson} #>> '{claudeRateLimit,model}', ${heartbeatRuns.usageJson} ->> 'model')`,
     })
     .from(heartbeatRuns)
     .where(and(
@@ -116,17 +185,5 @@ export async function connectionRunUsage(db: Db, input: { companyId: string; con
     ))
     .orderBy(desc(observedAt))
     .limit(RUN_USAGE_ROWS);
-  const decided = new Set<string>();
-  for (const row of rows) {
-    if (!row.connectionId || decided.has(row.connectionId)) continue;
-    decided.add(row.connectionId); // The latest finished run decides, with or without the event.
-    const rateLimit = readClaudeRunRateLimit(row.rateLimit);
-    if (!rateLimit) continue;
-    const judged = runUsageState(rateLimit, row.observedAt, input.now);
-    if (!judged) continue;
-    result.set(row.connectionId, {
-      connectionId: row.connectionId, ...judged, runId: row.id, agentId: row.agentId, observedAt: row.observedAt, rateLimit,
-    });
-  }
-  return result;
+  return { of: (id, model) => runUsageForModel(rows.filter(row => row.connectionId === id), model, input.now) };
 }

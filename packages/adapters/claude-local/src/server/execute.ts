@@ -1106,6 +1106,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       opts: { fallbackSessionId: string | null; clearSessionOnMissingSession?: boolean },
     ): AdapterExecutionResult => {
       const { proc, parsedStream, parsed, sessionBaseline } = attempt;
+      // STUDIO-0144: included usage or paid credits, as the run itself reported it.
+      // STUDIO-0201: with the model it was reported for, since a limit can be one model's only.
+      const claudeRateLimit = parsedStream.rateLimit
+        ? { claudeRateLimit: { ...parsedStream.rateLimit, model: parsedStream.model || model || null } } : {};
       // STUDIO-0080: the parameters kept with a session of this run, the same whether the run succeeded or was
       // cut after Claude announced its session.
       const sessionParamsFor = (id: string): Record<string, unknown> => ({
@@ -1269,7 +1273,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
               : {}),
             ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
-            ...(parsedStream.rateLimit ? { claudeRateLimit: parsedStream.rateLimit } : {}),
+            ...claudeRateLimit,
           },
           ...(announcedSession ?? {}),
           clearSession: Boolean(opts.clearSessionOnMissingSession && !announcedSession),
@@ -1411,8 +1415,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ...(transientRetryNotBefore ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(providerQuota && transientRetryNotBefore ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
-        // STUDIO-0144: included usage or paid credits, as the run itself reported it.
-        ...(parsedStream.rateLimit ? { claudeRateLimit: parsedStream.rateLimit } : {}),
+        ...claudeRateLimit,
       };
 
       return {
