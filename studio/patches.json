@@ -11168,6 +11168,30 @@
       "rollback": "Revert the commit and rebuild. A question that waits for an account then stays open until the relaunch of unanswered questions.",
       "retireWhen": "With the chain itself (STUDIO-0138).",
       "recordNote": "Needs STUDIO-0203. Settles the limit written in STUDIO-0204 about a card addressed to a role that is not the task's. At most two questions per role at one pass. Limits: nothing on the screen says that a question waits for an account; a role without a chain keeps its own rules; a question whose last run ended more than 31 days ago is not sent again; a question goes after another role's call that waits on the same task, even when that role waits for its own account, because sending it would drop that call."
+    },
+    {
+      "id": "STUDIO-0206",
+      "title": "The lock of a task stays while the server still settles the run that holds it",
+      "status": "proposed",
+      "problem": "A run stopped by a limit is written as failed before its retry is planned. The ownership pass could clear the task's lock in between; the retry was then refused, because the lock was no longer the run's. The task stayed in progress with no run and no retry, and did not start again when an account came back.",
+      "reason": "Work stopped by an account must start again on its own once an account serves. A task must never be left with nothing behind it.",
+      "observedOnUpstream": "The settle of a task's lock comes from upstream (2026.1214.0) and does not receive the live runs of the server.",
+      "owner": "studio",
+      "origin": "Studio fork; the defect is in the upstream code, so the change can be offered there.",
+      "paths": [
+        "server/src/__tests__/recovery-stale-issue-lock-sweep.test.ts",
+        "server/src/services/heartbeat.ts",
+        "server/src/services/live-run-executions.ts",
+        "server/src/services/recovery/issue-lock-settlement.ts"
+      ],
+      "commits": [
+        "f1a6cdce4c6c1d8006bc7837e11027a81276b45d"
+      ],
+      "validation": "On 2026-12-25: the server type check passes. The new test, with a real test database, is red without the change and green with it. On Linux, on a running server under load with a stub engine, the version before this patch left one task in ten with no retry, and that task had not started again 30 minutes after a free account was chosen. The results with the change are written in the pull request.",
+      "migration": "None.",
+      "rollback": "Revert the commit and rebuild.",
+      "retireWhen": "When the upstream settle of a task's lock takes the live runs of the server into account.",
+      "recordNote": "The set of live runs moves from heartbeat.ts to its own module, unchanged. A lock left by a run that is really over is cleared at a later pass, 30 seconds after at the earliest."
     }
   ]
 }
