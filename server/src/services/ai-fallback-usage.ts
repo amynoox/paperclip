@@ -195,18 +195,27 @@ export function cachedAccountUsage(account: AiFallbackAccount, options: { fresh?
 }
 
 /**
- * STUDIO-0204: the last read of the account that succeeded, whatever its age,
- * for work that is held: a newer read that was refused, or is still under way,
- * does not make a full account look free. A window whose announced return has
- * passed since is left out; null when no full window remains then.
+ * STUDIO-0204: the newest read of the account, whatever its age, for work that
+ * is held. Null when it failed, is still under way, or showed a full window
+ * whose announced return has passed since.
  */
 export function lastKnownAccountUsage(account: AiFallbackAccount, now: Date): AccountUsageRead | null {
+  const entry = cache.get(keyOf(account));
+  if (entry?.value?.status !== "ok") return null;
+  return entry.value.limits.some(limit => returnedSince(limit, entry.at, now.getTime())) ? null : entry.value;
+}
+
+/**
+ * STUDIO-0204: the last read that succeeded, only while it still shows a full
+ * window whose return is to come: a newer read that was refused does not make
+ * a full account look free. An older read that showed the account free says
+ * nothing: it may have filled up since.
+ */
+export function lastFullAccountUsage(account: AiFallbackAccount, now: Date): AccountUsageRead | null {
   const last = cache.get(keyOf(account))?.lastOk;
   if (!last) return null;
-  const limits = last.value.limits.filter(limit => !returnedSince(limit, last.at, now.getTime()));
-  if (limits.length === last.value.limits.length) return last.value;
-  const read = { ...last.value, limits };
-  return fullWindowReturns(read).length ? read : null;
+  const read = { ...last.value, limits: last.value.limits.filter(limit => !returnedSince(limit, last.at, now.getTime())) };
+  return fullWindowReturns(read).some(at => at > now.getTime()) ? read : null;
 }
 
 function fullWindowReturns(read: AccountUsageRead): number[] {

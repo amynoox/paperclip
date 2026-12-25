@@ -7,7 +7,7 @@ import {
 } from "@paperclipai/db";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { planAiFallback } from "../services/ai-fallback-chain.js";
-import { forgetAccountUsage, setAiFallbackUsageProbeForTests } from "../services/ai-fallback-usage.js";
+import { forgetAccountUsage, readAccountUsage, setAiFallbackUsageProbeForTests } from "../services/ai-fallback-usage.js";
 import { recheckHeldAccounts, standingAiLimit } from "../services/heartbeat/held-account-recheck.js";
 import { createProviderLimitWait, releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
@@ -294,6 +294,28 @@ describePostgres("held work when an AI account changes", () => {
     await db.update(agents).set({ runtimeConfig: { ...agent.runtimeConfig, aiConnection: { mode: "router", connectionId: randomUUID() } } }).where(eq(agents.id, pooled));
     expect(await releaseProviderLimitWaits(db, { companyId: f.companyId, reason: "ai_connection_changed", agentId: pooled })).toEqual([waiting.id]);
     expect((await f.runOf(waiting.id)).contextSnapshot).not.toHaveProperty("aiLimitBlock");
+  }, 60_000);
+
+  it("judges held work and its start alike when the newest read was refused", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    await f.stop(agentId, f.before);
+    const held = await f.hold(await f.wait(agentId));
+    // After the stop one read showed the account free; the provider refuses the next one.
+    usage.set(f.before.connectionId, { used: 10 });
+    await readAccountUsage(db, { companyId: f.companyId, ...f.before });
+    await readAccountUsage(db, { companyId: f.companyId, ...f.shared });
+    usage.clear();
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 3 * 60_000 });
+    try {
+      for (const account of [f.before, f.shared]) expect((await readAccountUsage(db, { companyId: f.companyId, ...account })).status).toBe("unavailable");
+      for (let pass = 0; pass < 2; pass += 1) expect((await recheckHeldAccounts(db)).released).toEqual([]);
+      expect(await f.starts(held.id)).toBe(false);
+      // The shared account is known to be full: a role with another usable step does not enter it.
+      usage.set(f.after.connectionId, { used: 10 });
+      await f.choose(f.after);
+      expect(await planAiFallback(db, await f.agentOf(agentId), new Date(), { responsibleUserId: f.userId })).toMatchObject({ current: 1, target: 1 });
+    } finally { vi.useRealTimers(); }
   }, 60_000);
 
   it("204.13 finds the own sign-in unusable for a person with no default account", async () => {

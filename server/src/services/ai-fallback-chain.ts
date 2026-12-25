@@ -12,7 +12,7 @@ import { logActivity } from "./activity-log.js";
 import { agentService } from "./agents.js";
 import { aiConnectionService } from "./ai-connections.js";
 import {
-  accountUsageState, cachedAccountUsage, judgeAccountUsage, lastKnownAccountUsage, readAccountUsageForPlan,
+  accountUsageState, cachedAccountUsage, judgeAccountUsage, lastFullAccountUsage, lastKnownAccountUsage, readAccountUsageForPlan,
   type AccountUsageRead, type AiFallbackUsageState,
 } from "./ai-fallback-usage.js";
 import { connectionRunUsage, readClaudeRunRateLimit, type ConnectionRunUsage, type ConnectionRunUsageLookup } from "./ai-fallback-run-usage.js";
@@ -537,7 +537,21 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date,
       : options.readUsage === "last_known" ? lastKnownAccountUsage(account, now)
       : await readAccountUsageForPlan(db, account));
   }));
-  const usage = accounts.map(account => account ? reads.get(`${account.connectionId}:${account.grantId}`) ?? null : null);
+  const usage = accounts.map((account, index) => {
+    if (!account) return null;
+    const read = reads.get(`${account.connectionId}:${account.grantId}`) ?? null;
+    if (read?.status === "ok") return read;
+    // STUDIO-0204: no usable read now. A step known to be full stays full until its return, for held work and at a start alike.
+    const step = chain.steps[index]!, model = modelOf(step);
+    const before = lastFullAccountUsage({ companyId: agent.companyId, ...account }, now);
+    const full = judgeAccountUsage(before, model, now);
+    if (!before || full?.state !== "full") return read;
+    // Unless a later run on included usage found the account open. A model's own full window needs a run of that model.
+    const run = step.engine === "claude" ? runUsage.of(step.connectionId, model) : null;
+    const accountOnly = full.windows.every(limit => limit.usedPercent! < 100 || limit.id === "five_hour" || limit.id === "seven_day");
+    const reopened = run?.state === "included" && (run.sameModel || accountOnly) && run.observedAt.getTime() > Date.parse(before.checkedAt);
+    return reopened ? read : before;
+  });
   const usageState = chain.steps.map((step, index) => {
     if (!accounts[index]) return null;
     const run = step.engine === "claude" ? runUsage.of(step.connectionId, modelOf(step)) : null;
@@ -835,7 +849,8 @@ export async function aiFallbackLimitBlock(db: Db, agent: Pick<Agent, "companyId
   const [connection] = account ? await db.select({ name: toolConnections.name, kind: connectionGrants.kind }).from(connectionGrants)
     .innerJoin(toolConnections, and(eq(toolConnections.companyId, connectionGrants.companyId), eq(toolConnections.id, connectionGrants.connectionId)))
     .where(and(eq(connectionGrants.companyId, agent.companyId), eq(connectionGrants.id, account.grantId), eq(connectionGrants.connectionId, account.connectionId))).limit(1) : [];
-  const name = connection?.kind === "organization" ? connection.name : step.label ?? (step.connectionId ? null : "Own sign-in");
+  // The step's label is no way around it: the screen that saves the chain copies the account's name there.
+  const name = connection?.kind === "organization" ? connection.name : step.connectionId ? null : "Own sign-in";
   // Reported by a stopped run, or by the read of a full account.
   const reported = earliest.resetReported || (plan.usage[index]?.limits ?? [])
     .some(limit => limit.resetsAt !== null && Date.parse(limit.resetsAt) === earliest.resetAt.getTime());

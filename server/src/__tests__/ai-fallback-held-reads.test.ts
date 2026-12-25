@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from "vitest";
 import {
-  accountReadDueAt, forgetAccountUsage, lastKnownAccountUsage, readAccountUsage, rememberAccountUsage, setAiFallbackUsageProbeForTests,
+  accountReadDueAt, forgetAccountUsage, lastFullAccountUsage, lastKnownAccountUsage, readAccountUsage, rememberAccountUsage, setAiFallbackUsageProbeForTests,
 } from "../services/ai-fallback-usage.js";
 
 /** STUDIO-0204: when an account that holds work is read again. No provider, no database, and a clock the test moves. */
@@ -67,16 +67,31 @@ describe("reads of an account that holds work", () => {
         : { status: "unavailable", errorCode: "rate_limited", limits: [] }) } as never;
     });
     await read();
-    const ids = () => lastKnownAccountUsage(account, new Date(clock))?.limits.map(limit => limit.id);
+    const ids = () => lastFullAccountUsage(account, new Date(clock))?.limits.map(limit => limit.id);
     for (const next of ["refused", "slow"] as const) {
       at(clock + 3 * MINUTE);
       shape = next;
       if (next === "refused") await read(); else void read();
+      expect(lastKnownAccountUsage(account, new Date(clock))).toBeNull();
       // The short window came back in the meantime; the long one is still full.
       expect(ids()).toEqual(next === "refused" ? ["codex.primary_window", "five_hour"] : ["codex.primary_window"]);
     }
     at(clock + 120 * MINUTE);
     expect(ids()).toBeUndefined();
+  });
+
+  it("does not take an old read that showed the account free for what it is now", async () => {
+    at(realNow());
+    let refused = false;
+    setAiFallbackUsageProbeForTests(async () => ({ checkedAt: new Date(clock).toISOString(), ...(refused
+      ? { status: "unavailable", errorCode: "rate_limited", limits: [] } : { status: "ok", limits: [{ ...full(120), usedPercent: 20 }] }) } as never));
+    await read();
+    expect(lastKnownAccountUsage(account, new Date(clock))?.status).toBe("ok");
+    at(clock + 3 * MINUTE);
+    refused = true;
+    await read();
+    expect(lastKnownAccountUsage(account, new Date(clock))).toBeNull();
+    expect(lastFullAccountUsage(account, new Date(clock))).toBeNull();
   });
 
   it("does not answer with a read made just before a full window came back", async () => {

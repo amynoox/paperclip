@@ -752,6 +752,22 @@ describePostgres("AI fallback chain", () => {
     }
   }, 60_000);
 
+  it("STUDIO-0204: keeps the call of a role by a comment on another role's task through each hold", async () => {
+    const f = await seed(defaultSteps);
+    const deps = dispatchDeps();
+    const { deferRunForProviderLimit } = createProviderLimitWait(db, deps as never);
+    const patchOf = (call: number) => (deps.setRunStatusIfRunning.mock.calls[call] as any[])[2];
+    await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit", 48);
+    const called = { ...await runningRun(f), runnerProfileJson: { aiConnectionNonAssigneeCommentWake: true }, contextSnapshot: { issueId: "task" } };
+    expect(await deferRunForProviderLimit(called as never, await agentOf(f.agentId), automatic)).toBe(true);
+    expect(patchOf(0)).toMatchObject({ errorCode: "ai_fallback_move", contextSnapshot: { issueId: "task", aiConnectionBusyDeferredWhileAssignee: false } });
+    // Its retry is held once more: the mark goes on with it.
+    await limitRun(f, { provider: "anthropic", connectionId: C2, grantId: G2 }, "You've hit your weekly limit", 48);
+    const retry = { ...await runningRun(f), scheduledRetryReason: "ai_connection_pool_wait", contextSnapshot: patchOf(0).contextSnapshot };
+    expect(await deferRunForProviderLimit(retry as never, await agentOf(f.agentId), automatic)).toBe(true);
+    expect(patchOf(1).contextSnapshot).toEqual(patchOf(0).contextSnapshot);
+  }, 60_000);
+
   it("STUDIO-0145: applies a Claude step's effort, a Codex step's shared OpenAI subscription, then the role's own sign-in", async () => {
     const OA = randomUUID(), OG = randomUUID();
     const steps = [
@@ -1253,6 +1269,22 @@ describePostgres("AI fallback chain", () => {
         // A limit of the account itself closes it for every model.
         await ran(opus, "claude-opus-5-6", C1, { status: "rejected", isUsingOverage: false, rateLimitType: "five_hour", resetsAt: inHours(2) }, 5);
         expect(await steps()).toEqual([2, 2, 1]);
+      }, 60_000);
+
+      it("STUDIO-0204: keeps a step known to be full closed while reads are refused, until a later run finds the account open", async () => {
+        const f = await seed(ultra);
+        const start = Date.now();
+        const target = async (readUsage?: "last_known") => (await planAiFallback(db, await agentOf(f.agentId), new Date(), readUsage ? { readUsage } : {}))!.target;
+        await usageRun(f, C1, included(), 60);
+        install({ [C1]: { five: 100, week: 100 }, [C2]: { five: 5, week: 5 }, [C3]: { five: 5, week: 5 } });
+        expect(await target()).toBe(1);
+        shapes = { [C1]: "fail", [C2]: "fail", [C3]: "fail" };
+        vi.useFakeTimers({ toFake: ["Date"], now: start + 5 * 60_000 });
+        try {
+          expect([await target(), await target("last_known")]).toEqual([1, 1]);
+          await usageRun(f, C1, included(), 1);
+          expect([await target(), await target("last_known")]).toEqual([0, 0]);
+        } finally { vi.useRealTimers(); }
       }, 60_000);
 
       it("leaves a step whose included usage is spent between two runs, and comes back at the time the run gave", async () => {

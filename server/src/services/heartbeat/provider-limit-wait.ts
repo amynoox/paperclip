@@ -20,6 +20,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { logActivity, publishActivity } from "../activity-log.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import type { ActivityPublication } from "../../types/activity-publication.js";
+import { isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
 import {
   agentFollowsChain, aiFallbackLimitBlock, applyAiFallbackStep, earliestChainLimit, isAiFallbackLimitStop, planAiFallback,
   recordAiFallbackChainFull, recordAiFallbackPaidCredits, type AiFallbackPlan,
@@ -30,7 +31,7 @@ type Agent = typeof agents.$inferSelect;
 
 export interface ProviderLimitWaitDependencies {
   setRunStatusIfRunning: (runId: string, status: "cancelled", patch: {
-    error: string; errorCode: string; finishedAt: Date; resultJson: Record<string, unknown>;
+    error: string; errorCode: string; finishedAt: Date; resultJson: Record<string, unknown>; contextSnapshot?: Record<string, unknown>;
   }) => Promise<{ updated: boolean; run?: HeartbeatRun | null }>;
   setWakeupStatus: (wakeupRequestId: string | null | undefined, status: "cancelled", patch: { finishedAt: Date; error: string }) => Promise<unknown>;
   appendRunEvent: (run: HeartbeatRun, event: {
@@ -153,10 +154,16 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     });
   }
 
+  /** Whether the role's settings are no longer those this start read. The mark of a chain just saved, which this start settles itself, is no change. */
   async function settingsChanged(agent: Agent): Promise<boolean> {
+    const settings = (of: Pick<Agent, "adapterType" | "adapterConfig" | "runtimeConfig">) => {
+      const { aiFallback, ...runtime } = parseObject(of.runtimeConfig);
+      const { pendingApply: _pending, ...chain } = parseObject(aiFallback);
+      return { adapterType: of.adapterType, adapterConfig: parseObject(of.adapterConfig), runtime, chain };
+    };
     const [now] = await db.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, runtimeConfig: agents.runtimeConfig })
       .from(agents).where(eq(agents.id, agent.id)).limit(1);
-    return Boolean(now) && !isDeepStrictEqual(now, { adapterType: agent.adapterType, adapterConfig: agent.adapterConfig, runtimeConfig: agent.runtimeConfig });
+    return now !== undefined && !isDeepStrictEqual(settings(now), settings(agent));
   }
 
   /**
@@ -268,6 +275,11 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     event: { scheduled: string; payload: Record<string, unknown> };
   }): Promise<boolean> {
     const { message } = hold;
+    // STUDIO-0204: a role called by a comment on a task that is another role's. Without this mark its retry would read as
+    // a task that was given to someone else, and the call would be lost. Taken from the admission, not from the task as it is now.
+    const context = parseObject(run.contextSnapshot);
+    const nonAssignee = parseObject(run.runnerProfileJson).aiConnectionNonAssigneeCommentWake === true
+      || isNonAssigneeWorkspaceBusyRetry(run.scheduledRetryReason, context);
     const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
       error: message, errorCode: hold.errorCode, finishedAt: now,
       resultJson: {
@@ -278,6 +290,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
           reason: hold.reason, recordedAt: now.toISOString(),
         },
       },
+      ...(nonAssignee ? { contextSnapshot: { ...context, aiConnectionBusyDeferredWhileAssignee: false } } : {}),
     });
     if (!cancelled.updated) return true;
     const deferred = cancelled.run ?? run;
