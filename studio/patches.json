@@ -11015,6 +11015,35 @@
       "rollback": "Revert the commits and rebuild. A plugin that calls the method then gets an unknown method error; cards already withdrawn stay withdrawn.",
       "retireWhen": "When the official version lets a plugin withdraw a card it raised.",
       "recordNote": "Limited to ask_user_questions cards without an author. The card does not name its plugin, so the host writes a mark of its own in the trace of the creation, in the same transaction, and reads it back. Cards raised before this patch have no mark and cannot be withdrawn."
+    },
+    {
+      "id": "STUDIO-0201",
+      "title": "Each AI account is judged for the role's own model and present sign-in",
+      "status": "proposed",
+      "problem": "The chain kept one state per Claude account, from its latest run, whatever the model. A limit of one model closed the account for every role, and a run of another model on included usage opened it again for the limited one. The refusal for an organisation's monthly spend limit was filed as a passing error. A Codex step on the role's own sign-in counted the limits of every OpenAI account outside the chain, so after the default account changed the role stayed held until the reset of the old one.",
+      "reason": "A role must run when an account it may use has allowance for its model, and must not be sent back to one that has none.",
+      "observedOnUpstream": "The chain exists on this fork only. v2026.1214.0 files the organisation's spend limit as a passing error too.",
+      "owner": "studio",
+      "origin": "Studio fork only. Search of paperclipai/paperclip on 2026-12-25 (usage limit fallback, claude weekly limit, provider quota model, monthly spend limit, usage limit default account): https://github.com/paperclipai/paperclip/pull/17205 and https://github.com/paperclipai/paperclip/pull/15110, both open, cover the wording of the spend limit only; none of the results read judges an account per model or per present default.",
+      "paths": [
+        "packages/adapters/claude-local/src/server/execute.auth-classification.test.ts",
+        "packages/adapters/claude-local/src/server/execute.ts",
+        "packages/adapters/claude-local/src/server/parse.ts",
+        "server/src/__tests__/ai-fallback-chain.test.ts",
+        "server/src/__tests__/ai-fallback-run-usage.test.ts",
+        "server/src/services/ai-fallback-chain.ts",
+        "server/src/services/ai-fallback-run-usage.ts",
+        "server/src/services/heartbeat/provider-limit-wait.ts",
+        "server/src/services/heartbeat/retries.ts"
+      ],
+      "commits": [
+        "999352227f29a342edec5d64a28011cc3b27fb7d"
+      ],
+      "validation": "Not validated yet: no type check and no database test was run. Only the pure logic was run, with plain Node and stubbed imports: the tests of ai-fallback-run-usage (9), parse (75) and parse.rate-limit (9) pass. The new tests of ai-fallback-chain and of execute.auth-classification were never run.",
+      "migration": "None. The claudeRateLimit of a run's result, an existing JSON column, gains an optional model.",
+      "rollback": "Revert the commits and rebuild. A model already written is ignored.",
+      "retireWhen": "With the chain itself (STUDIO-0138), or when the official version judges an account per model and per present default.",
+      "recordNote": "Which windows belong to one model comes from what runs reported, not from a published rule: five_hour, seven_day and a limit without a name are the account's, seven_day_* and overage are the model's. Runs made before this patch are judged on the model their usage was recorded for, and count for every model when they used several."
     }
   ]
 }
