@@ -2,7 +2,7 @@ import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
-import { aiFallbackRetryDecision, isAiFallbackLimitStop } from "../ai-fallback-chain.js";
+import { agentFollowsChain, aiFallbackRetryDecision, isAiFallbackLimitStop } from "../ai-fallback-chain.js";
 import type { AiLimitBlock } from "@paperclipai/shared";
 import { notifyHeldAccountRecheck } from "../held-account-notifications.js";
 import { standingAiLimit } from "./held-account-recheck.js";
@@ -84,6 +84,7 @@ import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
 import { logActivity } from "../activity-log.js";
 import { issueService } from "../issues.js";
+import { cardWaitsForAccounts } from "./held-cards.js";
 import { QUESTION_REDELIVERY_SOURCE } from "../recovery/question-redelivery.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
@@ -535,6 +536,17 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       aiLimitBlock?: AiLimitBlock | null;
     },
   ) {
+    // STUDIO-0205: a card on another role's task waits for the accounts in the place of this run (held-cards.ts).
+    if (agentFollowsChain(agent) && (opts?.retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON || isAiFallbackLimitStop(run))
+      && parseObject(run.runnerProfileJson).aiConnectionNonAssigneeCommentWake !== true
+      && !isNonAssigneeWorkspaceBusyRetry(run.scheduledRetryReason, parseObject(run.contextSnapshot)) && await cardWaitsForAccounts(db, run)) {
+      const reason = "This question is sent to the role again as soon as one of its accounts can start work.";
+      await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: reason });
+      await db.transaction(tx => notifyHeldAccountRecheck(tx, { companyId: run.companyId })).catch((err: unknown) => {
+        logger.warn({ err, runId: run.id }, "could not announce a card that waits for an account");
+      });
+      return { outcome: "not_scheduled" as const, reason, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    }
     if (run.contextSnapshot?.source === QUESTION_REDELIVERY_SOURCE) {
       return { outcome: "not_scheduled" as const, reason: "The question has used its final redelivery.",
         issueId: readNonEmptyString(run.contextSnapshot.issueId) };

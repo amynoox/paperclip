@@ -14,6 +14,8 @@ import { registerDeadlineWork } from "../deadline-work.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { readHeldAccountFact } from "../held-account-notifications.js";
+import type { UnansweredQuestionWake } from "../recovery/unanswered-agent-question.js";
+import { HELD_CARDS_PER_PASS, heldCards, heldCardSendableAt, sendHeldCard, type HeldCard } from "./held-cards.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 
 /**
@@ -24,7 +26,8 @@ import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
  * change and on a schedule while work is held, reads the accounts that are due
  * (once each for all roles, outside any transaction), judges each role with the
  * plan its next run would follow, and releases its retries only if a step can
- * be used. Otherwise the retries do not move.
+ * be used. Otherwise the retries do not move. STUDIO-0205: the cards that wait
+ * for such a role on another role's task are judged with them (held-cards.ts).
  *
  * A role without a chain, and the pools of a router, keep their own rules.
  */
@@ -119,25 +122,29 @@ async function refreshBlock(db: Db, held: Held[], block: AiLimitBlock | null) {
   }
 }
 
-/** One pass. Returns the retries it released, and when to look again: null when nothing is held. */
-export async function recheckHeldAccounts(db: Db, options: { signal?: AbortSignal } = {}): Promise<{ released: string[]; nextAt: number | null }> {
-  const groups = new Map<string, Held[]>();
-  for (const held of await heldWork(db, new Date())) {
-    const key = `${held.agent.id}:${held.run.responsibleUserId ?? ""}`;
-    groups.set(key, [...groups.get(key) ?? [], held]);
-  }
+/** One pass. Returns the retries it released, and when to look again: null when nothing is held. `wake` sends the held cards. */
+export async function recheckHeldAccounts(db: Db, options: { signal?: AbortSignal; wake?: UnansweredQuestionWake } = {}): Promise<{ released: string[]; nextAt: number | null }> {
+  const { wake } = options;
+  const groups = new Map<string, { agent: Agent; responsibleUserId: string | null; held: Held[]; cards: HeldCard[] }>();
+  const groupOf = ({ agent, run }: Held | HeldCard) => {
+    const key = `${agent.id}:${run.responsibleUserId ?? ""}`;
+    const group = groups.get(key) ?? { agent, responsibleUserId: run.responsibleUserId, held: [], cards: [] };
+    groups.set(key, group);
+    return group;
+  };
+  for (const held of await heldWork(db, new Date())) groupOf(held).held.push(held);
+  if (wake) for (const card of await heldCards(db, new Date())) groupOf(card).cards.push(card);
   const released: string[] = [];
   let nextAt: number | null = null;
   const lookAt = (at: number) => { nextAt = Math.min(nextAt ?? Number.POSITIVE_INFINITY, at); };
-  for (const held of groups.values()) {
+  for (const { agent, responsibleUserId, held, cards } of groups.values()) {
     if (options.signal?.aborted) break;
-    const { agent, run } = held[0]!;
     // A change nobody announced, such as a role that takes work again, is seen at the latest then.
     lookAt(Date.now() + HELD_ACCOUNT_READ_EVERY_MS);
     // Nothing is read or released for a role that starts no work.
     if (STOPPED_AGENT.has(agent.status)) continue;
     try {
-      const judge = async () => forHeldWork(await planAiFallback(db, agent, new Date(), { readUsage: "last_known", responsibleUserId: run.responsibleUserId }));
+      const judge = async () => forHeldWork(await planAiFallback(db, agent, new Date(), { readUsage: "last_known", responsibleUserId }));
       let plan = await judge();
       if (plan && await readDueAccounts(db, agent.companyId, plan)) plan = await judge();
       // No plan: settings changed by hand left the chain. The usual wait, for the account the role has, decides from here.
@@ -146,6 +153,18 @@ export async function recheckHeldAccounts(db: Db, options: { signal?: AbortSigna
         const free = decided.filter(one => releasableAt(one) <= Date.now());
         for (const one of decided) if (releasableAt(one) > Date.now()) lookAt(releasableAt(one));
         released.push(...await releaseProviderLimitWaits(db, { companyId: agent.companyId, reason: RELEASE_REASON, runIds: free.map(({ run }) => run.id) }));
+        let sent = 0;
+        for (const card of cards) {
+          const at = heldCardSendableAt(card, plan !== null, Date.now());
+          if (at > Date.now()) lookAt(at);
+          else if (sent === HELD_CARDS_PER_PASS) lookAt(Date.now() + AI_FALLBACK_USAGE_TTL_MS);
+          else if (await sendHeldCard(db, wake!, card, new Date()).catch((err: unknown) => {
+            // One card never keeps the others of its role waiting.
+            logger.warn({ err, agentId: agent.id, interactionId: card.card.id }, "could not send a held question again");
+            return false;
+          })) sent += 1;
+          else lookAt(Date.now() + HELD_ACCOUNT_READ_EVERY_MS);
+        }
         continue;
       }
       for (const account of plan.accounts) if (account) lookAt(accountReadDueAt({ companyId: agent.companyId, ...account }));
@@ -161,7 +180,7 @@ export async function recheckHeldAccounts(db: Db, options: { signal?: AbortSigna
 
 /** Runs the pass when an account changes, when work is newly held, and when an account is due to be read. */
 export function registerHeldAccountRecheckWork(db: Db, coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">,
-  canRun: () => boolean) {
+  canRun: () => boolean, wake: UnansweredQuestionWake) {
   let nextAt: number | null = null;
   return registerDeadlineWork(coordinator, DELIVERY_QUEUES.heldAccountRecheck, {
     retryMs: RETRY_MS,
@@ -173,7 +192,7 @@ export function registerHeldAccountRecheckWork(db: Db, coordinator: Pick<ReturnT
         if (fact?.connectionId) forgetAccountUsage(fact.companyId, fact.connectionId);
       }
     },
-    run: async (signal) => { ({ nextAt } = await recheckHeldAccounts(db, { signal })); },
+    run: async (signal) => { ({ nextAt } = await recheckHeldAccounts(db, { signal, wake })); },
     next: async () => nextAt,
   });
 }

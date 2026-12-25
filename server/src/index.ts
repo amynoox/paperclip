@@ -1992,7 +1992,7 @@ async function startServerWithDatabaseTeardown(
       });
       // Its first pass may read AI accounts at their providers: the passes below do not wait for it.
       await pass("HeldAccountRecheck", () => { registerHeldAccountRecheckWork(db as any, deliveryWork,
-        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped); });
+        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped, heartbeat.wakeup); });
       await pass("ScheduledRetryCancellation", () => heartbeat.registerScheduledRetryCancellationWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
 
