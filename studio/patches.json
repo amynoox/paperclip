@@ -11064,6 +11064,10 @@
         "server/src/__tests__/held-account-recheck.test.ts",
         "server/src/__tests__/server-startup-feedback-export.test.ts",
         "server/src/index.ts",
+        "server/src/modules/run-dispatch/adapters/postgres.ts",
+        "server/src/modules/run-dispatch/domain/wake-context.test.ts",
+        "server/src/modules/run-dispatch/domain/wake-context.ts",
+        "server/src/modules/run-dispatch/index.ts",
         "server/src/routes/ai-connections.ts",
         "server/src/services/agent-configuration.ts",
         "server/src/services/ai-connections.ts",
@@ -11092,9 +11096,10 @@
       ],
       "commits": [
         "230f42c5660f4ecc42ccebfc113cf60672063048",
-        "7aa1609975b9ed86bae8ccb24c86d86d934082e1"
+        "7aa1609975b9ed86bae8ccb24c86d86d934082e1",
+        "0b342a47bc83f5267e17ef9c704cda5e4bb7d7f8"
       ],
-      "validation": "Not validated yet. Run with plain Node and stubbed imports: ai-fallback-held-reads (7) and ai-fallback-run-usage (9) pass. Type check without the dependencies installed: no new error compared with the parent commit, which does not cover the calls into missing packages. Never run: the full type check, every test with a database (held-account-recheck, ai-fallback-chain, server-startup-feedback-export) and the tests of the screens.",
+      "validation": "Not validated yet. Run with plain Node and stubbed imports: ai-fallback-held-reads (7), ai-fallback-run-usage (9) and wake-context (24) pass. Type check without the dependencies installed: no new error compared with the parent commit, which does not cover the calls into missing packages. Never run: the full type check, every test with a database (held-account-recheck, ai-fallback-chain, server-startup-feedback-export) and the tests of the screens. The test of ten retries released together stops at the decision to start and replaces the scheduling: to be played again on a running server.",
       "migration": "None. One delivery queue is added in code. A held retry's context, an existing JSON column, gains aiLimitBlock.",
       "rollback": "Revert the commits and rebuild. Retries already held keep their time; an aiLimitBlock already written is ignored.",
       "retireWhen": "With the chain itself (STUDIO-0138).",
