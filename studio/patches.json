@@ -11099,6 +11099,35 @@
       "rollback": "Revert the commits and rebuild. Retries already held keep their time; an aiLimitBlock already written is ignored.",
       "retireWhen": "With the chain itself (STUDIO-0138).",
       "recordNote": "Limits: a role without a chain and a connection pool keep their own rules; retries of the other lanes (transient failures, provider quota recovery) are not released; a success of one role does not lift a limit another role met; a membership change is seen by the pass of every 15 minutes, not at once; a role on an SSH host's own sign-in is not chosen by the chain. When no step has an account that can start a run, held work keeps its time. An account that reads full and without credits as the last step does not release held work, although new work still tries it, as before. An OpenAI account last read full, whose newer reads are refused, stays closed until its announced return on every step but the last, even if a run succeeded on it since."
+    },
+    {
+      "id": "STUDIO-0203",
+      "title": "A role's AI chain can use every subscription its person may use",
+      "status": "proposed",
+      "problem": "A step of the chain could only name an account shared in the company. A person who added their own subscription did not find it in the list, and the server refused it.",
+      "reason": "Any account a person adds must be usable where they choose accounts, whether it is shared or their own.",
+      "observedOnUpstream": "The chain exists on this fork only.",
+      "owner": "studio",
+      "origin": "Studio fork only.",
+      "paths": [
+        "server/src/__tests__/ai-connections.test.ts",
+        "server/src/__tests__/held-account-recheck.test.ts",
+        "server/src/routes/agents.ts",
+        "server/src/services/ai-fallback-chain.ts",
+        "server/src/services/heartbeat.ts",
+        "server/src/services/heartbeat/provider-limit-wait.ts",
+        "ui/src/api/agents.ts",
+        "ui/src/components/ai-connections/AiFallbackChainField.test.tsx",
+        "ui/src/components/ai-connections/AiFallbackChainField.tsx"
+      ],
+      "commits": [
+        "20bcc8ad23dcefebd7cb90b33f9914910ad27463"
+      ],
+      "validation": "Not validated yet. Type check without the dependencies installed: no new error compared with the parent commit, which does not cover the calls into missing packages. Never run: the full type check, every test with a database (ai-connections, held-account-recheck, ai-fallback-chain) and the tests of the screens. No test is written for the second check of a run that goes on for another person: to be tried on a running server.",
+      "migration": "None. A chain saved with a personal account keeps the same shape; the role's binding uses the existing delegated mode.",
+      "rollback": "Take personal accounts out of the chains first, then revert the commits and rebuild: the version before binds every named step as shared, so it cannot use a personal one.",
+      "retireWhen": "With the chain itself (STUDIO-0138).",
+      "recordNote": "Needs STUDIO-0204. Limits: a conversation turn started by another person while the role is on a personal account still fails at its start; another administrator who changes the model by hand while the role is on someone's personal account is refused, as before; the two routes that create a role store a chain without this check; a member who may read the role's settings sees the name of a personal step, never its address nor its usage."
     }
   ]
 }
