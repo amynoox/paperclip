@@ -90,6 +90,7 @@ import {
   allowsIssueInteractionWake,
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
+  withAdmittedNonAssigneeWake,
   isResolvedInteractionContinuationWakeContext,
   HELD_DEPENDENCY_TRACE_KEY,
 } from "../domain/wake-context.js";
@@ -754,7 +755,7 @@ export function createPostgresRunDispatchAdapter(
         agentId: run.agentId,
         conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
         responsibleUserId: run.responsibleUserId,
-        contextSnapshot: parseObject(run.contextSnapshot),
+        contextSnapshot: withAdmittedNonAssigneeWake(input.retryReasonOverride, parseObject(run.contextSnapshot), run.runnerProfileJson),
         scheduledRetryReason: run.scheduledRetryReason,
         retryReasonOverride: input.retryReasonOverride,
         wakeupRequestId: run.wakeupRequestId,

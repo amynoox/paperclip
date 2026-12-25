@@ -664,6 +664,33 @@ describePostgres("AI fallback chain", () => {
     expect(await lockOf(issueId)).toBe(second!.id);
   }, 60_000);
 
+  it("STUDIO-0204: retries a role called by a comment on another role's task, after its run started and stopped on its limit", async () => {
+    const heartbeat = heartbeatService(db);
+    const f = await seed(defaultSteps);
+    const userId = `fallback-user-${f.companyId}`, assignee = randomUUID(), issueId = randomUUID(), commentId = randomUUID();
+    await db.insert(agents).values({ id: assignee, companyId: f.companyId, name: "Assignee", adapterType: "claude_local", status: "idle", adapterConfig: homeClaude, runtimeConfig: {} });
+    await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Another role's work", status: "in_progress", assigneeAgentId: assignee, responsibleUserId: userId, issueNumber: 1 });
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId, authorType: "user", authorUserId: userId, body: "Can you check this?" });
+    const connection = { provider: "anthropic", connectionId: C1, grantId: G1 };
+    const run = await limitRun(f, connection, "You've hit your weekly limit · resets Dec 8 at 6am", 48);
+    await db.update(heartbeatRuns).set({ responsibleUserId: userId, runnerProfileJson: { aiConnectionNonAssigneeCommentWake: true },
+      contextSnapshot: { aiConnection: connection, issueId, taskId: issueId, wakeReason: "issue_comment_mentioned", wakeCommentId: commentId } }).where(eq(heartbeatRuns.id, run.id));
+    expect(await heartbeat.scheduleBoundedRetry(run.id)).toMatchObject({ outcome: "scheduled" });
+    const mark = { wakeCommentId: commentId, aiConnectionBusyDeferredWhileAssignee: false };
+    const first = await retryOf(run.id);
+    expect(first).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "ai_connection_pool_wait", contextSnapshot: mark });
+    // It starts, moves the role to the next account, and its own retry is let through too.
+    await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 5_000));
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(await retryOf(run.id)).toMatchObject({ id: first!.id, status: "cancelled", errorCode: "ai_fallback_move" });
+    const second = await retryOf(first!.id);
+    expect(second).toMatchObject({ status: "scheduled_retry", contextSnapshot: mark });
+    await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 5_000));
+    expect((await retryOf(first!.id))!.status).toBe("queued");
+    await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, second!.id));
+  }, 60_000);
+
   it("does not start a person's reply again once the reply was edited", async () => {
     const heartbeat = heartbeatService(db);
     const f = await seed(defaultSteps);
