@@ -131,7 +131,7 @@ function titleOf(card: typeof issueThreadInteractions.$inferSelect) {
 }
 
 /** The wake a card sends its addressee when it is created (routes/issues.ts), under the reason and key given. */
-function cardWake(card: { id: string; issueId: string; kind: string; sourceCommentId: string | null; sourceRunId: string | null },
+export function cardWake(card: { id: string; issueId: string; kind: string; sourceCommentId: string | null; sourceRunId: string | null },
   request: { reason: string; idempotencyKey: string; source: string; relaunch?: number; wakeIssueId?: string }) {
   // The task the wake is delivered on: the card's own, or the addressee's task the card's first wake named.
   const issueId = request.wakeIssueId ?? card.issueId;

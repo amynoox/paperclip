@@ -27,6 +27,7 @@ import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { cancelledRunKeepsSession, conversationCancelledRunKeepsSession } from "../cut-run-session.js";
 import { PAUSE_RESUME_RETRY_KEY_PREFIX } from "../pause-resume-continuation.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
+import { notifyDroppedCardRun } from "../held-account-notifications.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
@@ -5273,6 +5274,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .then((rows) => rows[0] ?? null);
 
             if (!cancelled) return false;
+            if (!issueCancelled) await notifyDroppedCardRun(tx, cancelled);
 
             if (scheduledRun.wakeupRequestId) {
               await tx
@@ -5417,6 +5419,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .returning();
             if (cancelled.length > 0) {
               cancelledRunsToEmit.push(cancelled[0]);
+              await notifyDroppedCardRun(tx, cancelled[0]);
               if (activeExecutionRun.wakeupRequestId) {
                 await tx
                   .update(agentWakeupRequests)

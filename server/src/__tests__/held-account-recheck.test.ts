@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agentConfigRevisions, agents, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueComments, issues,
+  activityLog, agentConfigRevisions, agents, agentWakeupRequests, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueComments, issues, issueThreadInteractions,
   toolApplications, toolConnectionInstalls, toolConnections,
 } from "@paperclipai/db";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
@@ -11,8 +11,10 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import { aiFallbackLimitBlock, applyAiFallbackOnSave, applyAiFallbackStep, describeAiChainNow, describeAiFallbackUsageFor, planAiFallback, recordAiFallbackChainFull, recordAiFallbackPaidCredits, recordPaidCreditsRun, settleAiChainOnSave } from "../services/ai-fallback-chain.js";
 import { forgetAccountUsage, readAccountUsage, setAiFallbackUsageProbeForTests } from "../services/ai-fallback-usage.js";
 import { CONVERSATION_CONTINUATION_POLICY } from "../services/conversation-continuation.js";
+import * as heldAccounts from "../services/held-account-notifications.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { recheckHeldAccounts, standingAiLimit } from "../services/heartbeat/held-account-recheck.js";
+import { heldCardSendableAt } from "../services/heartbeat/held-cards.js";
 import { createProviderLimitWait, moveRetryAt, releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
@@ -41,6 +43,7 @@ describePostgres("held work when an AI account changes", () => {
   afterEach(async () => {
     // Each pass looks at every company: a test never leaves held work to the next.
     await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.status, "scheduled_retry"));
+    await db.update(issueThreadInteractions).set({ status: "expired" }).where(eq(issueThreadInteractions.status, "pending"));
   });
   afterAll(async () => {
     setAiFallbackUsageProbeForTests();
@@ -133,13 +136,15 @@ describePostgres("held work when an AI account changes", () => {
     expect((await recheckHeldAccounts(db))).toEqual({ released: [], nextAt: null });
   }, 60_000);
 
-  /** A running server with a Codex engine that only finishes the task: the queue, the start and the choice of the account are the real ones. */
-  async function withServer(play: (heartbeat: ReturnType<typeof heartbeatService>, started: string[]) => Promise<void>) {
+  /** A running server with a Codex engine that only finishes the task, or ends as the test says: the queue, the start and the choice of the account are the real ones. */
+  async function withServer(play: (heartbeat: ReturnType<typeof heartbeatService>, started: string[]) => Promise<void>,
+    ends?: (issueId: string, starts: number) => Promise<Record<string, unknown> | void>) {
     const heartbeat = heartbeatService(db);
     const started: string[] = [];
     registerServerAdapter({ type: "codex_local", supportsLocalAgentJwt: false,
       execute: async (input) => {
         started.push(input.agent.id);
+        if (ends) return { exitCode: 0, signal: null, timedOut: false, resultJson: {}, ...await ends(String(input.context.issueId), started.length) } as never;
         await db.update(issues).set({ status: "done" }).where(eq(issues.id, String(input.context.issueId)));
         return { exitCode: 0, signal: null, timedOut: false, resultJson: {} };
       },
@@ -192,6 +197,296 @@ describePostgres("held work when an AI account changes", () => {
     }
     expect(after.filter(run => run.status === "scheduled_retry" || run.errorCode === "provider_limit_wait")).toEqual([]);
   }), 120_000);
+
+  describe("a card addressed to a role on another role's task (STUDIO-0205)", () => {
+    const limitStop = () => ({ exitCode: 1, errorMessage: LIMIT, errorCode: "provider_quota", errorFamily: "provider_quota",
+      retryNotBefore: new Date(Date.now() + 48 * HOUR).toISOString() });
+    type Server = ReturnType<typeof heartbeatService>;
+    async function ask(f: Awaited<ReturnType<typeof seed>>, heartbeat: Server, options: { ownTask?: boolean; called?: string; number?: number } = {}) {
+      const called = options.called ?? await f.role(), asking = await f.role(), issueId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Task of another role", status: "in_progress",
+        assigneeAgentId: options.ownTask ? called : asking, responsibleUserId: f.userId, issueNumber: options.number ?? 1 });
+      const [card] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId, kind: "ask_user_questions", status: "pending",
+        addresseeAgentId: called, createdByAgentId: asking, continuationPolicy: "wake_assignee",
+        payload: { version: 1, questions: [{ id: "q", prompt: "?", selectionMode: "single", options: [{ id: "a", label: "A" }] }] } } as never).returning();
+      const named = { issueId, interactionId: card!.id, interactionKind: "ask_user_questions" };
+      const runs = async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, called))))
+        .filter(run => run.contextSnapshot?.interactionId === card!.id).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+      const settle = async () => { await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions(); };
+      const pass = async () => { const done = await recheckHeldAccounts(db, { wake: heartbeat.wakeup }); await settle(); return done; };
+      const send = async () => {
+        await heartbeat.wakeup(called, { source: "automation", triggerDetail: "system", reason: "interaction_pending", payload: { ...named, mutation: "interaction" },
+          requestedByActorType: "agent", requestedByActorId: asking, contextSnapshot: { ...named, taskId: issueId, wakeReason: "interaction_pending", source: "issue.interaction.created" } });
+        await settle();
+      };
+      return { called, asking, issueId, card: card!, runs, settle, pass, send };
+    }
+    let ending: () => Promise<Record<string, unknown> | undefined> = async () => undefined;
+    const replays = async (companyId: string) => (await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
+      eq(activityLog.action, "issue.thread_interaction_wake_replayed"))));
+
+    it("is sent again once an account can be used, and only then", () => withServer(async (heartbeat, started) => {
+      const f = await seed();
+      for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+      const q = await ask(f, heartbeat);
+      await f.stop(q.called, f.before);
+      const announced = vi.spyOn(heldAccounts, "notifyHeldAccountRecheck");
+      await q.send();
+      expect(started).toEqual([]);
+      expect(announced).toHaveBeenCalledWith(expect.anything(), { companyId: f.companyId });
+      expect(await q.runs()).toMatchObject([{ status: "cancelled", errorCode: "provider_limit_wait" }]);
+      // Every account is still full: the card waits, and the accounts are looked at again.
+      const waiting = await q.pass();
+      expect(waiting.nextAt).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
+      expect(await q.runs()).toHaveLength(1);
+      await f.choose(f.after);
+      await q.pass();
+      expect(started).toEqual([q.called]);
+      const [, second, ...more] = await q.runs();
+      expect(more).toEqual([]);
+      expect(second).toMatchObject({ status: "succeeded", contextSnapshot: { aiConnection: f.after, wakeReason: "interaction_pending" } });
+      expect(await replays(f.companyId)).toHaveLength(1);
+      // Read by its addressee, the card is the business of the relaunch and of the manager.
+      expect((await q.pass()).nextAt).toBeNull();
+      expect(started).toEqual([q.called]);
+    }, async () => undefined), 120_000);
+
+    it("is sent again after a limit met while the role worked, and does not loop when the next account stops as well", () => withServer(async (heartbeat, started) => {
+      const f = await seed();
+      usage.set(f.before.connectionId, { used: 10 });
+      const q = await ask(f, heartbeat);
+      await q.send();
+      expect(await q.runs()).toMatchObject([{ status: "failed", errorCode: "provider_quota" }]);
+      await f.choose(f.after);
+      await q.pass();
+      expect(started).toHaveLength(2);
+      // The second start stopped too: whatever the accounts read, the card is not sent again at once.
+      await f.choose(await f.account("One more", "user").then(account => (usage.set(account.connectionId, { used: 1 }), account)));
+      const spaced = await q.pass();
+      expect(started).toHaveLength(2);
+      expect(spaced.nextAt).toBeGreaterThan(Date.now());
+      expect(spaced.nextAt).toBeLessThanOrEqual(Date.now() + 2 * 60_000);
+    }, async () => limitStop()), 120_000);
+
+    const requests = (f: { companyId: string }, card: { id: string }) => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))
+      .then(rows => rows.filter(row => row.payload?.interactionId === card.id));
+
+    it("is looked at again at once when the pass comes before the end of its request is written", () => withServer(async (heartbeat) => {
+      const f = await seed();
+      for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+      const q = await ask(f, heartbeat);
+      await f.stop(q.called, f.before);
+      await q.send();
+      const [request] = await requests(f, q.card);
+      await db.update(agentWakeupRequests).set({ status: "claimed" }).where(eq(agentWakeupRequests.id, request!.id));
+      await f.choose(f.after);
+      expect((await q.pass()).nextAt).toBeLessThanOrEqual(Date.now() + 2_000);
+      expect(await q.runs()).toHaveLength(1);
+      await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, request!.id));
+      await q.pass();
+      expect(await q.runs()).toHaveLength(2);
+    }, async () => undefined), 120_000);
+
+    it("stays known, and is not said to be sent, when its request is refused for another reason", () => withServer(async (heartbeat, started) => {
+      const f = await seed();
+      for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+      const q = await ask(f, heartbeat);
+      await f.stop(q.called, f.before);
+      await q.send();
+      const { runtimeConfig } = await f.agentOf(q.called);
+      await db.update(agents).set({ runtimeConfig: { ...runtimeConfig, heartbeat: { wakeOnDemand: false } } }).where(eq(agents.id, q.called));
+      await f.choose(f.after);
+      for (let round = 0; round < 2; round += 1) {
+        const { nextAt } = await q.pass();
+        expect(nextAt).toBeGreaterThan(Date.now());
+        expect(nextAt).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
+      }
+      expect(await replays(f.companyId)).toEqual([]);
+      const sent = await requests(f, q.card);
+      expect(sent).toHaveLength(2);
+      await db.update(agents).set({ runtimeConfig }).where(eq(agents.id, q.called));
+      await db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - 16 * 60_000) }).where(eq(agentWakeupRequests.status, "skipped"));
+      await q.pass();
+      expect(started).toEqual([q.called]);
+    }, async () => undefined), 120_000);
+
+    it("does not start all the cards left by a long limit together", () => withServer(async (heartbeat, started) => {
+      const f = await seed();
+      for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+      const called = await f.role(), cards = [];
+      await f.stop(called, f.before);
+      for (let number = 1; number <= 5; number += 1) cards.push(await ask(f, heartbeat, { called, number }));
+      for (const card of cards) await card.send();
+      await f.choose(f.after);
+      for (const count of [2, 4, 5]) {
+        const { nextAt } = await cards[0]!.pass();
+        expect(started).toHaveLength(count);
+        if (count < 5) expect(nextAt).toBeLessThanOrEqual(Date.now() + 2 * 60_000);
+      }
+    }, async () => undefined), 120_000);
+
+    it("is found again when the task was the role's own and went to another role while the retry waited", () => withServer(async (heartbeat, started) => {
+      const f = await seed();
+      for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+      const q = await ask(f, heartbeat, { ownTask: true });
+      await f.stop(q.called, f.before);
+      await q.send();
+      await db.update(issues).set({ assigneeAgentId: q.asking, executionRunId: null, executionLockedAt: null }).where(eq(issues.id, q.issueId));
+      await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "issue_reassigned", finishedAt: new Date() })
+        .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "scheduled_retry")));
+      await db.update(agentWakeupRequests).set({ status: "cancelled", requestedAt: new Date(Date.now() - 16 * 60_000) }).where(eq(agentWakeupRequests.companyId, f.companyId));
+      await f.choose(f.after);
+      await q.pass();
+      expect(started).toEqual([q.called]);
+    }, async () => undefined), 120_000);
+
+    it("starts again at once after a limit met while it worked, when the role may", () => withServer(async (heartbeat, started) => {
+      const f = await seed();
+      usage.set(f.before.connectionId, { used: 10 });
+      const q = await ask(f, heartbeat);
+      ending = async () => { if (started.length > 1) return undefined; await f.choose(f.after); return limitStop(); };
+      await q.send();
+      expect((await q.runs()).map(run => run.status)).toEqual(["failed"]);
+      await q.pass();
+      expect((await q.runs()).map(run => run.status)).toEqual(["failed", "succeeded"]);
+    }, async () => ending()), 120_000);
+
+    it("goes after a comment its role is called by on the same task, and drops nothing", () => withServer(async (heartbeat, started) => {
+      const f = await seed();
+      for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+      const q = await ask(f, heartbeat);
+      await f.stop(q.called, f.before);
+      await q.send();
+      const commentId = randomUUID();
+      await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: q.issueId, authorType: "user", authorUserId: f.userId, body: "Please look at this." });
+      await heartbeat.wakeup(q.called, { source: "automation", triggerDetail: "system", reason: "issue_commented", payload: { issueId: q.issueId, commentId },
+        requestedByActorType: "user", requestedByActorId: f.userId, contextSnapshot: { issueId: q.issueId, taskId: q.issueId, commentId, wakeCommentId: commentId, wakeReason: "issue_commented", source: "issue.comment" } });
+      await q.settle();
+      const comments = async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, q.called))))
+        .filter(run => run.contextSnapshot?.wakeCommentId === commentId).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()).map(run => run.status);
+      expect(await comments()).toEqual(["cancelled", "scheduled_retry"]);
+      await f.choose(f.after);
+      const { released, nextAt } = await recheckHeldAccounts(db, { wake: heartbeat.wakeup });
+      expect(released).toHaveLength(1);
+      expect(nextAt).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
+      expect(await comments()).toEqual(["cancelled", "scheduled_retry"]);
+      await heartbeat.promoteDueScheduledRetries();
+      await q.settle();
+      expect(await comments()).toEqual(["cancelled", "succeeded"]);
+      expect(await q.runs()).toHaveLength(1);
+      await q.pass();
+      expect((await q.runs()).map(run => run.status)).toEqual(["cancelled", "succeeded"]);
+      expect(started).toEqual([q.called, q.called]);
+    }, async () => undefined), 120_000);
+
+    it("does not wait for the retry of a role that has lost the task", () => withServer(async (heartbeat, started) => {
+      const f = await seed();
+      for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+      const q = await ask(f, heartbeat);
+      await f.stop(q.called, f.before);
+      await q.send();
+      const left = await f.hold(await f.stop(q.asking, f.before));
+      await db.update(heartbeatRuns).set({ contextSnapshot: { ...left.contextSnapshot, issueId: q.issueId, taskId: q.issueId }, scheduledRetryAt: new Date(Date.now() + 100 * HOUR) })
+        .where(eq(heartbeatRuns.id, left.id));
+      await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, q.asking)); // it follows no chain: its retry keeps its date
+      await db.update(issues).set({ assigneeAgentId: null, assigneeUserId: f.userId }).where(eq(issues.id, q.issueId));
+      await f.choose(f.after);
+      await q.pass();
+      expect(started).toEqual([q.called]);
+      expect((await q.runs()).map(run => run.status)).toEqual(["cancelled", "succeeded"]);
+    }, async () => undefined), 120_000);
+
+    it("is announced again when its new run is dropped by a wake of the task's own role", () => withServer(async (heartbeat) => {
+      const f = await seed();
+      for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+      const q = await ask(f, heartbeat);
+      await f.stop(q.called, f.before);
+      await q.send();
+      await f.choose(f.after);
+      await recheckHeldAccounts(db, { wake: heartbeat.wakeup });
+      const [, again] = await q.runs();
+      // Its role has no place free: the run waits its turn when the task's own role is woken.
+      await db.update(heartbeatRuns).set({ status: "queued", startedAt: null, finishedAt: null }).where(eq(heartbeatRuns.id, again!.id));
+      await db.update(issues).set({ executionRunId: again!.id, executionLockedAt: new Date() }).where(eq(issues.id, q.issueId));
+      const announced = vi.spyOn(heldAccounts, "notifyDroppedCardRun");
+      await heartbeat.wakeup(q.asking, { source: "automation", triggerDetail: "system", reason: "issue_assigned", payload: { issueId: q.issueId },
+        requestedByActorType: "user", requestedByActorId: f.userId, contextSnapshot: { issueId: q.issueId, taskId: q.issueId, wakeReason: "issue_assigned", source: "issue.update" } });
+      expect(announced).toHaveBeenCalled();
+      expect((await q.runs())[1]).toMatchObject({ status: "cancelled", errorCode: "lock_released_on_reassignment" });
+      expect((await recheckHeldAccounts(db, { wake: heartbeat.wakeup })).nextAt).toBeGreaterThan(Date.now());
+    }, async () => undefined), 120_000);
+
+    it("does not keep the other questions of its role waiting when it cannot be sent", () => withServer(async (heartbeat, started) => {
+      const f = await seed();
+      for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+      const called = await f.role(), cards = [await ask(f, heartbeat, { called, number: 1 }), await ask(f, heartbeat, { called, number: 2 })];
+      await f.stop(called, f.before);
+      for (const card of cards) await card.send();
+      await f.choose(f.after);
+      const refused = cards[1]!.card.id;
+      const wake: Server["wakeup"] = async (agentId, options) => {
+        if (options?.payload?.interactionId === refused) throw new Error("refused");
+        return heartbeat.wakeup(agentId, options);
+      };
+      expect((await recheckHeldAccounts(db, { wake })).nextAt).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
+      await cards[0]!.settle();
+      expect(started).toEqual([called]);
+    }, async () => undefined), 120_000);
+
+    it("waits for the host's own sign-in, which the chain does not choose, after one more start", () => {
+      const now = Date.now(), reset = now + 5 * HOUR;
+      const held = (replays: number, limit: Record<string, unknown>) => ({ request: null, run: { status: "cancelled", errorCode: "provider_limit_wait", createdAt: new Date(now - 20_000), finishedAt: new Date(now - 10_000),
+        contextSnapshot: { heldCardReplays: replays }, resultJson: { providerLimitWait: { resetAt: new Date(reset).toISOString(), grantId: null, ...limit } } } }) as never;
+      expect(heldCardSendableAt(held(0, {}), true, now)).toBe(0);
+      expect(heldCardSendableAt(held(1, {}), true, now)).toBe(reset);
+      expect(heldCardSendableAt(held(1, { aiFallbackChainFull: true }), true, now)).toBe(now - 10_000 + 2 * 60_000);
+    });
+
+    it("starts at once on the next step when only the first one is full", () => withServer(async (heartbeat, started) => {
+      const f = await seed();
+      usage.set(f.shared.connectionId, { used: 5 });
+      const q = await ask(f, heartbeat);
+      await f.stop(q.called, f.before);
+      await q.send();
+      for (let round = 0; round < 3 && started.length === 0; round += 1) await q.pass();
+      expect(started).toEqual([q.called]);
+      expect((await q.runs()).at(-1)).toMatchObject({ status: "succeeded", contextSnapshot: { aiConnection: f.shared } });
+    }, async () => undefined), 120_000);
+
+    it.each(["answered", "closed task", "paused role", "task given to the role", "read since"])("is not sent again: %s", (what) => withServer(async (heartbeat, started) => {
+      const f = await seed();
+      for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+      const q = await ask(f, heartbeat);
+      await f.stop(q.called, f.before);
+      await q.send();
+      if (what === "answered") await db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: new Date() }).where(eq(issueThreadInteractions.id, q.card.id));
+      if (what === "closed task") await db.update(issues).set({ status: "done" }).where(eq(issues.id, q.issueId));
+      if (what === "task given to the role") await db.update(issues).set({ assigneeAgentId: q.called }).where(eq(issues.id, q.issueId));
+      if (what === "read since") await db.update(agentWakeupRequests).set({ status: "completed", requestedAt: new Date() }).where(eq(agentWakeupRequests.companyId, f.companyId));
+      if (what === "paused role") await db.update(agents).set({ status: "paused" }).where(eq(agents.id, q.called));
+      await f.choose(f.after);
+      await q.pass();
+      expect(started).toEqual([]);
+      expect(await q.runs()).toHaveLength(1);
+      expect(await replays(f.companyId)).toEqual([]);
+    }, async () => undefined), 120_000);
+
+    it("keeps its retry, and is not sent twice, when the task is the role's own", () => withServer(async (heartbeat, started) => {
+      const f = await seed();
+      for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+      const q = await ask(f, heartbeat, { ownTask: true });
+      await f.stop(q.called, f.before);
+      await q.send();
+      expect((await q.runs()).map(run => run.status)).toEqual(["cancelled", "scheduled_retry"]);
+      await f.choose(f.after);
+      expect((await q.pass()).released).toHaveLength(1);
+      await heartbeat.promoteDueScheduledRetries();
+      await q.settle();
+      await q.pass();
+      expect(await replays(f.companyId)).toEqual([]);
+      expect(started).toEqual([q.called]);
+    }, async () => undefined), 120_000);
+  });
 
   it("204.2 releases the work when the account that stopped is removed and another is the default", async () => {
     const f = await seed();

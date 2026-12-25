@@ -11140,6 +11140,34 @@
       "rollback": "Take personal accounts out of the chains first and make sure no role is still bound to one: a role keeps its binding (mode delegated) after its step is removed when no other step can be used. Then revert the commits and rebuild. The version before binds every named step as shared, so it cannot use a personal one.",
       "retireWhen": "With the chain itself (STUDIO-0138).",
       "recordNote": "Needs STUDIO-0204. Limits: a conversation turn started by another person while the role is on a personal account still fails at its start; another administrator who changes the model by hand while the role is on someone's personal account is refused, as before; the two routes that create a role store a chain without this check; a personal step is saved without its account's name, which only its owner sees; the agents list still says when a role on a personal account runs on paid credits. A run's own detail still holds the name of the account it used, a held task still gives the return time of a personal account without its name, and a member refused an account is told its name."
+    },
+    {
+      "id": "STUDIO-0205",
+      "title": "A question to a role out of allowance, on another role's task, is sent again once an account can be used",
+      "status": "proposed",
+      "problem": "A question addressed to a role on a task given to another role was lost when every account of that role was out of allowance: its run was stopped, and the retry was refused because the task belongs to someone else. The question stayed open and nothing woke the role when an account came back.",
+      "reason": "Work stopped by an account must start again on its own once an account serves, whoever has the task.",
+      "observedOnUpstream": "The chain exists on this fork only.",
+      "owner": "studio",
+      "origin": "Studio fork only.",
+      "paths": [
+        "server/src/__tests__/held-account-recheck.test.ts",
+        "server/src/index.ts",
+        "server/src/services/heartbeat/held-account-recheck.ts",
+        "server/src/services/heartbeat/held-cards.ts",
+        "server/src/services/heartbeat/queue.ts",
+        "server/src/services/heartbeat/retries.ts",
+        "server/src/services/held-account-notifications.ts",
+        "server/src/services/recovery/unanswered-agent-question.ts"
+      ],
+      "commits": [
+        "7dc040b081956bf71023c41e61fa448586da2b63"
+      ],
+      "validation": "On Windows, on 2026-12-25: the server type check passes, and held-account-recheck (44, of which 19 for this patch) passes with a real test database and a running server with a stub engine. Each rule was removed in turn to see its test go red. The results on Linux are written in the pull request. Never run on Windows: the browser tests, any trial on a running installation.",
+      "migration": "None. The context of a run, an existing JSON column, gains heldCardReplays.",
+      "rollback": "Revert the commit and rebuild. A question that waits for an account then stays open until the relaunch of unanswered questions.",
+      "retireWhen": "With the chain itself (STUDIO-0138).",
+      "recordNote": "Needs STUDIO-0203. Settles the limit written in STUDIO-0204 about a card addressed to a role that is not the task's. At most two questions per role at one pass. Limits: nothing on the screen says that a question waits for an account; a role without a chain keeps its own rules; a question whose last run ended more than 31 days ago is not sent again; a question goes after another role's call that waits on the same task, even when that role waits for its own account, because sending it would drop that call."
     }
   ]
 }

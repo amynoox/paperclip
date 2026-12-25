@@ -12,6 +12,15 @@ export async function notifyHeldAccountRecheck(transaction: object, fact: HeldAc
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.heldAccountRecheck, JSON.stringify(fact));
 }
 
+/**
+ * STUDIO-0205: a run that never started is dropped because its task belongs to
+ * another role. When it carried a question for its role, the question waits
+ * again, and nothing else would say so. Await it in the transaction that drops the run.
+ */
+export async function notifyDroppedCardRun(transaction: object, run: { companyId: string; contextSnapshot: Record<string, unknown> | null }) {
+  if (typeof run.contextSnapshot?.interactionId === "string") await notifyHeldAccountRecheck(transaction, { companyId: run.companyId });
+}
+
 export function readHeldAccountFact(hint: string): HeldAccountFact | null {
   try {
     const value = JSON.parse(hint) as Partial<HeldAccountFact> | null;
