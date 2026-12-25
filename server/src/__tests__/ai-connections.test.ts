@@ -23,6 +23,7 @@ import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
+import { readAccountUsage } from "../services/ai-fallback-usage.js";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { quotaCredentialRecoveryPath, quotaCredentialRecovery, quotaCredentialHash } from "../services/quota-credential-recovery.js";
 import { reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "../services/retained-ai-credential-cleanup.js";
@@ -3570,10 +3571,55 @@ describe("AI chain accounts per agent (STUDIO-0145)", () => {
     const repeated = await save(secretary, [claudeStep, { ...claudeStep }]);
     expect(repeated.status).toBe(422);
     expect(repeated.body.error).toBe("Invalid AI chain: Step 2 repeats an earlier step (same engine, account, model and effort)");
-    const personal = await create("alice", "Chain personal key");
-    const notShared = await save(secretary, [{ engine: "claude", connectionId: personal.connectionId, grantId: personal.grantId }, secretaryStep]);
-    expect(notShared.status).toBe(422);
-    expect(notShared.body.error).toBe("Step 1: choose a Claude account shared in this company that you may use");
+    const key = await create("alice", "Chain personal key");
+    const notSubscription = await save(secretary, [{ engine: "claude", connectionId: key.connectionId, grantId: key.grantId }, secretaryStep]);
+    expect(notSubscription.status).toBe(422);
+    expect(notSubscription.body.error).toBe("Step 1: choose a Claude subscription that you may use in this company");
+  });
+
+  it("STUDIO-0203: takes the saver's own accounts, reads them, and keeps another person's out of reach", async () => {
+    const { errorHandler } = await import("../middleware/index.js");
+    const role = randomUUID();
+    await db.insert(agents).values({ id: role, companyId, name: "Personal chain role", adapterType: "claude_local" });
+    const subscription = async (userId: string, provider: "anthropic" | "openai", name: string) => {
+      const saved = await service.save(companyId, userId, { provider, method: "subscription", ownership: "personal", name, loginSessionId: "fixture", agentIds: [], allAgents: true },
+        provider === "openai" ? JSON.stringify({ tokens: { account_id: name, access_token: "a", refresh_token: "r" } }) : `secret-${name}`);
+      return { engine: provider === "openai" ? "codex" : "claude", connectionId: saved.connectionId, grantId: saved.grantId };
+    };
+    const claude = await subscription("alice", "anthropic", "Alice chain Claude"), openai = await subscription("alice", "openai", "Alice chain OpenAI");
+    const bobs = await subscription("bob", "openai", "Bob chain OpenAI");
+    const appOf = (userId: string) => {
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId, companyIds: [companyId], isInstanceAdmin: true }; next(); });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler);
+      return app;
+    };
+    const save = (userId: string, steps: unknown[]) => request(appOf(userId)).patch(`/api/agents/${role}?companyId=${companyId}`)
+      .send({ runtimeConfig: { aiFallback: { enabled: false, steps } } });
+    // 203.1 and 203.2
+    const accepted = await save("alice", [{ ...claude, label: "Alice chain Claude" }, openai]);
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+    expect(accepted.body.runtimeConfig.aiFallback.steps).toEqual([claude, openai]);
+    // Every member reads the role's settings: a person's own account is kept without its name.
+    expect((await request(appOf("bob")).get(`/api/companies/${companyId}/agents`)).text).not.toContain("Alice chain");
+    // 203.8: neither listed nor accepted when sent by hand.
+    expect((await service.list(companyId, "alice", role)).some(entry => entry.id === bobs.connectionId)).toBe(false);
+    const refused = await save("alice", [claude, bobs]);
+    expect(refused.status).toBe(422);
+    expect(refused.body.error).toBe("Step 2: choose an OpenAI subscription that you may use in this company");
+    // Another administrator changes the chain without touching the steps they cannot see.
+    const reordered = await save("bob", [bobs, openai, claude]);
+    expect(reordered.status, JSON.stringify(reordered.body)).toBe(200);
+    // 203.5: a personal account is read like a shared one, by the real read; only the network is replaced.
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ limits: [{ kind: "session", percent: 40 }, { kind: "weekly_all", percent: 70 }] }), { status: 200 })));
+    try {
+      expect(await readAccountUsage(db, { companyId, connectionId: claude.connectionId, grantId: claude.grantId })).toMatchObject({ status: "ok", limits: [{ usedPercent: 40 }, { usedPercent: 70 }] });
+    } finally { vi.unstubAllGlobals(); }
+    // Its usage is shown to its owner only.
+    await db.update(agents).set({ runtimeConfig: { aiFallback: { enabled: true, steps: [claude, openai] } } }).where(eq(agents.id, role));
+    const shown = async (userId: string) => (await request(appOf(userId)).get(`/api/agents/${role}/ai-fallback/usage?companyId=${companyId}`)).body.steps[0];
+    expect((await shown("alice")).read).toMatchObject({ status: "ok" });
+    expect(await shown("bob")).toMatchObject({ readable: false, read: null });
   });
 });
 

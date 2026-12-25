@@ -3,7 +3,7 @@ import { z } from "zod";
 import { and, desc, eq, gte, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import { activityLog, agentConfigRevisions, agents, connectionGrants, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
 import { aiRuntimeConnectionBindingSchema, readProviderFailure, type AiLimitBlock } from "@paperclipai/shared";
-import { HttpError } from "../errors.js";
+import { HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "./system-recovery-state.js";
@@ -51,6 +51,8 @@ import { connectionRunUsage, readClaudeRunRateLimit, type ConnectionRunUsage, ty
  */
 
 type Agent = typeof agents.$inferSelect;
+/** What the chain reads of a role; the routes hold a wider shape of it than the row. */
+type ChainAgent = Pick<Agent, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig">;
 
 export const AI_FALLBACK_REVISION_SOURCE = "ai_fallback";
 /** Weekly limits reset within seven days; older evidence is ignored. */
@@ -263,7 +265,7 @@ type EngineSource = { adapterConfig: Record<string, unknown>; aiConnection: Reco
  * kept when it left the engine, or the last configuration revision a person
  * made on it. A revision whose values were redacted cannot be restored.
  */
-async function engineSource(db: Db, agent: Agent, chain: AiFallbackChain, engine: "claude" | "codex", onStepSettings: boolean): Promise<EngineSource | null> {
+async function engineSource(db: Db, agent: ChainAgent, chain: AiFallbackChain, engine: "claude" | "codex", onStepSettings: boolean): Promise<EngineSource | null> {
   const adapterType = engine === "claude" ? "claude_local" : "codex_local";
   // On a step that sets a model, an effort or an account, the current settings carry that step's values, not the agent's own.
   if (agent.adapterType === adapterType && !onStepSettings) {
@@ -289,10 +291,12 @@ async function engineSource(db: Db, agent: Agent, chain: AiFallbackChain, engine
   return null;
 }
 
-function describeStep(step: AiFallbackStep | undefined, index: number) {
+/** How a step is written where every member of the company reads it: never a person's own account by name, nor an address. */
+function describeStep(step: AiFallbackStep | undefined, index: number, personal = false) {
   if (!step) return "outside the chain";
+  if (personal && step.connectionId) return `Personal account (step ${index + 1})`;
   const details = [step.model, step.effort].filter((value): value is string => Boolean(value)).join(" ");
-  return step.label ?? `${step.engine === "codex" ? "Codex" : "Claude"}${details ? ` ${details}` : ""}` + ` (step ${index + 1})`;
+  return (step.label?.includes("@") ? undefined : step.label) ?? `${step.engine === "codex" ? "Codex" : "Claude"}${details ? ` ${details}` : ""}` + ` (step ${index + 1})`;
 }
 
 export type AiFallbackPlan = {
@@ -311,6 +315,8 @@ export type AiFallbackPlan = {
   usageState: Array<AiFallbackStepUsage | null>;
   /** STUDIO-0204: the account each step runs on, whose usage can be read; null when it cannot be told or used. */
   accounts: Array<StepAccount | null>;
+  /** STUDIO-0203: what the role is bound to on each step; null when the step's engine has no settings. */
+  bindings: Array<Record<string, unknown> | null>;
   /** STUDIO-0145: the agent's present settings are its own for its engine (not a step's model, effort or account). */
   ownSettingsCurrent: boolean;
 };
@@ -380,8 +386,8 @@ function currentStep(agent: Pick<Agent, "adapterType" | "adapterConfig" | "runti
   let candidates: number[];
   if (agent.adapterType === "codex_local") {
     const accounts = codexAccounts(chain);
-    // On one of the chain's shared OpenAI accounts, or else on the role's own sign-in.
-    const account = binding.mode === "shared" && typeof binding.connectionId === "string" && accounts.has(binding.connectionId)
+    // On one of the OpenAI accounts the chain names, or else on the role's own sign-in.
+    const account = (binding.mode === "shared" || binding.mode === "delegated") && typeof binding.connectionId === "string" && accounts.has(binding.connectionId)
       ? binding.connectionId : undefined;
     candidates = chain.steps.flatMap((step, index) => step.engine === "codex" && step.connectionId === account ? [index] : []);
   } else if (agent.adapterType === "claude_local") {
@@ -419,7 +425,7 @@ async function personOf(db: Db, agent: Agent, responsibleUserId: string | null |
  * an account this server has no record of, nothing is decided: `account` is then
  * the one the binding names, if any.
  */
-async function accountOfBinding(db: Db, agent: Agent, userId: string | null, engine: "claude" | "codex", model: unknown,
+async function accountOfBinding(db: Db, agent: ChainAgent, userId: string | null, engine: "claude" | "codex", model: unknown,
   binding: Record<string, unknown>): Promise<{ account: StepAccount | null; usable: boolean }> {
   const named = typeof binding.connectionId === "string" && typeof binding.grantId === "string"
     ? { connectionId: binding.connectionId, grantId: binding.grantId } : null;
@@ -440,10 +446,40 @@ async function accountOfBinding(db: Db, agent: Agent, userId: string | null, eng
   }
 }
 
-/** What the role is bound to on a step that names its account. */
-function namedBinding(step: AiFallbackStep): Record<string, unknown> {
-  return { provider: step.engine === "claude" ? "anthropic" : "openai", method: "subscription", mode: "shared",
+/** What the role is bound to on a step that names its account: a person's own account serves that person's runs only. */
+function namedBinding(step: AiFallbackStep, personal: boolean): Record<string, unknown> {
+  return { provider: step.engine === "claude" ? "anthropic" : "openai", method: "subscription", mode: personal ? "delegated" : "shared",
     connectionId: step.connectionId, grantId: step.grantId };
+}
+
+/** STUDIO-0203: the chain's accounts that belong to a person. Read from the account itself, never from what a screen sent. */
+async function personalGrants(db: Db, companyId: string, chain: Pick<AiFallbackChain, "steps">): Promise<Map<string, string | null>> {
+  const ids = [...new Set(chain.steps.flatMap(step => step.grantId ? [step.grantId] : []))];
+  if (!ids.length) return new Map();
+  const rows = await db.select({ id: connectionGrants.id, connectionId: connectionGrants.connectionId, owner: connectionGrants.subjectUserId }).from(connectionGrants)
+    .where(and(eq(connectionGrants.companyId, companyId), inArray(connectionGrants.id, ids), eq(connectionGrants.kind, "user")));
+  return new Map(rows.map(row => [`${row.connectionId}:${row.id}`, row.owner]));
+}
+
+/**
+ * STUDIO-0203: which of these accounts, one per step, are a person's own, the
+ * role's own sign-in included. The activity is read by the whole company: such
+ * an account's name, usage and return stay out of it.
+ */
+async function personalAccounts(db: Db, companyId: string, accounts: ReadonlyArray<StepAccount | null | undefined>): Promise<boolean[]> {
+  const personal = await personalGrants(db, companyId, { steps: accounts.flatMap(account => account ? [{ engine: "codex" as const, ...account }] : []) });
+  return accounts.map(account => account ? personal.has(`${account.connectionId}:${account.grantId}`) : false);
+}
+
+/**
+ * The account a step's record is about. The one the step names comes first: a
+ * plan made for another person holds none there, and that step is still a
+ * person's own.
+ */
+function writtenAccount(plan: AiFallbackPlan, index: number): StepAccount | null {
+  const step = plan.chain.steps[index];
+  return step?.connectionId && step.grantId
+    ? { connectionId: step.connectionId, grantId: step.grantId } : plan.accounts[index] ?? null;
 }
 
 /** The accounts among these limits that were revoked or removed: what stopped there holds nobody any more. */
@@ -494,7 +530,7 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date,
   if (current < 0 && !chain.pendingApply) return null;
   const ownSettingsCurrent = chain.pendingApply ? chain.pendingApply === "current" : !stepOverrides(chain.steps[current]);
   const claudeConnections = chain.steps.flatMap(step => step.engine === "claude" ? [step.connectionId] : []);
-  const [limits, claude, codex, runUsage, userId] = await Promise.all([
+  const [limits, claude, codex, runUsage, userId, personal] = await Promise.all([
     activeConnectionLimits(db, { companyId: agent.companyId, agentId: agent.id, now }),
     engineSource(db, agent, chain, "claude", !ownSettingsCurrent),
     chain.steps.some(step => step.engine === "codex") ? engineSource(db, agent, chain, "codex", !ownSettingsCurrent) : Promise.resolve(null),
@@ -505,16 +541,21 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date,
         return { of: () => null };
       }),
     personOf(db, agent, options.responsibleUserId),
+    personalGrants(db, agent.companyId, chain),
   ]);
   const last = chain.steps.length - 1;
   const sourceOf = (step: AiFallbackStep) => step.engine === "claude" ? claude : codex;
   const modelOf = (step: AiFallbackStep) => String(step.model ?? sourceOf(step)?.adapterConfig.model ?? "").toLowerCase();
   // STUDIO-0204: the account each step would run on. Steps on the same account share one answer.
-  const selections = new Map<string, ReturnType<typeof accountOfBinding>>();
-  const selected = await Promise.all(chain.steps.map((step) => {
+  const bindings = chain.steps.map((step) => {
     const source = sourceOf(step);
-    if (!source) return { account: null, usable: false };
-    const binding = step.connectionId ? namedBinding(step) : ownCodexConnection(source.aiConnection, chain);
+    if (!source) return null;
+    return step.connectionId ? namedBinding(step, personal.has(`${step.connectionId}:${step.grantId}`)) : ownCodexConnection(source.aiConnection, chain);
+  });
+  const selections = new Map<string, ReturnType<typeof accountOfBinding>>();
+  const selected = await Promise.all(chain.steps.map((step, index) => {
+    const binding = bindings[index];
+    if (!binding) return { account: null, usable: false };
     const key = `${step.engine}:${step.connectionId ?? "own"}:${step.grantId ?? ""}:${modelOf(step)}`;
     let selection = selections.get(key);
     if (!selection) selections.set(key, selection = accountOfBinding(db, agent, userId, step.engine, modelOf(step) || undefined, binding));
@@ -604,7 +645,7 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date,
     return resets.length ? new Date(Math.max(...resets)) : null;
   });
   const target = blockedUntil.findIndex(value => value === null);
-  return { chain, current, target: target >= 0 ? target : null, blockedUntil, sources: { claude, codex }, limits, usage, usageState, accounts, ownSettingsCurrent };
+  return { chain, current, target: target >= 0 ? target : null, blockedUntil, sources: { claude, codex }, limits, usage, usageState, accounts, bindings, ownSettingsCurrent };
 }
 
 export type AiFallbackUsageStep = {
@@ -616,6 +657,8 @@ export type AiFallbackUsageStep = {
   last: boolean;
   /** False for a Codex step on the role's own sign-in: its usage cannot be read. */
   readable: boolean;
+  /** STUDIO-0203: the role's own sign-in is one account set on the role, whoever a run is for. */
+  ownNamed?: boolean;
   read: null | {
     status: AccountUsageRead["status"];
     errorCode: string | null;
@@ -631,7 +674,8 @@ export type AiFallbackUsageStep = {
  * STUDIO-0142: what the last read of each step's account said, for the chain's
  * settings. Only the cache is consulted: showing the chain reads nothing.
  */
-export function describeAiFallbackUsage(agent: Pick<Agent, "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig">, now: Date): AiFallbackUsageStep[] {
+export function describeAiFallbackUsage(agent: Pick<Agent, "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig">, now: Date,
+  viewer: { ownAccount?: StepAccount | null; hidden?: ReadonlySet<string> } = {}): AiFallbackUsageStep[] {
   const chain = readAiFallbackChain(agent);
   if (!chain) return [];
   const current = currentStep(agent, chain);
@@ -643,9 +687,10 @@ export function describeAiFallbackUsage(agent: Pick<Agent, "companyId" | "adapte
   };
   const last = chain.steps.length - 1;
   return chain.steps.map((step, index): AiFallbackUsageStep => {
-    const account = readableAccount(step);
-    const base = { index, engine: step.engine, connectionId: account?.connectionId ?? null, grantId: account?.grantId ?? null, last: index === last };
-    if (!account) return { ...base, readable: false, read: null };
+    const named = readableAccount(step);
+    const account = named ?? viewer.ownAccount ?? null;
+    const base = { index, engine: step.engine, connectionId: named?.connectionId ?? null, grantId: named?.grantId ?? null, last: index === last };
+    if (!account || viewer.hidden?.has(`${account.connectionId}:${account.grantId}`)) return { ...base, readable: false, read: null };
     const read = cachedAccountUsage({ companyId: agent.companyId, ...account });
     if (!read) return { ...base, readable: true, read: null };
     const model = String(step.model ?? ownModel(step.engine) ?? "");
@@ -656,6 +701,75 @@ export function describeAiFallbackUsage(agent: Pick<Agent, "companyId" | "adapte
       windows: (judged?.windows ?? []).map(limit => ({ id: limit.id, label: limit.label, usedPercent: limit.usedPercent, resetsAt: limit.resetsAt })),
     } };
   });
+}
+
+/**
+ * STUDIO-0203: the same view for one person. The role's own sign-in shows the
+ * account it means for them; another person's account shows no usage.
+ */
+export async function describeAiFallbackUsageFor(db: Db, agent: ChainAgent, viewerId: string | null, now: Date): Promise<AiFallbackUsageStep[]> {
+  const chain = readAiFallbackChain(agent);
+  if (!chain) return [];
+  const personal = await personalGrants(db, agent.companyId, chain);
+  const hidden = new Set([...personal].flatMap(([key, owner]) => owner === viewerId ? [] : [key]));
+  let ownAccount: StepAccount | null = null, ownNamed = false;
+  if (chain.steps.some(step => step.engine === "codex" && !step.connectionId)) {
+    // The settings the plan of a run takes for this step.
+    const ownSettingsCurrent = chain.pendingApply ? chain.pendingApply === "current" : !stepOverrides(chain.steps[currentStep(agent, chain)]);
+    const source = await engineSource(db, agent, chain, "codex", !ownSettingsCurrent);
+    const binding = ownCodexConnection(source?.aiConnection ?? null, chain);
+    // Only the sign-in of the person who looks: a role bound to one account by name is not theirs to see here.
+    if (viewerId && binding.mode === "responsible_user") ownAccount = (await accountOfBinding(db, agent, viewerId, "codex", undefined, binding)).account;
+    ownNamed = typeof binding.connectionId === "string";
+  }
+  return describeAiFallbackUsage(agent, now, { ownAccount, hidden })
+    .map(step => step.engine === "codex" && !step.connectionId ? { ...step, ownNamed } : step);
+}
+
+/**
+ * STUDIO-0203: the one check of a chain a person or an agent sends. Each account
+ * must be a subscription they may use, shared or their own, and open to this
+ * role. An account already on the chain that they cannot see, such as another
+ * person's, stays as it is. `personalAdded`: a person's own account the stored
+ * chain did not have.
+ */
+export async function checkAiFallbackChain(db: Db, input: {
+  companyId: string; agentId: string; userId: string | null; value: unknown; stored?: unknown;
+}): Promise<{ chain: Pick<AiFallbackChain, "enabled" | "steps">; personalAdded: StepAccount[] }> {
+  const parsed = aiFallbackChainSchema.safeParse(input.value);
+  if (!parsed.success) {
+    const first = parsed.error.issues[0]?.message;
+    throw unprocessable(first && first !== "Required" ? `Invalid AI chain: ${first}` : "Invalid AI chain", { issues: parsed.error.issues });
+  }
+  const { enabled, steps } = parsed.data;
+  const keyOf = (step: AiFallbackStep) => `${step.engine}:${step.connectionId}:${step.grantId}`;
+  const before = aiFallbackChainSchema.safeParse(input.stored);
+  const kept = new Set(before.success ? before.data.steps.map(keyOf) : []);
+  const visible = steps.some(step => step.connectionId)
+    ? await aiConnectionService(db).list(input.companyId, input.userId ?? "", input.agentId) : [];
+  const personalAdded: StepAccount[] = [];
+  steps.forEach((step, index) => {
+    if (!step.connectionId || !step.grantId) return;
+    const [provider, kind, aKind] = step.engine === "claude" ? ["anthropic", "Claude account", "a Claude subscription"]
+      : ["openai", "OpenAI subscription", "an OpenAI subscription"];
+    const account = visible.find(entry => entry.id === step.connectionId && entry.grantId === step.grantId);
+    if (!account && kept.has(keyOf(step))) return;
+    if (!account || account.provider !== provider || account.method !== "subscription") {
+      throw unprocessable(`Step ${index + 1}: choose ${aKind} that you may use in this company`);
+    }
+    if (account.agentPermitted === false) {
+      throw unprocessable(`Step ${index + 1}: the ${kind} "${account.name}" is not permitted for this agent`);
+    }
+    if (account.ownership === "personal" && !kept.has(keyOf(step))) personalAdded.push({ connectionId: step.connectionId, grantId: step.grantId });
+  });
+  // The role's settings are read by the whole company: a person's own account is kept there without its name.
+  const personal = await personalGrants(db, input.companyId, { steps });
+  const nameless = steps.map((step) => {
+    if (!step.connectionId || !personal.has(`${step.connectionId}:${step.grantId}`)) return step;
+    const { label: _name, ...rest } = step;
+    return rest;
+  });
+  return { chain: { enabled, steps: nameless }, personalAdded };
 }
 
 /** STUDIO-0145: the step the agent's settings are on now, or -1; for the agent's chain view. */
@@ -689,20 +803,23 @@ export type AiChainNow = {
  * engine, account, model and effort, and whether the account is past its
  * included usage on paid credits. Reads the usage cache only: listing reads
  * nothing from a provider. One query for the account names of the whole list.
+ * STUDIO-0203: everyone who sees the list reads them, so a role on a person's
+ * own account says "Personal account" and nothing more.
  */
 export async function describeAiChainNow(
   db: Db, companyId: string, list: Array<Pick<Agent, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig">>, now: Date,
 ): Promise<Map<string, AiChainNow>> {
   const managed = list.filter(agent => agent.adapterType === "claude_local" || agent.adapterType === "codex_local");
   const ids = [...new Set(managed.flatMap((agent) => {
-    const id = record(record(agent.runtimeConfig).aiConnection).connectionId;
+    const id = record(record(agent.runtimeConfig).aiConnection).grantId;
     return typeof id === "string" ? [id] : [];
   }))];
-  const names = new Map<string, string>();
+  const accounts = new Map<string, { name: string; kind: string }>();
   if (ids.length) {
-    const rows = await db.select({ id: toolConnections.id, name: toolConnections.name }).from(toolConnections)
-      .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, ids)));
-    for (const row of rows) names.set(row.id, row.name);
+    const rows = await db.select({ id: connectionGrants.id, connectionId: toolConnections.id, name: toolConnections.name, kind: connectionGrants.kind }).from(connectionGrants)
+      .innerJoin(toolConnections, and(eq(toolConnections.companyId, connectionGrants.companyId), eq(toolConnections.id, connectionGrants.connectionId)))
+      .where(and(eq(connectionGrants.companyId, companyId), inArray(connectionGrants.id, ids)));
+    for (const row of rows) accounts.set(`${row.connectionId}:${row.id}`, row);
   }
   const result = new Map<string, AiChainNow>();
   for (const agent of managed) {
@@ -711,9 +828,11 @@ export async function describeAiChainNow(
     const connectionId = typeof binding.connectionId === "string" ? binding.connectionId : null;
     const grantId = typeof binding.grantId === "string" ? binding.grantId : null;
     const model = typeof config.model === "string" && config.model ? config.model : null;
-    const accountName = connectionId ? names.get(connectionId) ?? null : binding.mode === "responsible_user" ? "Own sign-in" : null;
+    const account = accounts.get(`${connectionId}:${grantId}`);
+    const accountName = connectionId ? account?.kind === "user" ? "Personal account" : publicAccountName(account)
+      : binding.mode === "responsible_user" ? "Own sign-in" : null;
     let paidCredits = false;
-    if (connectionId && grantId && binding.mode === "shared") {
+    if (connectionId && grantId) {
       const read = cachedAccountUsage({ companyId: agent.companyId, connectionId, grantId });
       paidCredits = accountUsageState(read, model ?? "", now).state === "paid_credits";
     }
@@ -832,6 +951,11 @@ export function earliestChainLimit(plan: AiFallbackPlan): { resetAt: Date; reset
   return { resetAt, resetReported: source?.resetReported ?? false, sourceRunId: source?.sourceRunId ?? null };
 }
 
+/** An account's name where people other than its owner read it: never a personal account's, nor one that looks like an address. */
+function publicAccountName(account: { name: string; kind: string } | undefined): string | null {
+  return account?.kind === "organization" && !account.name.includes("@") ? account.name : null;
+}
+
 /**
  * STUDIO-0204, for the person who looks at held work: the step expected back
  * first, its account by the name the company gave it, and when. Null unless
@@ -850,11 +974,11 @@ export async function aiFallbackLimitBlock(db: Db, agent: Pick<Agent, "companyId
     .innerJoin(toolConnections, and(eq(toolConnections.companyId, connectionGrants.companyId), eq(toolConnections.id, connectionGrants.connectionId)))
     .where(and(eq(connectionGrants.companyId, agent.companyId), eq(connectionGrants.id, account.grantId), eq(connectionGrants.connectionId, account.connectionId))).limit(1) : [];
   // The step's label is no way around it: the screen that saves the chain copies the account's name there.
-  const name = connection?.kind === "organization" ? connection.name : step.connectionId ? null : "Own sign-in";
+  const name = connection?.kind === "organization" || step.connectionId ? publicAccountName(connection) : "Own sign-in";
   // Reported by a stopped run, or by the read of a full account.
   const reported = earliest.resetReported || (plan.usage[index]?.limits ?? [])
     .some(limit => limit.resetsAt !== null && Date.parse(limit.resetsAt) === earliest.resetAt.getTime());
-  return { step: index + 1, engine: step.engine, accountName: name && !name.includes("@") ? name : null,
+  return { step: index + 1, engine: step.engine, accountName: name,
     resetAt: earliest.resetAt.toISOString(), resetReported: reported };
 }
 
@@ -879,20 +1003,25 @@ export async function applyAiFallbackStep(db: Db, agent: Agent, plan: AiFallback
     adapterConfig = { ...plan.sources.claude!.adapterConfig };
     if (step.model) adapterConfig.model = step.model;
     if (step.effort) adapterConfig.effort = step.effort;
-    runtimeConfig.aiConnection = namedBinding(step);
+    runtimeConfig.aiConnection = plan.bindings[target]!;
     adapterType = "claude_local";
   } else {
     const source = plan.sources.codex!;
     adapterConfig = { ...source.adapterConfig };
     if (step.model) adapterConfig.model = step.model;
     if (step.effort) { adapterConfig.modelReasoningEffort = step.effort; delete adapterConfig.reasoningEffort; }
-    runtimeConfig.aiConnection = step.connectionId && step.grantId ? namedBinding(step)
-      : ownCodexConnection(source.aiConnection, plan.chain);
+    runtimeConfig.aiConnection = plan.bindings[target]!;
     adapterType = "codex_local";
   }
   // Keep exactly what the agent ran on the engine it leaves, when those are its own settings (not a step's).
   if (plan.ownSettingsCurrent) {
     saved[leaving] = { adapterConfig: record(agent.adapterConfig), aiConnection: record(record(agent.runtimeConfig).aiConnection) };
+  }
+  // STUDIO-0203: reached from an older revision, the engine's own settings are kept from now on: while the role runs on
+  // a step's account, nothing else tells them from that account.
+  const reached = plan.sources[step.engine]!;
+  if (reached.origin === "revision" && !Object.keys(record(saved[step.engine])).length) {
+    saved[step.engine] = { adapterConfig: reached.adapterConfig, aiConnection: record(reached.aiConnection) };
   }
   // Compared by value: a stored config comes back with its keys in another order.
   const unchanged = adapterType === agent.adapterType && isDeepStrictEqual(adapterConfig, record(agent.adapterConfig))
@@ -921,6 +1050,7 @@ export async function applyAiFallbackStep(db: Db, agent: Agent, plan: AiFallback
   }
   const from = plan.chain.steps[plan.current];
   const blocked = plan.blockedUntil[plan.current];
+  const [fromPersonal, toPersonal] = await personalAccounts(db, agent.companyId, [writtenAccount(plan, plan.current), writtenAccount(plan, target)]);
   await logActivity(db, {
     companyId: agent.companyId, actorType: "system", actorId: "system", action: "agent.updated",
     entityType: "agent", entityId: agent.id, agentId: agent.id, runId: input.runId,
@@ -930,11 +1060,11 @@ export async function applyAiFallbackStep(db: Db, agent: Agent, plan: AiFallback
         kind: pending ? "apply" : target > plan.current ? "switch" : "return",
         agentName: agent.name,
         fromStep: plan.current + 1, toStep: target + 1,
-        from: describeStep(from, plan.current), to: describeStep(step, target),
-        fromResetAt: blocked instanceof Date ? blocked.toISOString() : null,
+        from: describeStep(from, plan.current, fromPersonal), to: describeStep(step, target, toPersonal),
+        fromResetAt: blocked instanceof Date && !fromPersonal ? blocked.toISOString() : null,
         // Arriving on the last step with included usage is silent: only paid credits are reported, by their own activity.
         lastStep: target === plan.chain.steps.length - 1,
-        usageState: plan.usageState[target] ?? null,
+        usageState: toPersonal ? null : plan.usageState[target] ?? null,
         recordedAt: input.now.toISOString(),
       },
     },
@@ -974,13 +1104,14 @@ export async function recordAiFallbackChainFull(db: Db, agent: Agent, plan: AiFa
     sql`${activityLog.details} -> 'aiFallback' ->> 'resetAt' = ${resetAt}`,
   )).limit(1);
   if (already) return;
+  const [personal] = await personalAccounts(db, agent.companyId, [writtenAccount(plan, plan.current)]);
   await logActivity(db, {
     companyId: agent.companyId, actorType: "system", actorId: "system", action: "agent.updated",
     entityType: "agent", entityId: agent.id, agentId: agent.id, runId: input.runId,
     details: {
       aiFallback: {
         kind: "chain_full", agentName: agent.name, fromStep: plan.current + 1,
-        from: describeStep(plan.chain.steps[plan.current], plan.current), resetAt, recordedAt: input.now.toISOString(),
+        from: describeStep(plan.chain.steps[plan.current], plan.current, personal), resetAt, recordedAt: input.now.toISOString(),
       },
     },
   }).catch((err: unknown) => logger.warn({ err, agentId: agent.id }, "failed to record the full AI fallback chain"));
@@ -1037,14 +1168,15 @@ async function writePaidCredits(db: Db, agent: Agent, plan: AiFallbackPlan, inpu
   else if (usage.state === "paid_credits") kind = episode.has("paid_credits") ? null : "paid_credits";
   else if (usage.state === "unknown") kind = episode.size > 0 ? null : "paid_credits_unknown";
   if (!kind) return null;
+  const [personal] = await personalAccounts(db, agent.companyId, [writtenAccount(plan, last)]);
   await logActivity(db, {
     companyId: agent.companyId, actorType: "system", actorId: "system", action: "agent.updated",
     entityType: "agent", entityId: agent.id, agentId: agent.id, runId: input.runId,
     details: {
       aiFallback: {
-        kind, agentName: agent.name, step: last + 1, stepLabel: describeStep(step, last), lastStep: true,
-        usageState: usage.state, model: String(step.model ?? plan.sources[step.engine]?.adapterConfig.model ?? "") || null,
-        includedAgainAt: usage.until, checkedAt: usage.checkedAt, errorCode: usage.errorCode,
+        kind, agentName: agent.name, step: last + 1, stepLabel: describeStep(step, last, personal), lastStep: true,
+        usageState: personal ? null : usage.state, model: String(step.model ?? plan.sources[step.engine]?.adapterConfig.model ?? "") || null,
+        includedAgainAt: personal ? null : usage.until, checkedAt: personal ? null : usage.checkedAt, errorCode: personal ? null : usage.errorCode,
         recordedAt: input.now.toISOString(),
       },
     },
@@ -1103,11 +1235,16 @@ async function writePaidCreditsRun(db: Db, agent: Agent, run: Pick<typeof heartb
   const index = chain && connectionId
     ? chain.steps.findIndex(step => step.engine === "claude" && step.connectionId === connectionId) : -1;
   const step = index >= 0 ? chain!.steps[index] : undefined;
-  // The account's name as the studio gave it ("Studio Anthropic"), never its id or address.
-  const [connection] = connectionId
-    ? await db.select({ name: toolConnections.name }).from(toolConnections)
-      .where(and(eq(toolConnections.companyId, agent.companyId), eq(toolConnections.id, connectionId))).limit(1)
+  // The account's name as the company gave it, never its id or address, nor the name of a person's own account.
+  const grantId = record(record(run.contextSnapshot).aiConnection).grantId;
+  const grants = connectionId
+    ? await db.select({ id: connectionGrants.id, name: toolConnections.name, kind: connectionGrants.kind }).from(toolConnections)
+      .leftJoin(connectionGrants, and(eq(connectionGrants.companyId, toolConnections.companyId), eq(connectionGrants.connectionId, toolConnections.id)))
+      .where(and(eq(toolConnections.companyId, agent.companyId), eq(toolConnections.id, connectionId)))
     : [];
+  const used = grants.find(row => row.id === grantId);
+  const personal = used ? used.kind === "user" : grants.some(row => row.kind === "user");
+  const connectionName = personal ? "Personal account" : publicAccountName(grants[0] && { name: grants[0].name, kind: "organization" });
   await logActivity(db, {
     companyId: agent.companyId, actorType: "system", actorId: "system", action: "agent.updated",
     entityType: "agent", entityId: agent.id, agentId: agent.id, runId: run.id,
@@ -1117,11 +1254,11 @@ async function writePaidCreditsRun(db: Db, agent: Agent, run: Pick<typeof heartb
         kind: "paid_credits_run", step: step ? index + 1 : null,
         model: String((step?.engine === "claude" ? step.model : undefined) ?? record(agent.adapterConfig).model ?? "") || null,
         lastStep: step ? index === chain!.steps.length - 1 : null, agentName: agent.name,
-        checkedAt: observedAt.toISOString(), errorCode: null, stepLabel: step ? describeStep(step, index) : null,
-        recordedAt: now.toISOString(), usageState: rateLimit.isUsingOverage === true ? "paid_credits" : "included",
-        includedAgainAt: rateLimit.resetsAt,
-        runId: run.id, connectionName: connection?.name ?? null, usingPaidCreditsAtEnd: rateLimit.isUsingOverage === true,
-        rateLimitType: rateLimit.rateLimitType, overageStatus: rateLimit.overageStatus,
+        checkedAt: personal ? null : observedAt.toISOString(), errorCode: null, stepLabel: step ? describeStep(step, index, personal) : null,
+        recordedAt: now.toISOString(), usageState: personal ? null : rateLimit.isUsingOverage === true ? "paid_credits" : "included",
+        includedAgainAt: personal ? null : rateLimit.resetsAt,
+        runId: run.id, connectionName, usingPaidCreditsAtEnd: personal ? null : rateLimit.isUsingOverage === true,
+        rateLimitType: personal ? null : rateLimit.rateLimitType, overageStatus: personal ? null : rateLimit.overageStatus,
       },
     },
   });

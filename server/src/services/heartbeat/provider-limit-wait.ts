@@ -58,6 +58,16 @@ export interface ProviderLimitWaitDependencies {
 /** How an SSH environment signs the harness in; null when no SSH environment applies. */
 export type SshAuthentication = "host" | "managed" | null;
 
+/**
+ * When a run held for a move of its role starts again: at once after the first
+ * move. STUDIO-0203: the runs of two people may want two different steps; moved
+ * again and again at the same pace, neither would ever start, so each further
+ * move spreads them a little more.
+ */
+export function moveRetryAt(run: Pick<HeartbeatRun, "scheduledRetryAttempt">, now: Date): Date {
+  return new Date(now.getTime() + 1000 + Math.floor(Math.random() * 2000 * Math.min(run.scheduledRetryAttempt ?? 0, 10)));
+}
+
 /** Holds new work while the agent's provider account is out of allowance. */
 export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependencies) {
   const {
@@ -74,6 +84,13 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     const now = new Date();
     const plan = await planAiFallback(db, agent, now, { responsibleUserId: run.responsibleUserId }).catch(() => null);
     if (plan) await paidCredits(run, agent, plan, now);
+  }
+
+  /** The role's step is a person's own account, not usable for this run, and the chain has another step for it. */
+  async function onAnotherPersonsAccount(run: HeartbeatRun, agent: Agent): Promise<boolean> {
+    if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode !== "delegated" || !agentFollowsChain(agent)) return false;
+    const plan = await planAiFallback(db, agent, new Date(), { readUsage: false, responsibleUserId: run.responsibleUserId }).catch(() => null);
+    return plan !== null && plan.blockedUntil[plan.current] === "unavailable" && plan.target !== null && plan.target !== plan.current;
   }
 
   /**
@@ -94,7 +111,12 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
   ): Promise<boolean> {
     if (options.resumingAdmittedRun) return false;
     if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
-    if (options.conversation || (run.invocationSource === "on_demand" && run.triggerDetail === "manual")) {
+    const manual = run.invocationSource === "on_demand" && run.triggerDetail === "manual";
+    if (!options.conversation && manual && await onAnotherPersonsAccount(run, agent)) {
+      // STUDIO-0203: the role is on a personal account this person cannot use: the run would fail before any work.
+      if (await moveAlongAiFallbackChain(run, agent, options, new Date()) === true) return true;
+    }
+    if (options.conversation || manual) {
       // These start whatever the chain says; on the last step they may still consume paid credits. Never delays them.
       void notePaidCredits(run, agent);
       return false;
@@ -214,7 +236,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         // this run plans again on the present settings instead of waiting for an account the role has left.
         if (await settingsChanged(agent)) {
           return holdRunUntil(run, agent, now, {
-            retryAt: new Date(now.getTime() + 1000), errorCode: "ai_fallback_move",
+            retryAt: moveRetryAt(run, now), errorCode: "ai_fallback_move",
             message: "This agent's AI settings changed while the work was starting. It starts again at once.",
             reason: "The agent's AI settings changed while the work was starting",
             result: {},
@@ -233,7 +255,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       const moved = { fromStep: plan.current + 1, toStep: plan.target + 1, engine: step.engine };
       // No reset time and no usage-limit code: this one-second wait is not a usage limit card.
       return holdRunUntil(run, agent, now, {
-        retryAt: new Date(now.getTime() + 1000), errorCode: "ai_fallback_move",
+        retryAt: moveRetryAt(run, now), errorCode: "ai_fallback_move",
         message: `Paperclip moved this agent to step ${moved.toStep} of its AI fallback chain (${step.engine}). This work starts again at once.`,
         reason: "Moved to the next step of the agent's AI fallback chain",
         result: { aiFallbackMove: moved },

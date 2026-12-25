@@ -11106,6 +11106,40 @@
       "rollback": "Revert the commits and rebuild. Retries already held keep their time; an aiLimitBlock already written is ignored.",
       "retireWhen": "With the chain itself (STUDIO-0138).",
       "recordNote": "Limits: a role without a chain and a connection pool keep their own rules; retries of the other lanes (transient failures, provider quota recovery) are not released; a success of one role does not lift a limit another role met; a membership change is seen by the pass of every 15 minutes, not at once; a role on an SSH host's own sign-in is not chosen by the chain. When no step has an account that can start a run, held work keeps its time. An account that reads full and without credits as the last step does not release held work, although new work still tries it, as before. An OpenAI account last read full, whose newer reads are refused, stays closed until its announced return on every step but the last, even if a run succeeded on it since. When a role is given a task's comment and the task's own role is woken while that call waits for an account, the call is dropped, as before: a mention does not start a role in this version, so this concerns a comment received before the task changed hands. A card addressed to a role that is not the task's, when every account of that role is out of allowance, is not kept waiting for the account: the wait is refused as a task given to someone else, and only the relaunch of unanswered questions applies. Both exist without this patch."
+    },
+    {
+      "id": "STUDIO-0203",
+      "title": "A role's AI chain can use every subscription its person may use",
+      "status": "proposed",
+      "problem": "A step of the chain could only name an account shared in the company. A person who added their own subscription did not find it in the list, and the server refused it.",
+      "reason": "Any account a person adds must be usable where they choose accounts, whether it is shared or their own.",
+      "observedOnUpstream": "The chain exists on this fork only.",
+      "owner": "studio",
+      "origin": "Studio fork only.",
+      "paths": [
+        "packages/shared/src/types/agent.ts",
+        "server/src/__tests__/ai-connections.test.ts",
+        "server/src/__tests__/ai-fallback-chain.test.ts",
+        "server/src/__tests__/held-account-recheck.test.ts",
+        "server/src/routes/agents.ts",
+        "server/src/services/ai-fallback-chain.ts",
+        "server/src/services/heartbeat.ts",
+        "server/src/services/heartbeat/provider-limit-wait.ts",
+        "ui/src/api/agents.ts",
+        "ui/src/components/ai-connections/AiFallbackChainField.test.tsx",
+        "ui/src/components/ai-connections/AiFallbackChainField.tsx"
+      ],
+      "commits": [
+        "20bcc8ad23dcefebd7cb90b33f9914910ad27463",
+        "85587a01ffdaa1024030beeff70b867cbfdae5c1",
+        "dd096af204451392d43314820824316bcf785977",
+        "2d692fc32396d5d1b47e02107922f3047219cbb4"
+      ],
+      "validation": "On Windows, on 2026-12-25: the server and screen type checks pass. held-account-recheck (26) and the tests of the chain, its reads and its usage pass with a real test database, 85 in all. ai-connections: 194 green, 6 red, the same 6 as without this patch. The whole screen suite passes (8136 tests). The whole server suite was run on the head of STUDIO-0203, which holds the three patches: 42126 tests green, 2736 red, 697 skipped. Every red file was run again on the commit before the three patches; no test is red only with them. The reds are of this machine (symbolic links, git on temporary paths, process signals, SSH workspaces). Never run: the browser tests, any test on Linux, any trial on a running installation.",
+      "migration": "None. A chain saved with a personal account keeps the same shape; the role's binding uses the existing delegated mode.",
+      "rollback": "Take personal accounts out of the chains first and make sure no role is still bound to one: a role keeps its binding (mode delegated) after its step is removed when no other step can be used. Then revert the commits and rebuild. The version before binds every named step as shared, so it cannot use a personal one.",
+      "retireWhen": "With the chain itself (STUDIO-0138).",
+      "recordNote": "Needs STUDIO-0204. Limits: a conversation turn started by another person while the role is on a personal account still fails at its start; another administrator who changes the model by hand while the role is on someone's personal account is refused, as before; the two routes that create a role store a chain without this check; a personal step is saved without its account's name, which only its owner sees; the agents list still says when a role on a personal account runs on paid credits. A run's own detail still holds the name of the account it used, a held task still gives the return time of a personal account without its name, and a member refused an account is told its name."
     }
   ]
 }

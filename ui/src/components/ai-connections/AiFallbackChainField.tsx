@@ -7,6 +7,7 @@ import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { setupEfforts } from "@/lib/agent-setup-fields";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
+import { personalAiDefault } from "./model";
 
 /**
  * STUDIO-0138, reworked by STUDIO-0145 as the role's "AI chain": an ordered
@@ -46,6 +47,13 @@ function stepKey(step: AiFallbackStepValue) {
   return `${step.engine}:${step.connectionId ?? OWN}:${step.model ?? ""}:${step.effort ?? ""}`;
 }
 
+/** The server keeps a step's label up to 80 characters; a connection's name may be longer. */
+function stepLabel({ name, ownership }: { name: string; ownership?: string }) {
+  // The role's settings are read by the whole company: a person's own account is not named there.
+  if (ownership === "personal") return undefined;
+  return name.slice(0, 80).trim();
+}
+
 function clock(iso: string) {
   const date = new Date(iso);
   return Number.isFinite(date.getTime()) ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : iso;
@@ -59,13 +67,12 @@ const STATE_WORDS: Record<string, string> = {
 };
 
 /** STUDIO-0142/0145: what the last read of the step's account said, from the server's cache. */
-function StepUsage({ step, usage }: { step: AiFallbackStepValue; usage: UsageStep | undefined }) {
-  if (step.engine === "codex" && !step.connectionId) {
-    return <p className="text-xs text-muted-foreground">
-      Usage of this account cannot be read: the role moves down when a run stops on a limit and back up after the provider's reset
-    </p>;
-  }
+function StepUsage({ step, usage, ownIsNamed }: { step: AiFallbackStepValue; usage: UsageStep | undefined; ownIsNamed: boolean }) {
   const read = usage?.read;
+  if (!read && step.engine === "codex" && !step.connectionId) {
+    if (ownIsNamed) return <p className="text-xs text-muted-foreground">Uses the account set on the role itself. Its usage is not shown here.</p>;
+    return <p className="text-xs text-muted-foreground">Each run uses the default account of the person it is for. Usage of yours not read yet.</p>;
+  }
   if (!read) return <p className="text-xs text-muted-foreground">Usage not read yet.</p>;
   if (read.status !== "ok" || read.state === null) {
     return <p className="text-xs text-muted-foreground">
@@ -142,10 +149,28 @@ export function AiFallbackChainField({ companyId, agentId, runtimeConfig, readOn
     enabled: engines.has("codex"),
   });
 
-  const shared = (provider: "anthropic" | "openai") => (accounts.data?.connections ?? []).filter(account =>
-    account.provider === provider && account.method === "subscription" && account.ownership === "shared" && account.agentPermitted !== false);
-  const claudeAccounts = shared("anthropic");
-  const openaiAccounts = shared("openai");
+  // STUDIO-0203: every subscription this person may use and that is open to the role, shared ones first.
+  const usable = (provider: "anthropic" | "openai") => (accounts.data?.connections ?? []).filter(account =>
+    account.provider === provider && account.method === "subscription" && account.agentPermitted !== false)
+    .sort((a, b) => Number(a.ownership === "personal") - Number(b.ownership === "personal"));
+  const claudeAccounts = usable("anthropic");
+  const openaiAccounts = usable("openai");
+  const ownDefault = accounts.data
+    ? personalAiDefault(accounts.data.connections, { companyId, provider: "openai" }, accounts.data.currentUserId) : undefined;
+
+  // As on the server: the role's own OpenAI account, unless that is one of the chain's. When set, every run uses it, whoever it is for.
+  const codexIds = new Set(draft.steps.flatMap(step => step.engine === "codex" && step.connectionId ? [step.connectionId] : []));
+  const fallback = record(record(runtimeConfig).aiFallback);
+  const present = record(record(runtimeConfig).aiConnection);
+  const kept = record(record(record(fallback.saved).codex).aiConnection);
+  // On a step's account the present settings are that step's: the role's own are the ones kept aside.
+  const onStep = fallback.pendingApply ? fallback.pendingApply === "saved"
+    : stored.steps.some(step => step.engine === "codex" && step.connectionId !== undefined && step.connectionId === present.connectionId);
+  const ownBinding = (onStep && Object.keys(kept).length ? [kept] : [present, kept])
+    .find(binding => binding.provider === "openai" && !(typeof binding.connectionId === "string" && codexIds.has(binding.connectionId)));
+  // The server also knows an account the role had in an older revision. A chain not saved yet has only what is here.
+  const ownIsNamed = (usage.data?.steps ?? []).find(step => step.engine === "codex" && !step.connectionId)?.ownNamed
+    ?? typeof ownBinding?.connectionId === "string";
 
   const save = useMutation({
     mutationFn: (chain: AiFallbackChainValue) => agentsApi.update(agentId, {
@@ -157,6 +182,7 @@ export function AiFallbackChainField({ companyId, agentId, runtimeConfig, readOn
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) }),
+        queryClient.invalidateQueries({ queryKey: ["agents", companyId, agentId, "ai-fallback-usage"] }),
       ]);
     },
     onError: (err: unknown) => setError(err instanceof Error ? err.message : "The AI chain could not be saved."),
@@ -177,13 +203,13 @@ export function AiFallbackChainField({ companyId, agentId, runtimeConfig, readOn
   const chooseEngine = (index: number, engine: Engine) => {
     if (engine === "codex") return setStep(index, { engine: "codex" });
     const account = claudeAccounts[0];
-    if (account) setStep(index, { engine: "claude", connectionId: account.id, grantId: account.grantId, label: account.name });
+    if (account) setStep(index, { engine: "claude", connectionId: account.id, grantId: account.grantId, label: stepLabel(account) });
   };
   const chooseAccount = (index: number, step: AiFallbackStepValue, choice: string) => {
     const { connectionId: _c, grantId: _g, label: _l, ...rest } = step;
     if (step.engine === "codex" && choice === OWN) return setStep(index, { ...rest, engine: "codex" });
     const account = (step.engine === "claude" ? claudeAccounts : openaiAccounts).find(item => `${item.id}:${item.grantId}` === choice);
-    if (account) setStep(index, { ...rest, engine: step.engine, connectionId: account.id, grantId: account.grantId, label: account.name } as AiFallbackStepValue);
+    if (account) setStep(index, { ...rest, engine: step.engine, connectionId: account.id, grantId: account.grantId, label: stepLabel(account) } as AiFallbackStepValue);
   };
   const setField = (index: number, step: AiFallbackStepValue, field: "model" | "effort", value: string) => {
     const next = { ...step } as Record<string, unknown>;
@@ -195,9 +221,9 @@ export function AiFallbackChainField({ companyId, agentId, runtimeConfig, readOn
   const addStep = () => {
     const used = new Set(draft.steps.map(stepKey));
     const candidates: AiFallbackStepValue[] = [
-      ...claudeAccounts.map(account => ({ engine: "claude" as const, connectionId: account.id, grantId: account.grantId, label: account.name })),
+      ...claudeAccounts.map(account => ({ engine: "claude" as const, connectionId: account.id, grantId: account.grantId, label: stepLabel(account) })),
       { engine: "codex" },
-      ...openaiAccounts.map(account => ({ engine: "codex" as const, connectionId: account.id, grantId: account.grantId, label: account.name })),
+      ...openaiAccounts.map(account => ({ engine: "codex" as const, connectionId: account.id, grantId: account.grantId, label: stepLabel(account) })),
     ];
     const next = candidates.find(step => !used.has(stepKey(step))) ?? candidates[0];
     if (next) update({ steps: [...draft.steps, next] });
@@ -218,9 +244,9 @@ export function AiFallbackChainField({ companyId, agentId, runtimeConfig, readOn
   const runsNow = (index: number, step: AiFallbackStepValue) =>
     stored.enabled && usage.data?.current === index && savedKeys[index] === stepKey(step) && !usage.data?.pending;
   const usageOf = (step: AiFallbackStepValue, index: number) => {
-    if (!step.connectionId) return undefined;
     const steps = usage.data?.steps ?? [];
-    const same = (entry: UsageStep) => entry.connectionId === step.connectionId && entry.grantId === step.grantId;
+    const same = (entry: UsageStep) => entry.connectionId === (step.connectionId ?? null) && entry.grantId === (step.grantId ?? null)
+      && (entry.engine ?? step.engine) === step.engine;
     return steps.find(entry => entry.index === index && same(entry)) ?? steps.find(same);
   };
   const modelOptions = (engine: Engine) => (engine === "claude" ? claudeModels.data : codexModels.data) ?? [];
@@ -281,9 +307,9 @@ export function AiFallbackChainField({ companyId, agentId, runtimeConfig, readOn
                   <span>Account</span>
                   <select id={`${fieldId}-account`} aria-label={`Account of step ${index + 1}`} className={selectClass} value={accountChoice} disabled={readOnly}
                     onChange={event => chooseAccount(index, step, event.target.value)}>
-                    {!accountKnown && <option value={accountChoice}>{step.label ?? "Unavailable account"}</option>}
-                    {step.engine === "codex" && <option value={OWN}>Own sign-in (responsible user)</option>}
-                    {accountList.map(item => <option key={`${item.id}:${item.grantId}`} value={`${item.id}:${item.grantId}`}>{item.name}</option>)}
+                    {!accountKnown && <option value={accountChoice}>{step.label ?? "An account you cannot see"}</option>}
+                    {step.engine === "codex" && <option value={OWN}>{ownIsNamed ? "Account set on the role" : `Own sign-in (responsible user)${ownDefault ? ` · yours: ${ownDefault.name}` : ""}`}</option>}
+                    {accountList.map(item => <option key={`${item.id}:${item.grantId}`} value={`${item.id}:${item.grantId}`}>{`${item.name} · ${item.ownership === "personal" ? "Personal" : "Shared"}`}</option>)}
                   </select>
                 </label>
                 <label className="min-w-0 space-y-0.5 text-[11px] text-muted-foreground" htmlFor={`${fieldId}-model`}>
@@ -305,7 +331,7 @@ export function AiFallbackChainField({ companyId, agentId, runtimeConfig, readOn
                   </select>
                 </label>
               </div>
-              <StepUsage step={step} usage={stepUsage} />
+              <StepUsage step={step} usage={stepUsage} ownIsNamed={ownIsNamed} />
               {index === last && draft.steps.length > 1 && (
                 <p className="text-xs text-muted-foreground">After its included usage: paid credits · urgent Discord alert</p>
               )}

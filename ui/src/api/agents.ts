@@ -120,6 +120,8 @@ export interface AiFallbackUsageView {
     grantId: string | null;
     last: boolean;
     readable?: boolean;
+    /** The role's own sign-in is one account set on the role, whoever a run is for. */
+    ownNamed?: boolean;
     read: null | {
       status: "ok" | "unsupported" | "unavailable" | "error";
       errorCode: string | null;

@@ -131,7 +131,7 @@ export interface Agent {
 /** STUDIO-0145: "engine · account · model · effort" of a role, and whether it now consumes paid credits. */
 export interface AgentAiChainNow {
   engine: "claude" | "codex";
-  /** The account's name, "Own sign-in" for the responsible user's, or null when it has none. */
+  /** A shared account's name, "Personal account" for a person's own, "Own sign-in" for the responsible user's, or null when it has none to show. */
   accountName: string | null;
   model: string | null;
   effort: string | null;
