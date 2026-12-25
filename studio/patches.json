@@ -11040,7 +11040,7 @@
         "999352227f29a342edec5d64a28011cc3b27fb7d",
         "1f747a918d76ec36797e0c83c8b5585f8084c8b2"
       ],
-      "validation": "Not validated yet: no type check and no database test was run. Only the pure logic was run, with plain Node and stubbed imports: the tests of ai-fallback-run-usage (9), parse (75) and parse.rate-limit (9) pass. The new tests of ai-fallback-chain and of execute.auth-classification were never run.",
+      "validation": "On Windows, on 2026-12-25: the type check passes for every package but packages/db, whose migration check fails the same way without this patch. The tests of the chain and of the run usage (50) and of the Claude refusals (185) pass on this branch. The whole server suite was run on the head of STUDIO-0203, which holds the three patches: 42126 tests green, 2736 red, 697 skipped. Every red file was run again on the commit before the three patches; no test is red only with them. The reds are of this machine (symbolic links, git on temporary paths, process signals, SSH workspaces). Never run: the browser tests, any test on Linux, any trial on a running installation.",
       "migration": "None. The claudeRateLimit of a run's result, an existing JSON column, gains an optional model.",
       "rollback": "Revert the commits and rebuild. A model already written is ignored.",
       "retireWhen": "With the chain itself (STUDIO-0138), or when the official version judges an account per model and per present default.",
