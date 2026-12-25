@@ -54,6 +54,8 @@ const EPISODE_ROWS = 50;
 /** STUDIO-0201: how long a last step that keeps stopping although it reads as having credits is left, at first and at most. */
 const CREDITS_RETRY_MS = 15 * 60_000;
 const CREDITS_RETRY_MAX_MS = 2 * 60 * 60_000;
+/** Runs of one role that stop within this time of each other stopped together: one attempt, not several. */
+const SAME_STOP_MS = 60_000;
 /** The last one is what runs before STUDIO-0201 kept for an organisation's spend limit; their wording decides. */
 const LIMIT_ERROR_CODES = ["provider_quota", "native_provider_usage_limit", "claude_transient_upstream"];
 const LIMIT_CATEGORIES = ["quota_exhausted", "rate_limit"];
@@ -433,8 +435,10 @@ function onAccount(limit: ConnectionLimit, account: OwnAccount) {
  */
 function creditsReopen(read: AccountUsageRead | null, model: string, now: Date, hits: ConnectionLimit[]): boolean {
   if (!read || !hits.length || accountUsageState(read, model, now).state !== "paid_credits") return false;
-  const wait = hits.length < 2 ? 0 : Math.min(CREDITS_RETRY_MS * 2 ** (hits.length - 2), CREDITS_RETRY_MAX_MS);
-  return Date.parse(read.checkedAt) > Math.max(...hits.map(hit => hit.observedAt.getTime())) + wait;
+  const stops = hits.map(hit => hit.observedAt.getTime()).sort((a, b) => a - b);
+  const attempts = stops.filter((at, index) => index === 0 || at - stops[index - 1]! > SAME_STOP_MS).length;
+  const wait = attempts < 2 ? 0 : Math.min(CREDITS_RETRY_MS * 2 ** (attempts - 2), CREDITS_RETRY_MAX_MS);
+  return Date.parse(read.checkedAt) > stops.at(-1)! + wait;
 }
 
 function latestReset(hits: ConnectionLimit[]): Date | null {

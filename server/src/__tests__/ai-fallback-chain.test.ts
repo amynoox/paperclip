@@ -1031,6 +1031,10 @@ describePostgres("AI fallback chain", () => {
       await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 40 * 60_000) })
         .where(and(eq(heartbeatRuns.agentId, f.agentId), sql`${heartbeatRuns.id} <> ${again.id}`));
       expect(await target()).toBe(2);
+      // Three runs that stopped together are one attempt: credits added since open the step at once.
+      const g = await seed(ultra);
+      for (const minutes of [2, 2.2, 2.4]) await limitRun(g, { provider: "anthropic", connectionId: C3, grantId: G3 }, "You've hit your weekly limit", 48, minutes);
+      expect((await planAiFallback(db, await agentOf(g.agentId), new Date()))!.target).toBe(2);
     }, 60_000);
 
     it("comes back to step 1 as soon as its account reads under its limits, without waiting for the announced reset", async () => {
