@@ -30,6 +30,8 @@ const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 vi.mock("../telemetry.ts", () => ({ getTelemetryClient: () => mockTelemetryClient }));
 
 import { heartbeatService } from "../services/heartbeat.ts";
+import { activeRunExecutions } from "../services/live-run-executions.js";
+import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import {
   ISSUE_TERMINAL_MIN_RUN_AGE_MS,
@@ -250,6 +252,26 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     expect(afterExecutor.issueIds).toEqual(status === "done" ? [] : [issueId]);
     const [row] = await db.select({ executionRunId: issues.executionRunId }).from(issues).where(eq(issues.id, issueId));
     expect(row.executionRunId).toBeNull();
+  });
+
+  // STUDIO-0206: the retry of a failed run is refused once the task's lock is gone, and nothing starts the task again.
+  it("the ownership pass keeps the lock of a run this server still settles, and clears it once the run is settled", async () => {
+    const { companyId, agentId, failedRunId } = await seed();
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Retry not planned yet", status: "in_progress", priority: "high",
+      assigneeAgentId: agentId, checkoutRunId: failedRunId, executionRunId: failedRunId, executionLockedAt: new Date() });
+    const lock = async () => (await db.select({ checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId })
+      .from(issues).where(eq(issues.id, issueId)))[0];
+    activeRunExecutions.add(failedRunId);
+    try {
+      const report = await runOwnershipReconciliationPass(db, { state: createOwnershipReportState() });
+      expect(await lock()).toEqual({ checkoutRunId: failedRunId, executionRunId: failedRunId });
+      expect(report.settleWatch).toBeGreaterThan(0);
+    } finally {
+      activeRunExecutions.delete(failedRunId);
+    }
+    await runOwnershipReconciliationPass(db, { state: createOwnershipReportState() });
+    expect(await lock()).toEqual({ checkoutRunId: null, executionRunId: null });
   });
 
   it("does not clear locks while the referenced run is still running", async () => {
