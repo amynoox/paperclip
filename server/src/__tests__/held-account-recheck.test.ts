@@ -578,7 +578,8 @@ describePostgres("held work when an AI account changes", () => {
     expect(await applyAiFallbackStep(db, await f.agentOf(agentId), onto, { runId: null, now })).toBe(true);
     const agent = await f.agentOf(agentId), on = { ...onto, current: 1 };
     expect(await recordAiFallbackPaidCredits(db, agent, on, { runId: null as never, now })).toBe("paid_credits");
-    await recordAiFallbackChainFull(db, agent, { ...on, target: null }, { runId: null as never, resetAt: now, now });
+    // A run for another person: their plan holds no account for this step.
+    await recordAiFallbackChainFull(db, agent, { ...on, target: null, accounts: [on.accounts[0]!, null] }, { runId: null as never, resetAt: now, now });
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId, status: "succeeded", finishedAt: now, invocationSource: "on_demand",
       contextSnapshot: { aiConnection: { provider: "anthropic", ...f.after } }, resultJson: { claudeRateLimit: { status: "allowed", isUsingOverage: true, overageSeen: true, rateLimitType: "five_hour", overageStatus: "allowed", resetsAt: now.toISOString() } } }).returning();
     expect(await recordPaidCreditsRun(db, agent, run!, now)).toBe(true);

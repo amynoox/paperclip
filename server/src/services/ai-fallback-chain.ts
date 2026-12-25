@@ -471,6 +471,17 @@ async function personalAccounts(db: Db, companyId: string, accounts: ReadonlyArr
   return accounts.map(account => account ? personal.has(`${account.connectionId}:${account.grantId}`) : false);
 }
 
+/**
+ * The account a step's record is about. The one the step names comes first: a
+ * plan made for another person holds none there, and that step is still a
+ * person's own.
+ */
+function writtenAccount(plan: AiFallbackPlan, index: number): StepAccount | null {
+  const step = plan.chain.steps[index];
+  return step?.connectionId && step.grantId
+    ? { connectionId: step.connectionId, grantId: step.grantId } : plan.accounts[index] ?? null;
+}
+
 /** The accounts among these limits that were revoked or removed: what stopped there holds nobody any more. */
 async function endedGrants(db: Db, companyId: string, limits: ConnectionLimit[]): Promise<Set<string>> {
   const ids = [...new Set(limits.flatMap(limit => limit.grantId ? [limit.grantId] : []))];
@@ -1039,7 +1050,7 @@ export async function applyAiFallbackStep(db: Db, agent: Agent, plan: AiFallback
   }
   const from = plan.chain.steps[plan.current];
   const blocked = plan.blockedUntil[plan.current];
-  const [fromPersonal, toPersonal] = await personalAccounts(db, agent.companyId, [plan.accounts[plan.current], plan.accounts[target]]);
+  const [fromPersonal, toPersonal] = await personalAccounts(db, agent.companyId, [writtenAccount(plan, plan.current), writtenAccount(plan, target)]);
   await logActivity(db, {
     companyId: agent.companyId, actorType: "system", actorId: "system", action: "agent.updated",
     entityType: "agent", entityId: agent.id, agentId: agent.id, runId: input.runId,
@@ -1093,7 +1104,7 @@ export async function recordAiFallbackChainFull(db: Db, agent: Agent, plan: AiFa
     sql`${activityLog.details} -> 'aiFallback' ->> 'resetAt' = ${resetAt}`,
   )).limit(1);
   if (already) return;
-  const [personal] = await personalAccounts(db, agent.companyId, [plan.accounts[plan.current]]);
+  const [personal] = await personalAccounts(db, agent.companyId, [writtenAccount(plan, plan.current)]);
   await logActivity(db, {
     companyId: agent.companyId, actorType: "system", actorId: "system", action: "agent.updated",
     entityType: "agent", entityId: agent.id, agentId: agent.id, runId: input.runId,
@@ -1157,7 +1168,7 @@ async function writePaidCredits(db: Db, agent: Agent, plan: AiFallbackPlan, inpu
   else if (usage.state === "paid_credits") kind = episode.has("paid_credits") ? null : "paid_credits";
   else if (usage.state === "unknown") kind = episode.size > 0 ? null : "paid_credits_unknown";
   if (!kind) return null;
-  const [personal] = await personalAccounts(db, agent.companyId, [plan.accounts[last]]);
+  const [personal] = await personalAccounts(db, agent.companyId, [writtenAccount(plan, last)]);
   await logActivity(db, {
     companyId: agent.companyId, actorType: "system", actorId: "system", action: "agent.updated",
     entityType: "agent", entityId: agent.id, agentId: agent.id, runId: input.runId,
