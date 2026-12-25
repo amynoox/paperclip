@@ -101,6 +101,7 @@ import {
   workspaceBusyWaitKey,
   type WorkspaceBusyWait,
   isNonAssigneeWorkspaceBusyRetry,
+  withAdmittedNonAssigneeWake,
   isResolvedInteractionContinuationWakeContext,
   isPreparationWaitRetryReason,
 } from "../../modules/run-dispatch/index.js";
@@ -728,7 +729,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ? resolveCodexTransientFallbackMode(nextAttempt)
         : null;
     let transientRetryNotBefore = transientRecovery?.retryNotBefore ?? null;
-    const contextSnapshot = parseObject(run.contextSnapshot);
+    const contextSnapshot = withAdmittedNonAssigneeWake(retryReason, parseObject(run.contextSnapshot), run.runnerProfileJson);
     // A retry inherits the durable authorization scope of its source run. Do
     // not promote an untrusted or legacy contextSnapshot.issueId into a new
     // issue binding: that could either violate the FK or misclassify history.
