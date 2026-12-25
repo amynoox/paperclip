@@ -21,6 +21,7 @@ import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
+import { agentFollowsChain } from "./ai-fallback-chain.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
 import { nativeRecoveryNoticeWork } from "./native-runtime/native-recovery-notice-work.js";
 import { nativeRunProjectionWork } from "./native-runtime/native-run-projection-work.js";
@@ -2417,6 +2418,7 @@ export function heartbeatService(
         ? await db.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
           .from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, dispatchIssueId))).then(rows => rows[0] ?? null)
         : null;
+      const limitCheckedFor = run.responsibleUserId;
       if (await deferRunForProviderLimit(run, agent, {
         resumingAdmittedRun: !!runOptions.nativeLeaseOwner,
         conversation: isConversation(conversationIdentity),
@@ -2974,7 +2976,10 @@ export function heartbeatService(
       });
       // A task that names its own environment left the usage-limit check
       // undecided before workspace preparation. Its account is known now.
-      if (taskEnvironmentId && !routerHasPersistedInput && await deferRunForProviderLimit(run, agent, {
+      // STUDIO-0203: work that goes on for another person than the check was made for is judged for that
+      // person: the role may be on an account only the first one can use.
+      const forAnotherPerson = run.responsibleUserId !== limitCheckedFor && !isConversation(conversationIdentity) && agentFollowsChain(agent);
+      if ((taskEnvironmentId || forAnotherPerson) && !routerHasPersistedInput && await deferRunForProviderLimit(run, agent, {
         resumingAdmittedRun: !!runOptions.nativeLeaseOwner,
         conversation: isConversation(conversationIdentity),
         sshAuthentication,

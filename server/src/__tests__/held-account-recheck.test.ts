@@ -2,14 +2,14 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns,
+  activityLog, agentConfigRevisions, agents, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns,
   toolApplications, toolConnectionInstalls, toolConnections,
 } from "@paperclipai/db";
 import { aiConnectionService } from "../services/ai-connections.js";
-import { planAiFallback } from "../services/ai-fallback-chain.js";
+import { aiFallbackLimitBlock, applyAiFallbackStep, describeAiFallbackUsageFor, planAiFallback } from "../services/ai-fallback-chain.js";
 import { forgetAccountUsage, readAccountUsage, setAiFallbackUsageProbeForTests } from "../services/ai-fallback-usage.js";
 import { recheckHeldAccounts, standingAiLimit } from "../services/heartbeat/held-account-recheck.js";
-import { createProviderLimitWait, releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
+import { createProviderLimitWait, moveRetryAt, releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 /**
@@ -296,6 +296,41 @@ describePostgres("held work when an AI account changes", () => {
     expect((await f.runOf(waiting.id)).contextSnapshot).not.toHaveProperty("aiLimitBlock");
   }, 60_000);
 
+  it("STUDIO-0203: moves a role onto a person's own account, for that person's runs only", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    const steps = [{ engine: "codex", ...f.after, label: "Mine" }, { engine: "codex", ...f.shared }, { engine: "codex" }];
+    await db.update(agents).set({ runtimeConfig: { aiConnection: OWN, aiFallback: { enabled: true, steps } } }).where(eq(agents.id, agentId));
+    usage.set(f.shared.connectionId, { used: 10 });
+    const planFor = async (responsibleUserId: string) => (await planAiFallback(db, await f.agentOf(agentId), new Date(), { responsibleUserId }))!;
+    // 203.4: bound as that person's account, whatever the chain that was sent says.
+    const plan = await planFor(f.userId);
+    expect(plan).toMatchObject({ current: 2, target: 0 });
+    expect(await applyAiFallbackStep(db, await f.agentOf(agentId), plan, { runId: null, now: new Date() })).toBe(true);
+    expect((await f.agentOf(agentId)).runtimeConfig.aiConnection).toEqual({ provider: "openai", method: "subscription", mode: "delegated", ...f.after });
+    expect(await planFor(f.userId)).toMatchObject({ current: 0, target: 0 });
+    // 203.6: for another person the step is passed over; a run they start by hand moves the role instead of failing.
+    const other = `other-${f.companyId}`;
+    await db.insert(authUsers).values({ id: other, name: "Other", email: `${other}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalId: other, principalType: "user", status: "active", membershipRole: "member" });
+    expect(await planFor(other)).toMatchObject({ current: 0, target: 1 });
+    const [manual] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId, responsibleUserId: other, invocationSource: "on_demand", triggerDetail: "manual",
+      status: "scheduled_retry", contextSnapshot: {} }).returning();
+    expect(await f.starts(manual!.id)).toBe(false);
+    expect((await f.agentOf(agentId)).runtimeConfig.aiConnection).toMatchObject({ mode: "shared", ...f.shared });
+  }, 60_000);
+
+  it("203.9 closes both steps when the default account is also a named step, with one read", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    const steps = [{ engine: "codex", ...f.before }, { engine: "codex" }, { engine: "codex", ...f.shared }];
+    await db.update(agents).set({ runtimeConfig: { aiConnection: OWN, aiFallback: { enabled: true, steps } } }).where(eq(agents.id, agentId));
+    const plan = await planAiFallback(db, await f.agentOf(agentId), new Date(), { responsibleUserId: f.userId });
+    expect(plan!.blockedUntil.slice(0, 2)).toEqual([expect.any(Date), expect.any(Date)]);
+    expect(plan!.accounts.slice(0, 2)).toEqual([f.before, f.before]);
+    expect(reads.filter(id => id === f.before.connectionId)).toHaveLength(1);
+  }, 60_000);
+
   it("judges held work and its start alike when the newest read was refused", async () => {
     const f = await seed();
     const agentId = await f.role();
@@ -316,6 +351,53 @@ describePostgres("held work when an AI account changes", () => {
       await f.choose(f.after);
       expect(await planAiFallback(db, await f.agentOf(agentId), new Date(), { responsibleUserId: f.userId })).toMatchObject({ current: 1, target: 1 });
     } finally { vi.useRealTimers(); }
+  }, 60_000);
+
+  it("never names a person's own account, not even by the label of its step", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    const steps = [{ engine: "codex", ...f.shared }, { engine: "codex", ...f.after, label: "A private name" }];
+    // Just saved: the role is on neither step yet.
+    await db.update(agents).set({ runtimeConfig: { aiConnection: OWN, aiFallback: { enabled: true, steps, pendingApply: "current" } } }).where(eq(agents.id, agentId));
+    usage.set(f.after.connectionId, { used: 100, credits: false });
+    await f.stop(agentId, f.after);
+    const plan = await planAiFallback(db, await f.agentOf(agentId), new Date(), { responsibleUserId: f.userId });
+    expect(plan!.target).toBeNull();
+    // The stopped run announced its return before the shared account's.
+    expect(await aiFallbackLimitBlock(db, await f.agentOf(agentId), plan!)).toMatchObject({ step: 2, engine: "codex", accountName: null });
+  }, 60_000);
+
+  it("STUDIO-0203: spreads the runs of two people whose steps differ, from the second move on", () => {
+    const now = new Date(), wait = (scheduledRetryAttempt: number) => moveRetryAt({ scheduledRetryAttempt }, now).getTime() - now.getTime();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    try {
+      expect([0, 1, 3, 10, 50].map(wait)).toEqual([1_000, 2_000, 4_000, 11_000, 11_000]);
+    } finally { random.mockRestore(); }
+  });
+
+  it("STUDIO-0203: keeps the role's own Codex sign-in found in an older revision, and shows its usage by the account a run would use", async () => {
+    const f = await seed();
+    const agentId = randomUUID();
+    const claude = { provider: "anthropic", method: "subscription", mode: "shared", connectionId: randomUUID(), grantId: randomUUID() };
+    const steps = [{ engine: "codex", ...f.after, model: "gpt-step" }, { engine: "codex" }];
+    await db.insert(agents).values({ id: agentId, companyId: f.companyId, name: "Was on Codex", adapterType: "claude_local", status: "idle", adapterConfig: { model: "claude-test" },
+      runtimeConfig: { aiConnection: claude, aiFallback: { enabled: true, steps, pendingApply: "current" } } });
+    await db.insert(agentConfigRevisions).values({ companyId: f.companyId, agentId, source: "patch", changedKeys: ["adapterType"], beforeConfig: {},
+      afterConfig: { adapterType: "codex_local", adapterConfig: { model: "gpt-own" }, runtimeConfig: { aiConnection: OWN } } });
+    const plan = await planAiFallback(db, await f.agentOf(agentId), new Date(), { responsibleUserId: f.userId });
+    expect(await applyAiFallbackStep(db, await f.agentOf(agentId), plan!, { runId: null, now: new Date() })).toBe(true);
+    const moved = await f.agentOf(agentId);
+    expect(moved.runtimeConfig.aiConnection).toMatchObject({ mode: "delegated", ...f.after });
+    expect((moved.runtimeConfig.aiFallback as any).saved.codex).toEqual({ adapterConfig: { model: "gpt-own" }, aiConnection: OWN });
+
+    // A role set on one account keeps it for that step: the viewer's own default is not shown in its place.
+    await readAccountUsage(db, { companyId: f.companyId, ...f.before });
+    expect((await describeAiFallbackUsageFor(db, moved, f.userId, new Date()))[1]).toMatchObject({ readable: true, ownNamed: false });
+    const fixed = await f.account("Set on the role", "organization");
+    const chain = moved.runtimeConfig.aiFallback as Record<string, any>;
+    const set = { ...moved, runtimeConfig: { ...moved.runtimeConfig, aiFallback: { ...chain,
+      saved: { codex: { adapterConfig: { model: "gpt-own" }, aiConnection: { ...OWN, mode: "shared", ...fixed } } } } } };
+    expect((await describeAiFallbackUsageFor(db, set, f.userId, new Date()))[1]).toMatchObject({ readable: false, ownNamed: true, read: null });
   }, 60_000);
 
   it("204.13 finds the own sign-in unusable for a person with no default account", async () => {

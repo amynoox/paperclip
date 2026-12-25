@@ -23,7 +23,8 @@ const accounts = [account("ultra-1", "ULTRA 1"), account("ultra-2", "ULTRA 2"),
   account("key", "API key", { method: "api_key" }),
   account("gpt", "OpenAI studio", { provider: "openai" }),
   account("secretary", "OpenAI Secretary (secretary only)", { provider: "openai", agentPermitted: false }),
-  account("mine", "My Claude", { ownership: "personal" })];
+  account("mine", "My Claude", { ownership: "personal", accountLabel: "me@example.test" }),
+  account("my-gpt", "My OpenAI", { ownership: "personal", provider: "openai", isDefault: true, accountLabel: "me@example.test" })];
 
 async function settle() {
   for (let i = 0; i < 6; i++) {
@@ -84,15 +85,17 @@ it("builds steps with four selects each and saves the chain on its own", async (
   // Four selects per step: engine, account, model, effort.
   expect(container.querySelectorAll('[data-testid="ai-chain-step-1"] select')).toHaveLength(4);
   expect(container.querySelectorAll("select")).toHaveLength(12);
-  // Claude: only shared subscription accounts; Codex: own sign-in, then permitted shared OpenAI subscriptions.
-  expect(optionsOf("Account of step 1")).toEqual(["ULTRA 1", "ULTRA 2"]);
-  expect(optionsOf("Account of step 3")).toEqual(["Own sign-in (responsible user)", "OpenAI studio"]);
+  // STUDIO-0203: every subscription the person may use that is open to the role, shared ones first; Codex starts with its own sign-in.
+  expect(optionsOf("Account of step 1")).toEqual(["ULTRA 1 · Shared", "ULTRA 2 · Shared", "My Claude · Personal"]);
+  choose("Engine of step 3", "codex");
+  expect(optionsOf("Account of step 3")).toEqual(["Own sign-in (responsible user) · yours: My OpenAI", "OpenAI studio · Shared", "My OpenAI · Personal"]);
   expect(optionsOf("Model of step 1")).toEqual(["Agent's own", "Opus 5.5", "Sonnet 5.5"]);
   expect(optionsOf("Effort of step 1")[0]).toBe("Agent's own");
-  expect(container.textContent).toContain("Usage of this account cannot be read: the role moves down when a run stops on a limit and back up after the provider's reset");
+  expect(container.textContent).toContain("Each run uses the default account of the person it is for. Usage of yours not read yet.");
 
   // A second Codex step on a shared OpenAI subscription is allowed.
   flushSync(() => button("+ Add a step").click());
+  choose("Engine of step 4", "codex");
   choose("Account of step 4", "gpt:gpt-grant");
   choose("Model of step 1", "claude-sonnet-5-5");
   choose("Effort of step 1", "high");
@@ -107,6 +110,48 @@ it("builds steps with four selects each and saves the chain on its own", async (
     { engine: "codex" },
     { engine: "codex", connectionId: "gpt", grantId: "gpt-grant", label: "OpenAI studio" },
   ] } } }, "company");
+});
+
+it("STUDIO-0203: does not name the viewer's account when the role is set on one account", async () => {
+  runtimeConfig = { aiConnection: { provider: "openai", method: "subscription", mode: "shared", connectionId: "elsewhere", grantId: "elsewhere-grant" },
+    aiFallback: { enabled: false, steps: [{ engine: "codex" }] } };
+  render();
+  await settle();
+  expect(optionsOf("Account of step 1")[0]).toBe("Account set on the role");
+  expect(container.textContent).toContain("Uses the account set on the role itself.");
+  expect(container.textContent).not.toContain("yours: My OpenAI");
+});
+
+it("STUDIO-0203: tells the role's own sign-in from the step the role is on, and trusts the server for an older one", async () => {
+  // On step 1's account, its own sign-in kept aside: removing step 1 does not make that account the role's own.
+  const step = { engine: "codex", connectionId: "gpt", grantId: "gpt-grant" };
+  runtimeConfig = { aiConnection: { provider: "openai", method: "subscription", mode: "shared", connectionId: "gpt", grantId: "gpt-grant" },
+    aiFallback: { enabled: true, steps: [step, { engine: "codex" }], saved: { codex: { aiConnection: { provider: "openai", method: "subscription", mode: "responsible_user" } } } } };
+  render();
+  await settle();
+  flushSync(() => button("Remove step 1").click());
+  expect(optionsOf("Account of step 1")[0]).toBe("Own sign-in (responsible user) · yours: My OpenAI");
+
+  mocks.aiFallbackUsage.mockResolvedValue({ steps: [{ index: 1, engine: "codex", connectionId: null, grantId: null, last: true, readable: false, ownNamed: true, read: null }], current: 0, pending: false });
+  await client.invalidateQueries();
+  await settle();
+  expect(optionsOf("Account of step 1")[0]).toBe("Account set on the role");
+});
+
+it("STUDIO-0203: saves a personal account by its name, cut to what the server keeps, and never shows an address", async () => {
+  const name = "A personal account with a very long name ".repeat(3).trim();
+  mocks.list.mockResolvedValue({ currentUserId: "owner", canManageConnections: true, connections: [account("long", name, { ownership: "personal", accountLabel: "me@example.test" })] });
+  render();
+  await settle();
+  flushSync(() => button("+ Add a step").click());
+  flushSync(() => button("+ Add a step").click());
+  flushSync(() => button("Save").click());
+  await settle();
+  const [step] = mocks.update.mock.calls[0]![1].runtimeConfig.aiFallback.steps;
+  expect(step).toMatchObject({ engine: "claude", connectionId: "long" });
+  expect(step.label.length).toBeLessThanOrEqual(80);
+  expect(name.startsWith(step.label)).toBe(true);
+  expect(container.textContent).not.toContain("me@example.test");
 });
 
 it("refuses a duplicate step before saving and reorders steps", async () => {
