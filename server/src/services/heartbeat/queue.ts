@@ -5463,14 +5463,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     ...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES,
                   ]),
                   sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
-                  // STUDIO-0204: another role called by a comment, waiting for an account, may wait for days. It never
-                  // held this task, so it is neither its run nor the retry of a role the task was taken from.
-                  or(
-                    ne(heartbeatRuns.status, "scheduled_retry"),
-                    issue.assigneeAgentId ? eq(heartbeatRuns.agentId, issue.assigneeAgentId) : undefined,
-                    sql`${heartbeatRuns.scheduledRetryReason} is distinct from ${AI_CONNECTION_POOL_WAIT_RETRY_REASON}`,
-                    sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'aiConnectionBusyDeferredWhileAssignee', '') <> 'false'`,
-                  ),
                 ),
               )
               .orderBy(
