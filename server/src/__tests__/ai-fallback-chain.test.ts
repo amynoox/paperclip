@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues, toolApplications, toolConnections } from "@paperclipai/db";
+import { activityLog, agentConfigRevisions, agents, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues, toolApplications, toolConnections } from "@paperclipai/db";
 import {
   aiFallbackChainSchema, aiFallbackCurrentStep, aiFallbackHasUsableStep, applyAiFallbackOnSave, applyAiFallbackStep, classifyUsageLimit, describeAiFallbackUsage,
   earliestChainReset, planAiFallback, recordPaidCreditsRun, settleAiChainOnSave,
@@ -35,6 +35,10 @@ describe("usage limit classification", () => {
     expect(classifyUsageLimit("Reconnecting... 2/5 (Selected model is at capacity. Please try a different model.)")).toBeNull();
     expect(classifyUsageLimit("API error: 429 This request would exceed your account's rate limit. Please try again later")).toBeNull();
     expect(classifyUsageLimit("adapter failed")).toBeNull();
+    // STUDIO-0201: the organisation's spend limit, with the model that stopped, or without one.
+    expect(classifyUsageLimit("Claude run failed: subtype=success: You've hit your org's monthly spend limit · ask your admin to raise it at https://claude.ai/admin-settings/usage · your Fable limit resets Dec 25 at 9pm (Africa/Casablanca). Switch to another model to continue.")).toEqual({ scope: "model", model: "fable" });
+    expect(classifyUsageLimit("You've hit your org's monthly spend limit · ask your admin to raise it")).toEqual({ scope: "account" });
+    expect(classifyUsageLimit("You've hit your monthly spend limit · your weekly limit resets Dec 25 at 9pm")).toEqual({ scope: "account" });
   });
 
   it("refuses a chain with one step or a repeated step, and takes several Codex steps (STUDIO-0145)", () => {
@@ -793,6 +797,43 @@ describePostgres("AI fallback chain", () => {
     expect((await planAiFallback(db, agent, now()))?.blockedUntil[3]).toBeNull();
   }, 60_000);
 
+  it("STUDIO-0201: judges the role's own sign-in on the account it means now", async () => {
+    const f = await seed(defaultSteps);
+    const userId = `fallback-user-${f.companyId}`, otherUserId = `other-user-${f.companyId}`;
+    await db.insert(authUsers).values({ id: otherUserId, name: "Other user", email: `${otherUserId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, applicationKey: `openai-${randomUUID()}`, name: "OpenAI", type: "rest_api" }).returning();
+    const account = async (owner: string) => {
+      const connectionId = randomUUID(), grantId = randomUUID();
+      await db.insert(toolConnections).values({ id: connectionId, companyId: f.companyId, applicationId: application!.id, name: "Personal", uid: `openai-${connectionId}`,
+        connectionPurpose: "ai", transport: "runtime_auth", authKind: "oauth", status: "active", healthStatus: "ok", enabled: true,
+        config: { ai: { provider: "openai", method: "subscription" } } });
+      await db.insert(connectionGrants).values({ id: grantId, companyId: f.companyId, connectionId, kind: "user", status: "active", subjectUserId: owner });
+      return { connectionId, grantId };
+    };
+    const before = await account(userId), after = await account(userId), other = await account(otherUserId);
+    const choose = (grantId: string) => db.insert(aiProviderDefaults).values({ companyId: f.companyId, userId, provider: "openai", grantId })
+      .onConflictDoUpdate({ target: [aiProviderDefaults.companyId, aiProviderDefaults.userId, aiProviderDefaults.provider], set: { grantId } });
+    await db.insert(aiProviderDefaults).values({ companyId: f.companyId, userId: otherUserId, provider: "openai", grantId: other.grantId });
+    await choose(before.grantId);
+    const stopped = await limitRun(f, { provider: "openai", ...before }, "You’ve hit your usage limit. Try again later.", 48);
+    const own = async (responsibleUserId?: string) =>
+      (await planAiFallback(db, await agentOf(f.agentId), new Date(), { responsibleUserId }))!.blockedUntil[2];
+    // The account that stopped is still the default: held. For another person's run, their account decides.
+    expect(await own(userId)).toBeInstanceOf(Date);
+    expect(await own(otherUserId)).toBeNull();
+    // Another default: the old account's limit no longer counts.
+    await choose(after.grantId);
+    expect(await own(userId)).toBeNull();
+    // With no run at hand, the person of the role's latest run is meant.
+    await db.update(heartbeatRuns).set({ responsibleUserId: userId }).where(eq(heartbeatRuns.id, stopped.id));
+    expect(await own()).toBeNull();
+    await choose(before.grantId);
+    expect(await own()).toBeInstanceOf(Date);
+    // No default can be told any more, and the account that stopped was removed: it holds nobody.
+    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, before.grantId));
+    expect(await own(userId)).toBeNull();
+  }, 60_000);
+
   it("STUDIO-0145: the CEO and Super Dev Unity all-Claude chains behave exactly as before", async () => {
     const steps = [
       { engine: "claude", connectionId: C1, grantId: G1, label: "ULTRA 1" },
@@ -970,6 +1011,27 @@ describePostgres("AI fallback chain", () => {
         adapterConfig: homeClaude, runtimeConfig: { aiConnection, aiFallback: { enabled: true, steps: ultra } } });
       return { companyId: f.companyId, agentId };
     }
+
+    it("STUDIO-0201: opens the last step again when credits are added after it stopped, less and less often if it stops again", async () => {
+      const f = await seed(ultra);
+      const full = { five: 100, week: 100 };
+      const target = async () => (await planAiFallback(db, await agentOf(f.agentId), new Date()))!.target;
+      await limitRun(f, { provider: "anthropic", connectionId: C3, grantId: G3 }, "You've hit your weekly limit", 48, 10);
+      install({ [C1]: full, [C2]: full, [C3]: { ...full, credits: { enabled: false, available: false } } });
+      expect(await target()).toBeNull();
+      // Paid credits never open a step that is not the last.
+      install({ [C1]: { ...full, credits: { enabled: true, available: null } }, [C2]: full, [C3]: { ...full, credits: { enabled: false, available: false } } });
+      expect(await target()).toBeNull();
+      install({ [C1]: full, [C2]: full, [C3]: { ...full, credits: { enabled: true, available: null } } });
+      expect(await target()).toBe(2);
+      // It stopped again 5 minutes ago although it reads as having credits: not tried again before 15 minutes.
+      const again = await limitRun(f, { provider: "anthropic", connectionId: C3, grantId: G3 }, "You've hit your weekly limit", 48, 5);
+      expect(await target()).toBeNull();
+      await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 16 * 60_000) }).where(eq(heartbeatRuns.id, again.id));
+      await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 40 * 60_000) })
+        .where(and(eq(heartbeatRuns.agentId, f.agentId), sql`${heartbeatRuns.id} <> ${again.id}`));
+      expect(await target()).toBe(2);
+    }, 60_000);
 
     it("comes back to step 1 as soon as its account reads under its limits, without waiting for the announced reset", async () => {
       const f = await seed(ultra);
@@ -1150,6 +1212,42 @@ describePostgres("AI fallback chain", () => {
       const onCredits = (resetsAt = inHours(40)) => ({ status: "allowed_warning", isUsingOverage: true, overageSeen: true,
         rateLimitType: "seven_day_overage_included", overageStatus: "allowed", resetsAt });
       const fail = () => install({ [C1]: "fail", [C2]: "fail", [C3]: "fail" });
+
+      it("STUDIO-0201: judges each account for the role's own model", async () => {
+        const f = await seed(ultra);
+        fail();
+        const role = async (model: string) => {
+          const { agentId } = await secondRole(f);
+          await db.update(agents).set({ adapterConfig: { ...homeClaude, model } }).where(eq(agents.id, agentId));
+          return { companyId: f.companyId, agentId };
+        };
+        const fable = await role("claude-fable-5-2"), otherFable = await role("claude-fable-5-2"), opus = await role("claude-opus-5-6");
+        const steps = async () => Promise.all([fable, otherFable, opus].map(async ({ agentId }) =>
+          (await planAiFallback(db, await agentOf(agentId), new Date()))!.target));
+        const ran = (who: { companyId: string; agentId: string }, model: string, connectionId: string, state: Record<string, unknown>, minutesAgo: number) =>
+          usageRun(who, connectionId, { ...state, model }, minutesAgo);
+        const refused = async (minutesAgo: number) => {
+          const run = await limitRun(fable, { provider: "anthropic", connectionId: C2, grantId: G2 }, "You've hit your org's monthly spend limit · ask your admin to raise it at https://claude.ai/admin-settings/usage · your Fable limit resets Dec 25 at 9pm (Africa/Casablanca). Switch to another model to continue.", 50, minutesAgo,
+            { claudeRateLimit: { status: "rejected", isUsingOverage: false, rateLimitType: "seven_day_overage_included", resetsAt: inHours(50), model: "claude-fable-5-2" } });
+          await db.update(heartbeatRuns).set({ errorCode: "claude_transient_upstream" }).where(eq(heartbeatRuns.id, run.id));
+        };
+        const openOpus = { ...included(inHours(3)), rateLimitType: "five_hour" };
+        expect(await steps()).toEqual([0, 0, 0]);
+        await refused(60);
+        await ran(fable, "claude-fable-5-2", C1, onCredits(inHours(5)), 50);
+        expect(await steps()).toEqual([2, 2, 0]);
+        await ran(opus, "claude-opus-5-6", C1, openOpus, 40);
+        expect(await steps()).toEqual([2, 2, 0]);
+        await ran(fable, "claude-fable-5-2", C1, onCredits(inHours(5)), 30);
+        expect(await steps()).toEqual([2, 2, 0]);
+        await ran(opus, "claude-opus-5-6", C2, openOpus, 20);
+        expect(await steps()).toEqual([2, 2, 0]);
+        await refused(10);
+        expect(await steps()).toEqual([2, 2, 0]);
+        // A limit of the account itself closes it for every model.
+        await ran(opus, "claude-opus-5-6", C1, { status: "rejected", isUsingOverage: false, rateLimitType: "five_hour", resetsAt: inHours(2) }, 5);
+        expect(await steps()).toEqual([2, 2, 1]);
+      }, 60_000);
 
       it("leaves a step whose included usage is spent between two runs, and comes back at the time the run gave", async () => {
         const f = await seed(ultra);

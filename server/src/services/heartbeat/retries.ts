@@ -540,7 +540,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     // no reported reset, which would stop the role while its chain still has a
     // way forward.
     const fallback = isAiFallbackLimitStop(run)
-      ? await aiFallbackRetryDecision(db, agent, { runId: run.id, now: opts?.now ?? new Date() }).catch((err: unknown) => {
+      ? await aiFallbackRetryDecision(db, agent, { runId: run.id, responsibleUserId: run.responsibleUserId, now: opts?.now ?? new Date() }).catch((err: unknown) => {
         logger.warn({ err, runId: run.id }, "AI fallback chain unavailable for the retry schedule");
         return null;
       })

@@ -70,7 +70,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
 
   async function notePaidCredits(run: HeartbeatRun, agent: Agent) {
     const now = new Date();
-    const plan = await planAiFallback(db, agent, now).catch(() => null);
+    const plan = await planAiFallback(db, agent, now, { responsibleUserId: run.responsibleUserId }).catch(() => null);
     if (plan) await paidCredits(run, agent, plan, now);
   }
 
@@ -168,7 +168,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
   async function moveAlongAiFallbackChain(
     run: HeartbeatRun, agent: Agent, options: { sshAuthentication?: SshAuthentication }, now: Date,
   ): Promise<boolean | null> {
-    const plan = await planAiFallback(db, agent, now).catch((err: unknown) => {
+    const plan = await planAiFallback(db, agent, now, { responsibleUserId: run.responsibleUserId }).catch((err: unknown) => {
       logger.warn({ err, runId: run.id }, "AI fallback chain unavailable before dispatch");
       return null;
     });
