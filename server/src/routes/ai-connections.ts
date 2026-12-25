@@ -37,6 +37,8 @@ import { logger } from "../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { rememberAccountUsage } from "../services/ai-fallback-usage.js";
+import { notifyHeldAccountRecheck } from "../services/held-account-notifications.js";
 import { validate } from "../middleware/validate.js";
 import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -272,7 +274,13 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       const grantId = z.string().uuid().optional().safeParse(req.query.grantId);
       if (!connectionId.success || !grantId.success) throw unprocessable("Invalid connection or grant ID");
       res.setHeader("Cache-Control", "no-store");
-      res.json(await service.probeUsage(companyId, responsibleUserForAiRequest(req)!, connectionId.data, grantId.data));
+      const usage = await service.probeUsage(companyId, responsibleUserForAiRequest(req)!, connectionId.data, grantId.data);
+      // STUDIO-0204: what this read shows serves the agents' chains too: work held on this account may start again.
+      if (rememberAccountUsage(companyId, usage)) {
+        await db.transaction(tx => notifyHeldAccountRecheck(tx, { companyId }))
+          .catch((err: unknown) => logger.warn({ err, companyId }, "could not announce an account's usage to held work"));
+      }
+      res.json(usage);
     },
   );
   router.get(

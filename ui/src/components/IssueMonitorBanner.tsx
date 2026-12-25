@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Clock, X } from "lucide-react";
-import type { Issue, IssueWorkProduct } from "@paperclipai/shared";
+import type { AiLimitBlock, Issue, IssueWorkProduct } from "@paperclipai/shared";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -16,6 +16,7 @@ import {
 import { InlineBanner } from "@/components/InlineBanner";
 import { IssuePullRequestLinks } from "@/components/IssuePullRequestLinks";
 import { getIssuePullRequests, pullRequestNeedsReview } from "@/lib/issue-pull-requests";
+import { AI_LIMIT_RESUME_HINT, describeAiLimitBlock } from "@/lib/ai-limit-block";
 import { cn } from "@/lib/utils";
 import {
   areAutomaticMonitorChecksPaused,
@@ -88,6 +89,7 @@ export function buildMonitorSurfaceCopy(
   issueStatus?: string,
   hasActiveRun = false,
   waitingForEnvironmentDriver?: string | null,
+  aiLimitBlock?: AiLimitBlock | null,
 ): MonitorSurfaceCopy | null {
   if (!isWaitingMonitorState(derived.state) || !derived.nextCheckAt) return null;
   if (derived.source === "monitor" && hasActiveRun) return null;
@@ -144,6 +146,18 @@ export function buildMonitorSurfaceCopy(
       stripHint: "Review on GitHub, then check status to have the agent verify the result.",
       tone: derived.state === "overdue" ? "warning" : "info",
       pullRequestReview: true,
+    };
+  }
+  // Studio (STUDIO-0204): the agent's own chain of accounts, not a pool: which account comes back first, and when.
+  if (derived.source === "scheduled-retry" && scheduledRetryReason === "ai_connection_pool_wait" && aiLimitBlock) {
+    const back = describeAiLimitBlock(aiLimitBlock, now);
+    return {
+      bannerTitle: "AI accounts out of allowance",
+      stripTitle: "AI accounts out of allowance",
+      bannerMeta: [`${back} (your time)`, AI_LIMIT_RESUME_HINT],
+      stripMeta: [back],
+      stripHint: AI_LIMIT_RESUME_HINT,
+      tone: "info",
     };
   }
   if (derived.source === "scheduled-retry" && scheduledRetryReason === "ai_connection_pool_wait") {
@@ -210,7 +224,7 @@ function useMonitorSurfaceCopy(issue: Issue, pendingPullRequestReviews: number, 
   }, [issue]);
   const now = useMonitorCountdown(nextCheckAt);
   return useMemo(() => buildMonitorSurfaceCopy(deriveMonitorState(issue, now), now, issue.scheduledRetry?.scheduledRetryReason, pendingPullRequestReviews, issue.status, hasActiveRun,
-    issue.scheduledRetry?.waitingForEnvironmentDriver), [issue, now, pendingPullRequestReviews, hasActiveRun]);
+    issue.scheduledRetry?.waitingForEnvironmentDriver, issue.scheduledRetry?.aiLimitBlock), [issue, now, pendingPullRequestReviews, hasActiveRun]);
 }
 
 function CheckNowButton({

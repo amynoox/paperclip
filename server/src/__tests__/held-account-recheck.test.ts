@@ -1,0 +1,456 @@
+import { randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  activityLog, agents, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues,
+  toolApplications, toolConnectionInstalls, toolConnections,
+} from "@paperclipai/db";
+import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
+import * as aiRuntime from "../services/ai-connection-runtime.js";
+import { aiConnectionService } from "../services/ai-connections.js";
+import { applyAiFallbackOnSave, planAiFallback, settleAiChainOnSave } from "../services/ai-fallback-chain.js";
+import { forgetAccountUsage, readAccountUsage, setAiFallbackUsageProbeForTests } from "../services/ai-fallback-usage.js";
+import { CONVERSATION_CONTINUATION_POLICY } from "../services/conversation-continuation.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { recheckHeldAccounts, standingAiLimit } from "../services/heartbeat/held-account-recheck.js";
+import { createProviderLimitWait, releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
+import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
+
+/**
+ * STUDIO-0204: work held because every account of a role's chain is out of
+ * allowance is judged again when an account changes, and starts on its own when
+ * one can be used. No provider is called: the test says what each account has.
+ */
+const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
+const HOUR = 3_600_000;
+const LIMIT = "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits";
+const OWN = { provider: "openai", method: "subscription", mode: "responsible_user" } as const;
+type Account = { connectionId: string; grantId: string };
+
+describePostgres("held work when an AI account changes", () => {
+  let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
+  let db: ReturnType<typeof createDb>;
+  /** By connection: percent used, and whether credits are left. An account not listed cannot be read. */
+  const usage = new Map<string, { used: number; credits?: boolean }>();
+  const reads: string[] = [];
+
+  beforeAll(async () => {
+    temporary = await startRecoveryPostgres("held-accounts-");
+    db = createDb(temporary.connectionString);
+  }, 60_000);
+  afterEach(async () => {
+    // Each pass looks at every company: a test never leaves held work to the next.
+    await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.status, "scheduled_retry"));
+  });
+  afterAll(async () => {
+    setAiFallbackUsageProbeForTests();
+    await db?.$client.end({ timeout: 0 });
+    await temporary?.cleanup();
+  });
+
+  async function seed(options: { chain?: boolean } = {}) {
+    usage.clear();
+    reads.length = 0;
+    setAiFallbackUsageProbeForTests(async (_db, { connectionId }) => {
+      reads.push(connectionId);
+      const known = usage.get(connectionId);
+      if (!known) return { status: "unavailable", errorCode: "rate_limited", checkedAt: new Date().toISOString(), limits: [] } as never;
+      return { status: "ok", checkedAt: new Date().toISOString(), overage: known.credits === undefined ? null : { enabled: known.credits, available: known.credits },
+        limits: [{ id: "codex.primary_window", label: "Codex", scope: null, usedPercent: known.used, resetsAt: new Date(Date.now() + 50 * HOUR).toISOString() }] } as never;
+    });
+    const companyId = randomUUID(), userId = `owner-${companyId}`;
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Accounts fixture", issuePrefix: `A${companyId.slice(0, 6)}` });
+    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
+    const [application] = await db.insert(toolApplications).values({ companyId, applicationKey: `openai-${companyId}`, name: "OpenAI", type: "rest_api" }).returning();
+    const account = async (name: string, kind: "user" | "organization", install = true): Promise<Account> => {
+      const connectionId = randomUUID(), grantId = randomUUID();
+      await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId: application!.id, name, uid: `openai-${connectionId}`,
+        connectionPurpose: "ai", transport: "runtime_auth", authKind: "oauth", status: "active", healthStatus: "ok", enabled: true,
+        config: { ai: { provider: "openai", method: "subscription" }, aiIsolatedSubscription: true } });
+      await db.insert(connectionGrants).values({ id: grantId, companyId, connectionId, kind, status: "active", subjectUserId: kind === "user" ? userId : null });
+      if (install) await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "company", targetId: companyId });
+      return { connectionId, grantId };
+    };
+    const shared = await account("Studio", "organization"), before = await account("Before", "user"), after = await account("After", "user");
+    usage.set(shared.connectionId, { used: 100 });
+    usage.set(before.connectionId, { used: 100 });
+    usage.set(after.connectionId, { used: 10 });
+    const choose = (chosen: Account) => aiConnectionService(db).setDefault(companyId, userId, chosen.grantId);
+    await db.insert(aiProviderDefaults).values({ companyId, userId, provider: "openai", grantId: before.grantId });
+    const role = async () => {
+      const agentId = randomUUID();
+      await db.insert(agents).values({ id: agentId, companyId, name: "Role", adapterType: "codex_local", status: "idle", adapterConfig: { model: "gpt-test" },
+        runtimeConfig: { aiConnection: OWN, aiFallback: { enabled: options.chain !== false, steps: [{ engine: "codex", ...shared }, { engine: "codex" }] } } });
+      return agentId;
+    };
+    const agentOf = async (agentId: string) => (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!;
+    /** The run of the role that stopped on this account. */
+    const stop = async (agentId: string, on: Account, finishedAt = new Date(Date.now() - 60_000)) => (await db.insert(heartbeatRuns).values({ companyId, agentId,
+      responsibleUserId: userId, invocationSource: "automation", triggerDetail: "system", status: "failed", errorCode: "provider_quota", error: LIMIT,
+      startedAt: new Date(finishedAt.getTime() - 60_000), finishedAt, contextSnapshot: { aiConnection: { ...OWN, ...on } },
+      resultJson: { errorFamily: "provider_quota", retryNotBefore: new Date(Date.now() + 48 * HOUR).toISOString() } }).returning())[0]!;
+    /** The run that was held because every step was full. */
+    const wait = async (agentId: string, limit: Record<string, unknown> = { aiFallbackChainFull: true, grantId: null }) => (await db.insert(heartbeatRuns).values({ companyId, agentId,
+      responsibleUserId: userId, invocationSource: "automation", triggerDetail: "system", status: "cancelled", errorCode: "provider_limit_wait",
+      finishedAt: new Date(), contextSnapshot: {}, resultJson: { providerLimitWait: { resetAt: new Date(Date.now() + 48 * HOUR).toISOString(), ...limit } } }).returning())[0]!;
+    const hold = async (parent: typeof heartbeatRuns.$inferSelect, contextSnapshot: Record<string, unknown> = {}) => (await db.insert(heartbeatRuns).values({
+      companyId, agentId: parent.agentId, responsibleUserId: userId, invocationSource: "automation", triggerDetail: "system", status: "scheduled_retry",
+      retryOfRunId: parent.id, scheduledRetryReason: "ai_connection_pool_wait", scheduledRetryAt: new Date(Date.now() + 48 * HOUR), contextSnapshot }).returning())[0]!;
+    const runOf = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
+    /** What a running server does with the retry once it is due: false when it starts work. */
+    const starts = async (runId: string) => {
+      const [run] = await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId)).returning();
+      const scheduleBoundedRetryForRun = vi.fn(async () => ({ outcome: "scheduled" }));
+      const dispatch = createProviderLimitWait(db, {
+        setRunStatusIfRunning: vi.fn(async () => ({ updated: true, run: { ...run, status: "cancelled" } })), setWakeupStatus: vi.fn(async () => undefined),
+        appendRunEvent: vi.fn(async () => undefined), scheduleBoundedRetryForRun, releaseIssueExecutionAndPromote: vi.fn(async () => undefined),
+        finalizeAgentStatus: vi.fn(async () => undefined),
+      } as never);
+      return !await dispatch.deferRunForProviderLimit(run!, await agentOf(run!.agentId), { resumingAdmittedRun: false, conversation: false });
+    };
+    return { companyId, userId, shared, before, after, account, choose, role, agentOf, stop, wait, hold, runOf, starts };
+  }
+  const isDue = (run: { scheduledRetryAt: Date | null }) => run.scheduledRetryAt!.getTime() <= Date.now();
+
+  it("as in production: ten retries held, another default chosen, all ten start and none is held again", async () => {
+    const f = await seed();
+    const held: string[] = [];
+    for (let index = 0; index < 10; index += 1) {
+      const agentId = await f.role();
+      const stopped = await f.stop(agentId, f.before);
+      held.push((await f.hold(index % 2 ? stopped : await f.wait(agentId))).id);
+    }
+    // Both accounts are full: nothing moves, and each is read once for the ten roles.
+    expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    expect([...reads].sort()).toEqual([f.shared.connectionId, f.before.connectionId].sort());
+    await f.choose(f.after);
+    expect((await recheckHeldAccounts(db)).released.sort()).toEqual([...held].sort());
+    for (const runId of held) {
+      expect(isDue(await f.runOf(runId))).toBe(true);
+      expect(await f.starts(runId)).toBe(true);
+    }
+    expect((await recheckHeldAccounts(db))).toEqual({ released: [], nextAt: null });
+  }, 60_000);
+
+  /** A running server with a Codex engine that only finishes the task: the queue, the start and the choice of the account are the real ones. */
+  async function withServer(play: (heartbeat: ReturnType<typeof heartbeatService>, started: string[]) => Promise<void>) {
+    const heartbeat = heartbeatService(db);
+    const started: string[] = [];
+    registerServerAdapter({ type: "codex_local", supportsLocalAgentJwt: false,
+      execute: async (input) => {
+        started.push(input.agent.id);
+        await db.update(issues).set({ status: "done" }).where(eq(issues.id, String(input.context.issueId)));
+        return { exitCode: 0, signal: null, timedOut: false, resultJson: {} };
+      },
+      testEnvironment: async () => ({ adapterType: "codex_local", status: "pass", checks: [], testedAt: new Date().toISOString() }) });
+    // The account is chosen as for any run; only its credential is not delivered.
+    vi.spyOn(aiRuntime, "prepareManagedAiRuntime").mockImplementation(async (database, input) => {
+      const { attribution, connection } = await aiConnectionService(database).select({ ...input, userId: input.responsibleUserId, model: input.config.model });
+      return { config: input.config, attribution, accountName: connection.name, identity: "fixture", sessionIdentity: "fixture", cleanup: async () => undefined } as never;
+    });
+    try {
+      await play(heartbeat, started);
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+      unregisterServerAdapter("codex_local");
+      vi.restoreAllMocks();
+    }
+  }
+
+  it("as a running server plays it: ten tasks stopped on the limit all run on the new default, and none waits again", () => withServer(async (heartbeat, started) => {
+    const f = await seed();
+    for (const account of [f.shared, f.before]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+    const roles: string[] = [];
+    for (let index = 0; index < 10; index += 1) {
+      const agentId = await f.role(), issueId = randomUUID();
+      const stopped = await f.stop(agentId, f.before);
+      await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: `Task ${index}`, status: "in_progress", assigneeAgentId: agentId,
+        responsibleUserId: f.userId, issueNumber: index + 1, executionRunId: stopped.id, executionLockedAt: new Date() });
+      await db.update(heartbeatRuns).set({ scopeKind: "issue", issueId, contextSnapshot: { ...stopped.contextSnapshot, issueId, taskId: issueId },
+        resultJson: { ...stopped.resultJson, conversationContinuation: CONVERSATION_CONTINUATION_POLICY } }).where(eq(heartbeatRuns.id, stopped.id));
+      expect(await heartbeat.scheduleBoundedRetry(stopped.id)).toMatchObject({ outcome: "scheduled" });
+      roles.push(agentId);
+    }
+    const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId));
+    const held = (await runs()).filter(run => run.status === "scheduled_retry");
+    expect(held).toHaveLength(10);
+    for (const run of held) expect(run.scheduledRetryAt!.getTime()).toBeGreaterThan(Date.now() + 40 * HOUR);
+    expect((await recheckHeldAccounts(db)).released).toEqual([]);
+
+    await f.choose(f.after);
+    expect((await recheckHeldAccounts(db)).released.sort()).toEqual(held.map(run => run.id).sort());
+    await heartbeat.promoteDueScheduledRetries();
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect([...started].sort()).toEqual([...roles].sort());
+    const after = await runs();
+    for (const { id } of held) {
+      const run = after.find(row => row.id === id)!;
+      expect(run.status, run.error ?? undefined).toBe("succeeded");
+      expect(run.contextSnapshot?.aiConnection).toMatchObject(f.after);
+    }
+    expect(after.filter(run => run.status === "scheduled_retry" || run.errorCode === "provider_limit_wait")).toEqual([]);
+  }), 120_000);
+
+  it("204.2 releases the work when the account that stopped is removed and another is the default", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    const held = await f.hold(await f.stop(agentId, f.before));
+    await f.choose(f.after);
+    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.before.grantId));
+    expect((await recheckHeldAccounts(db)).released).toEqual([held.id]);
+  }, 60_000);
+
+  it("204.3 and 204.8 leave the retry as it is while no step can be used, and say which account comes back first", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    const held = await f.hold(await f.stop(agentId, f.before));
+    const first = await recheckHeldAccounts(db);
+    expect(first.released).toEqual([]);
+    expect(first.nextAt).toBeGreaterThan(Date.now());
+    expect(first.nextAt).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
+    // Another change that frees nothing: the same retry, at the same time.
+    const other = await f.account("Another full account", "user");
+    usage.set(other.connectionId, { used: 100, credits: false });
+    await f.choose(other);
+    expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    const now = await f.runOf(held.id);
+    expect(now).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: held.scheduledRetryAt });
+    expect(now.contextSnapshot?.aiLimitBlock).toMatchObject({ engine: "codex", resetReported: true });
+    // Everyone who can read the task sees it: a person's own account keeps its name to itself.
+    expect(["Studio", "Own sign-in"]).toContain((now.contextSnapshot?.aiLimitBlock as any).accountName);
+    expect(JSON.stringify(now.contextSnapshot)).not.toContain("Another full account");
+    // Retry now is told the same, and does not move the retry.
+    expect(await standingAiLimit(db, now)).toMatchObject({ engine: "codex", resetReported: true });
+    expect(await f.runOf(held.id)).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: held.scheduledRetryAt });
+  }, 60_000);
+
+  it("204.4 leaves a chain's waits to the recheck when an account changes, and still releases them on a reply", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    const straight = await f.hold(await f.stop(agentId, f.before)), waited = await f.hold(await f.wait(agentId));
+    expect(await releaseProviderLimitWaits(db, { companyId: f.companyId, reason: "ai_connection_changed", agentId })).toEqual([]);
+    expect((await releaseProviderLimitWaits(db, { companyId: f.companyId, reason: "user_reply", agentId })).sort()).toEqual([straight.id, waited.id].sort());
+    // Without a chain nothing else would release it: an account change does, as before.
+    const single = await seed({ chain: false });
+    const role = await single.role();
+    const held = await single.hold(await single.wait(role, { grantId: single.before.grantId }));
+    expect(await releaseProviderLimitWaits(db, { companyId: single.companyId, reason: "ai_connection_changed", grantIds: [single.before.grantId] })).toEqual([held.id]);
+  }, 60_000);
+
+  it("204.5 releases the work once a usable account is opened to the role or signed in again", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    const closed = await f.account("Not open to the role", "user", false);
+    usage.set(closed.connectionId, { used: 5 });
+    await f.choose(closed);
+    const held = await f.hold(await f.wait(agentId));
+    expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    await db.insert(toolConnectionInstalls).values({ companyId: f.companyId, connectionId: closed.connectionId, targetType: "agent", targetId: agentId });
+    expect((await recheckHeldAccounts(db)).released).toEqual([held.id]);
+
+    // The shared account needed a new sign-in: unusable until then, whatever was read before.
+    const g = await seed();
+    const other = await g.role();
+    await g.stop(other, g.before);
+    await db.update(toolConnections).set({ healthStatus: "error" }).where(eq(toolConnections.id, g.shared.connectionId));
+    const waiting = await g.hold(await g.wait(other));
+    expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    expect(reads).not.toContain(g.shared.connectionId);
+    await db.update(toolConnections).set({ healthStatus: "ok" }).where(eq(toolConnections.id, g.shared.connectionId));
+    usage.set(g.shared.connectionId, { used: 0 });
+    expect((await recheckHeldAccounts(db)).released).toEqual([waiting.id]);
+  }, 60_000);
+
+  it("204.6 and 204.7 release the work when usage is back early, or credits were added", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    await f.stop(agentId, f.before);
+    const held = await f.hold(await f.wait(agentId));
+    expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    usage.set(f.shared.connectionId, { used: 3 });
+    // Not due yet: nothing is read again.
+    expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    forgetAccountUsage(f.companyId, f.shared.connectionId);
+    expect((await recheckHeldAccounts(db)).released).toEqual([held.id]);
+
+    const g = await seed();
+    const other = await g.role();
+    const stopped = await g.hold(await g.stop(other, g.before));
+    usage.set(g.before.connectionId, { used: 100, credits: false });
+    expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    usage.set(g.before.connectionId, { used: 100, credits: true });
+    forgetAccountUsage(g.companyId, g.before.connectionId);
+    expect((await recheckHeldAccounts(db)).released).toEqual([stopped.id]);
+    expect(await g.starts(stopped.id)).toBe(true);
+    // The use of paid credits is reported, once.
+    const alerts = (await db.select().from(activityLog).where(and(eq(activityLog.companyId, g.companyId), eq(activityLog.entityId, other))))
+      .filter(row => (row.details as any)?.aiFallback?.kind === "paid_credits");
+    expect(alerts).toHaveLength(1);
+  }, 60_000);
+
+  it("204.11 releases the other work of a role after one of its runs succeeded on the account that had stopped", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    // The account cannot be read: only the runs tell.
+    usage.delete(f.before.connectionId);
+    const held = await f.hold(await f.stop(agentId, f.before, new Date(Date.now() - 10 * 60_000)));
+    expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId, responsibleUserId: f.userId, invocationSource: "on_demand", triggerDetail: "manual",
+      status: "succeeded", startedAt: new Date(Date.now() - 5 * 60_000), finishedAt: new Date(Date.now() - 60_000), contextSnapshot: { aiConnection: { ...OWN, ...f.before } } });
+    expect((await recheckHeldAccounts(db)).released).toEqual([held.id]);
+  }, 60_000);
+
+  it("204.12 keeps one wait and does not loop when the default goes back to the full account", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    const held = await f.hold(await f.stop(agentId, f.before));
+    await f.choose(f.after);
+    await f.choose(f.before);
+    for (let pass = 0; pass < 3; pass += 1) expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    expect(await f.runOf(held.id)).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: held.scheduledRetryAt });
+    // A retry released a moment ago and held again is not released once more at once.
+    const again = await f.hold(await f.wait(agentId), { providerLimitRecheck: { reason: "ai_account_available", requestedAt: new Date().toISOString() } });
+    await f.choose(f.after);
+    const pass = await recheckHeldAccounts(db);
+    expect(pass.released).toEqual([held.id]);
+    expect(pass.nextAt).toBeLessThanOrEqual(Date.now() + 2 * 60_000);
+    expect(isDue(await f.runOf(again.id))).toBe(false);
+  }, 60_000);
+
+  // As the save of the role plays it: the switch of the chain only, on a server that may have read no account yet.
+  async function turn(f: Awaited<ReturnType<typeof seed>>, agentId: string, enabled: boolean) {
+    const existing = await f.agentOf(agentId);
+    const next = settleAiChainOnSave(existing, existing.adapterType, existing.adapterConfig,
+      { ...existing.runtimeConfig, aiFallback: { ...(existing.runtimeConfig.aiFallback as object), enabled } });
+    await db.update(agents).set({ runtimeConfig: next! }).where(eq(agents.id, agentId));
+    await applyAiFallbackOnSave(db, agentId, new Date());
+    return (await f.agentOf(agentId)).runtimeConfig.aiConnection;
+  }
+
+  it.each([
+    { name: "the default account was changed meanwhile", changed: true },
+    { name: "the account that refused has usage again", changed: false },
+  ])("starts the work of a role whose chain is turned on again while an old refusal still runs: $name", async ({ changed }) => {
+    for (const read of [true, false]) {
+      const f = await seed();
+      const agentId = await f.role();
+      const held = await f.hold(await f.stop(agentId, f.before, new Date(Date.now() - 10 * 60_000)));
+      expect(await turn(f, agentId, false)).toEqual(OWN);
+      if (changed) await f.choose(f.after);
+      else usage.set(f.before.connectionId, { used: 10 });
+      // The chain is off: it decides nothing.
+      expect((await recheckHeldAccounts(db)).released).toEqual([]);
+      if (read) for (const account of [f.shared, f.before, f.after]) await readAccountUsage(db, { companyId: f.companyId, ...account });
+      // With no usage read yet, the save takes the first step for usable, although its account is full.
+      expect(await turn(f, agentId, true)).toMatchObject(read ? OWN : { mode: "shared", ...f.shared });
+      expect((await recheckHeldAccounts(db)).released).toEqual([held.id]);
+      // The first start reads the accounts: it comes back to the own sign-in, then starts there.
+      if (!read) expect(await f.starts(held.id)).toBe(false);
+      expect(await f.starts(held.id)).toBe(true);
+      expect((await f.agentOf(agentId)).runtimeConfig.aiConnection).toEqual(OWN);
+      expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    }
+  }, 60_000);
+
+  it("keeps the work of a role waiting when its chain is turned on again and every account is still full", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    const held = await f.hold(await f.stop(agentId, f.before));
+    await turn(f, agentId, false);
+    await turn(f, agentId, true);
+    for (let pass = 0; pass < 2; pass += 1) expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    expect(await f.runOf(held.id)).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: held.scheduledRetryAt });
+    expect(await f.starts(held.id)).toBe(false);
+    // Usable again: it starts, wherever the switch left the role.
+    await db.update(heartbeatRuns).set({ status: "scheduled_retry" }).where(eq(heartbeatRuns.id, held.id));
+    await f.choose(f.after);
+    expect((await recheckHeldAccounts(db)).released).toEqual([held.id]);
+  }, 60_000);
+
+  it("starts every run released together when the role has to move, the ones that find it moved already too", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    await f.stop(agentId, f.before);
+    const held = [await f.hold(await f.wait(agentId)), await f.hold(await f.wait(agentId))];
+    usage.set(f.shared.connectionId, { used: 5 });
+    expect((await recheckHeldAccounts(db)).released.sort()).toEqual(held.map(run => run.id).sort());
+    // Both runs were read with the role's settings of before the move.
+    const before = await f.agentOf(agentId);
+    const codes: string[] = [];
+    for (const { id } of held) {
+      const [run] = await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, id)).returning();
+      expect(await createProviderLimitWait(db, {
+        setRunStatusIfRunning: vi.fn(async (_id: string, _status: string, patch: { errorCode: string }) => { codes.push(patch.errorCode); return { updated: true, run }; }),
+        setWakeupStatus: vi.fn(async () => undefined), appendRunEvent: vi.fn(async () => undefined), scheduleBoundedRetryForRun: vi.fn(async () => ({ outcome: "scheduled" })),
+        releaseIssueExecutionAndPromote: vi.fn(async () => undefined), finalizeAgentStatus: vi.fn(async () => undefined),
+      } as never).deferRunForProviderLimit(run!, before, { resumingAdmittedRun: false, conversation: false })).toBe(true);
+    }
+    // Neither waits for the account the role has left.
+    expect(codes).toEqual(["ai_fallback_move", "ai_fallback_move"]);
+    expect((await f.agentOf(agentId)).runtimeConfig.aiConnection).toMatchObject({ mode: "shared", connectionId: f.shared.connectionId });
+  }, 60_000);
+
+  it("judges a wait for one account again after a first release, and gives a role moved to a pool back its work at once", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    await f.stop(agentId, f.before);
+    const mark = { providerLimitRecheck: { reason: "ai_account_available", requestedAt: new Date(Date.now() - 16 * 60_000).toISOString() } };
+    const single = await f.hold(await f.wait(agentId, { grantId: f.before.grantId }), mark);
+    expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    await f.choose(f.after);
+    expect((await recheckHeldAccounts(db)).released).toEqual([single.id]);
+
+    const pooled = await f.role();
+    const waiting = await f.hold(await f.wait(pooled), { aiLimitBlock: { step: 1 } });
+    const agent = await f.agentOf(pooled);
+    await db.update(agents).set({ runtimeConfig: { ...agent.runtimeConfig, aiConnection: { mode: "router", connectionId: randomUUID() } } }).where(eq(agents.id, pooled));
+    expect(await releaseProviderLimitWaits(db, { companyId: f.companyId, reason: "ai_connection_changed", agentId: pooled })).toEqual([waiting.id]);
+    expect((await f.runOf(waiting.id)).contextSnapshot).not.toHaveProperty("aiLimitBlock");
+  }, 60_000);
+
+  it("judges held work and its start alike when the newest read was refused", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    await f.stop(agentId, f.before);
+    const held = await f.hold(await f.wait(agentId));
+    // After the stop one read showed the account free; the provider refuses the next one.
+    usage.set(f.before.connectionId, { used: 10 });
+    await readAccountUsage(db, { companyId: f.companyId, ...f.before });
+    await readAccountUsage(db, { companyId: f.companyId, ...f.shared });
+    usage.clear();
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 3 * 60_000 });
+    try {
+      for (const account of [f.before, f.shared]) expect((await readAccountUsage(db, { companyId: f.companyId, ...account })).status).toBe("unavailable");
+      for (let pass = 0; pass < 2; pass += 1) expect((await recheckHeldAccounts(db)).released).toEqual([]);
+      expect(await f.starts(held.id)).toBe(false);
+      // The shared account is known to be full: a role with another usable step does not enter it.
+      usage.set(f.after.connectionId, { used: 10 });
+      await f.choose(f.after);
+      expect(await planAiFallback(db, await f.agentOf(agentId), new Date(), { responsibleUserId: f.userId })).toMatchObject({ current: 1, target: 1 });
+    } finally { vi.useRealTimers(); }
+  }, 60_000);
+
+  it("204.13 finds the own sign-in unusable for a person with no default account", async () => {
+    const f = await seed();
+    const agentId = await f.role();
+    await db.delete(aiProviderDefaults).where(eq(aiProviderDefaults.companyId, f.companyId));
+    const plan = await planAiFallback(db, await f.agentOf(agentId), new Date(), { responsibleUserId: f.userId });
+    expect(plan).toMatchObject({ target: null, accounts: [f.shared, null] });
+    expect(plan!.blockedUntil[1]).toBe("unavailable");
+    // With no person at hand the step is judged as before.
+    expect((await planAiFallback(db, await f.agentOf(agentId), new Date()))!.blockedUntil[1]).toBeNull();
+  }, 60_000);
+
+  it("does not read or release anything for a paused role, nor touch the wait of a router's pool", async () => {
+    const f = await seed();
+    const paused = await f.role(), routed = await f.role();
+    const waits = [await f.hold(await f.wait(paused)), await f.hold(await f.wait(routed, { quotaScope: "pool", grantId: null }))];
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, paused));
+    await f.choose(f.after);
+    expect((await recheckHeldAccounts(db)).released).toEqual([]);
+    expect(reads).toEqual([]);
+    for (const held of waits) expect(isDue(await f.runOf(held.id))).toBe(false);
+  }, 60_000);
+});

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentConfigRevisions, agents, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues, toolApplications, toolConnections } from "@paperclipai/db";
+import { activityLog, agentConfigRevisions, agents, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues, toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import {
   aiFallbackChainSchema, aiFallbackCurrentStep, aiFallbackHasUsableStep, applyAiFallbackOnSave, applyAiFallbackStep, classifyUsageLimit, describeAiFallbackUsage,
   earliestChainReset, planAiFallback, recordPaidCreditsRun, settleAiChainOnSave,
@@ -237,6 +237,19 @@ describePostgres("AI fallback chain", () => {
     return run!;
   }
 
+  /** The default OpenAI account of the role's person: with none, a run could not start on the role's own sign-in. */
+  async function ownSignIn(f: { companyId: string }) {
+    const connectionId = randomUUID(), grantId = randomUUID(), userId = `fallback-user-${f.companyId}`;
+    const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, applicationKey: `openai-${connectionId}`, name: "OpenAI", type: "rest_api" }).returning();
+    await db.insert(toolConnections).values({ id: connectionId, companyId: f.companyId, applicationId: application!.id, name: "Personal", uid: `openai-${connectionId}`,
+      connectionPurpose: "ai", transport: "runtime_auth", authKind: "oauth", status: "active", healthStatus: "ok", enabled: true,
+      config: { ai: { provider: "openai", method: "subscription" }, aiIsolatedSubscription: true } });
+    await db.insert(connectionGrants).values({ id: grantId, companyId: f.companyId, connectionId, kind: "user", status: "active", subjectUserId: userId });
+    await db.insert(toolConnectionInstalls).values({ companyId: f.companyId, connectionId, targetType: "company", targetId: f.companyId });
+    await db.insert(aiProviderDefaults).values({ companyId: f.companyId, userId, provider: "openai", grantId });
+    return { provider: "openai", connectionId, grantId };
+  }
+
   const runOf = async (f: { companyId: string; agentId: string }) => (await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
     status: "running", invocationSource: "automation", triggerDetail: "system", contextSnapshot: {} }).returning())[0]!.id;
   const agentOf = async (agentId: string) => (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!;
@@ -331,7 +344,7 @@ describePostgres("AI fallback chain", () => {
 
   it("retries a run stopped on a usage limit at once when another step is usable, and waits for a reset when none is", async () => {
     const heartbeat = heartbeatService(db);
-    const f = await seed(defaultSteps);
+    const f = await seed(defaultSteps), codex = await ownSignIn(f);
     const latestFailed = async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "failed"))))
       .sort((a, b) => b.finishedAt!.getTime() - a.finishedAt!.getTime())[0]!;
     const retryOf = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId)))[0];
@@ -348,7 +361,7 @@ describePostgres("AI fallback chain", () => {
 
     // Every other step is out of allowance too: the retry waits for the chain's earliest reset.
     await limitRun(f, { provider: "anthropic", connectionId: C2, grantId: G2 }, "You've hit your weekly limit · resets Dec 8 at 6am", 30, 2);
-    await limitRun(f, { provider: "openai", connectionId: OPENAI }, "You’ve hit your usage limit. Try again at Dec 6th, 2026 7:27 PM.", 20, 3);
+    await limitRun(f, codex, "You’ve hit your usage limit. Try again at Dec 6th, 2026 7:27 PM.", 20, 3);
     await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit · resets Dec 8 at 6am", 47, 0);
     const second = await latestFailed();
     expect(second.id).not.toBe(first.id);
@@ -443,13 +456,14 @@ describePostgres("AI fallback chain", () => {
       { engine: "claude", connectionId: C3, grantId: G3 },
       { engine: "codex" },
     ]);
+    const codex = await ownSignIn(f);
     const retryOf = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId)))[0];
     const weekly = "You've hit your weekly limit · resets Dec 8 at 6am";
     let failed = await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, weekly, 40, 3);
     const next: Array<[Record<string, unknown>, number, string]> = [
       [{ provider: "anthropic", connectionId: C2, grantId: G2 }, 30, weekly],
       [{ provider: "anthropic", connectionId: C3, grantId: G3 }, 20, weekly],
-      [{ provider: "openai", connectionId: OPENAI }, 10, "You’ve hit your usage limit. Try again later."],
+      [codex, 10, "You’ve hit your usage limit. Try again later."],
     ];
     for (const [connection, resetInHours, message] of next) {
       expect(await heartbeat.scheduleBoundedRetry(failed.id)).toMatchObject({ outcome: "scheduled" });
@@ -664,6 +678,33 @@ describePostgres("AI fallback chain", () => {
     expect(await lockOf(issueId)).toBe(second!.id);
   }, 60_000);
 
+  it("STUDIO-0204: retries a role called by a comment on another role's task, after its run started and stopped on its limit", async () => {
+    const heartbeat = heartbeatService(db);
+    const f = await seed(defaultSteps);
+    const userId = `fallback-user-${f.companyId}`, assignee = randomUUID(), issueId = randomUUID(), commentId = randomUUID();
+    await db.insert(agents).values({ id: assignee, companyId: f.companyId, name: "Assignee", adapterType: "claude_local", status: "idle", adapterConfig: homeClaude, runtimeConfig: {} });
+    await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Another role's work", status: "in_progress", assigneeAgentId: assignee, responsibleUserId: userId, issueNumber: 1 });
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId, authorType: "user", authorUserId: userId, body: "Can you check this?" });
+    const connection = { provider: "anthropic", connectionId: C1, grantId: G1 };
+    const run = await limitRun(f, connection, "You've hit your weekly limit · resets Dec 8 at 6am", 48);
+    await db.update(heartbeatRuns).set({ responsibleUserId: userId, runnerProfileJson: { aiConnectionNonAssigneeCommentWake: true },
+      contextSnapshot: { aiConnection: connection, issueId, taskId: issueId, wakeReason: "issue_comment_mentioned", wakeCommentId: commentId } }).where(eq(heartbeatRuns.id, run.id));
+    expect(await heartbeat.scheduleBoundedRetry(run.id)).toMatchObject({ outcome: "scheduled" });
+    const mark = { wakeCommentId: commentId, aiConnectionBusyDeferredWhileAssignee: false };
+    const first = await retryOf(run.id);
+    expect(first).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "ai_connection_pool_wait", contextSnapshot: mark });
+    // It starts, moves the role to the next account, and its own retry is let through too.
+    await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 5_000));
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(await retryOf(run.id)).toMatchObject({ id: first!.id, status: "cancelled", errorCode: "ai_fallback_move" });
+    const second = await retryOf(first!.id);
+    expect(second).toMatchObject({ status: "scheduled_retry", contextSnapshot: mark });
+    await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 5_000));
+    expect((await retryOf(first!.id))!.status).toBe("queued");
+    await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, second!.id));
+  }, 60_000);
+
   it("does not start a person's reply again once the reply was edited", async () => {
     const heartbeat = heartbeatService(db);
     const f = await seed(defaultSteps);
@@ -752,6 +793,22 @@ describePostgres("AI fallback chain", () => {
     }
   }, 60_000);
 
+  it("STUDIO-0204: keeps the call of a role by a comment on another role's task through each hold", async () => {
+    const f = await seed(defaultSteps);
+    const deps = dispatchDeps();
+    const { deferRunForProviderLimit } = createProviderLimitWait(db, deps as never);
+    const patchOf = (call: number) => (deps.setRunStatusIfRunning.mock.calls[call] as any[])[2];
+    await limitRun(f, { provider: "anthropic", connectionId: C1, grantId: G1 }, "You've hit your weekly limit", 48);
+    const called = { ...await runningRun(f), runnerProfileJson: { aiConnectionNonAssigneeCommentWake: true }, contextSnapshot: { issueId: "task" } };
+    expect(await deferRunForProviderLimit(called as never, await agentOf(f.agentId), automatic)).toBe(true);
+    expect(patchOf(0)).toMatchObject({ errorCode: "ai_fallback_move", contextSnapshot: { issueId: "task", aiConnectionBusyDeferredWhileAssignee: false } });
+    // Its retry is held once more: the mark goes on with it.
+    await limitRun(f, { provider: "anthropic", connectionId: C2, grantId: G2 }, "You've hit your weekly limit", 48);
+    const retry = { ...await runningRun(f), scheduledRetryReason: "ai_connection_pool_wait", contextSnapshot: patchOf(0).contextSnapshot };
+    expect(await deferRunForProviderLimit(retry as never, await agentOf(f.agentId), automatic)).toBe(true);
+    expect(patchOf(1).contextSnapshot).toEqual(patchOf(0).contextSnapshot);
+  }, 60_000);
+
   it("STUDIO-0145: applies a Claude step's effort, a Codex step's shared OpenAI subscription, then the role's own sign-in", async () => {
     const OA = randomUUID(), OG = randomUUID();
     const steps = [
@@ -806,10 +863,12 @@ describePostgres("AI fallback chain", () => {
       const connectionId = randomUUID(), grantId = randomUUID();
       await db.insert(toolConnections).values({ id: connectionId, companyId: f.companyId, applicationId: application!.id, name: "Personal", uid: `openai-${connectionId}`,
         connectionPurpose: "ai", transport: "runtime_auth", authKind: "oauth", status: "active", healthStatus: "ok", enabled: true,
-        config: { ai: { provider: "openai", method: "subscription" } } });
+        config: { ai: { provider: "openai", method: "subscription" }, aiIsolatedSubscription: true } });
       await db.insert(connectionGrants).values({ id: grantId, companyId: f.companyId, connectionId, kind: "user", status: "active", subjectUserId: owner });
+      await db.insert(toolConnectionInstalls).values({ companyId: f.companyId, connectionId, targetType: "company", targetId: f.companyId });
       return { connectionId, grantId };
     };
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalId: otherUserId, principalType: "user", status: "active", membershipRole: "member" });
     const before = await account(userId), after = await account(userId), other = await account(otherUserId);
     const choose = (grantId: string) => db.insert(aiProviderDefaults).values({ companyId: f.companyId, userId, provider: "openai", grantId })
       .onConflictDoUpdate({ target: [aiProviderDefaults.companyId, aiProviderDefaults.userId, aiProviderDefaults.provider], set: { grantId } });
@@ -829,9 +888,9 @@ describePostgres("AI fallback chain", () => {
     expect(await own()).toBeNull();
     await choose(before.grantId);
     expect(await own()).toBeInstanceOf(Date);
-    // No default can be told any more, and the account that stopped was removed: it holds nobody.
+    // STUDIO-0204: the default account was removed and none was chosen since: a run could not start on it.
     await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, before.grantId));
-    expect(await own(userId)).toBeNull();
+    expect(await own(userId)).toBe("unavailable");
   }, 60_000);
 
   it("STUDIO-0145: the CEO and Super Dev Unity all-Claude chains behave exactly as before", async () => {
@@ -1251,6 +1310,22 @@ describePostgres("AI fallback chain", () => {
         // A limit of the account itself closes it for every model.
         await ran(opus, "claude-opus-5-6", C1, { status: "rejected", isUsingOverage: false, rateLimitType: "five_hour", resetsAt: inHours(2) }, 5);
         expect(await steps()).toEqual([2, 2, 1]);
+      }, 60_000);
+
+      it("STUDIO-0204: keeps a step known to be full closed while reads are refused, until a later run finds the account open", async () => {
+        const f = await seed(ultra);
+        const start = Date.now();
+        const target = async (readUsage?: "last_known") => (await planAiFallback(db, await agentOf(f.agentId), new Date(), readUsage ? { readUsage } : {}))!.target;
+        await usageRun(f, C1, included(), 60);
+        install({ [C1]: { five: 100, week: 100 }, [C2]: { five: 5, week: 5 }, [C3]: { five: 5, week: 5 } });
+        expect(await target()).toBe(1);
+        shapes = { [C1]: "fail", [C2]: "fail", [C3]: "fail" };
+        vi.useFakeTimers({ toFake: ["Date"], now: start + 5 * 60_000 });
+        try {
+          expect([await target(), await target("last_known")]).toEqual([1, 1]);
+          await usageRun(f, C1, included(), 1);
+          expect([await target(), await target("last_known")]).toEqual([0, 0]);
+        } finally { vi.useRealTimers(); }
       }, 60_000);
 
       it("leaves a step whose included usage is spent between two runs, and comes back at the time the run gave", async () => {

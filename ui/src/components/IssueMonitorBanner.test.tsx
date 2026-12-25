@@ -245,6 +245,17 @@ it.each(["workspace_busy", "ai_connection_pool_wait"])("keeps the %s retry wait 
   expect(container.textContent).toContain(reason === "workspace_busy" ? "Waiting for workspace" : "Pool exhausted");
 });
 
+// STUDIO-0204: every account of the agent's own chain is out of allowance; that is not a pool.
+it("names the account that comes back first when an agent's chain is out of allowance", () => {
+  const issue = waitingIssue("ai_connection_pool_wait");
+  issue.scheduledRetry!.aiLimitBlock = { step: 1, engine: "claude", accountName: null, resetAt: new Date(Date.now() + 3_600_000).toISOString(), resetReported: false };
+  const container = render(<IssueMonitorComposerStrip issue={issue} onCheckNow={() => {}} />);
+  expect(container.textContent).toContain("AI accounts out of allowance");
+  expect(container.textContent).toContain("Step 1 (Claude) gave no return time");
+  expect(container.textContent).toContain("Work starts on its own as soon as an account can be used.");
+  expect(container.textContent).not.toContain("Pool exhausted");
+});
+
 // STUDIO-0079: the machine of an ssh environment can stay away for hours; its wait reads as the scheduled retry it is.
 it("shows the wait for an ssh machine as a scheduled retry with its time, and that of a sandbox provider as before", () => {
   const issue = waitingIssue("environment_provider_wait");

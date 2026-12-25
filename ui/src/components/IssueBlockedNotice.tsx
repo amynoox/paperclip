@@ -12,6 +12,7 @@ import { cn } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { createIssueDetailPath } from "../lib/issueDetailBreadcrumb";
 import { formatMonitorOffset } from "../lib/issue-monitor";
+import { retryNowMessage } from "@/lib/ai-limit-block";
 import { useRetryNowMutation } from "../hooks/useRetryNowMutation";
 import { IssueLinkQuicklook } from "./IssueLinkQuicklook";
 import { LockedIssueChip, isLockedIssueStub } from "./LockedIssueChip";
@@ -89,6 +90,7 @@ function SuccessfulRunRetryNowControl({
       ? `scheduled ${relative}`
       : "scheduled";
   const success = retryNow.isSuccess
+    && (!retryNow.data?.scheduledRetry || retryNow.data.scheduledRetry.runId === scheduledRetry.runId)
     && (retryNow.data?.outcome === "promoted" || retryNow.data?.outcome === "already_promoted");
 
   return (
@@ -96,7 +98,7 @@ function SuccessfulRunRetryNowControl({
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 text-xs leading-5 text-amber-900 dark:text-amber-100">
           {retryNow.data?.outcome === "waiting" && retryNow.data.scheduledRetry?.runId === scheduledRetry.runId
-            ? retryNow.data.message
+            ? retryNowMessage(retryNow.data)
             : <>Paperclip will ask the assignee to choose the next step {scheduleLabel}. Retry now starts that follow-up immediately.</>}
         </div>
         <Button

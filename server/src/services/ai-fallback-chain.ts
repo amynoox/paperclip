@@ -1,16 +1,18 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { and, desc, eq, gte, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
-import { activityLog, agentConfigRevisions, agents, aiProviderDefaults, connectionGrants, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
-import { readProviderFailure } from "@paperclipai/shared";
+import { activityLog, agentConfigRevisions, agents, connectionGrants, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
+import { aiRuntimeConnectionBindingSchema, readProviderFailure, type AiLimitBlock } from "@paperclipai/shared";
+import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "./system-recovery-state.js";
 import { parseProviderQuotaClockReset } from "./provider-quota-reset.js";
 import { logActivity } from "./activity-log.js";
 import { agentService } from "./agents.js";
+import { aiConnectionService } from "./ai-connections.js";
 import {
-  accountUsageState, cachedAccountUsage, judgeAccountUsage, readAccountUsageForPlan,
+  accountUsageState, cachedAccountUsage, judgeAccountUsage, lastFullAccountUsage, lastKnownAccountUsage, readAccountUsageForPlan,
   type AccountUsageRead, type AiFallbackUsageState,
 } from "./ai-fallback-usage.js";
 import { connectionRunUsage, readClaudeRunRateLimit, type ConnectionRunUsage, type ConnectionRunUsageLookup } from "./ai-fallback-run-usage.js";
@@ -40,6 +42,12 @@ import { connectionRunUsage, readClaudeRunRateLimit, type ConnectionRunUsage, ty
  * one Claude model closes the step for that model. A Codex step on the role's
  * own sign-in is judged on the account that sign-in means now, so a limit of
  * the previous default account no longer holds the role.
+ *
+ * STUDIO-0204: that account is chosen by the same selection a run makes when it
+ * starts, and read like a named one. A step whose account a run could not use
+ * (removed, turned off, not open to the role, no default account) is
+ * unavailable. Work that is held is judged again when an account changes, by
+ * heartbeat/held-account-recheck.ts.
  */
 
 type Agent = typeof agents.$inferSelect;
@@ -141,6 +149,11 @@ export function readAiFallbackChain(agent: Pick<Agent, "adapterType" | "runtimeC
 }
 
 export type UsageLimitScope = { scope: "account" } | { scope: "model"; model: string };
+
+/** STUDIO-0204: the chain decides which account this role uses: it is on, and the role is not on a connection pool. */
+export function agentFollowsChain(agent: Pick<Agent, "adapterType" | "runtimeConfig">): boolean {
+  return readAiFallbackChain(agent) !== null && record(record(agent.runtimeConfig).aiConnection).mode !== "router";
+}
 
 const NOT_A_LIMIT = /at\s+capacity|try\s+a\s+different\s+model|overloaded|temporarily\s+unavailable|high\s+demand/i;
 const MODEL_LIMIT = /you(?:'|’)ve\s+hit\s+your\s+([a-z][\w.-]*)\s+limit/i;
@@ -296,6 +309,8 @@ export type AiFallbackPlan = {
   usage: Array<AccountUsageRead | null>;
   /** STUDIO-0142: included usage, paid credits, no credits or unknown, by readable step for the role's model; null otherwise. */
   usageState: Array<AiFallbackStepUsage | null>;
+  /** STUDIO-0204: the account each step runs on, whose usage can be read; null when it cannot be told or used. */
+  accounts: Array<StepAccount | null>;
   /** STUDIO-0145: the agent's present settings are its own for its engine (not a step's model, effort or account). */
   ownSettingsCurrent: boolean;
 };
@@ -346,7 +361,7 @@ function codexAccounts(chain: AiFallbackChain) {
   return new Set(chain.steps.flatMap(step => step.engine === "codex" && step.connectionId ? [step.connectionId] : []));
 }
 
-/** The account a step's usage can be read on: a Claude step's, or a Codex step's shared OpenAI subscription. */
+/** The account a step names: a Claude step's, or a Codex step's shared OpenAI subscription. */
 function readableAccount(step: AiFallbackStep): { connectionId: string; grantId: string } | null {
   if (step.engine === "claude") return { connectionId: step.connectionId, grantId: step.grantId };
   return step.connectionId && step.grantId ? { connectionId: step.connectionId, grantId: step.grantId } : null;
@@ -386,33 +401,49 @@ function currentStep(agent: Pick<Agent, "adapterType" | "adapterConfig" | "runti
   return best;
 }
 
-type OwnAccount = { connectionId: string; grantId: string };
+type StepAccount = { connectionId: string; grantId: string };
+
+/** STUDIO-0201: the person a run is for; with no run at hand, the person of the role's latest run. */
+async function personOf(db: Db, agent: Agent, responsibleUserId: string | null | undefined): Promise<string | null> {
+  if (responsibleUserId) return responsibleUserId;
+  const [run] = await db.select({ userId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), isNotNull(heartbeatRuns.responsibleUserId)))
+    .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  return run?.userId ?? null;
+}
 
 /**
- * STUDIO-0201: the OpenAI account the role's own sign-in means now: the account
- * its settings name, or the personal default of the person the run is for. With
- * no run at hand, that person is the one of the role's latest run. Null when it
- * cannot be told; the step is then judged as before.
+ * STUDIO-0204: the account a run of the role would use with this binding, by the
+ * selection a run makes when it starts: there is one rule, in ai-connections.ts.
+ * `usable` is false when that selection refuses it. With no person known, or for
+ * an account this server has no record of, nothing is decided: `account` is then
+ * the one the binding names, if any.
  */
-async function ownCodexAccount(db: Db, agent: Agent, binding: Record<string, unknown>, responsibleUserId: string | null | undefined): Promise<OwnAccount | null> {
-  if (binding.mode === "shared" || binding.mode === "delegated") {
-    return typeof binding.connectionId === "string" && typeof binding.grantId === "string"
-      ? { connectionId: binding.connectionId, grantId: binding.grantId } : null;
+async function accountOfBinding(db: Db, agent: Agent, userId: string | null, engine: "claude" | "codex", model: unknown,
+  binding: Record<string, unknown>): Promise<{ account: StepAccount | null; usable: boolean }> {
+  const named = typeof binding.connectionId === "string" && typeof binding.grantId === "string"
+    ? { connectionId: binding.connectionId, grantId: binding.grantId } : null;
+  const parsed = aiRuntimeConnectionBindingSchema.safeParse(binding);
+  if (!userId || !parsed.success || parsed.data.mode === "router") return { account: named, usable: true };
+  try {
+    const { connection, grant } = await aiConnectionService(db).select({ companyId: agent.companyId, agentId: agent.id, userId,
+      adapterType: engine === "claude" ? "claude_local" : "codex_local", model, binding: parsed.data });
+    return { account: { connectionId: connection.id, grantId: grant.id }, usable: true };
+  } catch (err) {
+    if (!(err instanceof HttpError)) throw err;
+    if (named && record(err.details).code === "ai_connection_missing") {
+      const [known] = await db.select({ id: toolConnections.id }).from(toolConnections)
+        .where(and(eq(toolConnections.companyId, agent.companyId), eq(toolConnections.id, named.connectionId))).limit(1);
+      if (!known) return { account: named, usable: true };
+    }
+    return { account: null, usable: false };
   }
-  if (binding.mode !== "responsible_user") return null;
-  let userId = responsibleUserId ?? null;
-  if (!userId) {
-    const [run] = await db.select({ userId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), isNotNull(heartbeatRuns.responsibleUserId)))
-      .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-    userId = run?.userId ?? null;
-  }
-  if (!userId) return null;
-  const [account] = await db.select({ connectionId: connectionGrants.connectionId, grantId: connectionGrants.id }).from(aiProviderDefaults)
-    .innerJoin(connectionGrants, and(eq(connectionGrants.companyId, aiProviderDefaults.companyId), eq(connectionGrants.id, aiProviderDefaults.grantId)))
-    .where(and(eq(aiProviderDefaults.companyId, agent.companyId), eq(aiProviderDefaults.userId, userId),
-      eq(aiProviderDefaults.provider, "openai"), eq(connectionGrants.status, "active"))).limit(1);
-  return account ?? null;
+}
+
+/** What the role is bound to on a step that names its account. */
+function namedBinding(step: AiFallbackStep): Record<string, unknown> {
+  return { provider: step.engine === "claude" ? "anthropic" : "openai", method: "subscription", mode: "shared",
+    connectionId: step.connectionId, grantId: step.grantId };
 }
 
 /** The accounts among these limits that were revoked or removed: what stopped there holds nobody any more. */
@@ -424,7 +455,7 @@ async function endedGrants(db: Db, companyId: string, limits: ConnectionLimit[])
   return new Set(rows.map(row => row.id));
 }
 
-function onAccount(limit: ConnectionLimit, account: OwnAccount) {
+function onAccount(limit: ConnectionLimit, account: StepAccount) {
   return limit.connectionId === account.connectionId && (limit.grantId === null || limit.grantId === account.grantId);
 }
 
@@ -447,12 +478,14 @@ function latestReset(hits: ConnectionLimit[]): Date | null {
 
 /**
  * `readUsage: false` judges with the cached reads only, for callers inside a
- * transaction or a retry schedule; the dispatch of a run reads.
+ * transaction or a retry schedule; the dispatch of a run reads. `"last_known"`
+ * reads nothing either, and takes the last read of each account whatever its
+ * age (STUDIO-0204, for work that is held).
  * `responsibleUserId` is the person the run is for: their default account is
  * the one a step on the role's own sign-in uses.
  */
 export async function planAiFallback(db: Db, agent: Agent, now: Date,
-  options: { readUsage?: boolean; responsibleUserId?: string | null } = {}): Promise<AiFallbackPlan | null> {
+  options: { readUsage?: boolean | "last_known"; responsibleUserId?: string | null } = {}): Promise<AiFallbackPlan | null> {
   const chain = readAiFallbackChain(agent);
   if (!chain) return null;
   const current = currentStep(agent, chain);
@@ -461,7 +494,7 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date,
   if (current < 0 && !chain.pendingApply) return null;
   const ownSettingsCurrent = chain.pendingApply ? chain.pendingApply === "current" : !stepOverrides(chain.steps[current]);
   const claudeConnections = chain.steps.flatMap(step => step.engine === "claude" ? [step.connectionId] : []);
-  const [limits, claude, codex, runUsage] = await Promise.all([
+  const [limits, claude, codex, runUsage, userId] = await Promise.all([
     activeConnectionLimits(db, { companyId: agent.companyId, agentId: agent.id, now }),
     engineSource(db, agent, chain, "claude", !ownSettingsCurrent),
     chain.steps.some(step => step.engine === "codex") ? engineSource(db, agent, chain, "codex", !ownSettingsCurrent) : Promise.resolve(null),
@@ -471,40 +504,65 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date,
         logger.warn({ err, agentId: agent.id }, "AI fallback run usage unavailable");
         return { of: () => null };
       }),
+    personOf(db, agent, options.responsibleUserId),
   ]);
-  const ownStep = codex !== null && chain.steps.some(step => step.engine === "codex" && !step.connectionId);
-  const ownAccount = ownStep ? await ownCodexAccount(db, agent, ownCodexConnection(codex.aiConnection, chain), options.responsibleUserId) : null;
-  const ended = ownStep && !ownAccount ? await endedGrants(db, agent.companyId, limits) : new Set<string>();
   const last = chain.steps.length - 1;
   const sourceOf = (step: AiFallbackStep) => step.engine === "claude" ? claude : codex;
-  const accountOf = (step: AiFallbackStep) => sourceOf(step) ? readableAccount(step) : null;
+  const modelOf = (step: AiFallbackStep) => String(step.model ?? sourceOf(step)?.adapterConfig.model ?? "").toLowerCase();
+  // STUDIO-0204: the account each step would run on. Steps on the same account share one answer.
+  const selections = new Map<string, ReturnType<typeof accountOfBinding>>();
+  const selected = await Promise.all(chain.steps.map((step) => {
+    const source = sourceOf(step);
+    if (!source) return { account: null, usable: false };
+    const binding = step.connectionId ? namedBinding(step) : ownCodexConnection(source.aiConnection, chain);
+    const key = `${step.engine}:${step.connectionId ?? "own"}:${step.grantId ?? ""}:${modelOf(step)}`;
+    let selection = selections.get(key);
+    if (!selection) selections.set(key, selection = accountOfBinding(db, agent, userId, step.engine, modelOf(step) || undefined, binding));
+    return selection;
+  }));
+  const accounts = selected.map(({ account }) => account);
+  // Whose account the role's own sign-in means cannot be told: what stopped on a removed account holds nobody.
+  const ownUnknown = chain.steps.some((step, index) => !step.connectionId && selected[index]!.usable && !accounts[index]);
+  const ended = ownUnknown ? await endedGrants(db, agent.companyId, limits) : new Set<string>();
   // STUDIO-0142: one read per account, shared by every agent, before the steps are judged.
-  // STUDIO-0145: a Codex step on a shared OpenAI subscription is read the same way; the role's own sign-in cannot be.
+  // STUDIO-0145: a Codex step is read the same way; STUDIO-0204: the account of the role's own sign-in too.
   const reads = new Map<string, AccountUsageRead | null>();
-  await Promise.all(chain.steps.map(async (step) => {
-    const readable = accountOf(step);
-    if (!readable) return;
-    const key = `${readable.connectionId}:${readable.grantId}`;
+  await Promise.all(accounts.map(async (named) => {
+    if (!named) return;
+    const key = `${named.connectionId}:${named.grantId}`;
     if (reads.has(key)) return;
     reads.set(key, null);
-    const account = { companyId: agent.companyId, ...readable };
-    reads.set(key, options.readUsage === false ? cachedAccountUsage(account, { fresh: true }) : await readAccountUsageForPlan(db, account));
+    const account = { companyId: agent.companyId, ...named };
+    reads.set(key, options.readUsage === false ? cachedAccountUsage(account, { fresh: true })
+      : options.readUsage === "last_known" ? lastKnownAccountUsage(account, now)
+      : await readAccountUsageForPlan(db, account));
   }));
-  const usage = chain.steps.map((step) => {
-    const readable = accountOf(step);
-    return readable ? reads.get(`${readable.connectionId}:${readable.grantId}`) ?? null : null;
+  const usage = accounts.map((account, index) => {
+    if (!account) return null;
+    const read = reads.get(`${account.connectionId}:${account.grantId}`) ?? null;
+    if (read?.status === "ok") return read;
+    // STUDIO-0204: no usable read now. A step known to be full stays full until its return, for held work and at a start alike.
+    const step = chain.steps[index]!, model = modelOf(step);
+    const before = lastFullAccountUsage({ companyId: agent.companyId, ...account }, now);
+    const full = judgeAccountUsage(before, model, now);
+    if (!before || full?.state !== "full") return read;
+    // Unless a later run on included usage found the account open. A model's own full window needs a run of that model.
+    const run = step.engine === "claude" ? runUsage.of(step.connectionId, model) : null;
+    const accountOnly = full.windows.every(limit => limit.usedPercent! < 100 || limit.id === "five_hour" || limit.id === "seven_day");
+    const reopened = run?.state === "included" && (run.sameModel || accountOnly) && run.observedAt.getTime() > Date.parse(before.checkedAt);
+    return reopened ? read : before;
   });
-  const modelOf = (step: AiFallbackStep) => String(step.model ?? sourceOf(step)?.adapterConfig.model ?? "").toLowerCase();
   const usageState = chain.steps.map((step, index) => {
-    if (!accountOf(step)) return null;
+    if (!accounts[index]) return null;
     const run = step.engine === "claude" ? runUsage.of(step.connectionId, modelOf(step)) : null;
     return stepUsage(usage[index] ?? null, modelOf(step), now, run);
   });
   const sharedCodex = codexAccounts(chain);
   const blockedUntil = chain.steps.map((step, index): Date | null | "unavailable" => {
     const model = modelOf(step);
+    if (!selected[index]!.usable) return "unavailable";
     if (step.engine === "codex") {
-      if (!codex) return "unavailable";
+      const ownAccount = step.connectionId ? null : accounts[index];
       // A shared account's own stopped runs. For the role's own sign-in, the runs on the account it means now;
       // when that account cannot be told, its runs on any other OpenAI account still connected.
       let hits = limits.filter(limit => limit.provider === "openai"
@@ -512,7 +570,6 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date,
           : ownAccount ? onAccount(limit, ownAccount)
           : !(limit.connectionId && sharedCodex.has(limit.connectionId)) && !(limit.grantId && ended.has(limit.grantId)))
         && (limit.scope.scope === "account" || model === "" || model.includes(limit.scope.model)));
-      if (!step.connectionId) return latestReset(hits);
       const judged = judgeAccountUsage(usage[index] ?? null, model, now);
       if (judged?.state === "full" && index !== last) return judged.until;
       if (judged?.state === "free") {
@@ -522,7 +579,6 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date,
       if (index === last && creditsReopen(usage[index] ?? null, model, now, hits)) return null;
       return latestReset(hits);
     }
-    if (!claude) return "unavailable";
     let hits = limits.filter(limit => limit.provider === "anthropic" && limit.connectionId === step.connectionId
       && (limit.scope.scope === "account" || (model !== "" && model.includes(limit.scope.model))));
     const judged = judgeAccountUsage(usage[index] ?? null, model, now);
@@ -548,7 +604,7 @@ export async function planAiFallback(db: Db, agent: Agent, now: Date,
     return resets.length ? new Date(Math.max(...resets)) : null;
   });
   const target = blockedUntil.findIndex(value => value === null);
-  return { chain, current, target: target >= 0 ? target : null, blockedUntil, sources: { claude, codex }, limits, usage, usageState, ownSettingsCurrent };
+  return { chain, current, target: target >= 0 ? target : null, blockedUntil, sources: { claude, codex }, limits, usage, usageState, accounts, ownSettingsCurrent };
 }
 
 export type AiFallbackUsageStep = {
@@ -777,6 +833,32 @@ export function earliestChainLimit(plan: AiFallbackPlan): { resetAt: Date; reset
 }
 
 /**
+ * STUDIO-0204, for the person who looks at held work: the step expected back
+ * first, its account by the name the company gave it, and when. Null unless
+ * every step is out of allowance. Everyone who can read the task sees it: a
+ * person's own account keeps its name to itself, and a name that looks like an
+ * address is left out.
+ */
+export async function aiFallbackLimitBlock(db: Db, agent: Pick<Agent, "companyId">, plan: AiFallbackPlan): Promise<AiLimitBlock | null> {
+  if (plan.target !== null) return null;
+  const earliest = earliestChainLimit(plan);
+  if (!earliest) return null;
+  const index = plan.blockedUntil.findIndex(value => value instanceof Date && value.getTime() === earliest.resetAt.getTime());
+  const step = plan.chain.steps[index]!;
+  const account = plan.accounts[index];
+  const [connection] = account ? await db.select({ name: toolConnections.name, kind: connectionGrants.kind }).from(connectionGrants)
+    .innerJoin(toolConnections, and(eq(toolConnections.companyId, connectionGrants.companyId), eq(toolConnections.id, connectionGrants.connectionId)))
+    .where(and(eq(connectionGrants.companyId, agent.companyId), eq(connectionGrants.id, account.grantId), eq(connectionGrants.connectionId, account.connectionId))).limit(1) : [];
+  // The step's label is no way around it: the screen that saves the chain copies the account's name there.
+  const name = connection?.kind === "organization" ? connection.name : step.connectionId ? null : "Own sign-in";
+  // Reported by a stopped run, or by the read of a full account.
+  const reported = earliest.resetReported || (plan.usage[index]?.limits ?? [])
+    .some(limit => limit.resetsAt !== null && Date.parse(limit.resetsAt) === earliest.resetAt.getTime());
+  return { step: index + 1, engine: step.engine, accountName: name && !name.includes("@") ? name : null,
+    resetAt: earliest.resetAt.toISOString(), resetReported: reported };
+}
+
+/**
  * Moves the agent to the target step of its plan. Returns false when the agent
  * changed meanwhile; the caller then lets the next wake plan again. A chain
  * just saved (STUDIO-0145) is applied even when the agent already matches its
@@ -797,15 +879,14 @@ export async function applyAiFallbackStep(db: Db, agent: Agent, plan: AiFallback
     adapterConfig = { ...plan.sources.claude!.adapterConfig };
     if (step.model) adapterConfig.model = step.model;
     if (step.effort) adapterConfig.effort = step.effort;
-    runtimeConfig.aiConnection = { provider: "anthropic", method: "subscription", mode: "shared", connectionId: step.connectionId, grantId: step.grantId };
+    runtimeConfig.aiConnection = namedBinding(step);
     adapterType = "claude_local";
   } else {
     const source = plan.sources.codex!;
     adapterConfig = { ...source.adapterConfig };
     if (step.model) adapterConfig.model = step.model;
     if (step.effort) { adapterConfig.modelReasoningEffort = step.effort; delete adapterConfig.reasoningEffort; }
-    runtimeConfig.aiConnection = step.connectionId && step.grantId
-      ? { provider: "openai", method: "subscription", mode: "shared", connectionId: step.connectionId, grantId: step.grantId }
+    runtimeConfig.aiConnection = step.connectionId && step.grantId ? namedBinding(step)
       : ownCodexConnection(source.aiConnection, plan.chain);
     adapterType = "codex_local";
   }
@@ -1066,7 +1147,7 @@ export function isAiFallbackLimitStop(run: Pick<typeof heartbeatRuns.$inferSelec
   return classifyUsageLimit([failure?.message, run.error].filter((v): v is string => typeof v === "string").join("\n")) !== null;
 }
 
-export type AiFallbackRetryDecision = { kind: "move"; from: number } | { kind: "full"; resetAt: Date } | null;
+export type AiFallbackRetryDecision = { kind: "move"; from: number } | { kind: "full"; resetAt: Date; block: AiLimitBlock | null } | null;
 
 /**
  * How the retry of a run stopped on a usage limit is scheduled for an agent
@@ -1080,5 +1161,5 @@ export async function aiFallbackRetryDecision(db: Db, agent: Agent, input: { run
   const resetAt = earliestChainReset(plan);
   if (!resetAt) return null;
   await recordAiFallbackChainFull(db, agent, plan, { runId: input.runId, resetAt, now: input.now });
-  return { kind: "full", resetAt };
+  return { kind: "full", resetAt, block: await aiFallbackLimitBlock(db, agent, plan) };
 }

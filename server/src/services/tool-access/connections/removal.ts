@@ -28,6 +28,7 @@ import type { ToolConnectionRemovalResult, ToolConnectionRemovalSummary } from "
 import { notFound } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../../heartbeat/provider-limit-wait.js";
+import { notifyHeldAccountRecheck } from "../../held-account-notifications.js";
 import { forgetMcpHttpSessions } from "../../mcp-http.js";
 import { secretService } from "../../secrets.js";
 import { findSecretConsumers } from "../../connection-secret-consumers.js";
@@ -273,6 +274,7 @@ async function removeConnection(
             grantsToRevoke.map((row) => row.id),
           ),
         );
+      if (connection.connectionPurpose === "ai") await notifyHeldAccountRecheck(tx, { companyId: connection.companyId });
       // Usage limits reported on a removed account no longer hold work. The
       // release commits with the revocation, so waiting work never outlives it.
       await releaseProviderLimitWaits(tx as unknown as Db, {

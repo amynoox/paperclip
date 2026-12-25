@@ -48,6 +48,7 @@ import { registerCustomImageCleanupWork } from "./services/custom-image-cleanup-
 import { registerWorkspaceRecoveryWork } from "./services/workspace-recovery-work.js";
 import { registerEnvironmentCleanupWork } from "./services/environment-cleanup-work.js";
 import { registerSshEngineStopWork } from "./services/ssh-engine-stop.js";
+import { registerHeldAccountRecheckWork } from "./services/heartbeat/held-account-recheck.js";
 import { loginCleanupSchedule } from "./services/login-cleanup-state.js";
 import { registerLoginCleanupWork } from "./services/login-cleanup-work.js";
 import { timeStartupRecovery } from "./startup-recovery-timing.js";
@@ -1989,6 +1990,9 @@ async function startServerWithDatabaseTeardown(
         }
         logger.info({ processUptimeMs: Math.round(process.uptime() * 1000) }, "startup queued-run dispatch pass complete");
       });
+      // Its first pass may read AI accounts at their providers: the passes below do not wait for it.
+      await pass("HeldAccountRecheck", () => { registerHeldAccountRecheckWork(db as any, deliveryWork,
+        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped); });
       await pass("ScheduledRetryCancellation", () => heartbeat.registerScheduledRetryCancellationWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
 

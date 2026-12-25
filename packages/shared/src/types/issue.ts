@@ -706,6 +706,18 @@ export interface SuccessfulRunHandoffState {
 
 export type IssueScheduledRetryStatus = "scheduled_retry" | "queued" | "running" | "cancelled";
 
+/** Studio (STUDIO-0204): what holds work whose every AI account is out of allowance: the account expected back first. */
+export interface AiLimitBlock {
+  /** Its place in the agent's chain, from 1. */
+  step: number;
+  engine: "claude" | "codex";
+  /** The name the company gave the connection; null when it has none to show. */
+  accountName: string | null;
+  resetAt: string;
+  /** False when the provider gave no time and a usual wait was assumed. */
+  resetReported: boolean;
+}
+
 export interface IssueScheduledRetry {
   runId: string;
   status: IssueScheduledRetryStatus;
@@ -717,6 +729,8 @@ export interface IssueScheduledRetry {
   scheduledRetryReason: string | null;
   /** Studio (STUDIO-0079): `ssh` while the retry waits for the machine of an `ssh` environment to answer again. */
   waitingForEnvironmentDriver?: string | null;
+  /** Studio (STUDIO-0204): set while the retry waits because every account of the agent's chain is out of allowance. */
+  aiLimitBlock?: AiLimitBlock | null;
   retryExhaustedReason?: string | null;
   error?: string | null;
   errorCode?: string | null;

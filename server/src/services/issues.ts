@@ -70,7 +70,7 @@ import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
 import { loadRunBoundIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
-import type { ExecutionProjection } from "@paperclipai/shared";
+import type { AiLimitBlock, ExecutionProjection } from "@paperclipai/shared";
 import type { IssueParentAdjustment } from "@paperclipai/shared";
 import {
   confirmPlacement,
@@ -2098,6 +2098,7 @@ type IssueScheduledRetryRow = {
   scheduledRetryAttempt: number;
   scheduledRetryReason: string | null;
   waitingForEnvironmentDriver?: string | null;
+  aiLimitBlock?: AiLimitBlock | null;
   retryExhaustedReason?: string | null;
   error?: string | null;
   errorCode?: string | null;
@@ -7007,6 +7008,8 @@ export function issueService(db: Db) {
         // Studio (STUDIO-0079): only the wait of an ssh environment saves its own ceiling (environment-provider-wait.ts).
         waitingForEnvironmentDriver: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
           and ${heartbeatRuns.contextSnapshot} -> ${ENVIRONMENT_PROVIDER_WAIT_KEY} ? 'ceilingMs' then 'ssh' end`,
+        // Studio (STUDIO-0204): which account of a full chain comes back first.
+        aiLimitBlock: sql<AiLimitBlock | null>`case when ${heartbeatRuns.status} = 'scheduled_retry' then ${heartbeatRuns.contextSnapshot} -> 'aiLimitBlock' end`,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
       })
@@ -7045,8 +7048,8 @@ export function issueService(db: Db) {
         status !== "running"
       )
         continue;
-      const { waitingForEnvironmentDriver, ...retry } = row;
-      currentByIssueId.set(row.issueId, { ...retry, status, ...(waitingForEnvironmentDriver ? { waitingForEnvironmentDriver } : {}) });
+      const { waitingForEnvironmentDriver, aiLimitBlock, ...retry } = row;
+      currentByIssueId.set(row.issueId, { ...retry, status, ...(waitingForEnvironmentDriver ? { waitingForEnvironmentDriver } : {}), ...(aiLimitBlock ? { aiLimitBlock } : {}) });
     }
     return currentByIssueId;
   }

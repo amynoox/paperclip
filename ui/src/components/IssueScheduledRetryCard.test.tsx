@@ -80,6 +80,31 @@ describe("the scheduled retry of a wait for an ssh machine (STUDIO-0079)", () =>
     expect(retryNowMock).toHaveBeenCalledWith("issue-1");
   });
 
+  // STUDIO-0204
+  it("names the account that comes back first, and says so again when Retry now finds none", async () => {
+    const aiLimitBlock = { step: 2, engine: "codex" as const, accountName: "Studio", resetAt: new Date(Date.now() + 15 * 60_000).toISOString(), resetReported: true };
+    const held = wait({ scheduledRetryReason: "ai_connection_pool_wait", aiLimitBlock });
+    retryNowMock.mockResolvedValue({ outcome: "waiting", message: "waiting", scheduledRetry: held });
+    await render(<IssueScheduledRetryCard issueId="issue-1" scheduledRetry={held} />);
+    expect(card()?.textContent).toContain("AI accounts out of allowance");
+    expect(card()?.textContent).toContain("Studio is expected back first");
+    expect(card()?.textContent).not.toContain("Pool exhausted");
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="issue-scheduled-retry-card-retry-now"]')!.click());
+    await vi.waitFor(() => expect(card()?.textContent).toContain("Checked again: no account can be used yet"));
+  });
+
+  it("offers Retry now again for the next retry of the same task", async () => {
+    const first = wait({ scheduledRetryReason: "ai_connection_pool_wait" });
+    retryNowMock.mockResolvedValue({ outcome: "promoted", message: "Promoted scheduled retry", scheduledRetry: { ...first, status: "queued" } });
+    await render(<IssueScheduledRetryCard issueId="issue-1" scheduledRetry={first} />);
+    const button = () => container.querySelector<HTMLButtonElement>('[data-testid="issue-scheduled-retry-card-retry-now"]')!;
+    await act(async () => button().click());
+    await vi.waitFor(() => expect(button().textContent).not.toContain("Retry now"));
+    await render(<IssueScheduledRetryCard issueId="issue-1" scheduledRetry={{ ...first, runId: "run-11111111" }} />);
+    expect(button().textContent).toContain("Retry now");
+    expect(button().disabled).toBe(false);
+  });
+
   it("shows no card for the wait of a sandbox provider", async () => {
     await render(<IssueScheduledRetryCard issueId="issue-1" scheduledRetry={wait()} />);
     expect(card()).toBeNull();

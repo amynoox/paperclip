@@ -64,6 +64,7 @@ import {
   useMonitorCountdown,
 } from "../../lib/issue-monitor";
 import { extractProviderIdWithFallback } from "../../lib/model-utils";
+import { AI_LIMIT_RESUME_HINT, describeAiLimitBlock } from "../../lib/ai-limit-block";
 import { formatRetryReason } from "../../lib/runRetryState";
 import { useRetryNowMutation } from "../../hooks/useRetryNowMutation";
 import { RetryErrorBand } from "../IssueScheduledRetryCard";
@@ -1471,7 +1472,10 @@ export function IssueProperties({
   const scheduledRetryShortDate = scheduledRetry?.scheduledRetryAt
     ? formatDate(new Date(scheduledRetry.scheduledRetryAt))
     : null;
-  const scheduledRetryReasonLabel = formatRetryReason(scheduledRetry?.scheduledRetryReason);
+  const scheduledRetryAnswer = retryNow.data?.scheduledRetry;
+  const scheduledRetryAiLimit = scheduledRetry?.aiLimitBlock
+    ?? (scheduledRetryAnswer?.runId === scheduledRetry?.runId ? scheduledRetryAnswer?.aiLimitBlock : null) ?? null;
+  const scheduledRetryReasonLabel = scheduledRetryAiLimit ? "AI accounts out of allowance" : formatRetryReason(scheduledRetry?.scheduledRetryReason);
   const scheduledRetryAttempt =
     typeof scheduledRetry?.scheduledRetryAttempt === "number"
     && Number.isFinite(scheduledRetry.scheduledRetryAttempt)
@@ -1487,6 +1491,7 @@ export function IssueProperties({
     return `${action} ${scheduledRetryRelative}`;
   })();
   const scheduledRetryRetryNowSuccess = retryNow.isSuccess
+    && (!retryNow.data?.scheduledRetry || retryNow.data.scheduledRetry.runId === scheduledRetry?.runId)
     && (retryNow.data?.outcome === "promoted" || retryNow.data?.outcome === "already_promoted");
   const scheduledRetryAttemptBadge = scheduledRetryAttempt !== null ? (
     <span className="whitespace-nowrap shrink-0 text-xs text-muted-foreground">Attempt {scheduledRetryAttempt}</span>
@@ -1524,6 +1529,12 @@ export function IssueProperties({
           <>
             <dt className="text-muted-foreground">Reason</dt>
             <dd className="text-foreground">{scheduledRetryReasonLabel}</dd>
+          </>
+        ) : null}
+        {scheduledRetryAiLimit ? (
+          <>
+            <dt className="text-muted-foreground">Account</dt>
+            <dd className="text-foreground break-words">{describeAiLimitBlock(scheduledRetryAiLimit)}. {AI_LIMIT_RESUME_HINT}</dd>
           </>
         ) : null}
         {scheduledRetryAbsolute ? (
@@ -1612,7 +1623,7 @@ export function IssueProperties({
                 ? "Already promoted — run starting"
                 : "Promoted — run starting"
               : retryNow.data?.outcome === "waiting" && retryNow.data.scheduledRetry?.runId === scheduledRetry.runId
-                ? retryNow.data.message
+                ? scheduledRetryAiLimit && retryNow.data.outcome === "waiting" ? "Checked again: no account can be used yet" : retryNow.data.message
                 : scheduledRetryIsContinuation
                   ? "Pulls continuation forward immediately"
                   : "Pulls retry forward immediately"}

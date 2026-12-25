@@ -5,6 +5,7 @@ import {
   extractWakeCommentIds,
   isNonAssigneeWorkspaceBusyRetry,
   isResolvedInteractionContinuationWakeContext,
+  withAdmittedNonAssigneeWake,
   WORKSPACE_BUSY_RETRY_REASON,
 } from "./wake-context.js";
 
@@ -113,6 +114,16 @@ describe("wake context", () => {
     },
   );
 });
+
+ it("gives a run that stopped on its account's limit the authority its admission recorded", () => {
+   const called = { aiConnectionNonAssigneeCommentWake: true }, context = { issueId: "task" };
+   const waiting = withAdmittedNonAssigneeWake("ai_connection_pool_wait", context, called);
+   expect(waiting).toEqual({ issueId: "task", aiConnectionBusyDeferredWhileAssignee: false });
+   expect(isNonAssigneeWorkspaceBusyRetry("ai_connection_pool_wait", waiting)).toBe(true);
+   expect(context).toEqual({ issueId: "task" });
+   for (const profile of [null, {}, { aiConnectionNonAssigneeCommentWake: false }]) expect(withAdmittedNonAssigneeWake("ai_connection_pool_wait", context, profile)).toBe(context);
+   expect(withAdmittedNonAssigneeWake("transient_failure", context, called)).toBe(context);
+ });
 
  it("preserves non-assignee pool wait authority", () => {
    expect(isNonAssigneeWorkspaceBusyRetry("ai_connection_pool_wait", { aiConnectionBusyDeferredWhileAssignee: false })).toBe(true);
