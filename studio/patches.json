@@ -11037,7 +11037,8 @@
         "server/src/services/heartbeat/retries.ts"
       ],
       "commits": [
-        "999352227f29a342edec5d64a28011cc3b27fb7d"
+        "999352227f29a342edec5d64a28011cc3b27fb7d",
+        "1f747a918d76ec36797e0c83c8b5585f8084c8b2"
       ],
       "validation": "Not validated yet: no type check and no database test was run. Only the pure logic was run, with plain Node and stubbed imports: the tests of ai-fallback-run-usage (9), parse (75) and parse.rate-limit (9) pass. The new tests of ai-fallback-chain and of execute.auth-classification were never run.",
       "migration": "None. The claudeRateLimit of a run's result, an existing JSON column, gains an optional model.",
