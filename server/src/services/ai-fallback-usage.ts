@@ -20,9 +20,18 @@ import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "./system-recovery-state.js";
  * planning a run and showing the chain never read more than once per account
  * in that time. A read that fails changes nothing: the chain keeps the
  * evidence of the agent's own stopped runs.
+ *
+ * STUDIO-0204: while work is held for a limit, the accounts that hold it are
+ * read again on a schedule (`accountReadDueAt`), once each for every role. A
+ * personal account is read like a shared one: a role's own sign-in means one.
  */
 
 export const AI_FALLBACK_USAGE_TTL_MS = 2 * 60_000;
+/** STUDIO-0204: how often an account that holds work is read again; twice as long after each refused read, up to two hours. */
+export const HELD_ACCOUNT_READ_EVERY_MS = 15 * 60_000;
+const HELD_ACCOUNT_READ_MAX_MS = 2 * 60 * 60_000;
+/** An account is read again just after the return its full window announced. */
+const AFTER_RESET_MS = 5_000;
 /** Planning a run never waits longer than this for a read; the read still fills the cache. */
 const PLAN_WAIT_MS = 5_000;
 /**
@@ -58,22 +67,44 @@ async function probeAccount(db: Db, account: AiFallbackAccount): Promise<ProbeRe
     .limit(1);
   if (!row) return unavailable;
   const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
-  // Only the company-shared subscriptions a chain step can bind to: Claude, and (STUDIO-0145) OpenAI for Codex.
-  if (!metadata.success || (metadata.data.provider !== "anthropic" && metadata.data.provider !== "openai")
-    || metadata.data.method !== "subscription" || row.grant.kind !== "organization") return unavailable;
+  // Only the subscriptions a chain step can run on: Claude, and (STUDIO-0145) OpenAI for Codex.
+  if (!metadata.success || !isChainAccount(metadata.data)) return unavailable;
   if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active"
     || row.connection.healthStatus !== "ok" || aiSubscriptionNeedsIsolatedLogin(row.connection.config)) return unavailable;
   const value = await aiConnectionService(db).credential(row);
-  const result = await probeAiConnectionUsage(metadata.data, value);
-  // A Codex subscription reports its credits, not a switch: credits left means a full account continues on them.
-  if (metadata.data.provider === "openai" && result.overage) {
-    return { ...result, overage: { ...result.overage, enabled: result.overage.enabled ?? result.overage.available } };
-  }
-  return result;
+  return asChainRead(metadata.data.provider, await probeAiConnectionUsage(metadata.data, value));
 }
 
-type Entry = { at: number; value: AccountUsageRead | null; promise: Promise<AccountUsageRead> };
+function isChainAccount(account: { provider: string; method: string }) {
+  return (account.provider === "anthropic" || account.provider === "openai") && account.method === "subscription";
+}
+
+/** A Codex subscription reports its credits, not a switch: credits left means a full account continues on them. */
+function asChainRead(provider: string, result: ProbeResult): ProbeResult {
+  if (provider !== "openai" || !result.overage) return result;
+  return { ...result, overage: { ...result.overage, enabled: result.overage.enabled ?? result.overage.available } };
+}
+
+type Entry = {
+  at: number; value: AccountUsageRead | null; promise: Promise<AccountUsageRead>;
+  /** Reads in a row the provider refused or that failed. */
+  failures: number;
+  /** The last read that succeeded, kept while a newer one is under way or was refused. */
+  lastOk: { at: number; value: AccountUsageRead } | null;
+};
 const cache = new Map<string, Entry>();
+
+/** A window read full whose announced return came since: that read says nothing of it any more. */
+function returnedSince(limit: AiConnectionUsageLimit, readAt: number, now: number): boolean {
+  const at = limit.usedPercent != null && limit.usedPercent >= 100 && limit.resetsAt ? Date.parse(limit.resetsAt) : Number.NaN;
+  return at > readAt && at <= now;
+}
+
+/** Whether the cached read can still answer: recent, and no full window came back since. */
+function isFresh(entry: Entry): boolean {
+  const now = Date.now();
+  return now - entry.at < AI_FALLBACK_USAGE_TTL_MS && !entry.value?.limits.some(limit => returnedSince(limit, entry.at, now));
+}
 let probe: Probe = probeAccount;
 
 /** Tests replace the provider read; no test reads a real account. */
@@ -99,23 +130,30 @@ async function connectionNameOf(db: Db, account: AiFallbackAccount): Promise<str
   }
 }
 
+/** Only the two flags: never an amount, a balance or anything that names the account. */
+function accountRead(account: AiFallbackAccount, result: ProbeResult): AccountUsageRead {
+  return {
+    connectionId: account.connectionId, grantId: account.grantId, status: result.status,
+    errorCode: result.errorCode ?? null, checkedAt: result.checkedAt, limits: result.limits ?? [],
+    overage: result.overage ? { enabled: result.overage.enabled ?? null, available: result.overage.available ?? null } : null,
+  };
+}
+
 /** The account's usage, from the cache while it is fresh, else one read shared by every caller. */
 export function readAccountUsage(db: Db, account: AiFallbackAccount): Promise<AccountUsageRead> {
   const key = keyOf(account);
   const entry = cache.get(key);
-  if (entry && (entry.value === null || Date.now() - entry.at < AI_FALLBACK_USAGE_TTL_MS)) return entry.promise;
-  const fresh: Entry = { at: Date.now(), value: null, promise: Promise.resolve(null as never) };
+  if (entry && (entry.value === null || isFresh(entry))) return entry.promise;
+  const fresh: Entry = { at: Date.now(), value: null, promise: Promise.resolve(null as never), failures: entry?.failures ?? 0,
+    lastOk: entry?.lastOk ?? null };
   fresh.promise = probe(db, account)
     .catch((): ProbeResult => ({ status: "unavailable", errorCode: "credential_unreadable", checkedAt: new Date().toISOString(), limits: [] }))
     .then((result) => {
-      const read: AccountUsageRead = {
-        connectionId: account.connectionId, grantId: account.grantId, status: result.status,
-        errorCode: result.errorCode ?? null, checkedAt: result.checkedAt, limits: result.limits ?? [],
-        // Only the two flags: never an amount, a balance or anything that names the account.
-        overage: result.overage ? { enabled: result.overage.enabled ?? null, available: result.overage.available ?? null } : null,
-      };
+      const read = accountRead(account, result);
       fresh.value = read;
       fresh.at = Date.now();
+      fresh.failures = read.status === "ok" ? 0 : fresh.failures + 1;
+      if (read.status === "ok") fresh.lastOk = { at: fresh.at, value: read };
       // The account's name as the studio gave it, and codes only: never an id, the credential or the provider's raw answer.
       // The name is looked up beside the read, never in its way: the read's answer does not wait for the trace.
       if (read.status !== "ok") {
@@ -152,8 +190,61 @@ export async function readAccountUsageForPlan(db: Db, account: AiFallbackAccount
 /** What the cache holds for the account, without reading anything; `fresh` refuses an expired read. */
 export function cachedAccountUsage(account: AiFallbackAccount, options: { fresh?: boolean } = {}): AccountUsageRead | null {
   const entry = cache.get(keyOf(account));
-  if (!entry?.value || (options.fresh && Date.now() - entry.at >= AI_FALLBACK_USAGE_TTL_MS)) return null;
+  if (!entry?.value || (options.fresh && !isFresh(entry))) return null;
   return entry.value;
+}
+
+/**
+ * STUDIO-0204: the last read of the account that succeeded, whatever its age,
+ * for work that is held: a newer read that was refused, or is still under way,
+ * does not make a full account look free. A window whose announced return has
+ * passed since is left out; null when no full window remains then.
+ */
+export function lastKnownAccountUsage(account: AiFallbackAccount, now: Date): AccountUsageRead | null {
+  const last = cache.get(keyOf(account))?.lastOk;
+  if (!last) return null;
+  const limits = last.value.limits.filter(limit => !returnedSince(limit, last.at, now.getTime()));
+  if (limits.length === last.value.limits.length) return last.value;
+  const read = { ...last.value, limits };
+  return fullWindowReturns(read).length ? read : null;
+}
+
+function fullWindowReturns(read: AccountUsageRead): number[] {
+  return read.limits.flatMap((limit) => {
+    const at = limit.usedPercent != null && limit.usedPercent >= 100 && limit.resetsAt ? Date.parse(limit.resetsAt) : Number.NaN;
+    return Number.isFinite(at) ? [at] : [];
+  });
+}
+
+/**
+ * STUDIO-0204: when an account that holds work is to be read again. At once if
+ * it never was; every 15 minutes, and just after a full window's announced
+ * return; after refused reads, twice as long each time, up to two hours.
+ */
+export function accountReadDueAt(account: AiFallbackAccount): number {
+  const entry = cache.get(keyOf(account));
+  if (!entry) return 0;
+  // Being read now: a read that never ends does not stop the schedule.
+  if (!entry.value) return entry.at + AI_FALLBACK_USAGE_TTL_MS;
+  if (entry.value.status !== "ok") return entry.at + Math.min(HELD_ACCOUNT_READ_EVERY_MS * 2 ** entry.failures, HELD_ACCOUNT_READ_MAX_MS);
+  const returns = fullWindowReturns(entry.value).filter(at => at > entry.at).map(at => at + AFTER_RESET_MS);
+  return Math.min(entry.at + HELD_ACCOUNT_READ_EVERY_MS, ...returns);
+}
+
+/** STUDIO-0204: a read made for the accounts screen serves the chain too. A read that failed there changes nothing here. */
+export function rememberAccountUsage(companyId: string, usage: Pick<AiConnectionUsage, "connectionId" | "grantId" | "provider" | "method"> & ProbeResult): boolean {
+  if (usage.status !== "ok" || !isChainAccount(usage)) return false;
+  const account = { companyId, connectionId: usage.connectionId, grantId: usage.grantId };
+  const value = accountRead(account, asChainRead(usage.provider, usage));
+  const at = Date.now();
+  cache.set(keyOf(account), { at, value, promise: Promise.resolve(value), failures: 0, lastOk: { at, value } });
+  return true;
+}
+
+/** STUDIO-0204: a connection was signed in again, turned on or off: what was read before no longer describes it. */
+export function forgetAccountUsage(companyId: string, connectionId: string) {
+  const prefix = `${companyId}:${connectionId}:`;
+  for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key);
 }
 
 /** The model a window is scoped to, or null for a window that is not a model's. */

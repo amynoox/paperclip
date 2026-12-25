@@ -1677,6 +1677,13 @@ describe("startServer feedback export wiring", () => {
     expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.sshEngineStops)).toHaveLength(1);
   });
 
+  it.each([true, false])("judges work held for a usage limit again on its own queue (scheduler=%s)", async enabled => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: enabled }));
+    await startServer();
+    await settleStartupHousekeeping();
+    expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.heldAccountRecheck)).toHaveLength(enabled ? 1 : 0);
+  });
+
   // paperclip.staging, 2026-11-13: under a large backlog these first passes ran
   // past the deploy health-check window, so two replacement servers in a row
   // never reported ready and were killed.

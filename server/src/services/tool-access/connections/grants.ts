@@ -1,4 +1,5 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
+import { notifyHeldAccountRecheck } from "../../held-account-notifications.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import type { secretService } from "../../secrets.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
@@ -164,7 +165,10 @@ replaceConnectionGrantMembers: async (
       ];
       const binding = actorBinding(actor);
       const members = await db.transaction(async (tx) => {
-        if (connection.connectionPurpose === "ai") await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, connection.companyId);
+        if (connection.connectionPurpose === "ai") {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, connection.companyId);
+          await notifyHeldAccountRecheck(tx, { companyId: connection.companyId });
+        }
         // Serialize replacements before taking the current audience snapshot.
         // Otherwise a second replacement could read the old rows, wait behind
         // an in-flight replacement, and then miss locking a newly-added member.
@@ -608,6 +612,7 @@ replaceConnectionGrantMembers: async (
         }
         // Usage limits reported on this account no longer hold work. The release
         // commits with the revocation, so waiting work never outlives it.
+        if (updated && connection.connectionPurpose === "ai") await notifyHeldAccountRecheck(tx, { companyId: connection.companyId });
         if (updated) await releaseProviderLimitWaits(tx as unknown as Db, {
           companyId: connection.companyId, reason: "ai_connection_revoked", grantIds: [grantId],
           publications: releasedWaitPublications,

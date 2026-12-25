@@ -25,8 +25,10 @@ import { logActivity } from "./activity-log.js";
 import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
+import { readAiFallbackChain } from "./ai-fallback-chain.js";
 import { budgetServiceInTransaction } from "./budgets.js";
 import { releaseProviderLimitWaits } from "./heartbeat/provider-limit-wait.js";
+import { notifyHeldAccountRecheck } from "./held-account-notifications.js";
 
 export async function lockAgentConfigurationInteractions(tx: Db, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
   const pluginOrigin = currentPluginInteractionOrigin();
@@ -202,7 +204,16 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
 
   const priorRuntime = isPlainRecord(existing.runtimeConfig) ? existing.runtimeConfig : {};
   const nextRuntime = isPlainRecord(updated.runtimeConfig) ? updated.runtimeConfig : {};
-  if (!isDeepStrictEqual(priorRuntime.aiConnection, nextRuntime.aiConnection)) {
+  const chain = readAiFallbackChain(updated);
+  const chainTurnedOff = chain === null && readAiFallbackChain(existing) !== null;
+  // STUDIO-0204: with another engine, model, account or chain, or back at work, the role may have an account it can use.
+  const accountFacts = (record: AgentConfigurationRecord) => ({ status: record.status, adapterType: record.adapterType,
+    model: isPlainRecord(record.adapterConfig) ? record.adapterConfig.model : undefined,
+    aiConnection: isPlainRecord(record.runtimeConfig) ? record.runtimeConfig.aiConnection : undefined, steps: readAiFallbackChain(record)?.steps });
+  if (chain && !isDeepStrictEqual(accountFacts(existing), accountFacts(updated))) {
+    await notifyHeldAccountRecheck(txDb, { companyId: existing.companyId });
+  }
+  if (chainTurnedOff || !isDeepStrictEqual(priorRuntime.aiConnection, nextRuntime.aiConnection)) {
     // A usage limit belongs to the account it was reported on. Work held for
     // it rechecks now, against the account the agent uses from here on.
     const actorAgentId = options?.recordRevision?.createdByAgentId;

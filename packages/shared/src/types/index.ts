@@ -792,6 +792,7 @@ export type {
   IssueBlockerStalledWakeContext,
   SuccessfulRunHandoffState,
   SuccessfulRunHandoffStateKind,
+  AiLimitBlock,
   IssueScheduledRetry,
   IssueScheduledRetryStatus,
   IssueRetryNowOutcome,

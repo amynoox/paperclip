@@ -5,6 +5,7 @@ import { cn, formatDateTime } from "@/lib/utils";
 import { formatMonitorOffset } from "@/lib/issue-monitor";
 import { formatRetryReason } from "@/lib/runRetryState";
 import type { IssueScheduledRetry } from "@paperclipai/shared";
+import { AI_LIMIT_RESUME_HINT, describeAiLimitBlock } from "@/lib/ai-limit-block";
 import { useRetryNowMutation, type RetryNowError } from "../hooks/useRetryNowMutation";
 import { Badge } from "@/components/ui/badge";
 import { describeError } from "@/api/errors";
@@ -48,7 +49,10 @@ export function IssueScheduledRetryCard({
   const absolute = scheduledRetry.scheduledRetryAt
     ? formatDateTime(scheduledRetry.scheduledRetryAt)
     : null;
-  const reason = formatRetryReason(scheduledRetry.scheduledRetryReason);
+  // Studio (STUDIO-0204): from the task, or from the answer to Retry now when the task does not say yet.
+  const answered = retryNow.data?.scheduledRetry;
+  const aiLimit = scheduledRetry.aiLimitBlock ?? (answered?.runId === scheduledRetry.runId ? answered.aiLimitBlock : null) ?? null;
+  const reason = aiLimit ? "AI accounts out of allowance" : formatRetryReason(scheduledRetry.scheduledRetryReason);
   const attempt =
     typeof scheduledRetry.scheduledRetryAttempt === "number"
     && Number.isFinite(scheduledRetry.scheduledRetryAttempt)
@@ -72,7 +76,9 @@ export function IssueScheduledRetryCard({
     ? "Pulls continuation forward immediately"
     : "Pulls retry forward immediately";
   const isError = retryNow.isError || retryNow.lastError !== null;
+  // The answer is about the retry it was asked for: a later retry of the same task has its own button.
   const isSuccessTransient = retryNow.isSuccess
+    && (!retryNow.data?.scheduledRetry || retryNow.data.scheduledRetry.runId === scheduledRetry.runId)
     && (retryNow.data?.outcome === "promoted" || retryNow.data?.outcome === "already_promoted");
 
   return (
@@ -110,6 +116,11 @@ export function IssueScheduledRetryCard({
                   </Link>
                 </span>
               ) : null}
+            </div>
+          ) : null}
+          {aiLimit ? (
+            <div className="mt-1 text-xs text-muted-foreground" data-testid="issue-scheduled-retry-card-ai-limit">
+              Every AI account of this agent's chain is out of allowance. {describeAiLimitBlock(aiLimit)}. {AI_LIMIT_RESUME_HINT}
             </div>
           ) : null}
           {scheduledRetry.error ? (
@@ -164,7 +175,7 @@ export function IssueScheduledRetryCard({
                   : "Promoted — run starting"
                 : (retryNow.data?.outcome === "waiting" && retryNow.data.scheduledRetry?.runId === scheduledRetry.runId)
                     || retryNow.data?.outcome === "no_scheduled_retry"
-                  ? retryNow.data.message
+                  ? aiLimit && retryNow.data.outcome === "waiting" ? "Checked again: no account can be used yet" : retryNow.data.message
                   : helperIdle}
           </span>
         </div>

@@ -1,10 +1,11 @@
-import { and, eq, gt, inArray, sql } from "drizzle-orm";
+import { isDeepStrictEqual } from "node:util";
+import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
-import { aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
+import { aiRuntimeConnectionBindingSchema, type AiLimitBlock } from "@paperclipai/shared";
 import {
   agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope, type ProviderLimitCredential,
 } from "../native-runtime/native-startup-retry.js";
@@ -20,8 +21,8 @@ import { logActivity, publishActivity } from "../activity-log.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import type { ActivityPublication } from "../../types/activity-publication.js";
 import {
-  applyAiFallbackStep, earliestChainLimit, planAiFallback, recordAiFallbackChainFull, recordAiFallbackPaidCredits,
-  type AiFallbackPlan,
+  agentFollowsChain, aiFallbackLimitBlock, applyAiFallbackStep, earliestChainLimit, isAiFallbackLimitStop, planAiFallback,
+  recordAiFallbackChainFull, recordAiFallbackPaidCredits, type AiFallbackPlan,
 } from "../ai-fallback-chain.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -36,7 +37,7 @@ export interface ProviderLimitWaitDependencies {
     eventType: string; stream: "system"; level: "info" | "warn"; message: string; payload: Record<string, unknown>;
   }) => Promise<unknown>;
   scheduleBoundedRetryForRun: (run: HeartbeatRun, agent: Agent, opts: {
-    now: Date; retryReason: string; wakeReason: string; maxAttempts: number; delayMs: number;
+    now: Date; retryReason: string; wakeReason: string; maxAttempts: number; delayMs: number; aiLimitBlock?: AiLimitBlock | null;
   }) => Promise<{ outcome: string }>;
   releaseIssueExecutionAndPromote: (run: HeartbeatRun) => Promise<unknown>;
   finalizeAgentStatus: (agentId: string, outcome: "cancelled") => Promise<unknown>;
@@ -152,6 +153,12 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     });
   }
 
+  async function settingsChanged(agent: Agent): Promise<boolean> {
+    const [now] = await db.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, runtimeConfig: agents.runtimeConfig })
+      .from(agents).where(eq(agents.id, agent.id)).limit(1);
+    return Boolean(now) && !isDeepStrictEqual(now, { adapterType: agent.adapterType, adapterConfig: agent.adapterConfig, runtimeConfig: agent.runtimeConfig });
+  }
+
   /**
    * STUDIO-0138. Null when the chain does not decide: no chain in use, the
    * harness signs in with the SSH host's own login (or the environment is not
@@ -196,6 +203,17 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     if (ssh === "undecided" || (ssh === "host" && !plan.chain.pendingApply)) return null;
     if (plan.target !== null) {
       if (!(await applyAiFallbackStep(db, agent, plan, { runId: run.id, now }))) {
+        // STUDIO-0204: several held runs start together and another one made the move first, or a person changed the role:
+        // this run plans again on the present settings instead of waiting for an account the role has left.
+        if (await settingsChanged(agent)) {
+          return holdRunUntil(run, agent, now, {
+            retryAt: new Date(now.getTime() + 1000), errorCode: "ai_fallback_move",
+            message: "This agent's AI settings changed while the work was starting. It starts again at once.",
+            reason: "The agent's AI settings changed while the work was starting",
+            result: {},
+            event: { scheduled: "The agent's AI settings changed; this work starts again at once", payload: {} },
+          });
+        }
         // The move did not happen: the agent waits as it would without a chain.
         if (plan.target !== plan.current) return null;
         // STUDIO-0145: already on the step the chain just saved: the run starts as it is.
@@ -222,6 +240,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       .catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to record the full AI fallback chain"));
     return holdRunUntil(run, agent, now, {
       retryAt: earliest.resetAt, errorCode: "provider_limit_wait",
+      aiLimitBlock: await aiFallbackLimitBlock(db, agent, plan).catch(() => null),
       message: `Every account of this agent's AI fallback chain is out of allowance. The first one is expected to reset at ${resetAt}. Work is held; a retry must recheck availability before starting work.`,
       reason: "Waiting for the first account of the agent's AI fallback chain to reset",
       result: {
@@ -244,6 +263,8 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
    */
   async function holdRunUntil(run: HeartbeatRun, agent: Agent, now: Date, hold: {
     retryAt: Date; message: string; errorCode: string; reason: string; result: Record<string, unknown>;
+    /** STUDIO-0204: shown with the wait: the account expected back first. */
+    aiLimitBlock?: AiLimitBlock | null;
     event: { scheduled: string; payload: Record<string, unknown> };
   }): Promise<boolean> {
     const { message } = hold;
@@ -273,6 +294,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
             maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
             // A usage limit is rechecked one second after its reset; a chain move starts again after one second.
             delayMs: Math.max(1000, hold.retryAt.getTime() - now.getTime() + (hold.errorCode === "provider_limit_wait" ? 1000 : 0)),
+            ...(hold.aiLimitBlock ? { aiLimitBlock: hold.aiLimitBlock } : {}),
           });
           scheduled = retry.outcome === "scheduled";
           if (!scheduled) break;
@@ -338,13 +360,19 @@ export type ProviderLimitWaitRelease =
   /** An account was revoked or removed, so limits reported on it no longer apply. */
   | "ai_connection_revoked"
   /** Someone replied on the task; the reply rechecks the wait now. */
-  | "user_reply";
+  | "user_reply"
+  /** STUDIO-0204: the agent's chain was judged again and has a step it can use. */
+  | "ai_account_available";
 
 /**
  * Makes waiting provider limit retries due now, so each rechecks availability
  * through the normal dispatch path. The recheck reads only saved evidence and
  * holds the run again, with no provider work, when the same account is still
  * out of allowance. A user reply also rechecks a connection pool wait.
+ *
+ * STUDIO-0204: when an account changes, the waits of an agent with a chain are
+ * left to held-account-recheck.ts, which releases them only if a step can be
+ * used. A retry scheduled straight from the run that stopped waits like any other.
  */
 export async function releaseProviderLimitWaits(db: Db, input: {
   companyId: string;
@@ -352,24 +380,30 @@ export async function releaseProviderLimitWaits(db: Db, input: {
   agentId?: string;
   /** A specific waiting retry. */
   runId?: string;
+  /** STUDIO-0204: these waiting retries only. */
+  runIds?: readonly string[];
   /** Only waits whose limit was reported on one of these grants. */
   grantIds?: readonly string[];
   actor?: { actorType: "user" | "agent" | "system" | "plugin"; actorId: string };
   publications?: ActivityPublication[];
   now?: Date;
 }): Promise<string[]> {
-  if (input.grantIds && input.grantIds.length === 0) return [];
+  if (input.grantIds && input.grantIds.length === 0 || input.runIds && input.runIds.length === 0) return [];
   const now = input.now ?? new Date();
   const waitRun = alias(heartbeatRuns, "provider_limit_wait_run");
-  const candidates = await db
+  const candidates = (await db
     .select({
       id: heartbeatRuns.id,
       agentId: heartbeatRuns.agentId,
       issueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
       limitGrantId: sql<string | null>`${waitRun.resultJson} #>> '{providerLimitWait,grantId}'`,
       sourceRunId: sql<string | null>`${waitRun.resultJson} #>> '{providerLimitWait,sourceRunId}'`,
+      chainFull: sql<boolean>`coalesce(${waitRun.resultJson} #>> '{providerLimitWait,aiFallbackChainFull}', 'false') = 'true'`,
+      wait: { id: waitRun.id, status: waitRun.status, errorCode: waitRun.errorCode, error: waitRun.error, resultJson: waitRun.resultJson },
+      agent: { adapterType: agents.adapterType, runtimeConfig: agents.runtimeConfig },
     })
     .from(heartbeatRuns)
+    .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
     .innerJoin(waitRun, and(eq(waitRun.id, heartbeatRuns.retryOfRunId), eq(waitRun.companyId, heartbeatRuns.companyId)))
     .where(and(
       eq(heartbeatRuns.companyId, input.companyId),
@@ -378,15 +412,27 @@ export async function releaseProviderLimitWaits(db: Db, input: {
       gt(heartbeatRuns.scheduledRetryAt, now),
       ...(input.agentId ? [eq(heartbeatRuns.agentId, input.agentId)] : []),
       ...(input.runId ? [eq(heartbeatRuns.id, input.runId)] : []),
-      // A pool wait rechecks only on a reply; an account change cannot free a pool.
-      input.reason === "user_reply"
-        ? inArray(waitRun.errorCode, ["provider_limit_wait", "ai_connection_pool_exhausted"])
-        : eq(waitRun.errorCode, "provider_limit_wait"),
-    ));
+      ...(input.runIds ? [inArray(heartbeatRuns.id, [...input.runIds])] : []),
+      or(
+        // A pool wait rechecks only on a reply; an account change cannot free a pool.
+        inArray(waitRun.errorCode, input.reason === "user_reply" ? ["provider_limit_wait", "ai_connection_pool_exhausted"] : ["provider_limit_wait"]),
+        eq(waitRun.status, "failed"),
+      ),
+    ))).filter(({ wait, agent, chainFull }) => {
+    // STUDIO-0204: a retry scheduled straight from the failed run waits only when that run stopped on a usage limit.
+    const stopped = wait.status === "failed" && isAiFallbackLimitStop(wait);
+    if (wait.status === "failed" && !stopped) return false;
+    const accountChanged = input.reason === "ai_connection_changed" || input.reason === "ai_connection_revoked";
+    return !(accountChanged && (chainFull || stopped) && agentFollowsChain(agent));
+  });
   let released = candidates;
   if (input.grantIds) {
     // Waits saved before the grant was recorded on them name their evidence run.
-    const sourceRunIds = candidates.flatMap(row => !row.limitGrantId && row.sourceRunId && UUID.test(row.sourceRunId) ? [row.sourceRunId] : []);
+    const sourceOf = (row: (typeof candidates)[number]) => row.sourceRunId ?? (row.wait.status === "failed" ? row.wait.id : null);
+    const sourceRunIds = candidates.flatMap(row => {
+      const sourceRunId = row.limitGrantId ? null : sourceOf(row);
+      return sourceRunId && UUID.test(sourceRunId) ? [sourceRunId] : [];
+    });
     const sources = sourceRunIds.length === 0 ? [] : await db
       .select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, sourceRunIds)));
@@ -395,7 +441,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
       return [source.id, credential.kind === "grants" ? credential.grantIds[0] : null] as const;
     }));
     released = candidates.filter(row => {
-      const grantId = row.limitGrantId ?? (row.sourceRunId ? sourceGrant.get(row.sourceRunId) : null);
+      const grantId = row.limitGrantId ?? sourceGrant.get(sourceOf(row) ?? "");
       return Boolean(grantId && input.grantIds!.includes(grantId));
     });
   }
@@ -411,7 +457,8 @@ export async function releaseProviderLimitWaits(db: Db, input: {
     const updated = await tx.update(heartbeatRuns)
       .set({
         scheduledRetryAt: now,
-        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ scheduledRetryAt: now.toISOString(), providerLimitRecheck: recheck })}::jsonb`,
+        // STUDIO-0204: no account holds it any more.
+        contextSnapshot: sql`(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'aiLimitBlock') || ${JSON.stringify({ scheduledRetryAt: now.toISOString(), providerLimitRecheck: recheck })}::jsonb`,
         updatedAt: now,
       })
       .where(and(

@@ -76,6 +76,7 @@ import { normalizeMaxTurnStopReason } from "../heartbeat-stop-metadata.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import { logActivity } from "../activity-log.js";
 import { recordPaidCreditsRun } from "../ai-fallback-chain.js";
+import { notifyHeldAccountRecheck } from "../held-account-notifications.js";
 import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagnostic, type UnresolvedWorkspaceBaseRefError } from "../workspace-runtime.js";
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
@@ -917,6 +918,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       void recordPaidCreditsRun(db, agent, persistedRun, new Date()).catch((err: unknown) => {
         logger.warn({ err, runId: run.id }, "failed to record a run on paid credits");
       });
+      // STUDIO-0204: the account answered, so an older limit of this agent on it no longer holds the agent's other work.
+      if (outcome === "succeeded" && parseObject(persistedRun.contextSnapshot).aiConnection) {
+        await db.transaction(tx => notifyHeldAccountRecheck(tx, { companyId: run.companyId })).catch((err: unknown) => {
+          logger.warn({ err, runId: run.id }, "could not announce a successful run to held work");
+        });
+      }
     }
 
     await setWakeupStatus(

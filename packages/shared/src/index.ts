@@ -1257,6 +1257,7 @@ export type {
   IssueWatchdogSummary,
   SuccessfulRunHandoffState,
   SuccessfulRunHandoffStateKind,
+  AiLimitBlock,
   IssueScheduledRetry,
   IssueScheduledRetryStatus,
   IssueRetryNowOutcome,

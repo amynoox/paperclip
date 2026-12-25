@@ -34,6 +34,8 @@ export const DELIVERY_QUEUES = {
   taskWatchdogs: "task-watchdogs",
   staleIssueLocks: "stale-issue-locks",
   scheduledRetryDispatch: "scheduled-retry-dispatch",
+  // STUDIO-0204: work held for a usage limit, judged again when an AI account changes (heartbeat/held-account-recheck.ts).
+  heldAccountRecheck: "held-account-recheck",
   queuedRunDispatch: "queued-run-dispatch",
   runStartHandover: "run-start-handover",
   reattachPhase: "reattach-phase",

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentConfigRevisions, agents, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues, toolApplications, toolConnections } from "@paperclipai/db";
+import { activityLog, agentConfigRevisions, agents, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues, toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import {
   aiFallbackChainSchema, aiFallbackCurrentStep, aiFallbackHasUsableStep, applyAiFallbackOnSave, applyAiFallbackStep, classifyUsageLimit, describeAiFallbackUsage,
   earliestChainReset, planAiFallback, recordPaidCreditsRun, settleAiChainOnSave,
@@ -806,10 +806,12 @@ describePostgres("AI fallback chain", () => {
       const connectionId = randomUUID(), grantId = randomUUID();
       await db.insert(toolConnections).values({ id: connectionId, companyId: f.companyId, applicationId: application!.id, name: "Personal", uid: `openai-${connectionId}`,
         connectionPurpose: "ai", transport: "runtime_auth", authKind: "oauth", status: "active", healthStatus: "ok", enabled: true,
-        config: { ai: { provider: "openai", method: "subscription" } } });
+        config: { ai: { provider: "openai", method: "subscription" }, aiIsolatedSubscription: true } });
       await db.insert(connectionGrants).values({ id: grantId, companyId: f.companyId, connectionId, kind: "user", status: "active", subjectUserId: owner });
+      await db.insert(toolConnectionInstalls).values({ companyId: f.companyId, connectionId, targetType: "company", targetId: f.companyId });
       return { connectionId, grantId };
     };
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalId: otherUserId, principalType: "user", status: "active", membershipRole: "member" });
     const before = await account(userId), after = await account(userId), other = await account(otherUserId);
     const choose = (grantId: string) => db.insert(aiProviderDefaults).values({ companyId: f.companyId, userId, provider: "openai", grantId })
       .onConflictDoUpdate({ target: [aiProviderDefaults.companyId, aiProviderDefaults.userId, aiProviderDefaults.provider], set: { grantId } });
@@ -829,9 +831,9 @@ describePostgres("AI fallback chain", () => {
     expect(await own()).toBeNull();
     await choose(before.grantId);
     expect(await own()).toBeInstanceOf(Date);
-    // No default can be told any more, and the account that stopped was removed: it holds nobody.
+    // STUDIO-0204: the default account was removed and none was chosen since: a run could not start on it.
     await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, before.grantId));
-    expect(await own(userId)).toBeNull();
+    expect(await own(userId)).toBe("unavailable");
   }, 60_000);
 
   it("STUDIO-0145: the CEO and Super Dev Unity all-Claude chains behave exactly as before", async () => {

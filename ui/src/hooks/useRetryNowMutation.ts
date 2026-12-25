@@ -5,6 +5,7 @@ import { ApiError } from "../api/client";
 import { issuesApi } from "../api/issues";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
+import { retryNowMessage } from "../lib/ai-limit-block";
 
 export type RetryNowError = {
   message: string;
@@ -52,7 +53,7 @@ export function useRetryNowMutation(
       }
       pushToast({
         title: RETRY_NOW_OUTCOME_HEADLINE[response.outcome],
-        body: response.message,
+        body: retryNowMessage(response),
         tone: response.outcome === "promoted" || response.outcome === "already_promoted" ? "success"
           : response.outcome === "gate_suppressed" ? "error" : "info",
       });

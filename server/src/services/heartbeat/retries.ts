@@ -3,6 +3,10 @@ import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_COD
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
 import { aiFallbackRetryDecision, isAiFallbackLimitStop } from "../ai-fallback-chain.js";
+import type { AiLimitBlock } from "@paperclipai/shared";
+import { notifyHeldAccountRecheck } from "../held-account-notifications.js";
+import { standingAiLimit } from "./held-account-recheck.js";
+import { isConversation } from "../../lib/conversation-wake-policy.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { isAccountLimitWait } from "../pre-dispatch-execution-evidence.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
@@ -526,6 +530,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       delayMs?: number;
       preserveWakeContext?: boolean;
       forceFreshSession?: boolean;
+      /** STUDIO-0204: shown with a wait for a full chain: the account expected back first. */
+      aiLimitBlock?: AiLimitBlock | null;
     },
   ) {
     if (run.contextSnapshot?.source === QUESTION_REDELIVERY_SOURCE) {
@@ -562,7 +568,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       const at = opts?.now ?? new Date();
       opts = { ...opts, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
         maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
-        delayMs: fallback.kind === "full" ? Math.max(1000, fallback.resetAt.getTime() - at.getTime() + 1000) : 0 };
+        delayMs: fallback.kind === "full" ? Math.max(1000, fallback.resetAt.getTime() - at.getTime() + 1000) : 0,
+        aiLimitBlock: fallback.kind === "full" ? fallback.block : null };
     }
     const preparation = parseObject(run.resultJson?.executionRecovery);
     if (typeof preparation.preparationSettledAt === "string" && await isInterruptedNativePreparation(db, run)) {
@@ -950,6 +957,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.skillSelectionSnapshot;
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
+    // STUDIO-0204: what held the run before does not describe this wait.
+    delete retryContextSnapshot.aiLimitBlock;
+    if (opts?.aiLimitBlock) retryContextSnapshot.aiLimitBlock = opts.aiLimitBlock;
     if (moveFromStep !== null) retryContextSnapshot[FALLBACK_MOVE_FROM_KEY] = moveFromStep;
     // A wait for the chain, or the hold of a move made at dispatch: the step it was to leave no longer counts.
     else if (fallback?.kind === "full" || isAccountLimitWait(run)) delete retryContextSnapshot[FALLBACK_MOVE_FROM_KEY];
@@ -1315,6 +1325,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
         await notifyIssueAttentionRetentionWork(tx, { companyId: run.companyId, runId: run.id });
         await notifyScheduledRetryDispatch(tx, { companyId: run.companyId, runId: run.id });
+        // STUDIO-0204: newly held work starts the reads of the accounts that hold it.
+        if (retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) await notifyHeldAccountRecheck(tx, { companyId: run.companyId });
         const wakeupRequest = await tx
           .insert(agentWakeupRequests)
           .values({
@@ -2133,6 +2145,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       scheduledRetryAt: row.run.scheduledRetryAt,
       scheduledRetryAttempt: row.run.scheduledRetryAttempt,
       scheduledRetryReason: row.run.scheduledRetryReason,
+      ...(row.run.status === "scheduled_retry" && row.run.contextSnapshot?.aiLimitBlock
+        ? { aiLimitBlock: row.run.contextSnapshot.aiLimitBlock as AiLimitBlock } : {}),
       error: row.run.error,
       errorCode: row.run.errorCode,
     };
@@ -2148,7 +2162,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
   }) {
     const now = input.now ?? new Date();
     const issue = await db
-      .select({ id: issues.id, companyId: issues.companyId })
+      .select({ id: issues.id, companyId: issues.companyId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
       .from(issues)
       .where(eq(issues.id, input.issueId))
       .then((rows) => rows[0] ?? null);
@@ -2177,8 +2191,27 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
 
+    // STUDIO-0204: with every account of the chain out of allowance, a start now would only be held again. The person is
+    // told which account comes back first and when; the retry keeps its place and starts on its own as soon as one can be used.
+    // A conversation turn is never held at its start, so it is not held here.
+    if (scheduled.run.scheduledRetryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON && !isConversation(issue)) {
+      const block = await standingAiLimit(db, scheduled.run).catch((err: unknown) => {
+        logger.warn({ err, runId: scheduled.run.id }, "could not judge the accounts of a held retry");
+        return null;
+      });
+      if (block) {
+        const { aiLimitBlock: _previous, ...held } = summarizeIssueScheduledRetryRun(scheduled);
+        return {
+          outcome: "waiting" as const,
+          message: `Every AI account of this agent's chain is out of allowance. ${block.resetReported ? `${block.accountName ?? `Step ${block.step}`} is expected back first, at ${block.resetAt}. ` : ""}Work starts on its own as soon as an account can be used.`,
+          scheduledRetry: { ...held, aiLimitBlock: block },
+        };
+      }
+    }
+
+    const { aiLimitBlock: _held, ...previousContext } = parseObject(scheduled.run.contextSnapshot);
     const contextSnapshot = {
-      ...parseObject(scheduled.run.contextSnapshot),
+      ...previousContext,
       scheduledRetryAt: now.toISOString(),
       retryNowRequestedAt: now.toISOString(),
       retryNowRequestedByActorType: input.actor?.actorType ?? null,

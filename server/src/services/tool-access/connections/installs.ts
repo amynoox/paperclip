@@ -1,5 +1,6 @@
 import { assertAgentToolAssignmentInteractions } from "../../connection-management.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
+import { notifyHeldAccountRecheck } from "../../held-account-notifications.js";
 import { connectionActorUserId } from "../actor.js";
 import { toConnection, toConnectionInstall } from "./projection.js";
 import { actorBinding } from "../actor.js";
@@ -187,7 +188,10 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
         profileId: string;
       }> = [];
       await db.transaction(async (tx) => {
-        if (connection.connectionPurpose === "ai") await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, connection.companyId);
+        if (connection.connectionPurpose === "ai") {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, connection.companyId);
+          await notifyHeldAccountRecheck(tx, { companyId: connection.companyId });
+        }
         await lockToolConnectionRuntimeInputs(tx, connection.companyId, connection.id);
         if (markAccessConfigured) {
           // Preserve explicit install selections (including zero agents) across
@@ -407,6 +411,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
             .filter((agentId) => !existingAgentIds.has(agentId))
             .map((agentId) => ({ targetType: "agent" as const, targetId: agentId }));
           if (additions.length === 0) return;
+          if (connection.connectionPurpose === "ai") await notifyHeldAccountRecheck(tx, { companyId: connection.companyId });
           const sourceAgentId =
             actor?.managementContext?.actor.type === "agent"
               ? actor.managementContext.actor.agentId
