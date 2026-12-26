@@ -6770,6 +6770,16 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/start-input-size",
+  tags: ["activity"],
+  summary: "Size, by component, of the text a start of this issue sends to its engine",
+  description: "Character counts only, never the text: role instructions, comments, recorded results, task text, hand-over. Computed from the newest run that recorded the task's history, for a fresh and a resumed session, with the engine's own limit when it is known. shortened says how many older entries are given as a start only, or only counted.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
   method: "post",
   path: "/api/issues/{id}/context/compact",
   tags: ["issues"],

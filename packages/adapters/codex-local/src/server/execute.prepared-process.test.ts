@@ -69,6 +69,8 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
 });
 
 import { buildProviderObservabilityLaunch } from "@paperclipai/adapter-utils/agent-observability";
+import { CODEX_MAX_TURN_INPUT_CHARS } from "@paperclipai/adapter-utils/start-input-size";
+import { createLongTaskContext } from "@paperclipai/adapter-utils/test-fixtures/long-task-context";
 import { execute } from "./execute.js";
 import { resolveManagedCodexHomeDir } from "./codex-home.js";
 import * as serverModule from "./index.js";
@@ -189,6 +191,33 @@ describe("codex prepared interactive process", () => {
     expect(providerRuns()).toHaveLength(1);
     expect(effects).toEqual(["collect", "bridge", "restore"]);
     expect(await hostState()).toEqual(CLEANED);
+  });
+
+  it.each([
+    ["the instructions of a role", 117_544, false],
+    ["instructions that leave the history less room than usual", 900_000, true],
+  ])("fits a long task within the limit of Codex next to %s", async (_label, instructionsChars, givesWay) => {
+    const instructionsFilePath = path.join(rootDir, "AGENTS.md");
+    await writeFile(instructionsFilePath, "i".repeat(instructionsChars));
+    let sent = "";
+    const notes: string[] = [];
+    const ctx = context({ hook: async (input) => {
+      sent = input.options.stdin ?? "";
+      await hostState();
+      input.options.onProcessStopped?.();
+      return processResult();
+    } });
+    ctx.runtime = { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null };
+    Object.assign(ctx.config, { instructionsFilePath });
+    Object.assign(ctx.context, createLongTaskContext({ comments: 452, commentChars: 1_300, results: 129, resultChars: 1_650 }));
+    ctx.onMeta = async (meta) => { notes.push(...(meta.commandNotes ?? [])); };
+    await execute(ctx);
+    expect(sent.length).toBeGreaterThan(instructionsChars);
+    expect(sent.length).toBeLessThanOrEqual(CODEX_MAX_TURN_INPUT_CHARS);
+    // The newest comment is always there, whole.
+    expect(sent).toContain('"id":"comment-451"');
+    expect(sent.split('"id":"comment-451"')[1]!.slice(0, 200)).toContain('"body":');
+    expect(notes.some((note) => note.includes("over the limit of Codex"))).toBe(givesWay);
   });
 
   it("hands the hook the unchanged native launch and cleans up after the proven provider stop", async () => {
