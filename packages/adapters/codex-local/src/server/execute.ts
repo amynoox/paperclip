@@ -1,4 +1,6 @@
 import { asStringArray } from "@paperclipai/adapter-utils/server-utils";
+import { MAX_CONTINUATION_HISTORY_CHARS } from "@paperclipai/adapter-utils/continuation-history-bound";
+import { CODEX_MAX_TURN_INPUT_CHARS } from "@paperclipai/adapter-utils/start-input-size";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareCodexObservabilityProfile, selectedCodexProfile, replaceCodexProfileArgs, disableCodexObservabilityArgs } from "@paperclipai/adapter-utils/codex-observability-profile";
 import {
@@ -1296,10 +1298,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           !resumeSessionId && bootstrapPromptTemplate.trim().length > 0
             ? renderTemplate(bootstrapPromptTemplate, templateData).trim()
             : "";
-        const { taskContextNote, wakePrompt } = selectPaperclipPromptSections(context, {
+        const selectSections = (maxHistoryChars?: number) => selectPaperclipPromptSections(context, {
           resumedSession: Boolean(resumeSessionId),
           includeCommunicationGuidance: false,
+          maxHistoryChars,
         });
+        let { taskContextNote, wakePrompt } = selectSections();
         const shouldUseResumeDeltaPrompt = Boolean(resumeSessionId) && wakePrompt.length > 0;
         const promptInstructionsPrefix = shouldUseResumeDeltaPrompt ? "" : instructionsPrefix;
         const commandNotes = (() => {
@@ -1365,7 +1369,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? ""
           : renderTemplate(promptTemplate, templateData);
         const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "").trim();
-        const prompt = joinPromptSections([
+        const joinPrompt = () => joinPromptSections([
           promptInstructionsPrefix,
           renderedBootstrapPrompt,
           selectInitialCommunicationGuidance(context, { resumedSession: Boolean(resumeSessionId) }),
@@ -1375,6 +1379,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           taskContextNote,
           renderedPrompt,
         ]);
+        let prompt = joinPrompt();
+        // Codex refuses a longer text outright. When the other parts leave less
+        // room than usual, the task history gives way by what is too much.
+        const tooMuch = prompt.length - CODEX_MAX_TURN_INPUT_CHARS;
+        if (tooMuch > 0) {
+          ({ taskContextNote, wakePrompt } = selectSections(Math.max(0, MAX_CONTINUATION_HISTORY_CHARS - tooMuch - 1_000)));
+          prompt = joinPrompt();
+          commandNotes.push(`Shortened the older task history: the text was ${tooMuch} characters over the limit of Codex.`);
+        }
         const promptMetrics = {
           promptChars: prompt.length,
           instructionsChars: promptInstructionsPrefix.length,

@@ -11192,6 +11192,37 @@
       "rollback": "Revert the commit and rebuild.",
       "retireWhen": "When the upstream settle of a task's lock takes the live runs of the server into account.",
       "recordNote": "The set of live runs moves from heartbeat.ts to its own module, unchanged. A lock left by a run that is really over is cleared at a later pass, 30 seconds after at the earliest."
+    },
+    {
+      "id": "STUDIO-0207",
+      "title": "The task history sent at a start is bounded, and its size can be read",
+      "status": "proposed",
+      "problem": "A fresh session received the whole history of its task, without a limit. On a task with 442 comments and 125 recorded results, the text reached 1,050,000 characters. Codex takes at most 1,048,576 for one turn, so every start was refused and the task could not go on. Nothing told which part was too long.",
+      "reason": "A long task must stay startable. Older entries are shortened and stay readable, instead of the start being refused.",
+      "observedOnUpstream": "The unbounded history comes from upstream (2026.1214.0).",
+      "owner": "studio",
+      "origin": "Studio fork; the defect is in the upstream code, so the change can be offered there.",
+      "paths": [
+        "packages/adapter-utils/src/continuation-history-bound.test.ts",
+        "packages/adapter-utils/src/continuation-history-bound.ts",
+        "packages/adapter-utils/src/server-utils.ts",
+        "packages/adapter-utils/src/start-input-size.ts",
+        "packages/adapter-utils/src/test-fixtures/long-task-context.ts",
+        "packages/adapters/codex-local/src/server/execute.prepared-process.test.ts",
+        "packages/adapters/codex-local/src/server/execute.ts",
+        "server/src/__tests__/issue-start-input.test.ts",
+        "server/src/routes/activity.ts",
+        "server/src/routes/openapi.ts",
+        "server/src/services/issue-start-input.ts"
+      ],
+      "commits": [
+        "36623d4d046dceb43ea3c7c35f12a97cc0b29942"
+      ],
+      "validation": "On 2026-12-26: type checks of the server, the shared adapter code and the Codex adapter pass; the related test files pass; 9 tests are new. With the real Codex 0.170.0 and a stub provider, a start of the size of the refused one is refused before the change and completes its turn after it.",
+      "migration": "None.",
+      "rollback": "Revert the commit and rebuild. Tasks with a very long history are then refused again by Codex.",
+      "retireWhen": "When upstream bounds the history it sends at a start.",
+      "recordNote": "The bound applies to every engine, since they share the text. Only tasks whose history is over 400,000 characters change. The recorded context of a run keeps the whole history. A shortened result is read through the list of the task's interactions: there is no address for a single one."
     }
   ]
 }

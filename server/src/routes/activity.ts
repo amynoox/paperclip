@@ -11,6 +11,7 @@ import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
 import { logActivity } from "../services/activity-log.js";
 import { issueContextUsage } from "../services/issue-context-usage.js";
+import { issueStartInputSize } from "../services/issue-start-input.js";
 import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
@@ -409,6 +410,13 @@ export function activityRoutes(db: Db) {
     res.json(usage
       ? { ...usage, compaction: await contextCompactionService(db).availability(issue.companyId, issue) }
       : null);
+  });
+
+  router.get("/issues/:id/start-input-size", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, resolveIssueByRef(req.params.id as string), "Issue not found");
+    if (!issue) return;
+    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    res.json(await issueStartInputSize(db, issue.companyId, issue));
   });
 
   router.get("/heartbeat-runs/:runId/issues", async (req, res) => {
