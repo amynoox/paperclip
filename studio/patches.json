@@ -11223,6 +11223,28 @@
       "rollback": "Revert the commit and rebuild. Tasks with a very long history are then refused again by Codex.",
       "retireWhen": "When upstream bounds the history it sends at a start.",
       "recordNote": "The bound applies to every engine, since they share the text. Only tasks whose history is over 400,000 characters change. The recorded context of a run keeps the whole history. A shortened result is read through the list of the task's interactions: there is no address for a single one."
+    },
+    {
+      "id": "STUDIO-0209",
+      "title": "A message sent at once while an ssh run is still preparing no longer blocks its task",
+      "status": "proposed",
+      "problem": "A person answered a card, wrote a second message and pressed Send while the resumed run was still preparing over ssh. The run was stopped before its engine started. Its task was still held and blocked, and the message waited, until someone reconciled the run by hand.",
+      "reason": "The end of the preparation asked for a remote termination receipt. The ssh driver never gives one, so the hold could not be lifted although nothing had been launched.",
+      "observedOnUpstream": "The receipt asked at the end of the preparation comes from upstream (2026.1214.0).",
+      "owner": "studio",
+      "origin": "Studio fork; the defect is in the upstream code, so the change can be offered there.",
+      "paths": [
+        "server/src/services/legacy-execution-recovery.ts",
+        "server/src/services/ssh-stop-before-launch.test.ts"
+      ],
+      "commits": [
+        "03d40693930fbd3b0cb0bb2aa71aefe1bfa681cd"
+      ],
+      "validation": "On 2026-12-26: the type check of the server passes; 9 tests are new, and 2 of them fail without the change. 88 related test files were run. Those that failed were run again, 5 of them alone, with and without the change. Tests fail in both cases, not the same ones from one run to the next; for the two files that needed it, six more runs each way gave similar counts (5 and 4 of 6, 2 and 2 of 6).",
+      "migration": "None.",
+      "rollback": "Revert the commit and rebuild. A message sent during the preparation of an ssh run then holds its task again until the run is reconciled.",
+      "retireWhen": "When upstream settles a run stopped before launch over ssh without a termination receipt.",
+      "recordNote": "Only a run that never reached its engine is concerned. The hold stays when the lease is still held, its cleanup failed or is pending, another remote provider gave no receipt, or any trace of a launch exists. A message sent at once after the engine started keeps the present rule."
     }
   ]
 }

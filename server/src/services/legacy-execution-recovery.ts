@@ -24,7 +24,7 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, getTableColumns, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { executionStartedEventPredicate, isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
-import { isPreDispatchCancellation, PRE_DISPATCH_CANCELLATION_KEY } from "./pre-dispatch-cancellation.js";
+import { isPreDispatchCancellation, PRE_DISPATCH_CANCELLATION_KEY, preDispatchCancellationResult } from "./pre-dispatch-cancellation.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -535,14 +535,21 @@ export async function settleCancelledLegacyPreparation(
     const [execution] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id), executionStartedEventPredicate(),
     )).limit(1);
-    if (native || execution || leases.some(lease => lease.provider === "local"
-      ? !lease.releasedAt || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed"
-      : !hasRemoteTerminationReceipt(lease))) return null;
+    // STUDIO-0209: an ssh lease never gets a termination receipt (the built-in driver gives none). Released without a
+    // failed cleanup, it is settled here by the same rule as in settlePreDispatchCancellationHolds. Production, 26 Dec
+    // 2026, TR-9054: the owner answered a card, then pressed Send on a second message while the resumed run was still
+    // preparing. The run never reached its engine, but the receipt asked here could never come: the hold stayed, the
+    // task was blocked and the message waited until the Board reconciled the run by hand.
+    if (native || execution || !leases.every(preDispatchLeaseSettled)) return null;
     const now = new Date();
+    // Such a run also needs the record of a stop before process launch: a later pause of the role reads that marker,
+    // since the proof it otherwise asks of an ssh lease needs a recorded ssh client, and none was ever started.
+    const stoppedOverSsh = leases.some(lease => lease.provider === "ssh") && !isPreDispatchCancellation(run);
     const cancellation = readRunCancellation(run.resultJson);
     const operatorStop = cancellation?.source === "operator" && cancellation.initiator.type === "user";
     const [settled] = await tx.update(heartbeatRuns).set({ resultJson: { ...run.resultJson,
       executionRecovery: { kind: "bootstrap", providerWorkStarted: false, preparationSettledAt: now.toISOString() },
+      ...(stoppedOverSsh ? preDispatchCancellationResult("stopped_before_process_launch", now) : {}),
       // The preparation owner has unwound and every execution reference agrees.
       // Confirm the user's Stop; system cancellations keep their delivery path.
       ...(operatorStop ? { executionCancellation: {
